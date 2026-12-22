@@ -3,6 +3,7 @@
 set -e
 cd ${0:A:h}
 VERSION=${VERSION:-0.0.1} BUILD=${BUILD:-1}
+command -v xcodegen >/dev/null || brew install xcodegen
 xcodegen generate --quiet
 rm -rf build/Bloom.xcarchive build/Bloom.app
 xcodebuild archive -project Bloom.xcodeproj -scheme Bloom -configuration Release -derivedDataPath build/release -archivePath build/Bloom.xcarchive \

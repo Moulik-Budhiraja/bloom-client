@@ -4,3 +4,4 @@ build/
 App/Info.plist
 xcuserdata/
 .build/
+design/

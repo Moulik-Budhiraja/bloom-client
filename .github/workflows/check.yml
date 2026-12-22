@@ -1,0 +1,25 @@
+name: Check
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: [self-hosted, macos-ephemeral]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install xcodegen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Test
+        run: |
+          set -o pipefail
+          ./test.sh | tee test.log | grep -E "error:|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)"
+          grep -q "TEST SUCCEEDED" test.log
+      - name: Release build
+        run: ./release.sh
