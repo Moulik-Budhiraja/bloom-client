@@ -51,7 +51,7 @@ final class AppModel {
     let playback: PlaybackManager
     let devices: Devices
 
-    private(set) var libraries: [Item] = []
+    var libraries: [Item] = []
     private(set) var stack: [Page] = [Page(route: .home)]
     private(set) var playlists: [Item] = []
     private(set) var collections: [Item] = []
@@ -103,7 +103,9 @@ final class AppModel {
     /// The bar already says where you are on its own places, and an arrow there would push them all aside.
     var showsBack: Bool {
         switch page.route {
-        case .home, .library, .liveTV, .favorites, .search: false
+        case .home, .liveTV, .favorites, .search: false
+        // Folders inside a library open the same way but aren't in the bar.
+        case .library(let item): canGoBack && !libraries.contains { $0.id == item.id }
         default: canGoBack
         }
     }

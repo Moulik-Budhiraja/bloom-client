@@ -94,6 +94,8 @@ private struct GuideView: View {
     @State private var channels: [Item] = []
     @State private var programs: [String: [Item]] = [:]
     @State private var start = Self.halfHour(.now)
+    @State private var now = Date.now
+    @State private var followsNow = true
     @State private var selected: Item?
     @State private var failure: String?
     @State private var isLoaded = false
@@ -106,7 +108,7 @@ private struct GuideView: View {
             HStack(spacing: 0) {
                 ForEach(0 ..< 7, id: \.self) { day in
                     let date = Calendar.current.date(byAdding: .day, value: day, to: Calendar.current.startOfDay(for: .now))!
-                    TextOption(title: day == 0 ? "Today" : date.formatted(.dateTime.weekday(.wide)), isOn: Calendar.current.isDate(start, inSameDayAs: date), size: metrics.nav) { start = day == 0 ? Self.halfHour(.now) : date.addingTimeInterval(18 * 3600) }
+                    TextOption(title: day == 0 ? "Today" : date.formatted(.dateTime.weekday(.wide)), isOn: Calendar.current.isDate(start, inSameDayAs: date), size: metrics.nav) { followsNow = day == 0; start = day == 0 ? Self.halfHour(.now) : date.addingTimeInterval(18 * 3600) }
                 }
             }
             .padding(.horizontal, metrics.margin - 11).padding(.bottom, 10)
@@ -124,7 +126,7 @@ private struct GuideView: View {
                             times
                             LazyVStack(alignment: .leading, spacing: 6) { ForEach(channels) { channel in line(channel) } }
                         }
-                        .overlay(alignment: .topLeading) { nowLine }
+                        .overlay(alignment: .topLeading) { nowMark }
                         .padding(.trailing, metrics.margin)
                     }
                     .scrollIndicators(.never)
@@ -135,7 +137,17 @@ private struct GuideView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) { if let selected { ProgramLine(program: selected) { withAnimation(.easeOut(duration: 0.2)) { self.selected = nil } } } }
         }
         .task(id: "\(start)\(model.revision)") { await load() }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(20))
+                now = .now
+                if followsNow, Self.halfHour(now) != start { start = Self.halfHour(now) }
+            }
+        }
     }
+
+    /// How far across the guide the present is.
+    private var nowOffset: CGFloat { now.timeIntervalSince(start) / 60 * minute }
 
     private var times: some View {
         HStack(spacing: 0) {
@@ -147,9 +159,9 @@ private struct GuideView: View {
         .frame(height: 26)
     }
 
-    @ViewBuilder private var nowLine: some View {
-        let offset = Date.now.timeIntervalSince(start) / 60 * minute
-        if offset >= 0, offset < hours * 60 * minute { Rectangle().fill(Theme.ink).frame(width: 2).padding(.top, 26).offset(x: offset).allowsHitTesting(false) }
+    /// The present is a short mark among the times. A line down the whole guide would run through the titles, so each programme's own shading shows how far along it is.
+    @ViewBuilder private var nowMark: some View {
+        if nowOffset >= 0, nowOffset < hours * 60 * minute { Capsule().fill(Theme.ink).frame(width: 3, height: 8).padding(.top, 24).offset(x: nowOffset - 1.5).allowsHitTesting(false) }
     }
 
     private func line(_ channel: Item) -> some View {
@@ -159,7 +171,7 @@ private struct GuideView: View {
             ForEach(programs[channel.id] ?? []) { program in
                 if let from = program.programStart, let to = program.programEnd, to > start, from < end {
                     let left = max(0, from.timeIntervalSince(start) / 60) * minute, right = min(hours * 60, to.timeIntervalSince(start) / 60) * minute
-                    GuideCell(program: program, isSelected: selected?.id == program.id) { withAnimation(.easeOut(duration: 0.2)) { selected = selected?.id == program.id ? nil : program } }
+                    GuideCell(program: program, isSelected: selected?.id == program.id, elapsed: from <= now && to > now ? nowOffset - left : nil) { withAnimation(.easeOut(duration: 0.2)) { selected = selected?.id == program.id ? nil : program } }
                         .frame(width: max(8, right - left - 4), height: rowHeight).offset(x: left)
                 }
             }
@@ -206,10 +218,11 @@ private struct ChannelName: View {
 private struct GuideCell: View {
     let program: Item
     let isSelected: Bool
+    /// The width that has already been shown, while it's on.
+    let elapsed: CGFloat?
     let action: () -> Void
     @State private var hovering = false
     var body: some View {
-        let isOn = (program.programStart ?? .distantFuture) <= .now && (program.programEnd ?? .distantPast) > .now
         Button(action: action) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 7) {
@@ -220,8 +233,9 @@ private struct GuideCell: View {
             }
             .foregroundStyle(Theme.ink).padding(.horizontal, 12)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .background(Color.white.opacity(isSelected ? 0.2 : hovering ? 0.13 : isOn ? 0.1 : 0.05), in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
-            .clipped().contentShape(Rectangle())
+            .background(alignment: .leading) { if let elapsed { Color.white.opacity(0.09).frame(width: max(0, elapsed)) } }
+            .background(Color.white.opacity(isSelected ? 0.2 : hovering ? 0.13 : elapsed != nil ? 0.08 : 0.05))
+            .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)).contentShape(Rectangle())
         }
         .buttonStyle(PlainPress(scale: 1)).onHover { hovering = $0 }
         .contextMenu { RecordMenu(program: program) }

@@ -159,4 +159,16 @@ final class ServerTests: XCTestCase {
         do { _ = try await client.data("GET", "/b"); XCTFail("expected an error") } catch { XCTAssertEqual(error as? JellyfinError, .server(500, "")) }
         do { _ = try await JellyfinClient(base: URL(string: "http://127.0.0.1:1")!).data("GET", "/c"); XCTFail("expected an error") } catch { XCTAssertEqual(error as? JellyfinError, .unreachable) }
     }
+
+    @MainActor func testFoldersInALibraryHaveAWayBack() {
+        let model = AppModel(defaults: UserDefaults(suiteName: "tests.folders")!)
+        let books = Item(id: "books", name: "Books", type: "CollectionFolder")
+        model.libraries = [books]
+        XCTAssertFalse(model.showsBack)
+        model.open(.library(books))
+        XCTAssertFalse(model.showsBack)
+        model.open(Item(id: "carroll", name: "Lewis Carroll", type: "Folder"))
+        XCTAssertTrue(model.showsBack)
+        XCTAssertTrue(model.isAt(.library(books)))
+    }
 }
