@@ -61,7 +61,15 @@ struct HomePage: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task(id: key) { await load() }
+        .task(id: key) {
+            await load()
+            // Programs change by themselves, and titles arrive from other places.
+            while !Task.isCancelled {
+                let isLive = home.value.map { !$0.onNow.isEmpty || !$0.recording.isEmpty } ?? false
+                try? await Task.sleep(for: .seconds(isLive ? 60 : 300))
+                if !Task.isCancelled, !model.playback.showsPlayer { await load() }
+            }
+        }
     }
 
     @ViewBuilder private func section(_ section: HomeSection, _ data: HomeData) -> some View {

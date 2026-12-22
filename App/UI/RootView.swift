@@ -185,7 +185,8 @@ extension AppModel {
 
     /// Whether the bar should mark a place as the one we're in, including pages opened from it.
     func isAt(_ route: Route) -> Bool {
-        if page.route == .search { return false }
+        // What was found by searching has no place in the bar.
+        if stack.contains(where: { $0.route == .search }) { return false }
         if route == .home { return stack.count == 1 }
         guard stack.count > 1 else { return false }
         // A library's details change when it's scanned; it's still the same place.

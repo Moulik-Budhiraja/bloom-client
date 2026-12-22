@@ -516,6 +516,7 @@ final class AppModel {
         case "LibraryChanged":
             Task { await loadLibraries() }
             libraryChanged()
+        case "TimerCreated", "TimerCancelled", "SeriesTimerCreated", "SeriesTimerCancelled": libraryChanged()
         case "SyncPlayCommand", "SyncPlayGroupUpdate": playback.sync.handle(message)
         case "Play":
             guard let request = try? JSONDecoder.jellyfin.decode(PlayRequest.self, from: message.data), let ids = request.itemIds, !ids.isEmpty, let client else { return }

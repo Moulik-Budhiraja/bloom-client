@@ -513,7 +513,7 @@ extension Item {
 
     var programStart: Date? { startDate.flatMap(parseDate) }
     var programEnd: Date? { endDate.flatMap(parseDate) }
-
+    var added: Date? { dateCreated.flatMap(parseDate) }
     var videoStream: MediaStream? { mediaSources?.first?.video ?? mediaStreams?.first { $0.type == "Video" } }
 }
 

@@ -267,13 +267,13 @@ private struct BrowseTray: View {
             HStack(spacing: 0) { ForEach(tabs, id: \.self) { item in TextOption(title: item.rawValue, isOn: current == item, size: metrics.heading * 0.92) { tab = item } } }.padding(.leading, -11).artShadow()
             switch current {
             case .episodes, .queue:
-                strip(playback.queue.filter { !$0.isIntro }, current: playback.entry?.id) { entry in
+                strip(playback.queue.filter { !$0.isIntro }, current: playback.entry?.id, cardWidth: width) { entry in
                     TrayCard(url: model.client.flatMap { Artwork.wide(entry.item, client: $0, width: 600) }, hash: Artwork.hash(entry.item, .wide), width: width,
                              title: (entry.item.type == "Episode" ? entry.item.indexNumber.map { "\($0). " } ?? "" : "") + entry.item.title,
                              subtitle: entry.item.type == "Episode" ? "Season \(entry.item.parentIndexNumber ?? 1)" : entry.item.subtitle, isCurrent: entry.id == playback.entry?.id, progress: model.progress(entry.item)) { playback.jump(to: entry) }
                 }
             case .channels:
-                strip(playback.queue, current: playback.entry?.id) { entry in
+                strip(playback.queue, current: playback.entry?.id, cardWidth: width * 0.8) { entry in
                     let isCurrent = entry.id == playback.entry?.id
                     TrayCard(url: model.client.flatMap { Artwork.poster(entry.item, client: $0, width: 400) }, fallback: entry.item.number ?? entry.item.channelNumber ?? entry.item.title, isLogo: true, width: width * 0.8,
                              title: entry.item.title, subtitle: (isCurrent ? playback.program : entry.item.currentProgram?.value)?.title ?? "", isCurrent: isCurrent) { playback.jump(to: entry) }
@@ -281,7 +281,7 @@ private struct BrowseTray: View {
             case .chapters:
                 let chapters = playback.chapters.enumerated().map { ChapterEntry(id: $0, chapter: $1) }
                 let hasPictures = playback.previews != nil || playback.chapters.contains { $0.imageTag != nil }
-                strip(chapters, current: playback.chapterIndex, hasPictures: hasPictures) { entry in
+                strip(chapters, current: playback.chapterIndex, cardWidth: hasPictures ? width : width * 0.62, hasPictures: hasPictures) { entry in
                     TrayCard(url: entry.chapter.imageTag.flatMap { tag in playback.item.flatMap { item in model.client?.url("/Items/\(item.id)/Images/Chapter/\(entry.id)", ["tag": tag, "maxWidth": "600", "quality": "90"]) } }, time: entry.chapter.start,
                              hasPicture: hasPictures, width: hasPictures ? width : width * 0.62, title: entry.chapter.name ?? "Chapter \(entry.id + 1)", subtitle: Format.clock(entry.chapter.start), isCurrent: entry.id == playback.chapterIndex) { playback.seek(to: entry.chapter.start) }
                 }
@@ -301,7 +301,7 @@ private struct BrowseTray: View {
 
     private struct ChapterEntry: Identifiable { let id: Int; let chapter: Chapter }
 
-    private func strip<Entry: Identifiable>(_ entries: [Entry], current: Entry.ID?, hasPictures: Bool = true, @ViewBuilder card: @escaping (Entry) -> some View) -> some View {
+    private func strip<Entry: Identifiable>(_ entries: [Entry], current: Entry.ID?, cardWidth: CGFloat, hasPictures: Bool = true, @ViewBuilder card: @escaping (Entry) -> some View) -> some View {
         ScrollViewReader { reader in
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: metrics.gap) { ForEach(entries) { card($0).id($0.id) } }.padding(.vertical, 6)
@@ -309,7 +309,11 @@ private struct BrowseTray: View {
             .contentMargins(.horizontal, metrics.margin, for: .scrollContent)
             .scrollIndicators(.never).padding(.horizontal, -metrics.margin)
             .frame(height: (hasPictures ? min(300, max(200, metrics.width * 0.17)) * 9 / 16 : 0) + 74)
-            .onAppear { if let current { reader.scrollTo(current, anchor: UnitPoint(x: metrics.margin / max(1, metrics.width - 2 * metrics.margin - min(300, max(200, metrics.width * 0.17))), y: 0.5)) } }
+            .onAppear {
+                // Stays at the start while the current card is already in view there.
+                guard let current, let index = entries.firstIndex(where: { $0.id == current }), CGFloat(index + 1) * (cardWidth + metrics.gap) > metrics.width - 2 * metrics.margin else { return }
+                reader.scrollTo(current, anchor: UnitPoint(x: metrics.margin / max(1, metrics.width - 2 * metrics.margin - min(300, max(200, metrics.width * 0.17))), y: 0.5))
+            }
         }
     }
 }

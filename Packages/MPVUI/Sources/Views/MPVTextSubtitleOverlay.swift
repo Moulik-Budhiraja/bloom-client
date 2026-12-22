@@ -246,8 +246,9 @@ enum MPVSubtitleGeometry {
 
         let left = min(frame.width / 2, padding(insets.leading))
         let right = min(frame.width / 2, padding(insets.trailing))
-        let top = min(frame.height / 2, padding(insets.top))
-        let bottom = min(frame.height / 2, padding(insets.bottom))
+        // Tall controls in a short window can push captions above the middle.
+        let bottom = min(frame.height * 0.8, padding(insets.bottom))
+        let top = min(max(0, frame.height * 0.9 - bottom), padding(insets.top))
 
         return CGRect(
             x: frame.minX + left,

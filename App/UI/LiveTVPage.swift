@@ -49,20 +49,23 @@ private struct OnNow: View {
             }
         }
         .task(id: model.revision) {
-            guard let client = model.client else { return }
-            await rows.load("live/" + client.userID) {
-                let kinds: [(String, Query)] = [
-                    ("Playing now", ["isAiring": "true"]), ("Movies", ["isMovie": "true", "hasAired": "false"]), ("Shows", ["isSeries": "true", "hasAired": "false", "isNews": "false", "isKids": "false", "isSports": "false"]),
-                    ("Sports", ["isSports": "true", "hasAired": "false"]), ("Kids", ["isKids": "true", "hasAired": "false"]), ("News", ["isNews": "true", "hasAired": "false"]),
-                ]
-                let channels = try await client.channels()
-                return await withTaskGroup(of: (Int, HomeData.Shelf).self) { group in
-                    group.addTask { (1, .init(library: Item(id: "channels", name: "Channels"), items: channels)) }
-                    for (index, kind) in kinds.enumerated() { group.addTask { (index * 2, .init(library: Item(id: kind.0, name: kind.0), items: (try? await client.programs(kind.1)) ?? [])) } }
-                    var found: [(Int, HomeData.Shelf)] = []
-                    for await entry in group where !entry.1.items.isEmpty { found.append(entry) }
-                    return found.sorted { $0.0 < $1.0 }.map(\.1)
+            // Programs change while the page is open.
+            while let client = model.client, !Task.isCancelled {
+                await rows.load("live/" + client.userID) {
+                    let kinds: [(String, Query)] = [
+                        ("Playing now", ["isAiring": "true"]), ("Movies", ["isMovie": "true", "hasAired": "false"]), ("Shows", ["isSeries": "true", "hasAired": "false", "isNews": "false", "isKids": "false", "isSports": "false"]),
+                        ("Sports", ["isSports": "true", "hasAired": "false"]), ("Kids", ["isKids": "true", "hasAired": "false"]), ("News", ["isNews": "true", "hasAired": "false"]),
+                    ]
+                    let channels = try await client.channels()
+                    return await withTaskGroup(of: (Int, HomeData.Shelf).self) { group in
+                        group.addTask { (1, .init(library: Item(id: "channels", name: "Channels"), items: channels)) }
+                        for (index, kind) in kinds.enumerated() { group.addTask { (index * 2, .init(library: Item(id: kind.0, name: kind.0), items: (try? await client.programs(kind.1)) ?? [])) } }
+                        var found: [(Int, HomeData.Shelf)] = []
+                        for await entry in group where !entry.1.items.isEmpty { found.append(entry) }
+                        return found.sorted { $0.0 < $1.0 }.map(\.1)
+                    }
                 }
+                try? await Task.sleep(for: .seconds(60))
             }
         }
     }
@@ -293,12 +296,18 @@ private struct Recordings: View {
             if let list = items.value {
                 if list.isEmpty { EmptyMessage(text: "Nothing has been recorded yet.") }
                 CardGrid(width: metrics.still) {
-                    ForEach(list) { item in Card(item: item, shape: .wide, subtitle: [item.episodeTitle, item.programStart?.formatted(.dateTime.day().month())].compactMap { $0 }.joined(separator: " · "), plays: true) }
+                    ForEach(list) { item in Card(item: item, shape: .wide, subtitle: [item.episodeTitle, item.status == "InProgress" ? "Recording now" : (item.programStart ?? item.added)?.formatted(.dateTime.day().month())].compactMap { $0 }.joined(separator: " · "), plays: true) }
                 }
             }
         }
         .padding(.horizontal, metrics.margin)
-        .task(id: model.revision) { if let client = model.client { await items.load("recordings/" + client.userID) { try await client.recordings() } } }
+        .task(id: model.revision) {
+            // Servers don't say when a recording starts or ends.
+            while let client = model.client, !Task.isCancelled {
+                await items.load("recordings/" + client.userID) { try await client.recordings() }
+                try? await Task.sleep(for: .seconds(10))
+            }
+        }
     }
 }
 
@@ -317,7 +326,12 @@ private struct Scheduled: View {
             }
         }
         .padding(.horizontal, metrics.margin)
-        .task(id: model.revision) { await load() }
+        .task(id: model.revision) {
+            while !Task.isCancelled {
+                await load()
+                try? await Task.sleep(for: .seconds(10))
+            }
+        }
     }
 
     private func load() async {

@@ -347,7 +347,7 @@ extension JellyfinClient {
     }
 
     func programs(_ query: Query) async throws -> [Item] {
-        var full: Query = ["userId": userID, "limit": "24", "enableTotalRecordCount": "false", "fields": "Overview,PrimaryImageAspectRatio"]
+        var full: Query = ["userId": userID, "limit": "24", "enableTotalRecordCount": "false", "fields": "ChannelInfo,Overview,PrimaryImageAspectRatio"]
         full.merge(query) { $1 }
         let result: ItemsResult = try await get("/LiveTv/Programs", full)
         return result.items
@@ -355,7 +355,7 @@ extension JellyfinClient {
 
     func recordings(inProgress: Bool? = nil) async throws -> [Item] {
         let result: ItemsResult = try await get("/LiveTv/Recordings", [
-            "userId": userID, "isInProgress": inProgress.map { "\($0)" }, "fields": "PrimaryImageAspectRatio,Overview,CanDelete",
+            "userId": userID, "isInProgress": inProgress.map { "\($0)" }, "fields": "PrimaryImageAspectRatio,Overview,CanDelete,DateCreated",
         ])
         return result.items
     }
