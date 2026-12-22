@@ -116,12 +116,12 @@ final class Accounts {
         if changed { activate(account) }
     }
 
+    /// The next launch still opens the last account, in case this was only a look.
     func showSignIn() {
         lastID = current?.id
         current = nil
         client = nil
         locked = nil
-        defaults.removeObject(forKey: "currentAccount")
     }
 
     /// Whether there's an account to go back to from the sign-in page.
