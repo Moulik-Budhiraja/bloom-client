@@ -23,7 +23,9 @@ struct Account: Codable, Hashable, Identifiable, Sendable {
 final class Accounts {
     private(set) var all: [Account] = []
     private(set) var current: Account?
-    private(set) var client: JellyfinClient?
+    private(set) var client: JellyfinClient? { didSet { connection += 1 } }
+    /// Goes up whenever there's a new client, for another account or for another address of the same server.
+    private(set) var connection = 0
     /// Set while a passcode-protected account waits to be unlocked.
     var locked: Account?
 
@@ -36,14 +38,15 @@ final class Accounts {
         if let id = defaults.string(forKey: "currentAccount"), let account = all.first(where: { $0.id == id }) { open(account) }
     }
 
-    func add(_ result: AuthResult, info: PublicInfo, url: URL) {
+    func add(_ result: AuthResult, info: PublicInfo, url: URL, others: [URL] = []) {
         var account = Account(
             serverID: info.id ?? url.absoluteString, serverName: info.serverName ?? url.host() ?? "Jellyfin", serverURL: url,
             serverVersion: info.version ?? "10.8.0", userID: result.user.id, userName: result.user.name ?? "",
             userImageTag: result.user.primaryImageTag
         )
+        account.otherURLs = others
         if let old = all.first(where: { $0.id == account.id }) {
-            account.otherURLs = Array(Set((old.otherURLs ?? []) + [old.serverURL])).filter { $0 != url }
+            account.otherURLs = Array(Set(others + (old.otherURLs ?? []) + [old.serverURL])).filter { $0 != url }
             account.hasPasscode = old.hasPasscode
         }
         Keychain.write(result.accessToken, "token/" + account.id)
@@ -100,20 +103,17 @@ final class Accounts {
     /// Refreshes what we know about the server, and switches address when the usual one can't be reached.
     func refresh() async {
         guard var account = current else { return }
-        for url in [account.serverURL] + (account.otherURLs ?? []) {
-            guard let info = try? await JellyfinClient.publicInfo(at: url), info.id == account.serverID else { continue }
-            guard current?.id == account.id else { return }
-            let changed = url != account.serverURL || info.version != account.serverVersion
-            if url != account.serverURL {
-                account.otherURLs = ((account.otherURLs ?? []) + [account.serverURL]).filter { $0 != url }
-                account.serverURL = url
-            }
-            account.serverVersion = info.version ?? account.serverVersion
-            account.serverName = info.serverName ?? account.serverName
-            update(account)
-            if changed { activate(account) }
-            return
+        let id = account.serverID
+        guard let (info, url) = try? await Discovery.reach([account.serverURL] + (account.otherURLs ?? []), accepts: { $0.id == id }), current?.id == account.id else { return }
+        let changed = url != account.serverURL || info.version != account.serverVersion
+        if url != account.serverURL {
+            account.otherURLs = ((account.otherURLs ?? []) + [account.serverURL]).filter { $0 != url }
+            account.serverURL = url
         }
+        account.serverVersion = info.version ?? account.serverVersion
+        account.serverName = info.serverName ?? account.serverName
+        update(account)
+        if changed { activate(account) }
     }
 
     func showSignIn() {

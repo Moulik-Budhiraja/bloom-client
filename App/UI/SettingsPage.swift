@@ -303,15 +303,12 @@ private struct AccountSettings: View {
     private func addAddress(_ account: Account) {
         model.ask("Another address for \(account.serverName)", placeholder: "Address") { text in
             Task {
-                for url in Discovery.candidates(for: text) {
-                    guard let info = try? await JellyfinClient.publicInfo(at: url) else { continue }
-                    guard info.id == account.serverID else { return model.show("That's a different server.") }
-                    var changed = account
-                    changed.otherURLs = Array(Set((account.otherURLs ?? []) + [url])).filter { $0 != account.serverURL }
-                    model.accounts.update(changed)
-                    return model.show("Added")
-                }
-                model.show("There's no server at that address.")
+                guard let (info, url) = try? await Discovery.reach(Discovery.candidates(for: text)) else { return model.show("There's no server at that address.") }
+                guard info.id == account.serverID else { return model.show("That's a different server.") }
+                var changed = account
+                changed.otherURLs = Array(Set((account.otherURLs ?? []) + [url])).filter { $0 != account.serverURL }
+                model.accounts.update(changed)
+                model.show("Added")
             }
         }
     }

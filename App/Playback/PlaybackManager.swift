@@ -112,7 +112,8 @@ final class PlaybackManager {
     }
 
     func use(_ client: JellyfinClient?) {
-        if self.client?.token != client?.token || self.client?.base != client?.base { stop() }
+        // The same account at another address keeps playing: a download needs no server, and a stream may still be buffered.
+        if self.client?.token != client?.token { stop() }
         self.client = client
         sync.client = client
         Task { isAtHome = await client?.isOnLocalNetwork() ?? true }
@@ -1177,7 +1178,7 @@ final class PlaybackManager {
         let id = report.itemId, place = lastPosition, isFinished = duration > 0 && lastPosition > duration * 0.9
         Task {
             do { try await client.post("/Sessions/Playing/Stopped", body: report) }
-            catch JellyfinError.unreachable { Downloads.shared.keepPlace(place, of: id, isFinished: isFinished) } catch {}
+            catch let error as JellyfinError where error == .unreachable || error == .blocked { Downloads.shared.keepPlace(place, of: id, isFinished: isFinished) } catch {}
             if transcoding, let session {
                 _ = try? await client.data("DELETE", "/Videos/ActiveEncodings", ["deviceId": client.deviceID, "playSessionId": session])
             }

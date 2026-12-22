@@ -1,7 +1,10 @@
 import Foundation
+import Network
 
 enum JellyfinError: LocalizedError, Equatable {
     case unreachable
+    /// macOS asks before an app may use the local network, and the answer was no or is still waiting.
+    case blocked
     case notJellyfin
     case unauthorized
     case server(Int, String)
@@ -10,6 +13,7 @@ enum JellyfinError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unreachable: "Can't reach the server."
+        case .blocked: "macOS is keeping Bloom off your local network. Allow it in System Settings, under Privacy & Security, Local Network."
         case .notJellyfin: "There's no Jellyfin server at that address."
         case .unauthorized: "Your sign-in has expired."
         case let .server(code, message): message.isEmpty ? "The server returned error \(code)." : message
@@ -120,6 +124,27 @@ final class JellyfinClient: Sendable {
         return request
     }
 
+    /// Whether it's macOS that refuses the connection. The error itself looks the same as having no network.
+    private func isBlocked() async -> Bool {
+        guard let host = base.host() else { return false }
+        let port = base.port ?? (base.scheme == "https" ? 443 : 80)
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: UInt16(clamping: port)), using: .tcp)
+        defer { connection.cancel() }
+        let states = AsyncStream<Bool> { continuation in
+            connection.stateUpdateHandler = { [weak connection] state in
+                switch state {
+                case .setup, .preparing: return
+                default: continuation.yield(connection?.currentPath?.unsatisfiedReason == .localNetworkDenied)
+                }
+                continuation.finish()
+            }
+            connection.start(queue: .global())
+            Task { try? await Task.sleep(for: .seconds(1)); continuation.finish() }
+        }
+        for await answer in states { return answer }
+        return false
+    }
+
     @discardableResult
     func data(_ method: String = "GET", _ path: String, _ query: Query = [:], body: Data? = nil) async throws -> Data {
         let request = request(method, path, query, body: body)
@@ -128,7 +153,8 @@ final class JellyfinClient: Sendable {
             (data, response) = try await session.data(for: request)
         } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
-        } catch is URLError {
+        } catch let error as URLError {
+            if error.code == .notConnectedToInternet, await isBlocked() { throw JellyfinError.blocked }
             throw JellyfinError.unreachable
         }
         guard let http = response as? HTTPURLResponse else { throw JellyfinError.badResponse }

@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import Network
 import SwiftUI
 
 enum Route: Hashable {
@@ -85,8 +86,11 @@ final class AppModel {
     var selection: [Item] = []
 
     @ObservationIgnored private var socket: ServerSocket?
+    @ObservationIgnored private var networkTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
+    @ObservationIgnored private var openAccount: String?
+    @ObservationIgnored private let network = NWPathMonitor()
 
     init(defaults: UserDefaults = .standard) {
         preferences = Preferences(defaults: defaults)
@@ -95,6 +99,24 @@ final class AppModel {
         devices = Devices()
         playback.onLibraryChange = { [weak self] in self?.libraryChanged() }
         devices.model = self
+        network.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor in self?.networkChanged() }
+        }
+        network.start(queue: .main)
+    }
+
+    /// Leaving home or coming back can call for the server's other address.
+    private func networkChanged() {
+        networkTask?.cancel()
+        networkTask = Task {
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            await accounts.refresh()
+            guard !Task.isCancelled else { return }
+            playback.use(client)
+            if isOffline { libraryChanged() }
+        }
     }
 
     var client: JellyfinClient? { accounts.client }
@@ -120,11 +142,18 @@ final class AppModel {
     // MARK: Signing in and out
 
     /// Runs whenever a different account becomes active.
-    func accountChanged() async {
+    /// Follows the account, and moves over to the new address when the same account is reached another way.
+    func connectionChanged() async {
         socket?.stop()
         socket = nil
-        devices.disconnect()
         playback.use(client)
+        if let id = accounts.current?.id, id == openAccount {
+            await loadAccount()
+            if !Task.isCancelled { revision += 1 }
+            return
+        }
+        openAccount = accounts.current?.id
+        devices.disconnect()
         Downloads.shared.account = accounts.current?.id
         libraries = []
         playlists = []
@@ -134,8 +163,13 @@ final class AppModel {
         user = nil
         barMenu = nil
         stack = [Page(route: .home)]
-        guard let client, let account = accounts.current else { return }
+        guard let account = accounts.current else { return }
         if let saved: [Item] = await DiskCache.shared.read("views/" + account.id) { libraries = saved }
+        await loadAccount()
+    }
+
+    private func loadAccount() async {
+        guard let client, let account = accounts.current else { return }
         await loadLibraries()
         guard self.client === client else { return }
         user = try? await client.me()
@@ -159,6 +193,9 @@ final class AppModel {
             if views != libraries { libraries = views }
             await DiskCache.shared.write(views, "views/" + account.id)
         } catch JellyfinError.unauthorized {
+            // On another network the address can belong to something else entirely.
+            guard let info = try? await JellyfinClient.publicInfo(at: client.base), info.id == account.serverID else { return isOffline = true }
+            guard self.client === client else { return }
             show("Your sign-in has expired.")
             accounts.showSignIn()
         } catch is CancellationError {

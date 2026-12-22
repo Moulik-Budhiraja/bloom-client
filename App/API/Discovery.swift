@@ -4,8 +4,16 @@ struct FoundServer: Codable, Hashable, Identifiable, Sendable {
     var address: String
     var id: String
     var name: String
+    /// Where the answer came from. Servers announce their public address, which not every network can look up.
+    var sender: String?
 
     enum CodingKeys: String, CodingKey { case address = "Address", id = "Id", name = "Name" }
+
+    var urls: [URL] {
+        var result = Discovery.candidates(for: address)
+        if let sender, let direct = URL(string: "http://\(sender):8096"), !result.contains(direct) { result.append(direct) }
+        return result
+    }
 }
 
 /// Finds servers on the local network with Jellyfin's UDP broadcast.
@@ -43,8 +51,10 @@ enum Discovery {
                         }
                         nextSend = Date().addingTimeInterval(1)
                     }
-                    let count = recv(handle, &buffer, buffer.count, 0)
-                    guard count > 0, let server = try? JSONDecoder().decode(FoundServer.self, from: Data(buffer[..<count])) else { continue }
+                    var from = sockaddr_in(), size = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let count = withUnsafeMutablePointer(to: &from) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(handle, &buffer, buffer.count, 0, $0, &size) } }
+                    guard count > 0, var server = try? JSONDecoder().decode(FoundServer.self, from: Data(buffer[..<count])) else { continue }
+                    server.sender = String(cString: inet_ntoa(from.sin_addr))
                     if seen.insert(server.id).inserted { continuation.yield(server) }
                 }
             }
@@ -65,6 +75,41 @@ enum Discovery {
             address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { result.append($0.pointee.sin_addr) }
         }
         return result
+    }
+
+    /// Asks every address at once and settles on the earliest in the list that answers. One that answers late or never holds the others up for a moment at most.
+    static func reach(_ urls: [URL], patience: Double = 1.5, accepts: @escaping @Sendable (PublicInfo) -> Bool = { _ in true }) async throws -> (info: PublicInfo, url: URL) {
+        enum Event: Sendable { case answer(Int, PublicInfo), failure(Int, any Error), patienceOver }
+        return try await withThrowingTaskGroup(of: Event.self) { group in
+            defer { group.cancelAll() }
+            for (index, url) in urls.enumerated() {
+                group.addTask {
+                    do {
+                        let info = try await JellyfinClient.publicInfo(at: url)
+                        return accepts(info) ? .answer(index, info) : .failure(index, JellyfinError.notJellyfin)
+                    } catch { return .failure(index, error) }
+                }
+            }
+            var waiting = Set(urls.indices), best: (index: Int, info: PublicInfo)?, problem: (any Error)?
+            while let event = try await group.next() {
+                switch event {
+                case .answer(let index, let info):
+                    waiting.remove(index)
+                    if best == nil { group.addTask { try? await Task.sleep(for: .seconds(patience)); return .patienceOver } }
+                    if best == nil || index < best!.index { best = (index, info) }
+                case .failure(let index, let error):
+                    waiting.remove(index)
+                    // The most telling reason: something else answered, or macOS stood in the way.
+                    let rank: (any Error) -> Int = { switch $0 as? JellyfinError { case .blocked: 2; case .notJellyfin: 1; default: 0 } }
+                    if problem.map({ rank(error) > rank($0) }) ?? true { problem = error }
+                case .patienceOver:
+                    if let best { return (best.info, urls[best.index]) }
+                }
+                if let best, !waiting.contains(where: { $0 < best.index }) { return (best.info, urls[best.index]) }
+                if best == nil, waiting.isEmpty { break }
+            }
+            throw problem ?? JellyfinError.notJellyfin
+        }
     }
 
     /// Turns whatever was typed into addresses worth trying, most likely first.

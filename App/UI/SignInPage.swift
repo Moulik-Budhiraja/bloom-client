@@ -3,7 +3,7 @@ import SwiftUI
 struct SignInPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
-    private struct Server: Equatable { var info: PublicInfo; var url: URL }
+    private struct Server: Equatable { var info: PublicInfo; var url: URL; var others: [URL] }
     @State private var address = ""
     @State private var found: [FoundServer] = []
     @State private var server: Server?
@@ -16,7 +16,9 @@ struct SignInPage: View {
     @State private var canQuickConnect = false
     @State private var isBusy = false
     @State private var failure: String?
+    @State private var isBlocked = false
     @State private var quickTask: Task<Void, Never>?
+    @State private var permissionTask: Task<Void, Never>?
     @FocusState private var focus: Field?
 
     /// A field that's still fading in can't take the keyboard yet, so this asks until it can.
@@ -37,6 +39,9 @@ struct SignInPage: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if let server { signIn(server) } else { chooseServer }
                     if let failure { Text(failure).font(.ui(metrics.reading * 0.86, 520)).foregroundStyle(Theme.ink).padding(.top, 24).transition(.opacity) }
+                    if failure != nil, isBlocked {
+                        TextOption(title: "Open System Settings", isOn: true) { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork")!) }.padding(.leading, -11)
+                    }
                 }
                 .frame(maxWidth: 760, alignment: .leading)
                 .frame(maxWidth: .infinity, minHeight: metrics.height - 120, alignment: .center)
@@ -49,7 +54,7 @@ struct SignInPage: View {
         }
         .task { for await item in Discovery.search(for: 6) { withAnimation(.easeOut(duration: 0.2)) { if !found.contains(where: { $0.id == item.id }) { found.append(item) } } } }
         .onAppear { aim(.address) }
-        .onDisappear { quickTask?.cancel() }
+        .onDisappear { quickTask?.cancel(); permissionTask?.cancel() }
     }
 
     private func goBack() {
@@ -80,7 +85,7 @@ struct SignInPage: View {
         .padding(.top, 26)
         if !found.isEmpty {
             RowTitle("On your network").padding(.top, 50).padding(.bottom, 10)
-            ForEach(found) { item in bigLine(item.name, URL(string: item.address)?.host() ?? item.address) { connect(item.address) } }
+            ForEach(found) { item in bigLine(item.name, URL(string: item.address)?.host() ?? item.address) { connect(item.urls, all: true) } }
         }
     }
 
@@ -94,31 +99,47 @@ struct SignInPage: View {
         .focused($focus, equals: target).onSubmit(submit).frame(height: 56).accessibilityLabel(prompt)
     }
 
-    private func connect(_ text: String) {
+    private func connect(_ text: String) { connect(Discovery.candidates(for: text)) }
+
+    /// - Parameter all: Whether every address is known to be this server's, and worth keeping for other networks.
+    private func connect(_ candidates: [URL], all: Bool = false) {
         guard !isBusy else { return }
         failure = nil
+        isBlocked = false
         isBusy = true
         Task {
             defer { isBusy = false }
-            let candidates = Discovery.candidates(for: text)
             guard !candidates.isEmpty else { return failure = "That isn't an address." }
-            var problem: Error?
-            for url in candidates {
-                do {
-                    let info = try await JellyfinClient.publicInfo(at: url)
-                    let client = JellyfinClient(base: url, version: info.version ?? "10.8.0")
-                    async let people = try? client.publicUsers()
-                    async let quick = client.quickConnectEnabled()
-                    async let brand = try? client.branding()
-                    users = await people ?? []
-                    canQuickConnect = await quick
-                    disclaimer = await brand?.loginDisclaimer
-                    withAnimation(.easeOut(duration: 0.25)) { server = Server(info: info, url: url) }
-                    aim(.name)
-                    return
-                } catch { if problem == nil || (error as? JellyfinError) == .notJellyfin { problem = error } }
+            do {
+                let (info, url) = try await Discovery.reach(candidates)
+                let client = JellyfinClient(base: url, version: info.version ?? "10.8.0")
+                async let people = try? client.publicUsers()
+                async let quick = client.quickConnectEnabled()
+                async let brand = try? client.branding()
+                users = await people ?? []
+                canQuickConnect = await quick
+                disclaimer = await brand?.loginDisclaimer
+                withAnimation(.easeOut(duration: 0.25)) { server = Server(info: info, url: url, others: all ? candidates.filter { $0 != url } : []) }
+                aim(.name)
+            } catch {
+                failure = error.localizedDescription
+                isBlocked = (error as? JellyfinError) == .blocked
+                if isBlocked { waitForPermission(candidates, all: all) }
             }
-            failure = problem?.localizedDescription ?? "Can't reach the server."
+        }
+    }
+
+    /// Carries on by itself once the question from macOS has been answered.
+    private func waitForPermission(_ candidates: [URL], all: Bool) {
+        permissionTask?.cancel()
+        permissionTask = Task {
+            for _ in 0 ..< 300 {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, isBlocked, server == nil else { return }
+                do { _ = try await Discovery.reach(candidates) } catch { if (error as? JellyfinError) == .blocked { continue } }
+                guard !Task.isCancelled, isBlocked, server == nil else { return }
+                return connect(candidates, all: all)
+            }
         }
     }
 
@@ -170,7 +191,7 @@ struct SignInPage: View {
 
     private func finish(_ result: AuthResult, _ server: Server) async {
         focus = nil
-        model.accounts.add(result, info: server.info, url: server.url)
+        model.accounts.add(result, info: server.info, url: server.url, others: server.others)
     }
 
     private func quickConnect(_ server: Server) {

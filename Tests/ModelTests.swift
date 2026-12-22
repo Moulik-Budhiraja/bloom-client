@@ -171,4 +171,47 @@ final class ServerTests: XCTestCase {
         XCTAssertTrue(model.showsBack)
         XCTAssertTrue(model.isAt(.library(books)))
     }
+
+    private func publicServer(_ id: String) throws -> FakeServer { try FakeServer { _ in .json(#"{"Id":"\#(id)","Version":"10.8.10","ServerName":"Home"}"#) } }
+
+    func testFoundServersCanBeReachedWithoutTheirName() async throws {
+        let direct = try publicServer("a")
+        let announced = FoundServer(address: "https://media.invalid", id: "a", name: "Home", sender: "192.168.1.5")
+        XCTAssertEqual(announced.urls.map(\.absoluteString), ["https://media.invalid", "http://192.168.1.5:8096"])
+        let found = try await Discovery.reach([URL(string: "https://media.invalid")!, direct.url])
+        XCTAssertEqual(found.url, direct.url)
+    }
+
+    func testTheFirstAddressWinsWhenSeveralAnswer() async throws {
+        let first = try publicServer("a"), second = try publicServer("a"), other = try publicServer("b")
+        let found = try await Discovery.reach([other.url, first.url, second.url], accepts: { $0.id == "a" })
+        XCTAssertEqual(found.url, first.url)
+        do { _ = try await Discovery.reach([other.url], accepts: { $0.id == "a" }); XCTFail("Another server was accepted") } catch {}
+        do { _ = try await Discovery.reach([]); XCTFail("Nothing was reached") } catch {}
+    }
+
+    func testASilentAddressDoesNotHoldUpTheOthers() async throws {
+        let server = try publicServer("a"), start = Date()
+        // Nothing answers at a documentation address, so it only ever times out.
+        let found = try await Discovery.reach([URL(string: "http://192.0.2.1:8096")!, server.url], patience: 0.3)
+        XCTAssertEqual(found.url, server.url)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
+    @MainActor func testAnAccountMovesToTheAddressThatWorks() async throws {
+        let server = try publicServer("a")
+        let defaults = UserDefaults(suiteName: "tests.addresses")!
+        defaults.removePersistentDomain(forName: "tests.addresses")
+        let home = URL(string: "http://192.0.2.1:8096")!
+        let accounts = Accounts(defaults: defaults)
+        let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"u","Name":"Test"}}"#.utf8))
+        let info = try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"a","Version":"10.8.10"}"#.utf8))
+        accounts.add(result, info: info, url: home, others: [server.url])
+        let before = accounts.connection
+        await accounts.refresh()
+        XCTAssertEqual(accounts.current?.serverURL, server.url)
+        XCTAssertEqual(accounts.current?.otherURLs, [home])
+        XCTAssertGreaterThan(accounts.connection, before)
+        accounts.signOut(accounts.current!)
+    }
 }

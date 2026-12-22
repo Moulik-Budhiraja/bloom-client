@@ -22,7 +22,8 @@ struct RootView: View {
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .tint(Theme.ink)
-        .task(id: model.accounts.current?.id) { await model.accountChanged(); await model.accounts.refresh() }
+        .task(id: model.accounts.connection) { await model.connectionChanged() }
+        .task(id: model.accounts.current?.id) { await model.accounts.refresh() }
         .onChange(of: model.playback.message) { _, text in if let text { model.show(text); model.playback.message = nil } }
         // A field left focused underneath would swallow the player's keys.
         .onChange(of: isCovered) { _, covered in if covered { NSApp.keyWindow?.makeFirstResponder(nil) } }
