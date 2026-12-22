@@ -1,0 +1,97 @@
+import Foundation
+
+struct FoundServer: Codable, Hashable, Identifiable, Sendable {
+    var address: String
+    var id: String
+    var name: String
+
+    enum CodingKeys: String, CodingKey { case address = "Address", id = "Id", name = "Name" }
+}
+
+/// Finds servers on the local network with Jellyfin's UDP broadcast.
+enum Discovery {
+    static func search(for duration: Double = 3) -> AsyncStream<FoundServer> {
+        AsyncStream { continuation in
+            let thread = Thread {
+                defer { continuation.finish() }
+                let handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+                guard handle >= 0 else { return }
+                defer { close(handle) }
+                var yes: Int32 = 1
+                setsockopt(handle, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+                var wait = timeval(tv_sec: 0, tv_usec: 300_000)
+                setsockopt(handle, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+
+                let message = Array("who is JellyfinServer?".utf8)
+                let end = Date().addingTimeInterval(duration)
+                var nextSend = Date.distantPast
+                var seen = Set<String>()
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while Date() < end {
+                    if Date() >= nextSend {
+                        for target in broadcastAddresses() {
+                            var address = sockaddr_in()
+                            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                            address.sin_family = sa_family_t(AF_INET)
+                            address.sin_port = in_port_t(7359).bigEndian
+                            address.sin_addr = target
+                            withUnsafePointer(to: &address) { pointer in
+                                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                    _ = sendto(handle, message, message.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                                }
+                            }
+                        }
+                        nextSend = Date().addingTimeInterval(1)
+                    }
+                    let count = recv(handle, &buffer, buffer.count, 0)
+                    guard count > 0, let server = try? JSONDecoder().decode(FoundServer.self, from: Data(buffer[..<count])) else { continue }
+                    if seen.insert(server.id).inserted { continuation.yield(server) }
+                }
+            }
+            thread.start()
+        }
+    }
+
+    private static func broadcastAddresses() -> [in_addr] {
+        var result = [in_addr(s_addr: INADDR_BROADCAST), in_addr(s_addr: inet_addr("127.0.0.1"))]
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return result }
+        defer { freeifaddrs(list) }
+        var current = list
+        while let entry = current {
+            defer { current = entry.pointee.ifa_next }
+            guard entry.pointee.ifa_flags & UInt32(IFF_BROADCAST) != 0, let address = entry.pointee.ifa_dstaddr,
+                  address.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+            address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { result.append($0.pointee.sin_addr) }
+        }
+        return result
+    }
+
+    /// Turns whatever was typed into addresses worth trying, most likely first.
+    static func candidates(for text: String) -> [URL] {
+        var typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while typed.hasSuffix("/") { typed.removeLast() }
+        for suffix in ["/web/index.html", "/web/#", "/web"] where typed.hasSuffix(suffix) { typed.removeLast(suffix.count) }
+        if let range = typed.range(of: "/web/") { typed = String(typed[..<range.lowerBound]) }
+        guard !typed.isEmpty, !typed.contains(" ") else { return [] }
+        if typed.lowercased().hasPrefix("http://") || typed.lowercased().hasPrefix("https://") {
+            guard let url = URL(string: typed), let host = url.host(), !host.isEmpty else { return [] }
+            var result = [url]
+            if url.port == nil, url.scheme?.lowercased() == "http", url.path().isEmpty, let port = URL(string: typed + ":8096") { result.append(port) }
+            return result
+        }
+        guard let parsed = URL(string: "http://" + typed), let host = parsed.host() else { return [] }
+        let isLocal = host == "localhost" || host.hasSuffix(".local") || !host.contains(".")
+            || host.range(of: #"^\d+\.\d+\.\d+\.\d+$"#, options: .regularExpression) != nil
+        var options: [String]
+        if parsed.port != nil {
+            options = isLocal ? ["http://" + typed, "https://" + typed] : ["https://" + typed, "http://" + typed]
+        } else {
+            let path = parsed.path()
+            options = isLocal
+                ? ["http://\(host):8096\(path)", "http://" + typed, "https://\(host):8920\(path)", "https://" + typed]
+                : ["https://" + typed, "http://" + typed, "http://\(host):8096\(path)", "https://\(host):8920\(path)"]
+        }
+        return options.compactMap { URL(string: $0) }
+    }
+}

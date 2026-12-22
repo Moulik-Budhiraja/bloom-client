@@ -1,0 +1,345 @@
+import SwiftUI
+
+struct LiveTVPage: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let library: Item
+    private enum Tab: String, CaseIterable { case now = "On now", guide = "Guide", recordings = "Recordings", scheduled = "Scheduled" }
+    @State private var tab = Tab.now
+
+    var body: some View {
+        let header = HStack(alignment: .firstTextBaseline, spacing: 18) {
+            PageTitle(library.title)
+            HStack(spacing: 0) { ForEach(Tab.allCases, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { tab = item } } }
+        }
+        .padding(.horizontal, metrics.margin)
+        if tab == .guide {
+            VStack(alignment: .leading, spacing: 18) { header; GuideView() }.padding(.top, Theme.barHeight + 34)
+        } else {
+            PageScroll {
+                VStack(alignment: .leading, spacing: 26) {
+                    header
+                    switch tab {
+                    case .now, .guide: OnNow()
+                    case .recordings: Recordings()
+                    case .scheduled: Scheduled()
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+private struct OnNow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    @State private var rows = Loaded<[HomeData.Shelf]>()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: metrics.rowSpacing) {
+            if let shelves = rows.value {
+                if shelves.isEmpty { EmptyMessage(text: "There are no channels on this server.").padding(.horizontal, metrics.margin) }
+                ForEach(shelves) { shelf in
+                    let isChannels = shelf.id == "channels", width = isChannels ? metrics.square : metrics.still
+                    Row(data: shelf.items, cellWidth: width, label: { RowTitle(shelf.library.title) }) { item in
+                        if isChannels { Card(item: item, shape: .square, width: width, subtitle: item.currentProgram?.value.title ?? "", plays: true) } else { ProgramCard(program: item) }
+                    }
+                }
+            }
+        }
+        .task(id: model.revision) {
+            guard let client = model.client else { return }
+            await rows.load("live/" + client.userID) {
+                let kinds: [(String, Query)] = [
+                    ("Playing now", ["isAiring": "true"]), ("Movies", ["isMovie": "true", "hasAired": "false"]), ("Shows", ["isSeries": "true", "hasAired": "false", "isNews": "false", "isKids": "false", "isSports": "false"]),
+                    ("Sports", ["isSports": "true", "hasAired": "false"]), ("Kids", ["isKids": "true", "hasAired": "false"]), ("News", ["isNews": "true", "hasAired": "false"]),
+                ]
+                let channels = try await client.channels()
+                return await withTaskGroup(of: (Int, HomeData.Shelf).self) { group in
+                    group.addTask { (1, .init(library: Item(id: "channels", name: "Channels"), items: channels)) }
+                    for (index, kind) in kinds.enumerated() { group.addTask { (index * 2, .init(library: Item(id: kind.0, name: kind.0), items: (try? await client.programs(kind.1)) ?? [])) } }
+                    var found: [(Int, HomeData.Shelf)] = []
+                    for await entry in group where !entry.1.items.isEmpty { found.append(entry) }
+                    return found.sorted { $0.0 < $1.0 }.map(\.1)
+                }
+            }
+        }
+    }
+}
+
+struct ProgramCard: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let program: Item
+    var body: some View {
+        let start = program.programStart, isOn = (start ?? .distantFuture) <= .now
+        let when = start.map { isOn ? "Until \((program.programEnd ?? .now).formatted(date: .omitted, time: .shortened))" : $0.formatted(Calendar.current.isDateInToday($0) ? .dateTime.hour().minute() : .dateTime.weekday().hour().minute()) }
+        Card(item: program, shape: .wide, width: metrics.still, subtitle: [program.channelName, when].compactMap { $0 }.joined(separator: " · "), plays: isOn) {
+            if isOn, let id = program.channelId { model.play(Item(id: id, name: program.channelName, type: "TvChannel")) } else { model.open(.detail(program)) }
+        }
+        .overlay(alignment: .topTrailing) {
+            if program.timerId != nil { Circle().fill(Color(red: 0.86, green: 0.25, blue: 0.22)).frame(width: 12, height: 12).padding(12).accessibilityLabel("Set to record") }
+        }
+    }
+}
+
+/// Channels down the side and time across the top.
+private struct GuideView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    @State private var channels: [Item] = []
+    @State private var programs: [String: [Item]] = [:]
+    @State private var start = Self.halfHour(.now)
+    @State private var selected: Item?
+    @State private var failure: String?
+    @State private var isLoaded = false
+    private let hours = 12.0, minute: CGFloat = 6, rowHeight: CGFloat = 74, side: CGFloat = 190
+
+    static func halfHour(_ date: Date) -> Date { Date(timeIntervalSinceReferenceDate: (date.timeIntervalSinceReferenceDate / 1800).rounded(.down) * 1800) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                ForEach(0 ..< 7, id: \.self) { day in
+                    let date = Calendar.current.date(byAdding: .day, value: day, to: Calendar.current.startOfDay(for: .now))!
+                    TextOption(title: day == 0 ? "Today" : date.formatted(.dateTime.weekday(.wide)), isOn: Calendar.current.isDate(start, inSameDayAs: date), size: metrics.nav) { start = day == 0 ? Self.halfHour(.now) : date.addingTimeInterval(18 * 3600) }
+                }
+            }
+            .padding(.horizontal, metrics.margin - 11).padding(.bottom, 10)
+            if let failure { EmptyMessage(text: failure).padding(.horizontal, metrics.margin) }
+            else if isLoaded, channels.isEmpty { EmptyMessage(text: "There are no channels on this server.").padding(.horizontal, metrics.margin) }
+            ScrollView(.vertical) {
+                HStack(alignment: .top, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        Color.clear.frame(height: 26)
+                        ForEach(channels) { channel in ChannelName(channel: channel).frame(width: side, height: rowHeight) }
+                    }
+                    .frame(width: side)
+                    ScrollView(.horizontal) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            times
+                            LazyVStack(alignment: .leading, spacing: 6) { ForEach(channels) { channel in line(channel) } }
+                        }
+                        .overlay(alignment: .topLeading) { nowLine }
+                        .padding(.trailing, metrics.margin)
+                    }
+                    .scrollIndicators(.never)
+                }
+                .padding(.leading, metrics.margin).padding(.bottom, 80 + model.footerHeight)
+            }
+            .scrollIndicators(.never)
+            .safeAreaInset(edge: .bottom, spacing: 0) { if let selected { ProgramLine(program: selected) { withAnimation(.easeOut(duration: 0.2)) { self.selected = nil } } } }
+        }
+        .task(id: "\(start)\(model.revision)") { await load() }
+    }
+
+    private var times: some View {
+        HStack(spacing: 0) {
+            ForEach(0 ..< Int(hours * 2), id: \.self) { slot in
+                Text(start.addingTimeInterval(Double(slot) * 1800).formatted(date: .omitted, time: .shortened)).font(.ui(15, 550)).monospacedDigit().foregroundStyle(Theme.soft)
+                    .frame(width: 30 * minute, alignment: .leading)
+            }
+        }
+        .frame(height: 26)
+    }
+
+    @ViewBuilder private var nowLine: some View {
+        let offset = Date.now.timeIntervalSince(start) / 60 * minute
+        if offset >= 0, offset < hours * 60 * minute { Rectangle().fill(Theme.ink).frame(width: 2).padding(.top, 26).offset(x: offset).allowsHitTesting(false) }
+    }
+
+    private func line(_ channel: Item) -> some View {
+        let end = start.addingTimeInterval(hours * 3600)
+        return ZStack(alignment: .topLeading) {
+            Color.clear.frame(width: hours * 60 * minute, height: rowHeight)
+            ForEach(programs[channel.id] ?? []) { program in
+                if let from = program.programStart, let to = program.programEnd, to > start, from < end {
+                    let left = max(0, from.timeIntervalSince(start) / 60) * minute, right = min(hours * 60, to.timeIntervalSince(start) / 60) * minute
+                    GuideCell(program: program, isSelected: selected?.id == program.id) { withAnimation(.easeOut(duration: 0.2)) { selected = selected?.id == program.id ? nil : program } }
+                        .frame(width: max(8, right - left - 4), height: rowHeight).offset(x: left)
+                }
+            }
+        }
+    }
+
+    private func load() async {
+        guard let client = model.client else { return }
+        do {
+            channels = try await client.channels()
+            isLoaded = true
+            failure = nil
+            let found = try await client.programs(channels: channels.map(\.id), from: start, to: start.addingTimeInterval(hours * 3600))
+            guard !Task.isCancelled else { return }
+            programs = Dictionary(grouping: found) { $0.channelId ?? "" }
+        } catch is CancellationError {
+        } catch { failure = error.localizedDescription }
+    }
+}
+
+private struct ChannelName: View {
+    @Environment(AppModel.self) private var model
+    let channel: Item
+    @State private var hovering = false
+    var body: some View {
+        Button { model.play(channel) } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    if hovering { Image(systemName: "play.fill").font(.system(size: 20)).foregroundStyle(Theme.ink) }
+                    else if let client = model.client, channel.imageTags?["Primary"] != nil { Picture(url: Artwork.poster(channel, client: client, width: 240), contentMode: .fit) }
+                    else { Text(channel.number ?? channel.channelNumber ?? "").font(.ui(18, 640)).foregroundStyle(Theme.ink) }
+                }
+                .frame(width: 48, height: 40)
+                Text(channel.title).font(.ui(16, 600)).foregroundStyle(Theme.ink).lineLimit(2)
+                Spacer(minLength: 0)
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .buttonStyle(PlainPress()).onHover { hovering = $0 }
+        .contextMenu { ItemMenu(items: [channel]) }
+    }
+}
+
+private struct GuideCell: View {
+    let program: Item
+    let isSelected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+    var body: some View {
+        let isOn = (program.programStart ?? .distantFuture) <= .now && (program.programEnd ?? .distantPast) > .now
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 7) {
+                    if program.timerId != nil { Circle().fill(Color(red: 0.86, green: 0.25, blue: 0.22)).frame(width: 9, height: 9) }
+                    Text(program.title).font(.ui(16, 600)).lineLimit(1)
+                }
+                Text(program.episodeTitle ?? program.programStart?.formatted(date: .omitted, time: .shortened) ?? "").font(.ui(15)).foregroundStyle(Theme.soft).lineLimit(1)
+            }
+            .foregroundStyle(Theme.ink).padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .background(Color.white.opacity(isSelected ? 0.2 : hovering ? 0.13 : isOn ? 0.1 : 0.05), in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+            .clipped().contentShape(Rectangle())
+        }
+        .buttonStyle(PlainPress(scale: 1)).onHover { hovering = $0 }
+        .contextMenu { RecordMenu(program: program) }
+    }
+}
+
+private struct RecordMenu: View {
+    @Environment(AppModel.self) private var model
+    let program: Item
+    var body: some View {
+        if program.timerId != nil { Button("Don't record") { model.cancelRecording(program) } } else { Button("Record") { model.record(program, series: false) } }
+        if program.isSeries == true {
+            if program.seriesTimerId != nil { Button("Stop recording the series") { model.cancelRecording(program, series: true) } } else { Button("Record the series") { model.record(program, series: true) } }
+        }
+    }
+}
+
+/// The chosen program, along the bottom of the guide.
+private struct ProgramLine: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let program: Item
+    let close: () -> Void
+    @State private var full: Item?
+
+    var body: some View {
+        let shown = full ?? program, isOn = (program.programStart ?? .distantFuture) <= .now && (program.programEnd ?? .distantPast) > .now
+        HStack(alignment: .center, spacing: 26) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(program.title).font(.ui(metrics.heading, 640)).foregroundStyle(Theme.ink).lineLimit(1)
+                Text([program.episodeTitle, program.channelName, "\(program.programStart?.formatted(date: .omitted, time: .shortened) ?? "") to \(program.programEnd?.formatted(date: .omitted, time: .shortened) ?? "")"].compactMap { $0 }.joined(separator: " · "))
+                    .font(.ui(metrics.body)).foregroundStyle(Theme.softOnArt).lineLimit(1)
+                if let overview = shown.overview { Text(overview).font(.ui(metrics.body)).foregroundStyle(Theme.ink).lineLimit(2).frame(maxWidth: 900, alignment: .leading) }
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 0) {
+                TextOption(title: program.timerId == nil ? "Record" : "Don't record") { program.timerId == nil ? model.record(program, series: false) : model.cancelRecording(program); close() }
+                if program.isSeries == true { TextOption(title: program.seriesTimerId == nil ? "Record series" : "Stop series") { program.seriesTimerId == nil ? model.record(program, series: true) : model.cancelRecording(program, series: true); close() } }
+                IconButton("xmark", "Close", size: 15, action: close)
+            }
+            if isOn { SolidButton(title: "Watch", symbol: "play.fill") { if let id = program.channelId { model.play(Item(id: id, name: program.channelName, type: "TvChannel")) } } }
+        }
+        .padding(.horizontal, metrics.margin).padding(.top, 46).padding(.bottom, 26 + model.footerHeight)
+        .background { Rectangle().fill(Material.regular).materialActiveAppearance(.active).mask(LinearGradient(gradient: .eased(.black, from: 0, to: 1), startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.35))) }
+        .task(id: program.id) { full = try? await model.client?.item(program.id) }
+    }
+}
+
+extension AppModel {
+    func record(_ program: Item, series: Bool) {
+        Task { do { try await client?.record(program: program.id, series: series); show(series ? "Every episode of \(program.title) will be recorded" : (program.programStart ?? .now) > .now ? "\(program.title) will be recorded" : "Recording \(program.title)"); libraryChanged() } catch { show("The server couldn't schedule that recording.") } }
+    }
+
+    func cancelRecording(_ program: Item, series: Bool = false) {
+        Task {
+            do {
+                if series, let id = program.seriesTimerId { try await client?.cancelSeriesTimer(id) } else if let id = program.timerId { try await client?.cancelTimer(id) }
+                show("Recording cancelled")
+                libraryChanged()
+            } catch { show("The server didn't cancel that recording.") }
+        }
+    }
+}
+
+private struct Recordings: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    @State private var items = Loaded<[Item]>()
+    var body: some View {
+        // Not a Group: loading attached to one that starts empty never runs.
+        VStack(alignment: .leading, spacing: 0) {
+            if let list = items.value {
+                if list.isEmpty { EmptyMessage(text: "Nothing has been recorded yet.") }
+                CardGrid(width: metrics.still) {
+                    ForEach(list) { item in Card(item: item, shape: .wide, subtitle: [item.episodeTitle, item.programStart?.formatted(.dateTime.day().month())].compactMap { $0 }.joined(separator: " · "), plays: true) }
+                }
+            }
+        }
+        .padding(.horizontal, metrics.margin)
+        .task(id: model.revision) { if let client = model.client { await items.load("recordings/" + client.userID) { try await client.recordings() } } }
+    }
+}
+
+private struct Scheduled: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    @State private var timers: [RecordingTimer]?
+    @State private var series: [RecordingTimer] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 34) {
+            if let timers {
+                if timers.isEmpty, series.isEmpty { EmptyMessage(text: "Nothing is set to record. Choose a program in the guide to record it.") }
+                if !timers.isEmpty { block("Coming up", timers) { timer in timer.startDate.flatMap(parseDate).map { $0.formatted(.dateTime.weekday(.wide).day().month().hour().minute()) } ?? "" } cancel: { timer in if let id = timer.id { try await model.client?.cancelTimer(id) } } }
+                if !series.isEmpty { block("Series", series) { $0.recordNewOnly == true ? "New episodes" : "Every episode" } cancel: { timer in if let id = timer.id { try await model.client?.cancelSeriesTimer(id) } } }
+            }
+        }
+        .padding(.horizontal, metrics.margin)
+        .task(id: model.revision) { await load() }
+    }
+
+    private func load() async {
+        guard let client = model.client else { return }
+        async let one = try? client.timers()
+        async let many = try? client.seriesTimers()
+        timers = (await one ?? []).sorted { ($0.startDate ?? "") < ($1.startDate ?? "") }
+        series = await many ?? []
+    }
+
+    private func block(_ title: String, _ list: [RecordingTimer], when: @escaping (RecordingTimer) -> String, cancel: @escaping (RecordingTimer) async throws -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            RowTitle(title)
+            ForEach(list) { timer in
+                HStack(spacing: 20) {
+                    Text(timer.name ?? "").font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(timer.channelName ?? "").foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(when(timer)).foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    TextOption(title: "Cancel", size: metrics.body) { Task { do { try await cancel(timer); await load() } catch { model.show("The server didn't cancel that recording.") } } }
+                }
+                .font(.ui(metrics.body)).frame(height: 44)
+            }
+        }
+    }
+}

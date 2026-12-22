@@ -1,0 +1,200 @@
+import SwiftUI
+
+/// Something a page shows: the last copy at once, then a fresh one.
+@MainActor @Observable
+final class Loaded<Value: Codable & Equatable & Sendable> {
+    private(set) var value: Value?
+    private(set) var failure: String?
+    @ObservationIgnored private var key: String?
+
+    func load(_ key: String?, _ fetch: @MainActor () async throws -> Value) async {
+        if self.key != key { self.key = key; value = nil }
+        if value == nil, let key, let saved: Value = await DiskCache.shared.read(key) { value = saved }
+        do {
+            let fresh = try await fetch()
+            guard !Task.isCancelled else { return }
+            failure = nil
+            if fresh != value { value = fresh }
+            if let key { await DiskCache.shared.write(fresh, key) }
+        } catch is CancellationError {
+        } catch { if !Task.isCancelled { failure = error.localizedDescription } }
+    }
+
+    func edit(_ change: (inout Value) -> Void) { if var copy = value { change(&copy); value = copy } }
+}
+
+struct HomeData: Codable, Equatable, Sendable {
+    struct Shelf: Codable, Equatable, Sendable, Identifiable { var library: Item; var items: [Item]; var id: String { library.id } }
+    var resume: [Item] = []
+    var next: [Item] = []
+    var listen: [Item] = []
+    var latest: [Shelf] = []
+    var recording: [Item] = []
+    var onNow: [Item] = []
+    var isEmpty: Bool { resume.isEmpty && next.isEmpty && listen.isEmpty && latest.isEmpty && recording.isEmpty && onNow.isEmpty }
+}
+
+struct HomePage: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    @State private var home = Loaded<HomeData>()
+
+    private struct Key: Hashable { var account: String?; var revision: Int; var libraries: [String]; var sections: [HomeSection]; var days: Int; var rewatch: Bool }
+    private var key: Key {
+        Key(account: model.accounts.current?.id, revision: model.revision, libraries: model.libraries.map(\.id), sections: model.preferences.homeSections,
+            days: model.preferences.nextUpDays, rewatch: model.preferences.nextUpRewatching)
+    }
+
+    var body: some View {
+        PageScroll {
+            LazyVStack(alignment: .leading, spacing: metrics.rowSpacing) {
+                if let data = home.value, !data.isEmpty {
+                    ForEach(model.preferences.homeSections) { section($0, data) }
+                } else if let failure = home.failure {
+                    EmptyMessage(text: failure, button: "Try again") { model.libraryChanged() }.padding(.horizontal, metrics.margin)
+                    if !Downloads.shared.entries.isEmpty {
+                        TextOption(title: "Open downloads", isOn: true) { model.jump(to: .downloads) }.padding(.horizontal, metrics.margin - 11)
+                    }
+                } else if home.value != nil {
+                    EmptyMessage(text: "This server has nothing to watch yet.").padding(.horizontal, metrics.margin)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task(id: key) { await load() }
+    }
+
+    @ViewBuilder private func section(_ section: HomeSection, _ data: HomeData) -> some View {
+        switch section {
+        case .continueWatching:
+            if !data.resume.isEmpty {
+                Row(data: data.resume, cellWidth: metrics.wide, label: { RowTitle("Continue watching") }) { item in
+                    WatchCard(item: item, width: metrics.wide)
+                }
+            }
+            if !data.next.isEmpty {
+                Row(data: data.next, cellWidth: metrics.still, label: { RowTitle("Next up") }) { item in WatchCard(item: item, width: metrics.still) }
+            }
+        case .latest:
+            ForEach(data.latest) { shelf in
+                let shape = Artwork.shape(shelf.items[0]), width = metrics.card(shape)
+                Row(data: shelf.items, cellWidth: width, label: {
+                    Button { model.jump(to: shelf.library.collectionType == "livetv" ? .liveTV(shelf.library) : .library(shelf.library)) } label: { RowTitle("Recently added in \(shelf.library.title)") }.buttonStyle(PlainPress(scale: 1))
+                }) { item in Card(item: item, shape: shape, width: width, subtitle: Self.latestLine(item)) }
+            }
+        case .recordings:
+            if !data.recording.isEmpty {
+                Row(data: data.recording, cellWidth: metrics.still, label: { RowTitle("Recording now") }) { item in Card(item: item, shape: .wide, width: metrics.still, plays: true) }
+            }
+        case .liveTV:
+            if !data.onNow.isEmpty {
+                Row(data: data.onNow, cellWidth: metrics.still, label: { RowTitle("On now") }) { item in
+                    Card(item: item, shape: .wide, width: metrics.still, subtitle: item.channelName, plays: true) { if let id = item.channelId { model.play(Item(id: id, name: item.channelName, type: "TvChannel")) } }
+                }
+            }
+        case .resumeAudio:
+            if !data.listen.isEmpty {
+                Row(data: data.listen, cellWidth: metrics.square, label: { RowTitle("Continue listening") }) { item in Card(item: item, shape: .square, width: metrics.square, plays: true) }
+            }
+        }
+    }
+
+    /// "9 unwatched" for shows, and the year for everything else.
+    static func latestLine(_ item: Item) -> String {
+        if item.type == "Series" || item.type == "Season", let count = item.userData?.unplayedItemCount, count > 0 { return "\(count) unwatched" }
+        if item.type == "Episode" { return [item.episodeCode, item.name].compactMap { $0 }.joined(separator: " · ") }
+        if item.isBook { return item.albumArtist ?? item.people?.first?.name ?? item.yearLine ?? "" }
+        return item.subtitle
+    }
+
+    private static func shelves(_ libraries: [Item], _ client: JellyfinClient) async -> [HomeData.Shelf] {
+        await withTaskGroup(of: (Int, HomeData.Shelf?).self) { group in
+            // Something to watch comes before things to read or hear.
+            let order = ["movies": 0, "tvshows": 1, "homevideos": 3, "music": 4, "musicvideos": 5, "books": 6]
+            for (place, library) in libraries.enumerated() where !["livetv", "boxsets", "playlists", "folders"].contains(library.collectionType ?? "") {
+                let index = (order[library.collectionType ?? ""] ?? 2) * 1000 + place
+                group.addTask {
+                    let items = (try? await client.latest(in: library.id)) ?? []
+                    return (index, items.isEmpty ? nil : HomeData.Shelf(library: library, items: items))
+                }
+            }
+            var found: [(Int, HomeData.Shelf)] = []
+            for await (index, shelf) in group { if let shelf { found.append((index, shelf)) } }
+            return found.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+    }
+
+    /// Jellyfin 10.8 lists a title once for each of its files that was started, and again for the title itself. The one with the progress is the one to carry on.
+    nonisolated static func withoutVersions(_ items: [Item]) -> [Item] {
+        func key(_ item: Item) -> [String] { item.type == "Episode" ? [item.seriesId ?? item.seriesName ?? item.id, "\(item.parentIndexNumber ?? -1)", "\(item.indexNumber ?? -1)"] : [item.type ?? "", item.title, "\(item.productionYear ?? 0)"] }
+        var best: [[String]: Item] = [:], order: [[String]] = []
+        for item in items {
+            let key = item.type == "Episode" && item.indexNumber == nil ? [item.id] : key(item)
+            if let other = best[key] {
+                if (other.userData?.playbackPositionTicks ?? 0) == 0, (item.userData?.playbackPositionTicks ?? 0) > 0 { best[key] = item }
+            } else { best[key] = item; order.append(key) }
+        }
+        return order.compactMap { best[$0] }
+    }
+
+    private func load() async {
+        guard let client = model.client, let account = model.accounts.current else { return }
+        let sections = Set(model.preferences.homeSections), libraries = model.visibleLibraries, preferences = model.preferences
+        let excluded = Set((model.user?.configuration?.latestItemsExcludes ?? []))
+        await home.load("home/" + account.id) {
+            let watching = sections.contains(.continueWatching), hasLive = libraries.contains { $0.collectionType == "livetv" }
+            async let resume = watching ? client.resume() : []
+            async let next = watching ? client.nextUp(cutoffDays: preferences.nextUpDays, rewatching: preferences.nextUpRewatching) : []
+            async let listen = sections.contains(.resumeAudio) ? try? client.resume(mediaType: "Audio") : []
+            async let recording = sections.contains(.recordings) && hasLive ? try? client.recordings(inProgress: true) : []
+            async let onNow = sections.contains(.liveTV) && hasLive ? try? client.programs(["isAiring": "true"]) : []
+            let shelves = sections.contains(.latest) ? await Self.shelves(libraries.filter { !excluded.contains($0.id) }, client) : []
+            let resumed = Self.withoutVersions(try await resume), seen = Set(resumed.map(\.id))
+            return HomeData(resume: resumed, next: try await next.filter { !seen.contains($0.id) }, listen: await listen ?? [], latest: shelves,
+                            recording: await recording ?? [], onNow: await onNow ?? [])
+        }
+    }
+}
+
+/// A film or episode to carry on with. The picture plays it and the name opens it.
+struct WatchCard: View {
+    @Environment(AppModel.self) private var model
+    let item: Item
+    let width: CGFloat
+
+    var body: some View {
+        let isEpisode = item.type == "Episode"
+        Card(item: item, shape: .wide, width: width, title: isEpisode ? item.seriesName ?? item.title : item.title, subtitle: line, plays: true)
+    }
+
+    private var line: String {
+        var parts: [String] = []
+        if item.type == "Episode" { parts += [item.episodeCode, item.name].compactMap { $0 } }
+        if let data = model.data(item), let ticks = data.playbackPositionTicks, ticks > 0, item.runtime > 0 {
+            parts.append(Format.left(item.runtime - Double(ticks) / ticksPerSecond))
+        } else if item.type != "Episode", let year = item.yearLine { parts.append(year) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+enum Format {
+    static func runtime(_ seconds: Double) -> String {
+        let minutes = max(1, Int((seconds / 60).rounded()))
+        guard minutes >= 60 else { return "\(minutes)m" }
+        return minutes % 60 == 0 ? "\(minutes / 60)h" : "\(minutes / 60)h \(minutes % 60)m"
+    }
+
+    static func left(_ seconds: Double) -> String {
+        let minutes = max(1, Int((seconds / 60).rounded(.up)))
+        guard minutes >= 60 else { return "\(minutes) min left" }
+        return minutes % 60 == 0 ? "\(minutes / 60) hr left" : "\(minutes / 60) hr \(minutes % 60) min left"
+    }
+
+    static func clock(_ seconds: Double) -> String {
+        let total = Int(max(0, seconds.isFinite ? seconds : 0)), hours = total / 3600
+        return hours > 0 ? String(format: "%d:%02d:%02d", hours, total / 60 % 60, total % 60) : String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    static func bytes(_ count: Int64) -> String { count.formatted(.byteCount(style: .file)) }
+    static func bitrate(_ bits: Int) -> String { bits >= 1_000_000 ? "\((Double(bits) / 1_000_000).formatted(.number.precision(.fractionLength(0 ... 1)))) Mbps" : "\(bits / 1000) kbps" }
+}

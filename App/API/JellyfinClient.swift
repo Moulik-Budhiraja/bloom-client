@@ -1,0 +1,210 @@
+import Foundation
+
+enum JellyfinError: LocalizedError, Equatable {
+    case unreachable
+    case notJellyfin
+    case unauthorized
+    case server(Int, String)
+    case badResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .unreachable: "Can't reach the server."
+        case .notJellyfin: "There's no Jellyfin server at that address."
+        case .unauthorized: "Your sign-in has expired."
+        case let .server(code, message): message.isEmpty ? "The server returned error \(code)." : message
+        case .badResponse: "The server sent a reply Bloom can't read."
+        }
+    }
+}
+
+struct ServerVersion: Comparable, Sendable {
+    var parts: [Int]
+    init(_ text: String) { parts = text.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 } }
+    static func < (a: Self, b: Self) -> Bool {
+        for index in 0 ..< max(a.parts.count, b.parts.count) {
+            let x = index < a.parts.count ? a.parts[index] : 0, y = index < b.parts.count ? b.parts[index] : 0
+            if x != y { return x < y }
+        }
+        return false
+    }
+}
+
+enum Device {
+    static let client = "Bloom"
+    static let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+    static let name = (Host.current().localizedName ?? "Mac")
+        .folding(options: .diacriticInsensitive, locale: nil)
+        .filter { $0.isASCII && $0 != "\"" && $0 != "," }
+    static let id: String = {
+        let key = "deviceID"
+        if let saved = UserDefaults.standard.string(forKey: key) { return saved }
+        let created = UUID().uuidString
+        UserDefaults.standard.set(created, forKey: key)
+        return created
+    }()
+}
+
+typealias Query = [String: String?]
+
+/// Talks to one Jellyfin server as one user.
+final class JellyfinClient: Sendable {
+    let base: URL
+    let token: String?
+    let userID: String
+    let version: ServerVersion
+    private let session: URLSession
+
+    init(base: URL, token: String? = nil, userID: String = "", version: String = "10.8.0") {
+        self.base = base
+        self.token = token
+        self.userID = userID
+        self.version = ServerVersion(version)
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 20
+        configuration.httpMaximumConnectionsPerHost = 8
+        configuration.urlCache = nil
+        configuration.httpAdditionalHeaders = ["Accept": "application/json"]
+        session = URLSession(configuration: configuration)
+    }
+
+    /// 10.9 moved user routes from /Users/{id}/… to top-level paths.
+    var isModern: Bool { version >= ServerVersion("10.9") }
+
+    var authorization: String {
+        var fields = [
+            "Client=\"\(Device.client)\"", "Device=\"\(Device.name)\"",
+            "DeviceId=\"\(deviceID)\"", "Version=\"\(Device.version)\"",
+        ]
+        if let token { fields.append("Token=\"\(token)\"") }
+        return "MediaBrowser " + fields.joined(separator: ", ")
+    }
+
+    /// Jellyfin allows one token per device, so users on the same Mac need different device IDs.
+    var deviceID: String { userID.isEmpty ? Device.id : Device.id + "-" + userID.prefix(8) }
+
+    // MARK: Requests
+
+    func url(_ path: String, _ query: Query = [:]) -> URL {
+        var components = URLComponents(url: base, resolvingAgainstBaseURL: false)!
+        let prefix = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
+        components.path = prefix + path
+        let items = query.compactMap { key, value in value.map { URLQueryItem(name: key, value: $0) } }.sorted { $0.name < $1.name }
+        if !items.isEmpty {
+            components.queryItems = items
+            // "+" means a space in query strings, and URLComponents leaves it alone.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return components.url!
+    }
+
+    /// Resolves a path the server returned, such as a transcoding or subtitle URL.
+    func resolve(_ serverPath: String) -> URL? {
+        if serverPath.hasPrefix("http://") || serverPath.hasPrefix("https://") { return URL(string: serverPath) }
+        var root = base.absoluteString
+        if root.hasSuffix("/") { root.removeLast() }
+        return URL(string: root + (serverPath.hasPrefix("/") ? "" : "/") + serverPath)
+    }
+
+    func request(_ method: String, _ path: String, _ query: Query = [:], body: Data? = nil) -> URLRequest {
+        var request = URLRequest(url: url(path, query))
+        request.httpMethod = method
+        request.setValue(authorization, forHTTPHeaderField: "Authorization")
+        request.setValue(authorization, forHTTPHeaderField: "X-Emby-Authorization")
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        } else if method == "POST" {
+            request.setValue("0", forHTTPHeaderField: "Content-Length")
+        }
+        return request
+    }
+
+    @discardableResult
+    func data(_ method: String = "GET", _ path: String, _ query: Query = [:], body: Data? = nil) async throws -> Data {
+        let request = request(method, path, query, body: body)
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch is URLError {
+            throw JellyfinError.unreachable
+        }
+        guard let http = response as? HTTPURLResponse else { throw JellyfinError.badResponse }
+        switch http.statusCode {
+        case 200 ..< 300: return data
+        case 401: throw JellyfinError.unauthorized
+        default:
+            let isText = (http.value(forHTTPHeaderField: "Content-Type") ?? "").contains("text/plain")
+            let text = isText ? String(decoding: data.prefix(200), as: UTF8.self) : ""
+            throw JellyfinError.server(http.statusCode, text)
+        }
+    }
+
+    func get<T: Decodable>(_ path: String, _ query: Query = [:], as type: T.Type = T.self) async throws -> T {
+        try decodeJSON(T.self, from: await data("GET", path, query))
+    }
+
+    func post(_ path: String, _ query: Query = [:], body: (any Encodable & Sendable)? = nil) async throws {
+        try await data("POST", path, query, body: body.map(encodeJSON))
+    }
+
+    func post<T: Decodable>(_ path: String, _ query: Query = [:], body: (any Encodable & Sendable)? = nil, as type: T.Type) async throws -> T {
+        try decodeJSON(T.self, from: await data("POST", path, query, body: body.map(encodeJSON)))
+    }
+}
+
+/// Gives up on the server sooner than usual, for when there's something else to fall back on.
+@MainActor
+func within<T: Sendable>(seconds: Double, _ work: @escaping @MainActor @Sendable () async throws -> T) async throws -> T {
+    try await withThrowingTaskGroup(of: T.self) { group in
+        group.addTask { try await work() }
+        group.addTask { try await Task.sleep(for: .seconds(seconds)); throw JellyfinError.unreachable }
+        defer { group.cancelAll() }
+        return try await group.next()!
+    }
+}
+
+func decodeJSON<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+    do {
+        return try JSONDecoder.jellyfin.decode(T.self, from: data)
+    } catch {
+        NSLog("Bloom: couldn't decode %@: %@", String(describing: T.self), String(describing: error))
+        throw JellyfinError.badResponse
+    }
+}
+
+func encodeJSON(_ value: any Encodable) throws -> Data { try JSONEncoder.jellyfin.encode(value) }
+
+struct AnyKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { nil }
+}
+
+extension JSONDecoder {
+    /// Jellyfin's keys are PascalCase.
+    static let jellyfin: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .custom { path in
+            let key = path.last!
+            guard key.intValue == nil, let first = key.stringValue.first, first.isUppercase else { return key }
+            return AnyKey(stringValue: first.lowercased() + key.stringValue.dropFirst())
+        }
+        return decoder
+    }()
+}
+
+extension JSONEncoder {
+    static let jellyfin: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .custom { path in
+            let key = path.last!
+            guard key.intValue == nil, let first = key.stringValue.first else { return key }
+            return AnyKey(stringValue: first.uppercased() + key.stringValue.dropFirst())
+        }
+        return encoder
+    }()
+}

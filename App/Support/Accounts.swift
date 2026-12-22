@@ -1,0 +1,147 @@
+import CryptoKit
+import Foundation
+import Observation
+
+struct Account: Codable, Hashable, Identifiable, Sendable {
+    var serverID: String
+    var serverName: String
+    var serverURL: URL
+    var serverVersion: String
+    var userID: String
+    var userName: String
+    var userImageTag: String?
+    /// Other addresses that reach the same server, such as one for home and one for away.
+    var otherURLs: [URL]?
+    /// Whether opening this account on this Mac asks for a passcode.
+    var hasPasscode: Bool?
+
+    var id: String { serverID + "/" + userID }
+}
+
+/// The people signed in on this Mac, and which one is active.
+@MainActor @Observable
+final class Accounts {
+    private(set) var all: [Account] = []
+    private(set) var current: Account?
+    private(set) var client: JellyfinClient?
+    /// Set while a passcode-protected account waits to be unlocked.
+    var locked: Account?
+
+    private let defaults: UserDefaults
+    @ObservationIgnored private var lastID: String?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: "accounts"), let saved = try? JSONDecoder().decode([Account].self, from: data) { all = saved }
+        if let id = defaults.string(forKey: "currentAccount"), let account = all.first(where: { $0.id == id }) { open(account) }
+    }
+
+    func add(_ result: AuthResult, info: PublicInfo, url: URL) {
+        var account = Account(
+            serverID: info.id ?? url.absoluteString, serverName: info.serverName ?? url.host() ?? "Jellyfin", serverURL: url,
+            serverVersion: info.version ?? "10.8.0", userID: result.user.id, userName: result.user.name ?? "",
+            userImageTag: result.user.primaryImageTag
+        )
+        if let old = all.first(where: { $0.id == account.id }) {
+            account.otherURLs = Array(Set((old.otherURLs ?? []) + [old.serverURL])).filter { $0 != url }
+            account.hasPasscode = old.hasPasscode
+        }
+        Keychain.write(result.accessToken, "token/" + account.id)
+        all.removeAll { $0.id == account.id }
+        all.append(account)
+        save()
+        activate(account)
+    }
+
+    /// Opens an account, stopping at the passcode when it has one.
+    func open(_ account: Account) {
+        if account.hasPasscode == true, current?.id != account.id { locked = account } else { activate(account) }
+    }
+
+    func unlock(_ passcode: String) -> Bool {
+        guard let locked, Keychain.read("passcode/" + locked.id) == Self.digest(passcode, salt: locked.id) else { return false }
+        self.locked = nil
+        activate(locked)
+        return true
+    }
+
+    func setPasscode(_ passcode: String?) {
+        guard var account = current else { return }
+        Keychain.write(passcode.map { Self.digest($0, salt: account.id) }, "passcode/" + account.id)
+        account.hasPasscode = passcode != nil
+        update(account)
+    }
+
+    private static func digest(_ passcode: String, salt: String) -> String {
+        var hash = Data((salt + passcode).utf8)
+        for _ in 0 ..< 50_000 { hash = Data(SHA256.hash(data: hash)) }
+        return hash.base64EncodedString()
+    }
+
+    private func activate(_ account: Account) {
+        guard let token = Keychain.read("token/" + account.id) else {
+            // The token is gone, so send the person back to sign in.
+            current = nil
+            client = nil
+            return
+        }
+        current = account
+        client = JellyfinClient(base: account.serverURL, token: token, userID: account.userID, version: account.serverVersion)
+        defaults.set(account.id, forKey: "currentAccount")
+    }
+
+    func update(_ account: Account) {
+        guard let index = all.firstIndex(where: { $0.id == account.id }) else { return }
+        all[index] = account
+        if current?.id == account.id { current = account }
+        save()
+    }
+
+    /// Refreshes what we know about the server, and switches address when the usual one can't be reached.
+    func refresh() async {
+        guard var account = current else { return }
+        for url in [account.serverURL] + (account.otherURLs ?? []) {
+            guard let info = try? await JellyfinClient.publicInfo(at: url), info.id == account.serverID else { continue }
+            guard current?.id == account.id else { return }
+            let changed = url != account.serverURL || info.version != account.serverVersion
+            if url != account.serverURL {
+                account.otherURLs = ((account.otherURLs ?? []) + [account.serverURL]).filter { $0 != url }
+                account.serverURL = url
+            }
+            account.serverVersion = info.version ?? account.serverVersion
+            account.serverName = info.serverName ?? account.serverName
+            update(account)
+            if changed { activate(account) }
+            return
+        }
+    }
+
+    func showSignIn() {
+        lastID = current?.id
+        current = nil
+        client = nil
+        locked = nil
+        defaults.removeObject(forKey: "currentAccount")
+    }
+
+    /// Whether there's an account to go back to from the sign-in page.
+    var canReturn: Bool { current == nil && locked == nil && !all.isEmpty }
+    func returnToLast() { if let account = all.first(where: { $0.id == lastID }) ?? all.first { open(account) } }
+
+    func signOut(_ account: Account) {
+        if let token = Keychain.read("token/" + account.id) {
+            let client = JellyfinClient(base: account.serverURL, token: token, userID: account.userID, version: account.serverVersion)
+            Task { try? await client.signOut() }
+        }
+        Keychain.write(nil, "token/" + account.id)
+        Keychain.write(nil, "passcode/" + account.id)
+        all.removeAll { $0.id == account.id }
+        save()
+        guard current?.id == account.id else { return }
+        if let next = all.first { open(next) } else { showSignIn() }
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(all) { defaults.set(data, forKey: "accounts") }
+    }
+}

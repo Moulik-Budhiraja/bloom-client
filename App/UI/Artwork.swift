@@ -1,0 +1,154 @@
+import SwiftUI
+
+/// Finds the right picture for an item. Episodes, seasons and songs often borrow their parent's.
+enum Artwork {
+    enum Shape { case poster, square, wide
+        var ratio: CGFloat { switch self { case .poster: 2 / 3; case .square: 1; case .wide: 16 / 9 } }
+    }
+
+    static func shape(_ item: Item) -> Shape {
+        switch item.type {
+        case "MusicAlbum", "MusicArtist", "Audio", "AudioBook", "Playlist", "MusicGenre", "TvChannel", "LiveTvChannel", "PhotoAlbum": .square
+        case "Video", "MusicVideo", "Photo", "Episode", "Trailer", "Program", "LiveTvProgram", "Recording", "CollectionFolder", "UserView", "Folder": .wide
+        default: .poster
+        }
+    }
+
+    private static func primary(_ item: Item, _ client: JellyfinClient, _ width: Int) -> URL? {
+        if let tag = item.imageTags?["Primary"] { return client.imageURL(item.id, .primary, tag: tag, width: width, fill: false) }
+        if let id = item.parentPrimaryImageItemId, let tag = item.parentPrimaryImageTag { return client.imageURL(id, .primary, tag: tag, width: width, fill: false) }
+        return nil
+    }
+
+    static func poster(_ item: Item, client: JellyfinClient, width: Int) -> URL? {
+        if item.type == "Episode", let series = item.seriesId, let tag = item.seriesPrimaryImageTag {
+            return client.imageURL(series, .primary, tag: tag, width: width, fill: false)
+        }
+        if item.isAudio, let album = item.albumId, let tag = item.albumPrimaryImageTag {
+            return client.imageURL(album, .primary, tag: tag, width: width, fill: false)
+        }
+        if let url = primary(item, client, width) { return url }
+        if let series = item.seriesId, let tag = item.seriesPrimaryImageTag { return client.imageURL(series, .primary, tag: tag, width: width, fill: false) }
+        if let channel = item.channelId, let tag = item.channelPrimaryImageTag { return client.imageURL(channel, .primary, tag: tag, width: width, fill: false) }
+        return nil
+    }
+
+    /// A 16:9 picture: the episode's still, or a film's backdrop.
+    static func wide(_ item: Item, client: JellyfinClient, width: Int) -> URL? {
+        let own = ["Episode", "Video", "MusicVideo", "Photo", "Recording", "Trailer", "Program", "LiveTvProgram", "CollectionFolder", "UserView", "Folder", "PhotoAlbum"].contains(item.type ?? "") || item.extraType != nil
+        if own, let url = primary(item, client, width) { return url }
+        return backdrop(item, client: client, width: width)
+            ?? item.imageTags?["Thumb"].map { client.imageURL(item.id, .thumb, tag: $0, width: width, fill: false) }
+            ?? item.parentThumbItemId.flatMap { id in item.parentThumbImageTag.map { client.imageURL(id, .thumb, tag: $0, width: width, fill: false) } }
+            ?? primary(item, client, width)
+    }
+
+    static func backdrop(_ item: Item, client: JellyfinClient, width: Int) -> URL? {
+        if let tag = item.backdropImageTags?.first { return client.imageURL(item.id, .backdrop, tag: tag, width: width, index: 0, fill: false) }
+        if let id = item.parentBackdropItemId, let tag = item.parentBackdropImageTags?.first {
+            return client.imageURL(id, .backdrop, tag: tag, width: width, index: 0, fill: false)
+        }
+        return nil
+    }
+
+    /// Whether an upright cover is all there is, which would be blown up past recognition behind a whole window.
+    static func hasOnlyCover(_ item: Item, client: JellyfinClient) -> Bool {
+        shape(item) == .poster && item.imageTags?["Primary"] != nil && item.imageTags?["Thumb"] == nil && item.parentThumbImageTag == nil && backdrop(item, client: client, width: 400) == nil
+    }
+
+    static func logo(_ item: Item, client: JellyfinClient, width: Int = 1200) -> URL? {
+        if let tag = item.imageTags?["Logo"] { return client.imageURL(item.id, .logo, tag: tag, width: width, fill: false) }
+        if let id = item.parentLogoItemId, let tag = item.parentLogoImageTag { return client.imageURL(id, .logo, tag: tag, width: width, fill: false) }
+        return nil
+    }
+
+    static func url(_ item: Item, _ shape: Shape, client: JellyfinClient, width: Int) -> URL? {
+        shape == .wide ? wide(item, client: client, width: width) : poster(item, client: client, width: width)
+    }
+
+    static func person(_ person: Person, client: JellyfinClient, width: Int) -> URL? {
+        guard let id = person.id, let tag = person.primaryImageTag else { return nil }
+        return client.imageURL(id, .primary, tag: tag, width: width, fill: false)
+    }
+
+    /// Rounds up to a few sizes, so the same picture isn't fetched again for every window width.
+    static func pixels(_ points: CGFloat, scale: CGFloat = 2) -> Int {
+        let wanted = Int(points * scale)
+        return [240, 400, 600, 900, 1280, 1920, 2560, 3840].first { $0 >= wanted } ?? 3840
+    }
+
+    static func hash(_ item: Item, _ shape: Shape) -> String? {
+        let kinds = shape == .wide ? ["Backdrop", "Primary", "Thumb"] : ["Primary"]
+        for kind in kinds { if let hash = item.imageBlurHashes?[kind]?.first?.value { return hash } }
+        return nil
+    }
+}
+
+/// A picture that appears at once when it's in memory and fades in over its blurred preview when it isn't.
+struct Picture: View {
+    let url: URL?
+    var hash: String?
+    var contentMode = ContentMode.fill
+    var alignment = Alignment.center
+    @State private var loaded: (url: URL, image: CGImage)?
+
+    var body: some View {
+        let image = url.flatMap { target in loaded?.url == target ? loaded?.image : ImageLoader.cached(target) }
+        Color.clear
+            .overlay(alignment: alignment) {
+                ZStack {
+                    if image == nil, contentMode == .fill, let hash, let blur = BlurHash.image(hash) {
+                        Image(decorative: blur, scale: 1).resizable().transition(.opacity)
+                    }
+                    if let image {
+                        Image(decorative: image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: contentMode).transition(.opacity)
+                    }
+                }
+            }
+            .task(id: url) {
+                guard let url, ImageLoader.cached(url) == nil else { return }
+                guard let image = await ImageLoader.shared.image(url), !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.25)) { loaded = (url, image) }
+            }
+    }
+}
+
+/// Stands in for artwork the server doesn't have.
+struct ArtworkFallback: View {
+    let item: Item
+    /// Whether a picture is on its way, which the symbol would show through as it fades in.
+    var expectsPicture = false
+    var body: some View {
+        ZStack {
+            Color(white: 0.13)
+            if expectsPicture {}
+            else if item.isChannel, let number = item.number ?? item.channelNumber { Text(number).font(.ui(34, 640)).foregroundStyle(Theme.ink.opacity(0.75)) }
+            else { Image(systemName: Self.symbol(item)).font(.system(size: 30, weight: .regular)).foregroundStyle(Theme.ink.opacity(0.3)) }
+        }
+    }
+
+    static func symbol(_ item: Item) -> String {
+        switch item.type {
+        case "Audio", "MusicAlbum", "MusicGenre": "music.note"
+        case "MusicArtist", "Person": "person"
+        case "Series", "Season", "Episode", "TvChannel", "LiveTvChannel", "Program": "tv"
+        case "Book", "AudioBook": "book.closed"
+        case "Photo", "PhotoAlbum": "photo"
+        case "Playlist": "music.note.list"
+        case "Folder", "CollectionFolder", "UserView": "folder"
+        default: "film"
+        }
+    }
+}
+
+/// An item's picture over a plain tile, or a symbol when it has none.
+struct Cover: View {
+    let item: Item
+    let url: URL?
+    var hash: String?
+    var alignment: Alignment = .center
+    var body: some View {
+        ArtworkFallback(item: item, expectsPicture: url != nil)
+        if let url { Picture(url: url, hash: hash, alignment: alignment) }
+    }
+}

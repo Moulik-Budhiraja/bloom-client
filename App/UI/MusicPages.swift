@@ -1,0 +1,563 @@
+import SwiftUI
+
+struct SongRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let item: Item?
+    let number: Int?
+    var showsArt = false
+    var showsArtist = true
+    var showsAlbum = true
+    var extra: [ItemAction] = []
+    let play: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let isCurrent = item != nil && model.playback.entry?.item.id == item?.id
+        Button(action: play) {
+            HStack(spacing: 16) {
+                if showsArt, let item {
+                    ZStack {
+                        Cover(item: item, url: model.client.flatMap { client in Artwork.poster(item, client: client, width: 240) }, hash: nil)
+                    }
+                    .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                } else if let number {
+                    ZStack {
+                        if hovering { Image(systemName: isCurrent && !model.playback.isPaused ? "pause.fill" : "play.fill").font(.system(size: 14)) }
+                        else if isCurrent { Image(systemName: "speaker.wave.2.fill").font(.system(size: 14)) }
+                        else { Text("\(number)").monospacedDigit().foregroundStyle(Theme.soft) }
+                    }
+                    .frame(width: 30)
+                }
+                Text(item?.title ?? " ").fontWeight(.semibold).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                if showsArtist { Text(item?.artistLine ?? "").foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
+                if showsAlbum, metrics.width > 1000 { Text(item?.album ?? "").foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
+                let isFavorite = item.map(model.isFavorite) == true
+                Image(systemName: "heart.fill").font(.system(size: 12)).foregroundStyle(Theme.soft).opacity(isFavorite ? 1 : 0).accessibilityLabel("Favorite").accessibilityHidden(!isFavorite)
+                Text(item.map { Format.clock($0.runtime) } ?? "").monospacedDigit().foregroundStyle(Theme.soft).frame(width: 58, alignment: .trailing)
+            }
+            .font(.ui(metrics.body))
+            .foregroundStyle(Theme.ink)
+            .padding(.horizontal, 12)
+            .frame(height: showsArt ? 58 : 46)
+            .background(Color.white.opacity(hovering ? 0.06 : 0), in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainPress(scale: 1))
+        .padding(.horizontal, -12)
+        .onHover { hovering = $0 }
+        .contextMenu { if let item { ItemMenu(items: [item], extra: extra) } }
+    }
+}
+
+/// An album or a playlist.
+struct AlbumPage: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let initial: Item
+    @State private var data = Loaded<CollectionPage.Contents>()
+    @State private var isEditing = false
+
+    private var item: Item { data.value?.item ?? initial }
+    private var songs: [Item] { data.value?.items ?? [] }
+    private var isPlaylist: Bool { item.type == "Playlist" }
+
+    var body: some View {
+        let art = metrics.poster * 1.35
+        PageScroll {
+            HStack(alignment: .top, spacing: metrics.gap * 2) {
+                if metrics.width > 820 {
+                    ZStack {
+                        Cover(item: item, url: model.client.flatMap { client in Artwork.poster(item, client: client, width: Artwork.pixels(art)) }, hash: Artwork.hash(item, .square))
+                    }
+                    .frame(width: art, height: art).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    PageTitle(item.title)
+                    HStack(spacing: 0) {
+                        if let artist = item.albumArtists?.first ?? item.artistItems?.first {
+                            WordLink(text: artist.name ?? "") { model.open(id: artist.id, name: artist.name, type: "MusicArtist") }.foregroundStyle(Theme.ink)
+                            Text("    ")
+                        }
+                        Text([item.yearLine, songs.isEmpty ? nil : "\(songs.count) \(songs.allSatisfy(\.isAudio) ? "song" : "item")\(songs.count == 1 ? "" : "s")", total].compactMap { $0 }.joined(separator: "    ")).foregroundStyle(Theme.soft)
+                    }
+                    .font(.ui(metrics.body * 1.1, 550)).padding(.top, 8)
+                    HStack(spacing: 6) {
+                        SolidButton(title: "Play", symbol: "play.fill", isEnabled: !songs.isEmpty) { model.play(songs) }.padding(.trailing, 10)
+                        IconButton("shuffle", "Shuffle", size: 19, box: 48) { model.play(songs, shuffled: true) }
+                        IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
+                        ActionMenu(item: item, skips: ["Play", "Shuffle", "Add to favorites", "Remove from favorites"])
+                    }
+                    .padding(.vertical, 24)
+                    list
+                    if let overview = item.overview, !overview.isEmpty { LongText(text: overview, lines: 4).frame(maxWidth: 860, alignment: .leading).padding(.top, 34) }
+                }
+            }
+            .padding(.horizontal, metrics.margin)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task(id: model.revision) {
+            guard let client = model.client else { return }
+            await data.load("album/" + client.userID + initial.id) {
+                async let item = client.item(initial.id)
+                async let songs = QueueBuilder(client: client).contents(of: initial)
+                return try await CollectionPage.Contents(item: item, items: songs)
+            }
+        }
+    }
+
+    private var total: String? {
+        let seconds = songs.reduce(0) { $0 + $1.runtime }
+        return seconds > 0 ? Format.runtime(seconds) : nil
+    }
+
+    @ViewBuilder private var list: some View {
+        if data.value != nil, songs.isEmpty { EmptyMessage(text: "There's nothing here yet.") }
+        if isPlaylist {
+            // A list, because playlists can be reordered by dragging.
+            LazyVStack(spacing: 0) {
+                ForEach(Array(songs.enumerated()), id: \.element.rowID) { index, song in
+                    SongRow(item: song, number: nil, showsArt: true, showsAlbum: song.isAudio, extra: (song.isAudio ? [] : [ItemAction(title: "Details") { model.open(song) }]) + [ItemAction(title: "Remove from this playlist") { remove(song) }]) { model.play(songs, at: index) }
+                        .draggable(song.rowID)
+                        .dropDestination(for: String.self) { dropped, _ in move(dropped.first, to: index) }
+                }
+            }
+        } else {
+            let discs = Dictionary(grouping: songs) { $0.parentIndexNumber ?? 1 }
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(discs.keys.sorted(), id: \.self) { disc in
+                    if discs.count > 1 { Text("Disc \(disc)").font(.ui(metrics.body * 1.1, 640)).foregroundStyle(Theme.ink).padding(.top, 18).padding(.bottom, 8) }
+                    ForEach(discs[disc] ?? []) { song in
+                        SongRow(item: song, number: song.indexNumber ?? 0, showsArtist: song.artistLine != (item.albumArtist ?? ""), showsAlbum: false) {
+                            if model.playback.entry?.item.id == song.id { model.playback.togglePlay() } else { model.play(songs, at: songs.firstIndex { $0.id == song.id } ?? 0) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func remove(_ song: Item) {
+        guard let entry = song.playlistItemId else { return }
+        data.edit { $0.items.removeAll { $0.playlistItemId == entry } }
+        Task { do { try await model.client?.removeFromPlaylist(item.id, entries: [entry]) } catch { model.show("The server didn't remove that."); model.libraryChanged() } }
+    }
+
+    private func move(_ entry: String?, to index: Int) -> Bool {
+        guard let entry, let from = songs.firstIndex(where: { $0.rowID == entry }), from != index else { return false }
+        data.edit { contents in let song = contents.items.remove(at: from); contents.items.insert(song, at: min(index, contents.items.count)) }
+        Task { do { try await model.client?.movePlaylistItem(item.id, entry: entry, to: index) } catch { model.show("The server didn't move that."); model.libraryChanged() } }
+        return true
+    }
+}
+
+struct ArtistPage: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let initial: Item
+    @State private var data = Loaded<Music>()
+    @State private var isFrosted = false
+
+    struct Music: Codable, Equatable, Sendable { var item: Item; var albums: [Item]; var songs: [Item]; var similar: [Item] }
+
+    var body: some View {
+        let item = data.value?.item ?? initial
+        PageScroll {
+            VStack(alignment: .leading, spacing: metrics.rowSpacing) {
+                HStack(alignment: .center, spacing: metrics.gap * 1.6) {
+                    if let client = model.client, item.imageTags?["Primary"] != nil {
+                        Picture(url: Artwork.poster(item, client: client, width: 600)).frame(width: metrics.poster * 1.1, height: metrics.poster * 1.1).clipShape(Circle())
+                    }
+                    VStack(alignment: .leading, spacing: 18) {
+                        PageTitle(item.title)
+                        HStack(spacing: 6) {
+                            SolidButton(title: "Play", symbol: "play.fill") { model.play(item) }.padding(.trailing, 10)
+                            IconButton("shuffle", "Shuffle", size: 19, box: 48) { model.play(item, shuffled: true) }
+                            IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
+                            ActionMenu(item: item, skips: ["Play", "Shuffle", "Add to favorites", "Remove from favorites"])
+                        }
+                    }
+                }
+                .padding(.horizontal, metrics.margin)
+                if let music = data.value {
+                    if !music.songs.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            RowTitle("Most played")
+                            VStack(spacing: 0) { ForEach(Array(music.songs.enumerated()), id: \.element.id) { index, song in SongRow(item: song, number: nil, showsArt: true, showsArtist: false) { model.play(music.songs, at: index) } } }
+                        }
+                        .padding(.horizontal, metrics.margin)
+                    }
+                    if !music.albums.isEmpty { Row(data: music.albums, cellWidth: metrics.square, label: { RowTitle("Albums") }) { Card(item: $0, width: metrics.square, subtitle: $0.yearLine ?? "") } }
+                    if !music.similar.isEmpty { Row(data: music.similar, cellWidth: metrics.square, label: { RowTitle("Similar artists") }) { Card(item: $0, width: metrics.square) } }
+                }
+                if let overview = item.overview, !overview.isEmpty { LongText(text: overview, lines: 5).frame(maxWidth: 900, alignment: .leading).padding(.horizontal, metrics.margin) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task(id: model.revision) {
+            guard let client = model.client else { return }
+            await data.load("artist/" + client.userID + initial.id) {
+                async let item = client.item(initial.id)
+                async let albums = client.items(["albumArtistIds": initial.id, "recursive": "true", "includeItemTypes": "MusicAlbum", "sortBy": "PremiereDate,ProductionYear,SortName", "sortOrder": "Descending"]).items
+                async let songs = client.items(["artistIds": initial.id, "recursive": "true", "includeItemTypes": "Audio", "sortBy": "PlayCount,SortName", "sortOrder": "Descending,Ascending", "limit": "5"]).items
+                async let similar = try? client.similar(to: initial)
+                return try await Music(item: item, albums: albums, songs: songs, similar: similar ?? [])
+            }
+        }
+    }
+}
+
+// MARK: - Playing music
+
+/// What's playing, at the foot of every page. It also controls another device when one is chosen.
+struct PlayingBar: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Rectangle().fill(Material.ultraThin).materialActiveAppearance(.active)
+                .mask(LinearGradient(gradient: .eased(.black, from: 0, to: 1), startPoint: .top, endPoint: .center))
+                .allowsHitTesting(false)
+            Group { if let target = model.devices.target { RemoteBar(session: target) } else { music } }
+                .padding(.horizontal, metrics.margin).frame(height: 84)
+        }
+        .frame(height: 124)
+        .frame(maxHeight: .infinity, alignment: .bottom)
+    }
+
+    private var music: some View {
+        let playback = model.playback, item = playback.item ?? playback.entry?.item
+        return HStack(spacing: 18) {
+            Button { model.open(.nowPlaying) } label: {
+                HStack(spacing: 14) {
+                    ZStack {
+                        if let item {
+                            Cover(item: item, url: model.client.flatMap { client in Artwork.poster(item, client: client, width: 240) })
+                        }
+                    }
+                    .frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item?.title ?? "").font(.ui(16, 600)).foregroundStyle(Theme.ink).lineLimit(1)
+                        Text(item?.artistLine ?? "").font(.ui(15)).foregroundStyle(Theme.softOnArt).lineLimit(1)
+                    }
+                }
+            }
+            .buttonStyle(PlainPress()).frame(maxWidth: 300, alignment: .leading).help("Now playing")
+            HStack(spacing: 0) {
+                let back = model.preferences.skipBack, forward = model.preferences.skipForward
+                if playback.isAudiobook { IconButton(PlayerView.symbol("gobackward", back), "Back \(back) seconds", size: 20) { playback.skip(-Double(back)) } }
+                else { IconButton("backward.fill", "Previous", size: 17) { playback.previous() } }
+                IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 23, box: 46) { playback.togglePlay() }
+                if playback.isAudiobook { IconButton(PlayerView.symbol("goforward", forward), "Forward \(forward) seconds", size: 20) { playback.skip(Double(forward)) } }
+                else { IconButton("forward.fill", "Next", size: 17) { playback.next() } }
+            }
+            Scrubber(position: playback.position, duration: playback.duration) { playback.seek(to: $0) }
+            if metrics.width > 1000 { VolumeControl(volume: playback.volume, isMuted: playback.isMuted, set: playback.setVolume, mute: { playback.setMuted(!playback.isMuted) }) }
+            IconButton("xmark", "Stop", size: 15) { playback.stop() }
+        }
+    }
+}
+
+/// The time, a line to drag, and the length.
+struct Scrubber: View {
+    let position: Double
+    let duration: Double
+    var showsTimes = true
+    let seek: (Double) -> Void
+    @State private var dragged: Double?
+    @State private var hovering = false
+
+    var body: some View {
+        let shown = dragged ?? position
+        HStack(spacing: 12) {
+            if showsTimes { Text(Format.clock(shown)).frame(minWidth: 36, alignment: .leading) }
+            GeometryReader { geometry in
+                let width = geometry.size.width, share = duration > 0 ? min(1, max(0, shown / duration)) : 0
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.24))
+                    Capsule().fill(Theme.ink).frame(width: width * share)
+                }
+                .frame(height: hovering || dragged != nil ? 7 : 4)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { dragged = min(1, max(0, $0.location.x / width)) * duration }
+                    .onEnded { _ in if let dragged { seek(dragged) }; dragged = nil })
+            }
+            .frame(height: 24)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.15), value: hovering)
+            if showsTimes { Text(Format.clock(duration)).frame(minWidth: 36, alignment: .trailing) }
+        }
+        .font(.ui(15)).monospacedDigit().foregroundStyle(Theme.softOnArt)
+        .accessibilityElement().accessibilityLabel("Position").accessibilityValue(Format.clock(shown))
+        .accessibilityAdjustableAction { seek(position + ($0 == .increment ? 10 : -10)) }
+    }
+}
+
+struct VolumeControl: View {
+    let volume: Double
+    let isMuted: Bool
+    var iconSize: CGFloat = 19
+    var box: CGFloat = 40
+    var showsSlider = true
+    let set: (Double) -> Void
+    let mute: () -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            IconButton(isMuted || volume == 0 ? "speaker.slash.fill" : volume < 40 ? "speaker.wave.1.fill" : "speaker.wave.2.fill", isMuted ? "Unmute" : "Mute", size: iconSize, box: box, action: mute)
+            if showsSlider {
+                GeometryReader { geometry in
+                    let width = geometry.size.width, share = isMuted ? 0 : volume / 100
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.24)).frame(height: 4)
+                        Capsule().fill(Theme.ink).frame(width: width * share, height: 4)
+                        Circle().fill(Theme.ink).frame(width: 13, height: 13).offset(x: (width - 13) * share)
+                    }
+                    .frame(maxHeight: .infinity).contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { set(100 * Double(min(1, max(0, $0.location.x / width)))) })
+                }
+                .frame(width: 92, height: 28)
+                .accessibilityElement().accessibilityLabel("Volume").accessibilityValue("\(Int(volume)) percent")
+                .accessibilityAdjustableAction { set(volume + ($0 == .increment ? 5 : -5)) }
+            }
+        }
+    }
+}
+
+struct RemoteBar: View {
+    @Environment(AppModel.self) private var model
+    let session: RemoteSession
+
+    var body: some View {
+        let item = session.nowPlayingItem, state = session.playState
+        HStack(spacing: 18) {
+            HStack(spacing: 14) {
+                if let item, let client = model.client {
+                    Picture(url: Artwork.wide(item, client: client, width: 240)).frame(width: 84, height: 48).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item?.title ?? "Nothing playing").font(.ui(16, 600)).foregroundStyle(Theme.ink).lineLimit(1)
+                    Text("On \(session.deviceName ?? session.client ?? "another device")").font(.ui(15)).foregroundStyle(Theme.softOnArt).lineLimit(1)
+                }
+            }
+            .frame(maxWidth: 340, alignment: .leading)
+            if let item {
+                HStack(spacing: 0) {
+                    IconButton("backward.fill", "Previous", size: 17) { model.devices.command("PreviousTrack") }
+                    IconButton(state?.isPaused == true ? "play.fill" : "pause.fill", state?.isPaused == true ? "Play" : "Pause", size: 23, box: 46) { model.devices.command("PlayPause") }
+                    IconButton("forward.fill", "Next", size: 17) { model.devices.command("NextTrack") }
+                    IconButton("stop.fill", "Stop", size: 17) { model.devices.command("Stop") }
+                }
+                Scrubber(position: Double(state?.positionTicks ?? 0) / ticksPerSecond, duration: item.runtime) { model.devices.command("Seek", seek: $0) }
+                if let volume = state?.volumeLevel {
+                    VolumeControl(volume: Double(volume), isMuted: state?.isMuted ?? false, set: { model.devices.setVolume(Int($0)) }, mute: {
+                        if let id = session.id { Task { try? await model.client?.sendCommand("ToggleMute", to: id) } }
+                    })
+                }
+            } else { Spacer() }
+            TextOption(title: "Disconnect", size: 16) { model.devices.disconnect() }
+        }
+    }
+}
+
+/// The song, its words and what's coming.
+struct NowPlayingPage: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    @State private var tab = Tab.queue
+
+    private enum Tab: String { case chapters = "Chapters", lyrics = "Lyrics", queue = "Queue", options = "Options" }
+
+    var body: some View {
+        let playback = model.playback, item = playback.item ?? playback.entry?.item
+        let art = min(metrics.width * 0.36, metrics.height * 0.52)
+        ZStack {
+            Theme.background
+            if let item, let client = model.client {
+                Picture(url: Artwork.poster(item, client: client, width: 600), hash: Artwork.hash(item, .square))
+                    .overlay { Rectangle().fill(Material.regular).materialActiveAppearance(.active) }
+                    .overlay { Color.black.opacity(0.18) }
+                    .id(item.albumId ?? item.id).transition(.opacity)
+            }
+            if let item {
+                HStack(alignment: .center, spacing: metrics.margin * 1.5) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ZStack {
+                            Cover(item: item, url: model.client.flatMap { client in Artwork.poster(item, client: client, width: 1280) }, hash: Artwork.hash(item, .square))
+                        }
+                        .frame(width: art, height: art).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.title).font(.ui(metrics.heading * 1.1, 640)).foregroundStyle(Theme.ink).lineLimit(2)
+                                WordLink(text: item.artistLine) { if let artist = item.artistItems?.first ?? item.albumArtists?.first { model.open(id: artist.id, name: artist.name, type: "MusicArtist") } }
+                                    .font(.ui(metrics.body * 1.1)).foregroundStyle(Theme.softOnArt).lineLimit(1)
+                            }
+                            Spacer()
+                            IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
+                        }
+                        .padding(.top, 22)
+                        Scrubber(position: playback.position, duration: playback.duration) { playback.seek(to: $0) }.padding(.top, 12)
+                        HStack(spacing: 4) {
+                            if playback.isAudiobook {
+                                let back = model.preferences.skipBack, forward = model.preferences.skipForward
+                                Spacer()
+                                IconButton(PlayerView.symbol("gobackward", back), "Back \(back) seconds", size: 27, box: 54) { playback.skip(-Double(back)) }
+                                IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
+                                IconButton(PlayerView.symbol("goforward", forward), "Forward \(forward) seconds", size: 27, box: 54) { playback.skip(Double(forward)) }
+                                Spacer()
+                            } else {
+                                IconButton("shuffle", "Shuffle", size: 18, isOn: playback.isShuffled) { playback.toggleShuffle() }.opacity(playback.isShuffled ? 1 : 0.55)
+                                Spacer()
+                                IconButton("backward.fill", "Previous", size: 24, box: 54) { playback.previous() }
+                                IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
+                                IconButton("forward.fill", "Next", size: 24, box: 54) { playback.next() }
+                                Spacer()
+                                IconButton(playback.repeatMode == .one ? "repeat.1" : "repeat", "Repeat", size: 18, isOn: playback.repeatMode != .none) { playback.cycleRepeat() }.opacity(playback.repeatMode == .none ? 0.55 : 1)
+                            }
+                        }
+                        .padding(.top, 8)
+                    }
+                    .frame(width: art)
+                    side
+                }
+                .padding(.horizontal, metrics.margin).padding(.top, Theme.barHeight).padding(.bottom, 30)
+            }
+        }
+        .onAppear { tab = playback.isAudiobook && playback.chapters.count > 1 ? .chapters : playback.lyrics == nil ? .queue : .lyrics }
+    }
+
+    private var tabs: [Tab] {
+        let playback = model.playback
+        return playback.isAudiobook ? (playback.chapters.count > 1 ? [.chapters, .queue, .options] : [.queue, .options]) : [.lyrics, .queue, .options]
+    }
+
+    private func options(_ title: String, @ViewBuilder _ content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.ui(metrics.menu, 550)).foregroundStyle(Theme.softOnArt)
+            FadingLine { HStack(spacing: 0) { content() } }.padding(.leading, -11)
+        }
+    }
+
+    private var side: some View {
+        let playback = model.playback, hasLyrics = playback.lyrics?.lyrics?.isEmpty == false
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 0) {
+                ForEach(tabs, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { tab = item } }
+                Spacer()
+                if tab == .queue, playback.nextEntry != nil { TextOption(title: "Clear", size: metrics.nav) { playback.clearUpcoming() } }
+            }
+            .padding(.leading, -11)
+            if tab == .queue { QueueList() }
+            else if tab == .chapters { ChapterList() }
+            else if tab == .options {
+                VStack(alignment: .leading, spacing: 26) {
+                    options("Speed") { SpeedOptions(playback: playback) }
+                    options("Sleep timer") { SleepOptions(playback: playback) }
+                }
+                .padding(.top, 14)
+            }
+            else if hasLyrics { LyricsView(lines: playback.lyrics?.lyrics ?? []) }
+            else { Text("No lyrics for this song").font(.ui(metrics.reading, 480)).foregroundStyle(Theme.softOnArt).frame(maxHeight: .infinity, alignment: .center) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+struct ChapterList: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        let playback = model.playback, chapters = playback.chapters
+        ScrollViewReader { reader in
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(chapters.enumerated()), id: \.offset) { index, chapter in
+                        let isCurrent = index == playback.chapterIndex
+                        Button { playback.seek(to: chapter.start) } label: {
+                            HStack(spacing: 14) {
+                                Text(chapter.name ?? "Chapter \(index + 1)").font(.ui(17, isCurrent ? 680 : 560)).foregroundStyle(Theme.ink).lineLimit(1)
+                                Spacer()
+                                if isCurrent { Image(systemName: "speaker.wave.2.fill").font(.system(size: 14)).foregroundStyle(Theme.ink) }
+                                Text(Format.clock(chapter.start)).font(.ui(16)).monospacedDigit().foregroundStyle(Theme.softOnArt)
+                            }
+                            .frame(height: 46).contentShape(Rectangle())
+                        }
+                        .buttonStyle(PlainPress()).id(index)
+                    }
+                }
+            }
+            .scrollIndicators(.never)
+            .onAppear { if let index = playback.chapterIndex { reader.scrollTo(index, anchor: .center) } }
+        }
+    }
+}
+
+struct QueueList: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        let playback = model.playback
+        ScrollViewReader { reader in
+            List {
+                ForEach(playback.queue.filter { !$0.isIntro }) { entry in
+                    let isCurrent = entry.id == playback.entry?.id
+                    HStack(spacing: 14) {
+                        ZStack {
+                            Cover(item: entry.item, url: model.client.flatMap { client in entry.item.isAudio ? Artwork.poster(entry.item, client: client, width: 240) : Artwork.wide(entry.item, client: client, width: 240) })
+                        }
+                        .frame(width: entry.item.isAudio ? 44 : 78, height: 44).clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(entry.item.title).font(.ui(16, isCurrent ? 680 : 580)).foregroundStyle(Theme.ink).lineLimit(1)
+                            if !entry.item.subtitle.isEmpty { Text(entry.item.subtitle).font(.ui(15)).foregroundStyle(Theme.softOnArt).lineLimit(1) }
+                        }
+                        Spacer()
+                        if isCurrent { Image(systemName: "speaker.wave.2.fill").font(.system(size: 14)).foregroundStyle(Theme.ink) }
+                        else { Text(Format.clock(entry.item.runtime)).font(.ui(15)).monospacedDigit().foregroundStyle(Theme.softOnArt) }
+                    }
+                    .padding(.vertical, 5).contentShape(Rectangle())
+                    .onTapGesture { playback.jump(to: entry) }
+                    .contextMenu { if !isCurrent { Button("Remove from queue") { playback.remove(entry) } } }
+                    .listRowBackground(Color.clear).listRowSeparator(.hidden).listRowInsets(.init(top: 0, leading: 0, bottom: 0, trailing: 10))
+                    .id(entry.id)
+                }
+                .onMove { playback.move(from: $0, to: $1) }
+            }
+            .listStyle(.plain).scrollContentBackground(.hidden).scrollIndicators(.never)
+            .padding(.horizontal, -8) // the list's own inset
+            .onAppear { if let id = playback.entry?.id { reader.scrollTo(id, anchor: .top) } }
+        }
+    }
+}
+
+struct LyricsView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let lines: [Lyrics.Line]
+
+    var body: some View {
+        let isTimed = lines.contains { ($0.start ?? 0) > 0 }
+        let now = Int64((model.playback.position + 0.2) * ticksPerSecond)
+        let current = isTimed ? lines.lastIndex { ($0.start ?? 0) <= now } : nil
+        ScrollViewReader { reader in
+            ScrollView {
+                VStack(alignment: .leading, spacing: metrics.reading * 0.55) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                        Text(line.text?.isEmpty == false ? line.text! : "♪")
+                            .font(.ui(metrics.reading * 1.12, 620)).foregroundStyle(Theme.ink).opacity(!isTimed || index == current ? 1 : 0.38)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .onTapGesture { if let start = line.start, isTimed { model.playback.seek(to: Double(start) / ticksPerSecond) } }
+                            .id(index)
+                    }
+                }
+                .padding(.vertical, metrics.height * 0.28)
+            }
+            .scrollIndicators(.never)
+            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.14), .init(color: .black, location: 0.86), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
+            .onChange(of: current) { _, index in if let index { withAnimation(.easeInOut(duration: 0.45)) { reader.scrollTo(index, anchor: .center) } } }
+            .onAppear { if let current { reader.scrollTo(current, anchor: .center) } }
+            .animation(.easeOut(duration: 0.3), value: current)
+        }
+    }
+}

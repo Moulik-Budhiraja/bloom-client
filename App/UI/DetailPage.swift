@@ -1,0 +1,493 @@
+import SwiftUI
+
+struct DetailData: Codable, Equatable, Sendable {
+    var item: Item
+    /// For a show, the episode that Play would start.
+    var upNext: Item?
+    var seasons: [Item] = []
+    var similar: [Item] = []
+    var extras: [Item] = []
+    var collections: [Item] = []
+    var trailer: Item?
+}
+
+/// Full-window art that stays still while the page scrolls over it. Swiftfin's Apple TV app treats its backdrops the same way:
+/// one sheet of system glass, fading in from a third of the way down, that covers everything once the header has scrolled past.
+struct Backdrop: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    @Environment(\.isActivePage) private var isActive
+    let item: Item
+    let isFrosted: Bool
+    @State private var isBright = false
+
+    var body: some View {
+        if let client = model.client, let url = Artwork.backdrop(item, client: client, width: 3840) ?? Artwork.wide(item, client: client, width: 1920) {
+            Picture(url: url, hash: Artwork.hash(item, .wide))
+                .overlay {
+                    Rectangle().fill(Material.regular).materialActiveAppearance(.active)
+                        .mask {
+                            LinearGradient(stops: [.init(color: .black.opacity(isFrosted ? 1 : 0), location: isFrosted ? 0 : 0.3), .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom)
+                        }
+                        .animation(.linear(duration: 0.2), value: isFrosted)
+                }
+                .clipped()
+                .task(id: url) {
+                    guard let image = await ImageLoader.shared.image(url) else { return }
+                    isBright = await Task.detached { image.brightness(in: CGRect(x: 0, y: 0, width: 0.14, height: 0.09)) > 0.62 }.value
+                    if isActive { model.hasBrightArt = isBright && !isFrosted }
+                }
+                .onChange(of: isFrosted) { _, frosted in if isActive { model.hasBrightArt = isBright && !frosted } }
+                .onChange(of: isActive) { _, active in if active { model.hasBrightArt = isBright && !isFrosted } }
+        } else {
+            Theme.background
+        }
+    }
+}
+
+extension CGImage {
+    /// The average brightness of part of the picture, from 0 to 1.
+    func brightness(in area: CGRect) -> Double {
+        let rect = CGRect(x: area.minX * CGFloat(width), y: area.minY * CGFloat(height), width: max(1, area.width * CGFloat(width)), height: max(1, area.height * CGFloat(height)))
+        guard let part = cropping(to: rect) else { return 0 }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        guard let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return 0 }
+        context.interpolationQuality = .medium
+        context.draw(part, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return (0.2126 * Double(pixel[0]) + 0.7152 * Double(pixel[1]) + 0.0722 * Double(pixel[2])) / 255
+    }
+}
+
+struct DetailPage: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let initial: Item
+    @State private var data = Loaded<DetailData>()
+    @State private var isFrosted = false
+    @State private var season: Item?
+    @State private var episodes: [String: [Item]] = [:]
+    @State private var showsDetails = false
+    @State private var cover: CGImage?
+
+    private var item: Item { data.value?.item ?? initial }
+    private var hasOnlyCover: Bool { model.client.map { Artwork.hasOnlyCover(item, client: $0) } ?? false }
+    private var isShow: Bool { item.type == "Series" }
+
+    var body: some View {
+        ZStack {
+            Backdrop(item: item, isFrosted: isFrosted || hasOnlyCover)
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 0) {
+                    front.frame(height: metrics.height)
+                    rest.padding(.bottom, 60 + model.footerHeight)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.contentInsets.top > metrics.height * 0.08 } action: { _, new in isFrosted = new }
+            .mask {
+                // Things that scroll up fade out before they reach the back arrow.
+                VStack(spacing: 0) {
+                    Color.black.opacity(isFrosted ? 0 : 1).frame(height: 40)
+                    LinearGradient(colors: [.black.opacity(isFrosted ? 0 : 1), .black], startPoint: .top, endPoint: .bottom).frame(height: 56)
+                    Color.black
+                }
+            }
+        }
+        .environment(\.softInk, Theme.softOnArt)
+        .task(id: model.revision) { await load() }
+        .task(id: season?.id) { await loadEpisodes() }
+        .task(id: item.id) { await playTheme() }
+        .task(id: hasOnlyCover) {
+            guard hasOnlyCover, let client = model.client, let url = Artwork.poster(item, client: client, width: 900), let image = await ImageLoader.shared.image(url) else { return }
+            withAnimation(.easeOut(duration: 0.25)) { cover = image }
+        }
+        .onDisappear { model.themes.stop() }
+    }
+
+    // MARK: The first screen
+
+    private var front: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Spacer(minLength: 0)
+            if hasOnlyCover, let client = model.client, let url = Artwork.poster(item, client: client, width: 900), let image = cover ?? ImageLoader.cached(url) {
+                Image(decorative: image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .frame(maxWidth: metrics.width * 0.4, maxHeight: metrics.height * 0.42, alignment: .leading).padding(.bottom, 34).transition(.opacity)
+            }
+            TitleArt(item: item)
+            HStack(spacing: 18) { ForEach(facts, id: \.self) { Text($0) } }
+                .font(.ui(min(22, max(17, metrics.width * 0.0125)), 550)).foregroundStyle(Theme.ink).artShadow()
+                .padding(.top, 22).padding(.bottom, 20)
+            actions
+        }
+        .padding(.horizontal, metrics.margin)
+        .padding(.bottom, min(56, max(30, metrics.height * 0.042)) + model.footerHeight)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var facts: [String] {
+        var list: [String] = []
+        if item.type == "Episode" {
+            if let code = item.episodeCode { list.append(code) }
+            if let date = item.premiereDate.flatMap(parseDate) { list.append(date.formatted(.dateTime.day().month(.wide).year())) }
+        } else if let year = item.yearLine { list.append(year) }
+        if isShow, let count = data.value?.seasons.count, count > 1 { list.append("\(count) seasons") }
+        if !isShow, !item.isBook, item.runtime > 0 { list.append(Format.runtime(item.runtime)) }
+        if let rating = item.officialRating, !rating.isEmpty { list.append(rating) }
+        return list
+    }
+
+    private var playTarget: Item { isShow ? data.value?.upNext ?? item : item }
+
+    private var playTitle: String {
+        if item.isBook { return model.book == nil && AppModel.savedPlace(item) > 0 ? "Continue reading" : "Read" }
+        let target = playTarget
+        let ticks = model.data(target)?.playbackPositionTicks ?? 0
+        if isShow {
+            guard let code = target.episodeCode else { return "Play" }
+            return ticks > 0 ? "Resume \(code)" : "Play \(code)"
+        }
+        return ticks > 0 && target.runtime > 0 ? "Resume, \(Format.left(target.runtime - Double(ticks) / ticksPerSecond))" : "Play"
+    }
+
+    private var actions: some View {
+        HStack(spacing: 6) {
+            if !item.isMissing { SolidButton(title: playTitle, symbol: item.isBook ? "book.fill" : "play.fill") { model.play(playTarget) }.padding(.trailing, 10) }
+            if data.value?.trailer != nil || item.remoteTrailers?.isEmpty == false { IconButton("movieclapper", "Trailer", size: 20, box: 48) { playTrailer() } }
+            IconButton("checkmark", model.isPlayed(item) ? item.isBook ? "Read" : "Watched" : item.isBook ? "Mark as read" : "Mark as watched", size: 21, box: 48, isOn: model.isPlayed(item), weight: model.isPlayed(item) ? .bold : .regular) { model.setPlayed(!model.isPlayed(item), item) }
+                .opacity(model.isPlayed(item) ? 1 : 0.62)
+            IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 21, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
+            ActionMenu(item: item, onPage: true, size: 21)
+        }
+        .frame(height: 66)
+    }
+
+    private func playTrailer() {
+        if let local = data.value?.trailer { return model.playback.play([local]) }
+        if let link = item.remoteTrailers?.last?.url, let url = URL(string: link) { model.trailer = url }
+    }
+
+    // MARK: Further down
+
+    @ViewBuilder private var rest: some View {
+        let sections = min(76, max(40, metrics.width * 0.04))
+        VStack(alignment: .leading, spacing: sections) {
+            VStack(alignment: .leading, spacing: 14) {
+                if let tagline = item.taglines?.first, !tagline.isEmpty { Text(tagline).font(.ui(metrics.reading, 640)).foregroundStyle(Theme.ink) }
+                if let overview = item.overview, !overview.isEmpty {
+                    Text(overview).font(.ui(metrics.reading, 480)).lineSpacing(metrics.reading * 0.24).foregroundStyle(Theme.ink).textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: metrics.reading * 43, alignment: .leading)
+            .padding(.horizontal, metrics.margin).padding(.top, metrics.height * 0.03)
+
+            if !(data.value?.seasons.isEmpty ?? true) || item.type == "Episode" { episodesSection }
+
+            let people = Self.oneTileEach(item.people ?? [])
+            if !people.isEmpty {
+                Row(data: people, cellWidth: metrics.person, label: { RowTitle("Cast and crew") }) { person in PersonCard(person: person) }
+            }
+            if let extras = data.value?.extras, !extras.isEmpty {
+                Row(data: extras, cellWidth: metrics.still, label: { RowTitle("Extras") }) { extra in
+                    Card(item: extra, shape: .wide, width: metrics.still, subtitle: extra.runtime > 0 ? Format.runtime(extra.runtime) : "", plays: true)
+                }
+            }
+            if let sets = data.value?.collections, !sets.isEmpty {
+                Row(data: sets, cellWidth: metrics.poster, label: { RowTitle("Collections") }) { Card(item: $0, shape: .poster, width: metrics.poster) }
+            }
+            if let similar = data.value?.similar, !similar.isEmpty {
+                let shape = Artwork.shape(similar[0])
+                Row(data: similar, cellWidth: metrics.card(shape), label: { RowTitle("More like this") }) { Card(item: $0, shape: shape, width: metrics.card(shape)) }
+            }
+            details
+        }
+    }
+
+    /// Lists each person once, with everything they did. Directors come first.
+    static func oneTileEach(_ people: [Person]) -> [Credit] {
+        var order: [String] = [], credits: [String: Credit] = [:]
+        for person in people.filter({ $0.type == "Director" }) + people.filter({ $0.type != "Director" }) {
+            guard let name = person.name else { continue }
+            let key = person.id ?? name
+            let role = person.role.flatMap { $0.isEmpty ? nil : $0 } ?? (person.type == "Actor" ? "" : person.type == "GuestStar" ? "Guest" : person.type ?? "")
+            if var known = credits[key] {
+                if !role.isEmpty, !known.roles.contains(role) { known.roles.append(role) }
+                credits[key] = known
+            } else {
+                credits[key] = Credit(person: person, roles: role.isEmpty ? [] : [role])
+                order.append(key)
+            }
+        }
+        return order.compactMap { credits[$0] }
+    }
+
+    struct Credit: Identifiable { let person: Person; var roles: [String]; var id: String { person.id ?? person.name ?? "" } }
+
+    @ViewBuilder private var episodesSection: some View {
+        let seasons = data.value?.seasons ?? []
+        let list = season.flatMap { episodes[$0.id] } ?? []
+        Row(data: list, cellWidth: metrics.still, start: list.first { $0.id == (isShow ? data.value?.upNext?.id : item.id) }?.id, label: {
+            FadingLine {
+                HStack(spacing: 0) {
+                    ForEach(seasons) { entry in
+                        TextOption(title: entry.title, isOn: season?.id == entry.id, size: metrics.heading, dim: 0.5) { season = entry }
+                    }
+                }
+            }
+            .padding(.leading, -11)
+        }) { episode in EpisodeCard(episode: episode, isCurrent: episode.id == item.id) }
+        .frame(minHeight: metrics.still * 9 / 16 + 150, alignment: .top)
+        .id(season?.id)
+        .transition(.opacity)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Button { withAnimation(.easeOut(duration: 0.22)) { showsDetails.toggle() } } label: {
+                HStack(spacing: 9) {
+                    RowTitle("Details")
+                    Image(systemName: "chevron.right").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.softOnArt).rotationEffect(.degrees(showsDetails ? 90 : 0))
+                }
+            }
+            .buttonStyle(PlainPress(scale: 1))
+            if showsDetails { MediaDetails(item: item) }
+        }
+        .padding(.horizontal, metrics.margin)
+    }
+
+    // MARK: Loading
+
+    private func load() async {
+        guard let client = model.client else { return }
+        let id = initial.id
+        await data.load("detail/" + client.userID + id) {
+            let item = try await client.item(id)
+            var result = data.value ?? DetailData(item: item)
+            result.item = item
+            let show = item.type == "Series" ? item.id : item.type == "Episode" ? item.seriesId : nil
+            async let similar = item.type == "Episode" ? [] : try? client.similar(to: item)
+            async let extras = (item.specialFeatureCount ?? 0) > 0 ? try? client.extras(id) : []
+            async let trailers = (item.localTrailerCount ?? 0) > 0 ? try? client.trailers(id) : []
+            async let sets = item.type == "Movie" || item.type == "Series" ? try? client.collections(containing: id) : []
+            let missing = model.user?.configuration?.displayMissingEpisodes == true
+            async let seasons = show == nil ? [] : try? client.seasons(of: show!, missing: missing)
+            async let next = item.type == "Series" ? Self.upNext(client, series: item.id) : nil
+            result.seasons = await seasons ?? result.seasons
+            result.upNext = await next
+            result.similar = await similar ?? result.similar
+            result.extras = await extras ?? result.extras
+            result.trailer = await trailers?.first
+            result.collections = await sets ?? result.collections
+            return result
+        }
+        guard let value = data.value else { return }
+        let wanted = value.item.type == "Episode" ? value.item.seasonId : value.upNext?.seasonId
+        if season == nil || !value.seasons.contains(where: { $0.id == season?.id }) {
+            season = value.seasons.first { $0.id == wanted } ?? value.seasons.first { $0.indexNumber != 0 } ?? value.seasons.first
+        } else { await loadEpisodes(again: true) }
+    }
+
+    /// The episode to carry on with: one that's half watched, then the next one, then the first.
+    static func upNext(_ client: JellyfinClient, series: String) async -> Item? {
+        let base: Query = ["parentId": series, "recursive": "true", "includeItemTypes": "Episode", "limit": "1", "fields": "Overview", "isMissing": "false"]
+        if let half = try? await client.items(base.merging(["filters": "IsResumable", "sortBy": "DatePlayed", "sortOrder": "Descending"]) { $1 }).items.first { return half }
+        if let next = try? await client.nextUp(series: series, limit: 1).first { return next }
+        let regular = try? await client.items(base.merging(["sortBy": "ParentIndexNumber,IndexNumber", "limit": "40"]) { $1 }).items
+        return regular?.first { $0.parentIndexNumber != 0 } ?? regular?.first
+    }
+
+    private func loadEpisodes(again: Bool = false) async {
+        guard let client = model.client, let season, let series = isShow ? item.id : item.seriesId, again || episodes[season.id] == nil else { return }
+        let missing = model.user?.configuration?.displayMissingEpisodes == true
+        if let list = try? await client.episodes(of: series, season: season.id, missing: missing) { episodes[season.id] = list }
+    }
+
+    private func playTheme() async {
+        guard model.preferences.showBackdropMusic, let client = model.client, !model.playback.isActive else { return }
+        guard let song = try? await client.themeMedia(item.id).themeSongsResult?.items.first, !Task.isCancelled else { return }
+        model.themes.play(client.streamURL(song), volume: model.preferences.backdropMusicVolume / 100)
+    }
+}
+
+/// The title as its logo when the server has one, and as large type when it doesn't.
+struct TitleArt: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let item: Item
+    @State private var logo: CGImage?
+    @State private var failed = false
+
+    var body: some View {
+        let url = model.client.flatMap { Artwork.logo(item, client: $0) }
+        VStack(alignment: .leading, spacing: 14) {
+            if let image = logo ?? url.flatMap(ImageLoader.cached) {
+                Image(decorative: image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: min(metrics.width * 0.4, 760), maxHeight: min(metrics.height * 0.27, 300), alignment: .bottomLeading)
+                    .shadow(color: .black.opacity(0.45), radius: 11, y: 2)
+                    .accessibilityLabel(item.seriesName ?? item.title)
+                    .transition(.opacity)
+            } else if url == nil || failed {
+                if let series = item.seriesName, item.type == "Episode" { Text(series).font(.ui(metrics.heading, 620)).foregroundStyle(Theme.ink).artShadow() }
+            }
+            if item.type == "Episode" || url == nil || failed { name }
+        }
+        .task(id: url) {
+            guard let url else { return }
+            if let image = await ImageLoader.shared.image(url) { withAnimation(.easeOut(duration: 0.25)) { logo = image } } else { failed = true }
+        }
+    }
+
+    private var name: some View {
+        let isEpisode = item.type == "Episode"
+        let size = isEpisode ? min(56, max(34, metrics.width * 0.032)) : min(132, max(54, metrics.width * 0.07)) * (item.title.count > 26 ? 0.68 : 1)
+        return Text(item.title).font(.ui(size, 660)).tracking(size * -0.032).lineSpacing(-size * 0.12).foregroundStyle(Theme.ink)
+            .lineLimit(3).minimumScaleFactor(0.6)
+            .frame(maxWidth: metrics.width * 0.72, alignment: .leading)
+            .artShadow()
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+struct PersonCard: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    @Environment(\.softInk) private var soft
+    let person: DetailPage.Credit
+    @State private var hovering = false
+
+    var body: some View {
+        Button { model.open(id: person.person.id, name: person.person.name, type: "Person") } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                ZStack {
+                    Cover(item: Item(id: person.id, type: "Person"), url: model.client.flatMap { client in Artwork.person(person.person, client: client, width: Artwork.pixels(metrics.person)) }, alignment: .top)
+                }
+                .aspectRatio(2 / 3, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                .scaleEffect(hovering ? 1.036 : 1)
+                .animation(.spring(response: 0.36, dampingFraction: 0.82), value: hovering)
+                Text(person.person.name ?? "").font(.ui(metrics.body, 600)).foregroundStyle(Theme.ink).lineLimit(1).padding(.top, 12)
+                Text(person.roles.isEmpty ? " " : person.roles.joined(separator: ", ")).font(.ui(metrics.body)).foregroundStyle(soft).lineLimit(1).padding(.top, 2)
+            }
+            .frame(width: metrics.person, alignment: .leading)
+        }
+        .buttonStyle(PlainPress(scale: 0.985))
+        .onHover { hovering = $0 }
+    }
+}
+
+struct EpisodeCard: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let episode: Item
+    var isCurrent = false
+
+    var body: some View {
+        let number = episode.indexNumber.map { "\($0). " } ?? ""
+        Card(item: episode, shape: .wide, width: metrics.still, title: number + episode.title, overview: episode.isMissing ? "Not on the server" : episode.overview ?? "", plays: !episode.isMissing)
+            .opacity(episode.isMissing ? 0.5 : 1)
+            .overlay(alignment: .top) {
+                if isCurrent { RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).strokeBorder(Theme.ink.opacity(0.85), lineWidth: 2).frame(height: metrics.still * 9 / 16).allowsHitTesting(false) }
+            }
+    }
+}
+
+/// Everything about the file and the title that most people never need.
+struct MediaDetails: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let item: Item
+
+    var body: some View {
+        Grid(alignment: .topLeading, horizontalSpacing: 34, verticalSpacing: 12) {
+            if let genres = item.genreItems, !genres.isEmpty {
+                line("Genres") { WordList(words: genres.map { genre in (genre.name ?? "", { model.open(id: genre.id, name: genre.name, type: "Genre") }) }) }
+            }
+            text("Studios", item.studios?.compactMap(\.name).joined(separator: ", "))
+            if let original = item.originalTitle, original != item.name { text("Original title", original) }
+            text("Rating", item.communityRating.map { $0.formatted(.number.precision(.fractionLength(1))) })
+            text("Critics", item.criticRating.map { "\(Int($0))%" })
+            if let date = item.premiereDate.flatMap(parseDate) { text(item.type == "Series" ? "First aired" : "Released", date.formatted(.dateTime.day().month(.wide).year())) }
+            if let sources = item.mediaSources, !sources.isEmpty {
+                ForEach(Array(sources.enumerated()), id: \.offset) { index, source in
+                    if sources.count > 1 { GridRow { Text(AppModel.versionNames(sources)[index]).fontWeight(.semibold).gridCellColumns(2).padding(.top, 12) } }
+                    text("Video", source.video.map(Self.describe))
+                    text("Audio", source.audio.map(Self.describe).joined(separator: "\n"))
+                    text("Subtitles", source.subtitles.map { [$0.menuTitle, $0.codecLabel].compactMap { $0 }.joined(separator: ", ") }.joined(separator: "\n"))
+                    text("File", [source.container?.uppercased(), source.size.map(Format.bytes), source.bitrate.map(Format.bitrate)].compactMap { $0 }.joined(separator: ", "))
+                    text("Location", source.path)
+                }
+            }
+            text("Added", item.dateCreated.flatMap(parseDate)?.formatted(.dateTime.day().month(.wide).year()))
+            text("Tags", item.tags?.joined(separator: ", "))
+            if let links = item.externalUrls, !links.isEmpty {
+                line("Links") { WordList(words: links.compactMap { link in link.url.flatMap(URL.init).map { url in (link.name ?? "", { NSWorkspace.shared.open(url) }) } }) }
+            }
+        }
+        .font(.ui(min(21, max(16, metrics.width * 0.012))))
+        .foregroundStyle(Theme.ink)
+        .textSelection(.enabled)
+        .frame(maxWidth: 1100, alignment: .leading)
+    }
+
+    @ViewBuilder private func text(_ title: String, _ value: String?) -> some View {
+        if let value, !value.isEmpty { line(title) { Text(value).fixedSize(horizontal: false, vertical: true) } }
+    }
+
+    private func line(_ title: String, @ViewBuilder _ content: () -> some View) -> some View {
+        GridRow {
+            Text(title).foregroundStyle(Theme.softOnArt).fixedSize()
+            content().frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    static func describe(_ stream: MediaStream) -> String {
+        if stream.type == "Video" {
+            let size = stream.width.flatMap { width in stream.height.map { "\(width) × \($0)" } }
+            let rate = (stream.realFrameRate ?? stream.averageFrameRate).map { "\($0.formatted(.number.precision(.fractionLength(0 ... 2)))) fps" }
+            return [size, stream.codecLabel, stream.rangeLabel ?? "SDR", rate, stream.bitRate.map(Format.bitrate)].compactMap { $0 }.joined(separator: ", ")
+        }
+        return [stream.menuTitle, stream.codecLabel, stream.channelLabel].compactMap { $0 }.joined(separator: ", ")
+    }
+}
+
+/// Words in a sentence that can each be clicked.
+struct WordList: View {
+    let words: [(String, () -> Void)]
+    var body: some View {
+        Flow(spacing: 0) {
+            ForEach(Array(words.enumerated()), id: \.offset) { index, word in WordLink(text: word.0 + (index < words.count - 1 ? ", " : ""), action: word.1) }
+        }
+    }
+}
+
+struct WordLink: View {
+    let text: String
+    let action: () -> Void
+    @State private var hovering = false
+    var body: some View {
+        Button(action: action) { Text(text).underline(hovering).contentShape(Rectangle()) }.buttonStyle(.plain).onHover { hovering = $0 }
+    }
+}
+
+/// Lays things out like words, wrapping at the end of a line.
+struct Flow: Layout {
+    var spacing: CGFloat = 8
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize { place(subviews, proposal.width ?? .infinity).size }
+    func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
+        for (view, point) in zip(subviews, place(subviews, bounds.width).points) { view.place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .unspecified) }
+    }
+
+    private func place(_ views: Subviews, _ width: CGFloat) -> (points: [CGPoint], size: CGSize) {
+        var points: [CGPoint] = [], x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0, widest: CGFloat = 0
+        for view in views {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width { x = 0; y += line + spacing; line = 0 }
+            points.append(CGPoint(x: x, y: y))
+            x += size.width + spacing
+            line = max(line, size.height)
+            widest = max(widest, x)
+        }
+        return (points, CGSize(width: min(width, widest), height: y + line))
+    }
+}

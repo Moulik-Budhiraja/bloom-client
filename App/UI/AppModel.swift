@@ -1,0 +1,657 @@
+import AppKit
+import Observation
+import SwiftUI
+
+enum Route: Hashable {
+    case home, search, favorites, downloads, settings
+    case library(Item)
+    case detail(Item)
+    case collection(Item)
+    case album(Item)
+    case artist(Item)
+    case person(Item)
+    case genre(Item, library: Item?)
+    case liveTV(Item)
+    case nowPlaying
+}
+
+struct Page: Identifiable, Equatable {
+    let id = UUID()
+    let route: Route
+    static func == (a: Page, b: Page) -> Bool { a.id == b.id }
+}
+
+/// Something that can be done to an item. The same list makes the row of options on an item's page and the menu on a right click.
+struct ItemAction: Identifiable {
+    var title: String
+    var isOn = false
+    var children: [ItemAction]?
+    var run: @MainActor () -> Void = {}
+    var id: String { title }
+}
+
+enum BarMenu: Equatable { case account, devices, together }
+
+/// A question or a message, shown as a line at the foot of the window.
+struct Notice: Identifiable {
+    struct Answer: Identifiable { var title: String; var run: @MainActor () -> Void; var id: String { title } }
+    let id = UUID()
+    var text: String
+    var answers: [Answer] = []
+    /// Asks for a line of text when set.
+    var placeholder: String?
+    var isSecret = false
+    var submit: (@MainActor (String) -> Void)?
+}
+
+@MainActor @Observable
+final class AppModel {
+    let preferences: Preferences
+    let accounts: Accounts
+    let playback: PlaybackManager
+    let devices: Devices
+
+    private(set) var libraries: [Item] = []
+    private(set) var stack: [Page] = [Page(route: .home)]
+    private(set) var playlists: [Item] = []
+    private(set) var collections: [Item] = []
+    /// Watched and favourite states that changed since a list was loaded.
+    private(set) var userData: [String: UserData] = [:]
+    /// Goes up when the server's library or someone's progress changes, so open pages reload.
+    private(set) var revision = 0
+    private(set) var isOffline = false
+    var user: User?
+
+    var barMenu: BarMenu?
+    var notice: Notice?
+    /// 0 when the page is at the top, 1 when content is passing under the bar.
+    var barGlass = 0.0
+    /// True when the art behind the back arrow is too bright for a light arrow.
+    var hasBrightArt = false
+    var isFullScreen = false
+    var photo: PhotoShow?
+    var book: Item?
+    /// The page or chapter that's open in the reader, and how many there are.
+    var bookPlace = 0
+    var bookLength = 0
+    var canEditCollections: Bool { user?.policy?.enableCollectionManagement == true || user?.policy?.isAdministrator == true }
+
+    func turnPage(_ step: Int) { bookPlace = min(max(0, bookLength - 1), max(0, bookPlace + step)) }
+    static func savedPlace(_ item: Item) -> Int { UserDefaults.standard.integer(forKey: "book/" + item.id) }
+    /// A trailer that lives on the web.
+    var trailer: URL?
+    @ObservationIgnored let themes = Themes()
+    /// Items chosen with ⌘-click.
+    var selection: [Item] = []
+
+    @ObservationIgnored private var socket: ServerSocket?
+    @ObservationIgnored private var noticeTask: Task<Void, Never>?
+    @ObservationIgnored private var reloadTask: Task<Void, Never>?
+
+    init(defaults: UserDefaults = .standard) {
+        preferences = Preferences(defaults: defaults)
+        accounts = Accounts(defaults: defaults)
+        playback = PlaybackManager(preferences: preferences)
+        devices = Devices()
+        playback.onLibraryChange = { [weak self] in self?.libraryChanged() }
+        devices.model = self
+    }
+
+    var client: JellyfinClient? { accounts.client }
+    var page: Page { stack[stack.count - 1] }
+    var canGoBack: Bool { stack.count > 1 }
+    /// The bar already says where you are on its own places, and an arrow there would push them all aside.
+    var showsBack: Bool {
+        switch page.route {
+        case .home, .library, .liveTV, .favorites, .search: false
+        default: canGoBack
+        }
+    }
+    /// Pages that are about one thing hide the bar and leave the art alone.
+    var isImmersive: Bool {
+        switch page.route {
+        case .detail, .nowPlaying: true
+        default: false
+        }
+    }
+
+    // MARK: Signing in and out
+
+    /// Runs whenever a different account becomes active.
+    func accountChanged() async {
+        socket?.stop()
+        socket = nil
+        devices.disconnect()
+        playback.use(client)
+        Downloads.shared.account = accounts.current?.id
+        libraries = []
+        playlists = []
+        collections = []
+        userData = [:]
+        selection = []
+        user = nil
+        barMenu = nil
+        stack = [Page(route: .home)]
+        guard let client, let account = accounts.current else { return }
+        if let saved: [Item] = await DiskCache.shared.read("views/" + account.id) { libraries = saved }
+        await loadLibraries()
+        guard self.client === client else { return }
+        user = try? await client.me()
+        if let user {
+            var changed = account
+            changed.userName = user.name ?? account.userName
+            changed.userImageTag = user.primaryImageTag
+            if changed != accounts.current { accounts.update(changed) }
+        }
+        connect(client)
+        await loadLists()
+    }
+
+    func loadLibraries() async {
+        guard let client, let account = accounts.current else { return }
+        do {
+            let views = try await client.views()
+            guard self.client === client else { return }
+            isOffline = false
+            Task { await Downloads.shared.sendPlaces(to: client) }
+            if views != libraries { libraries = views }
+            await DiskCache.shared.write(views, "views/" + account.id)
+        } catch JellyfinError.unauthorized {
+            show("Your sign-in has expired.")
+            accounts.showSignIn()
+        } catch is CancellationError {
+        } catch { isOffline = true }
+    }
+
+    func loadLists() async {
+        guard let client else { return }
+        async let lists = try? client.items(["includeItemTypes": "Playlist", "recursive": "true", "sortBy": "SortName"])
+        async let sets = try? client.items(["includeItemTypes": "BoxSet", "recursive": "true", "sortBy": "SortName"])
+        let found = await (lists, sets)
+        guard self.client === client else { return }
+        playlists = found.0?.items ?? playlists
+        collections = found.1?.items ?? collections
+    }
+
+    // MARK: Moving around
+
+    func open(_ route: Route) {
+        guard page.route != route else { return }
+        barMenu = nil
+        selection = []
+        hasBrightArt = false
+        withAnimation(.easeOut(duration: 0.3)) { stack.append(Page(route: route)); barGlass = 0 }
+    }
+
+    func back() {
+        if barMenu != nil { return closeBarMenu() }
+        if !selection.isEmpty { return selection = [] }
+        guard canGoBack else { return }
+        hasBrightArt = false
+        withAnimation(.easeOut(duration: 0.25)) { _ = stack.removeLast() }
+    }
+
+    /// The page about the current song has nothing to show once the music is over or a video took its place.
+    func leaveNowPlaying() {
+        guard stack.contains(where: { $0.route == .nowPlaying }) else { return }
+        withAnimation(.easeOut(duration: 0.25)) { stack.removeAll { $0.route == .nowPlaying } }
+    }
+
+    /// Goes straight to one of the places in the bar.
+    func jump(to route: Route) {
+        barMenu = nil
+        selection = []
+        hasBrightArt = false
+        withAnimation(.easeOut(duration: 0.25)) {
+            barGlass = 0
+            stack = route == .home ? [Page(route: .home)] : [stack.first { $0.route == .home } ?? Page(route: .home), Page(route: route)]
+        }
+    }
+
+    func open(_ item: Item) {
+        switch item.type {
+        case "MusicAlbum", "Playlist": open(.album(item))
+        case "MusicArtist": open(.artist(item))
+        case "Person": open(.person(item))
+        case "Genre", "MusicGenre": open(.genre(item, library: nil))
+        case "BoxSet": open(.collection(item))
+        case "CollectionFolder", "UserView", "Folder", "PhotoAlbum", "AggregateFolder", "ManualPlaylistsFolder":
+            open(item.collectionType == "livetv" ? .liveTV(item) : .library(item))
+        case "TvChannel", "LiveTvChannel": play(item)
+        case "Audio": play(item)
+        case "Photo": photo = PhotoShow(items: [item], index: 0)
+        case "Season":
+            guard let series = item.seriesId else { return open(.detail(item)) }
+            Task { if let full = try? await client?.item(series) { open(.detail(full)) } }
+        default: open(.detail(item))
+        }
+    }
+
+    func open(id: String?, name: String? = nil, type: String) {
+        guard let id else { return }
+        open(Item(id: id, name: name, type: type))
+    }
+
+    func toggleBarMenu(_ menu: BarMenu) {
+        withAnimation(.easeOut(duration: 0.22)) { barMenu = barMenu == menu ? nil : menu }
+    }
+
+    func closeBarMenu() { withAnimation(.easeOut(duration: 0.18)) { barMenu = nil } }
+
+    // MARK: Playing
+
+    func play(_ item: Item, from position: Double? = nil, source: String? = nil, shuffled: Bool = false) {
+        if item.isBook, item.type != "AudioBook" { book = item; return }
+        if item.isPhoto { photo = PhotoShow(items: [item], index: 0); return }
+        if devices.target != nil { return devices.play(item, from: position, shuffled: shuffled) }
+        if item.isVideo, !preferences.externalPlayer.isEmpty, let client { return openExternally(item, client: client) }
+        playback.play(item, from: position, source: source, shuffled: shuffled)
+    }
+
+    func play(_ items: [Item], at index: Int = 0, shuffled: Bool = false) {
+        if devices.target != nil { return devices.play(items, at: index) }
+        playback.play(items, at: index, shuffled: shuffled)
+    }
+
+    private func openExternally(_ item: Item, client: JellyfinClient) {
+        let app = URL(fileURLWithPath: preferences.externalPlayer)
+        NSWorkspace.shared.open([client.streamURL(item)], withApplicationAt: app, configuration: .init()) { _, error in
+            guard error != nil else { return }
+            Task { @MainActor in self.show("\(app.deletingPathExtension().lastPathComponent) couldn't open this.") }
+        }
+    }
+
+    private func contents(_ item: Item) async -> [Item] {
+        guard let client else { return [] }
+        if item.isFolder == true || item.isPlayableFolder { return (try? await QueueBuilder(client: client).contents(of: item)) ?? [] }
+        return [item]
+    }
+
+    // MARK: Watched and favourite
+
+    func data(_ item: Item) -> UserData? { userData[item.id] ?? item.userData }
+    func isPlayed(_ item: Item) -> Bool { data(item)?.played ?? false }
+    func isFavorite(_ item: Item) -> Bool { data(item)?.isFavorite ?? false }
+
+    func progress(_ item: Item) -> Double? {
+        guard let data = userData[item.id] else { return item.progress }
+        var copy = item
+        copy.userData = data
+        return copy.progress
+    }
+
+    func setPlayed(_ played: Bool, _ item: Item) {
+        var data = data(item) ?? UserData()
+        let before = data
+        data.played = played
+        data.playbackPositionTicks = 0
+        data.playedPercentage = nil
+        if played { data.unplayedItemCount = 0 }
+        userData[item.id] = data
+        Task {
+            do { try await client?.setPlayed(played, item.id); libraryChanged() } catch {
+                userData[item.id] = before
+                show("The server didn't save that.")
+            }
+        }
+    }
+
+    func setFavorite(_ favorite: Bool, _ item: Item) {
+        var data = data(item) ?? UserData()
+        let before = data
+        data.isFavorite = favorite
+        userData[item.id] = data
+        Task {
+            do { try await client?.setFavorite(favorite, item.id) } catch {
+                userData[item.id] = before
+                show("The server didn't save that.")
+            }
+        }
+    }
+
+    /// Reloads open pages soon. Changes arrive in bursts, so wait for a quiet moment.
+    func libraryChanged() {
+        reloadTask?.cancel()
+        reloadTask = Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            revision += 1
+            // The first playlist or collection adds a library of its own.
+            await loadLibraries()
+            await loadLists()
+        }
+    }
+
+    // MARK: Messages
+
+    func show(_ text: String, answers: [Notice.Answer] = []) {
+        present(Notice(text: text, answers: answers))
+        guard answers.isEmpty else { return }
+        noticeTask = Task {
+            try? await Task.sleep(for: .seconds(3.2))
+            guard !Task.isCancelled else { return }
+            dismissNotice()
+        }
+    }
+
+    func ask(_ text: String, placeholder: String, secret: Bool = false, submit: @escaping @MainActor (String) -> Void) {
+        present(Notice(text: text, placeholder: placeholder, isSecret: secret, submit: submit))
+    }
+
+    private func present(_ new: Notice) {
+        noticeTask?.cancel()
+        withAnimation(.easeOut(duration: 0.25)) { notice = new }
+    }
+
+    func dismissNotice() {
+        noticeTask?.cancel()
+        withAnimation(.easeOut(duration: 0.25)) { notice = nil }
+    }
+
+    // MARK: What can be done to an item
+
+    func actions(for item: Item, onPage: Bool = false) -> [ItemAction] {
+        var list: [ItemAction] = []
+        let isMedia = item.isVideo || item.isAudio || item.isPlayableFolder
+        if !onPage, isMedia || item.isChannel || item.isBook {
+            list.append(ItemAction(title: item.isBook ? "Read" : (data(item)?.playbackPositionTicks ?? 0) > 0 ? "Resume" : "Play") { self.play(item) })
+        }
+        if item.isVideo, (data(item)?.playbackPositionTicks ?? 0) > 0 { list.append(ItemAction(title: "Play from the start") { self.play(item, from: 0) }) }
+        if item.isPlayableFolder { list.append(ItemAction(title: "Shuffle") { self.play(item, shuffled: true) }) }
+        if let sources = item.mediaSources, sources.count > 1 {
+            list.append(ItemAction(title: "Versions", children: Self.versionNames(sources).enumerated().map { index, name in
+                ItemAction(title: name) { self.play(item, source: sources[index].id) }
+            }))
+        }
+        if isMedia {
+            if playback.isActive {
+                list.append(ItemAction(title: "Play next") { Task { self.playback.playNext(await self.contents(item)) } })
+            }
+            list.append(ItemAction(title: "Add to queue") { Task { self.playback.addToQueue(await self.contents(item)) } })
+        }
+        if ["Audio", "MusicAlbum", "MusicArtist", "MusicGenre"].contains(item.type ?? "") || item.type == "Playlist" && item.mediaType == "Audio" {
+            list.append(ItemAction(title: "Instant mix") {
+                Task { if let mix = try? await self.client?.instantMix(from: item), !mix.isEmpty { self.play(mix) } else { self.show("There's nothing to mix.") } }
+            })
+        }
+        if !onPage, isMedia || item.isBook {
+            let played = isPlayed(item)
+            if !item.isAudio, item.type != "MusicAlbum", item.type != "MusicArtist", item.type != "Playlist" {
+                list.append(ItemAction(title: item.isBook ? (played ? "Mark as unread" : "Mark as read") : played ? "Mark as unwatched" : "Mark as watched") { self.setPlayed(!played, item) })
+            }
+        }
+        if !onPage {
+            let favorite = isFavorite(item)
+            list.append(ItemAction(title: favorite ? "Remove from favorites" : "Add to favorites") { self.setFavorite(!favorite, item) })
+        }
+        if isMedia, item.type != "Playlist" {
+            list.append(ItemAction(title: "Add to playlist", children: playlists.map { list in ItemAction(title: list.title) { self.add([item], to: list) } }
+                    + [ItemAction(title: "New playlist…") { self.newPlaylist([item]) }]))
+        }
+        if canEditCollections, ["Movie", "Series", "Video", "MusicAlbum", "Book"].contains(item.type ?? "") {
+            list.append(ItemAction(title: "Add to collection", children: collections.map { set in ItemAction(title: set.title) { self.add([item], to: set) } }
+                    + [ItemAction(title: "New collection…") { self.newCollection([item]) }]))
+        }
+        if item.type == "Episode", let series = item.seriesId { list.append(ItemAction(title: "Go to show") { self.open(id: series, name: item.seriesName, type: "Series") }) }
+        if item.type == "Audio", let album = item.albumId { list.append(ItemAction(title: "Go to album") { self.open(id: album, name: item.album, type: "MusicAlbum") }) }
+        if item.type == "Audio" || item.type == "MusicAlbum", let artist = item.albumArtists?.first ?? item.artistItems?.first {
+            list.append(ItemAction(title: "Go to artist") { self.open(id: artist.id, name: artist.name, type: "MusicArtist") })
+        }
+        if user?.policy?.enableContentDownloading != false, isMedia || item.isBook, item.type != "Playlist" {
+            if Downloads.shared.entry(for: item.id)?.isComplete == true {
+                list.append(ItemAction(title: "Remove download") { Downloads.shared.remove(item: item.id) })
+            } else {
+                list.append(ItemAction(title: "Download") { self.download([item]) })
+            }
+        }
+        if item.isVideo || item.isAudio { list.append(ItemAction(title: "Copy stream URL") { self.copyStream(item) }) }
+        if item.canDelete == true { list.append(ItemAction(title: "Delete") { self.confirmDelete([item]) }) }
+        return list
+    }
+
+    /// Names versions by what sets them apart.
+    static func versionNames(_ sources: [MediaSource]) -> [String] {
+        let labels = sources.map(\.formatLabel)
+        if Set(labels).count == labels.count, !labels.contains("") { return labels }
+        let names = sources.enumerated().map { $1.name ?? "Version \($0 + 1)" }
+        return names.enumerated().map { index, name in names.filter { $0 == name }.count > 1 ? "\(name) (\(index + 1))" : name }
+    }
+
+    func download(_ items: [Item]) {
+        guard let client else { return }
+        Task {
+            var all: [Item] = []
+            for item in items { all += await contents(item) }
+            guard !all.isEmpty else { return show("There's nothing to download.") }
+            Downloads.shared.add(all, client: client)
+            show(all.count == 1 ? "Downloading \(all[0].title)" : "Downloading \(all.count) items")
+        }
+    }
+
+    private func copyStream(_ item: Item) {
+        guard let client else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(client.streamURL(item).absoluteString, forType: .string)
+        show("Copied")
+    }
+
+    func add(_ items: [Item], to list: Item) {
+        Task {
+            do {
+                if list.type == "BoxSet" { try await client?.addToCollection(list.id, ids: items.map(\.id)) } else { try await client?.addToPlaylist(list.id, ids: items.map(\.id)) }
+                show("Added to \(list.title)")
+                libraryChanged()
+            } catch { show("That couldn't be added to \(list.title).") }
+        }
+    }
+
+    func newPlaylist(_ items: [Item]) {
+        ask("New playlist", placeholder: "Name") { name in
+            Task {
+                do {
+                    _ = try await self.client?.createPlaylist(name: name, ids: items.map(\.id), mediaType: items.first?.isAudio == true || items.first?.type == "MusicAlbum" ? "Audio" : "Video")
+                    self.show("Created \(name)")
+                    await self.loadLists()
+                    self.libraryChanged()
+                } catch { self.show("The playlist couldn't be created.") }
+            }
+        }
+    }
+
+    func newCollection(_ items: [Item]) {
+        ask("New collection", placeholder: "Name") { name in
+            Task {
+                do {
+                    _ = try await self.client?.createCollection(name: name, ids: items.map(\.id))
+                    self.show("Created \(name)")
+                    await self.loadLists()
+                    self.libraryChanged()
+                } catch { self.show("The collection couldn't be created.") }
+            }
+        }
+    }
+
+    func confirmDelete(_ items: [Item]) {
+        let name = items.count == 1 ? items[0].title : "\(items.count) items"
+        show("Delete \(name) and its files from the server?", answers: [
+            .init(title: "Delete") {
+                Task {
+                    var failed = 0
+                    for item in items { do { try await self.client?.delete(item.id) } catch { failed += 1 } }
+                    self.selection = []
+                    if case let .detail(open) = self.page.route, items.contains(where: { $0.id == open.id }) { self.back() }
+                    self.libraryChanged()
+                    self.show(failed == 0 ? "Deleted" : "The server didn't delete \(failed == items.count ? "that" : "\(failed) of them").")
+                }
+            },
+            .init(title: "Keep") { self.dismissNotice() },
+        ])
+    }
+
+    // MARK: Live updates and remote control
+
+    private func connect(_ client: JellyfinClient) {
+        let socket = ServerSocket(client: client)
+        socket.onConnect = { [weak self] in
+            self?.isOffline = false
+            Task { try? await client.announce(); await Downloads.shared.sendPlaces(to: client) }
+        }
+        socket.onMessage = { [weak self] message in self?.handle(message) }
+        self.socket = socket
+        socket.start()
+    }
+
+    private struct ChangedData: Decodable { var userDataList: [UserData]? }
+    private struct PlayRequest: Decodable { var itemIds: [String]?; var startPositionTicks: Int64?; var playCommand: String?; var startIndex: Int?; var audioStreamIndex: Int?; var subtitleStreamIndex: Int? }
+    private struct PlaystateRequest: Decodable { var command: String?; var seekPositionTicks: Int64? }
+    private struct GeneralCommand: Decodable { var name: String?; var arguments: [String: String]? }
+
+    private func handle(_ message: ServerSocket.Message) {
+        switch message.type {
+        case "UserDataChanged":
+            for data in (try? JSONDecoder.jellyfin.decode(ChangedData.self, from: message.data))?.userDataList ?? [] {
+                if let id = data.itemId { userData[id.replacingOccurrences(of: "-", with: "")] = data }
+            }
+            if !playback.showsPlayer { libraryChanged() }
+        case "LibraryChanged":
+            Task { await loadLibraries() }
+            libraryChanged()
+        case "SyncPlayCommand", "SyncPlayGroupUpdate": playback.sync.handle(message)
+        case "Play":
+            guard let request = try? JSONDecoder.jellyfin.decode(PlayRequest.self, from: message.data), let ids = request.itemIds, !ids.isEmpty, let client else { return }
+            Task {
+                guard let found = try? await client.items(["ids": ids.prefix(100).joined(separator: ",")]).items else { return }
+                let items = ids.compactMap { id in found.first { $0.id == id } }
+                switch request.playCommand {
+                case "PlayNext": playback.playNext(items)
+                case "PlayLast": playback.addToQueue(items)
+                default:
+                    let start = Double(request.startPositionTicks ?? 0) / ticksPerSecond
+                    if items.count == 1, items[0].isPlayableFolder || items[0].isVideo { playback.play(items[0], from: start) } else {
+                        playback.play(items, at: min(request.startIndex ?? 0, max(0, items.count - 1)), from: start, shuffled: request.playCommand == "PlayShuffle")
+                    }
+                }
+            }
+        case "Playstate":
+            guard let request = try? JSONDecoder.jellyfin.decode(PlaystateRequest.self, from: message.data) else { return }
+            switch request.command {
+            case "Stop": playback.stop()
+            case "Pause": playback.pause()
+            case "Unpause": playback.resume()
+            case "PlayPause": playback.togglePlay()
+            case "NextTrack": playback.next()
+            case "PreviousTrack": playback.previous()
+            case "Seek": playback.seek(to: Double(request.seekPositionTicks ?? 0) / ticksPerSecond)
+            case "FastForward": playback.skip(Double(preferences.skipForward))
+            case "Rewind": playback.skip(-Double(preferences.skipBack))
+            default: break
+            }
+        case "GeneralCommand":
+            guard let command = try? JSONDecoder.jellyfin.decode(GeneralCommand.self, from: message.data) else { return }
+            let value = command.arguments ?? [:]
+            func argument(_ name: String) -> String? { value.first { $0.key.lowercased() == name.lowercased() }?.value }
+            switch command.name {
+            case "SetVolume": if let volume = argument("Volume").flatMap(Double.init) { playback.setVolume(volume) }
+            case "VolumeUp": playback.setVolume(playback.volume + 5)
+            case "VolumeDown": playback.setVolume(playback.volume - 5)
+            case "Mute": playback.setMuted(true)
+            case "Unmute": playback.setMuted(false)
+            case "ToggleMute": playback.setMuted(!playback.isMuted)
+            case "SetAudioStreamIndex": if let index = argument("Index").flatMap(Int.init) { playback.selectAudio(index) }
+            case "SetSubtitleStreamIndex": if let index = argument("Index").flatMap(Int.init) { playback.selectSubtitle(index < 0 ? nil : index) }
+            case "SetRepeatMode": if let mode = argument("RepeatMode").flatMap(RepeatMode.init(rawValue:)) { playback.setRepeat(mode) }
+            case "SetShuffleQueue", "SetPlaybackOrder":
+                let wants = (argument("ShuffleMode") ?? argument("PlaybackOrder")) == "Shuffle"
+                if wants != playback.isShuffled { playback.toggleShuffle() }
+            case "ToggleFullscreen": NSApp.mainWindow?.toggleFullScreen(nil)
+            case "DisplayMessage": if let text = argument("Text") { show(text) }
+            case "DisplayContent":
+                if let id = argument("ItemId") { Task { if let item = try? await client?.item(id) { open(item) } } }
+            case "GoHome": jump(to: .home)
+            case "GoToSearch": jump(to: .search)
+            default: break
+            }
+        default: break
+        }
+    }
+}
+
+/// Another screen or speaker that this Mac is controlling.
+@MainActor @Observable
+final class Devices {
+    private(set) var available: [RemoteSession] = []
+    private(set) var target: RemoteSession?
+    @ObservationIgnored weak var model: AppModel?
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+
+    func refresh() async {
+        guard let client = model?.client else { return available = [] }
+        available = (try? await client.controllableSessions()) ?? []
+        if let id = target?.id { target = available.first { $0.id == id } ?? target }
+    }
+
+    func choose(_ session: RemoteSession?) {
+        target = session
+        pollTask?.cancel()
+        guard session != nil else { return }
+        pollTask = Task {
+            while !Task.isCancelled {
+                await refresh()
+                try? await Task.sleep(for: .seconds(1.5))
+            }
+        }
+    }
+
+    func disconnect() { choose(nil); available = [] }
+
+    func play(_ item: Item, from position: Double?, shuffled: Bool) {
+        guard let client = model?.client else { return }
+        Task {
+            guard let (items, start) = try? await QueueBuilder(client: client).build(for: item, shuffled: shuffled), !items.isEmpty else { return }
+            let ticks = position.map { Int64($0 * ticksPerSecond) } ?? items[start].userData?.playbackPositionTicks ?? 0
+            await send(items, at: start, ticks: ticks)
+        }
+    }
+
+    func play(_ items: [Item], at index: Int) { Task { await send(items, at: index, ticks: 0) } }
+
+    private func send(_ items: [Item], at index: Int, ticks: Int64) async {
+        guard let target, let id = target.id, let client = model?.client else { return }
+        // The list travels in the URL, so send what's ahead rather than everything.
+        let ahead = Array(items[index...].prefix(100))
+        do {
+            try await client.play(on: id, ids: ahead.map(\.id), startTicks: ticks)
+            model?.show("Playing on \(target.deviceName ?? "the other device")")
+        } catch { model?.show("\(target.deviceName ?? "That device") didn't answer.") }
+    }
+
+    func command(_ name: String, seek: Double? = nil) {
+        guard let id = target?.id, let client = model?.client else { return }
+        Task {
+            try? await client.sendPlaystate(name, to: id, seekTicks: seek.map { Int64($0 * ticksPerSecond) })
+            try? await Task.sleep(for: .milliseconds(250))
+            await refresh()
+        }
+    }
+
+    func setVolume(_ value: Int) {
+        guard let id = target?.id, let client = model?.client else { return }
+        Task { try? await client.sendCommand("SetVolume", to: id, arguments: ["Volume": "\(value)"]) }
+    }
+}
+
+extension JellyfinClient {
+    /// Tells the server what this Mac can be asked to do from another device.
+    func announce() async throws {
+        struct Body: Encodable, Sendable {
+            let playableMediaTypes = ["Video", "Audio", "Photo", "Book"]
+            let supportedCommands = [
+                "VolumeUp", "VolumeDown", "Mute", "Unmute", "ToggleMute", "SetVolume", "SetAudioStreamIndex", "SetSubtitleStreamIndex",
+                "DisplayContent", "GoHome", "GoToSearch", "DisplayMessage", "SetRepeatMode", "SetShuffleQueue", "PlayNext", "PlayState", "ToggleFullscreen", "PlayMediaSource",
+            ]
+            let supportsMediaControl = true
+            let supportsPersistentIdentifier = true
+        }
+        try await post("/Sessions/Capabilities/Full", body: Body())
+    }
+}

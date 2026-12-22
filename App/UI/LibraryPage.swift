@@ -1,0 +1,424 @@
+import SwiftUI
+
+/// Pages of a long list, fetched as they come into view, so that any part of it can be reached at once.
+@MainActor @Observable
+final class PagedItems {
+    private(set) var count: Int?
+    private(set) var items: [Int: Item] = [:]
+    private(set) var failure: String?
+    @ObservationIgnored private var fetch: ((Int, Int) async throws -> ItemsResult)?
+    @ObservationIgnored private var loading = Set<Int>()
+    @ObservationIgnored private var generation = 0
+    private let size = 100
+
+    /// Starts again with a new query. What's on screen stays until the first page is in.
+    func reset(_ fetch: @escaping (Int, Int) async throws -> ItemsResult) async {
+        generation += 1
+        self.fetch = fetch
+        loading = [0]
+        let current = generation
+        do {
+            let first = try await fetch(0, size)
+            guard current == generation else { return }
+            failure = nil
+            items = Dictionary(uniqueKeysWithValues: first.items.enumerated().map { ($0, $1) })
+            count = max(first.totalRecordCount ?? 0, first.items.count)
+            loading = []
+        } catch is CancellationError {
+        } catch { if current == generation { failure = error.localizedDescription; loading = [] } }
+    }
+
+    func need(_ index: Int) {
+        let page = index / size
+        guard items[index] == nil, let count, index < count, !loading.contains(page), let fetch else { return }
+        loading.insert(page)
+        let current = generation
+        Task {
+            let result = try? await fetch(page * size, size)
+            guard current == generation else { return }
+            loading.remove(page)
+            for (offset, item) in (result?.items ?? []).enumerated() { items[page * size + offset] = item }
+        }
+    }
+
+    var loaded: [Item] { items.keys.sorted().compactMap { items[$0] } }
+}
+
+struct LibraryPage: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let library: Item
+    /// Overrides the library's own query, for favourites, genres and people.
+    var fixed: Query = [:]
+    var key: String?
+
+    private enum MusicTab: String, CaseIterable { case albums = "Albums", artists = "Artists", songs = "Songs", genres = "Genres" }
+    @State private var list = PagedItems()
+    @State private var options = LibraryOptions()
+    @State private var filters: Filters?
+    @State private var showsFilters = false
+    @State private var isReady = false
+    @State private var tab = MusicTab.albums
+    @State private var position = ScrollPosition(edge: .top)
+    @State private var letters: [(letter: String, index: Int)] = []
+
+    private var kind: String { library.collectionType ?? library.type ?? "" }
+    private var isMusic: Bool { kind == "music" }
+    /// Folders are shown as they are on disk; everything else lists its films, shows and so on directly.
+    private var types: String? {
+        switch kind {
+        case "movies": "Movie"
+        case "tvshows": "Series"
+        case "musicvideos": "MusicVideo"
+        case "boxsets": "BoxSet"
+        case "playlists": "Playlist"
+        case "books": "Book,AudioBook,Folder"
+        case "music": tab == .songs ? "Audio" : "MusicAlbum"
+        default: nil
+        }
+    }
+    private var isFolderView: Bool { types == nil || kind == "books" }
+
+    private struct Key: Hashable { var id: String; var options: String; var tab: String; var revision: Int; var ready: Bool }
+    private var loadKey: Key { Key(id: library.id, options: "\(options.query.sorted { $0.key < $1.key })", tab: tab.rawValue, revision: model.revision, ready: isReady) }
+
+    var body: some View {
+        ScrollViewReader { reader in
+            PageScroll {
+                VStack(alignment: .leading, spacing: 22) {
+                    header
+                    if showsFilters { FilterPanel(options: $options, filters: filters, kind: kind).transition(.opacity.combined(with: .offset(y: -10))) }
+                    content
+                }
+                .padding(.horizontal, metrics.margin)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .overlay(alignment: .trailing) {
+                if letters.count > 4, showsLetters {
+                    LetterPicker(letters: letters) { index in
+                        list.need(index)
+                        withAnimation(.easeOut(duration: 0.3)) { reader.scrollTo(index, anchor: .center) }
+                    }
+                    .padding(.trailing, max(4, (metrics.margin - 26) / 2 - 2))
+                }
+            }
+        }
+        .task(id: library.id) {
+            options = model.preferences.libraryOptions(key ?? library.id) ?? LibraryOptions(sort: kind == "homevideos" ? .released : .name, descending: false)
+            isReady = true
+            filters = try? await model.client?.filters(parent: key == nil ? library.id : nil, types: types)
+        }
+        .task(id: loadKey) { await load() }
+        .onChange(of: options) { _, new in if isReady { model.preferences.setLibraryOptions(new, key ?? library.id) } }
+        .onChange(of: tab) { _, _ in Task { filters = try? await model.client?.filters(parent: library.id, types: types) } }
+    }
+
+    private var showsLetters: Bool { options.sort == .name && !options.descending && (list.count ?? 0) > 60 && metrics.height > 560 && !(isMusic && tab == .genres) }
+
+    // MARK: Header
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 18) {
+            PageTitle(library.title)
+            if let count = list.count, count > 0, !isMusic { Text(count.formatted()).font(.ui(metrics.nav, 500)).foregroundStyle(Theme.soft).contentTransition(.numericText()) }
+            if isMusic { HStack(spacing: 0) { ForEach(MusicTab.allCases, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { tab = item } } } }
+            Spacer(minLength: 12)
+            if !(isMusic && tab == .genres) {
+                HStack(spacing: 0) {
+                    if ["movies", "music", "tvshows", "musicvideos", "homevideos"].contains(kind) {
+                        TextOption(title: "Shuffle", size: metrics.nav) { shuffle() }
+                    }
+                    TextOption(title: options.sort.title, isOn: false, size: metrics.nav) { toggleFilters() }.help("Sort")
+                    TextOption(title: options.filterCount > 0 ? "Filters, \(options.filterCount)" : "Filter", isOn: showsFilters || options.filterCount > 0, size: metrics.nav) { toggleFilters() }
+                }
+                .padding(.trailing, -11)
+            }
+        }
+    }
+
+    private func toggleFilters() { withAnimation(.easeOut(duration: 0.22)) { showsFilters.toggle() } }
+
+    private func shuffle() {
+        guard let client = model.client else { return }
+        let types = kind == "tvshows" ? "Episode" : kind == "music" ? "Audio" : types ?? "Video"
+        Task {
+            var query = options.query
+            query["sortBy"] = "Random"
+            if kind == "tvshows" { for key in ["genres", "tags", "years", "officialRatings"] { query[key] = nil } }
+            query.merge(["parentId": library.id, "recursive": "true", "includeItemTypes": types, "limit": "200"]) { $1 }
+            if let items = try? await client.items(query).items, !items.isEmpty { model.play(items) } else { model.show("There's nothing to play here.") }
+        }
+    }
+
+    // MARK: Content
+
+    @ViewBuilder private var content: some View {
+        if let count = list.count {
+            if count == 0 {
+                EmptyMessage(text: options.filterCount > 0 ? "Nothing matches those filters." : "There's nothing here yet.",
+                             button: options.filterCount > 0 ? "Clear filters" : nil) { options.clearFilters() }.padding(.top, 20)
+            } else if isMusic, tab == .songs {
+                LazyVStack(spacing: 0) {
+                    ForEach(0 ..< count, id: \.self) { index in
+                        SongRow(item: list.items[index], number: nil, showsArt: true) { playSong(index) }.onAppear { list.need(index) }
+                    }
+                }
+            } else {
+                let shape = shape
+                CardGrid(width: metrics.card(shape)) {
+                    ForEach(0 ..< count, id: \.self) { index in
+                        Group {
+                            if let item = list.items[index] {
+                                Card(item: item, shape: shape, plays: item.type == "MusicVideo" || item.type == "Video", context: item.isPhoto || item.isAudio ? list.loaded : [])
+                            } else { Placeholder(shape: shape) }
+                        }
+                        .onAppear { list.need(index) }
+                    }
+                }
+            }
+        } else if let failure = list.failure {
+            EmptyMessage(text: failure, button: "Try again") { model.libraryChanged() }.padding(.top, 20)
+        } else {
+            CardGrid(width: metrics.card(shape)) { ForEach(0 ..< 24, id: \.self) { _ in Placeholder(shape: shape) } }.accessibilityHidden(true)
+        }
+    }
+
+    private var shape: Artwork.Shape {
+        switch kind {
+        case "movies", "tvshows", "boxsets", "books", "favorites": .poster
+        case "music", "playlists": .square
+        case "homevideos", "musicvideos": .wide
+        default: list.items[0].map(Artwork.shape) ?? .poster
+        }
+    }
+
+    private func playSong(_ index: Int) {
+        let songs = list.loaded
+        guard let item = list.items[index], let place = songs.firstIndex(where: { $0.id == item.id }) else { return }
+        model.play(songs, at: place)
+    }
+
+    // MARK: Loading
+
+    private func load() async {
+        guard isReady, let client = model.client else { return }
+        let options = options, library = library, types = types, isFolderView = isFolderView, tab = tab, isMusic = isMusic, fixed = fixed, own = key == nil
+        await list.reset { start, limit in
+            var query = options.query
+            query.merge(["startIndex": "\(start)", "limit": "\(limit)"]) { $1 }
+            if isMusic, tab == .artists { return try await client.artists(parent: library.id, albumArtistsOnly: true, query: query) }
+            if isMusic, tab == .genres {
+                let genres = try await client.genres(parent: library.id, types: "MusicAlbum")
+                return ItemsResult(items: genres, totalRecordCount: genres.count)
+            }
+            if own { query["parentId"] = library.id }
+            if isFolderView {
+                // A folder's own order, with folders before the files next to them.
+                query["sortBy"] = "IsFolder," + options.sort.rawValue
+                query["sortOrder"] = "Ascending," + (query["sortOrder"].flatMap { $0 } ?? "Ascending")
+                if options.filterCount > 0 { query["recursive"] = "true" }
+            } else {
+                query["recursive"] = "true"
+                query["includeItemTypes"] = types
+            }
+            query.merge(fixed) { $1 }
+            return try await client.items(query)
+        }
+        await loadLetters(client)
+    }
+
+    /// Where each letter starts, found by counting what sorts before it.
+    private func loadLetters(_ client: JellyfinClient) async {
+        guard showsLetters else { return letters = [] }
+        let options = options, id = library.id, types = types, fixed = fixed, own = key == nil, isArtists = isMusic && tab == .artists
+        var found: [(String, Int)] = []
+        await withTaskGroup(of: (String, Int)?.self) { group in
+            for letter in ["#"] + "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init) {
+                group.addTask {
+                    if letter == "#" { return ("#", 0) }
+                    var query = options.query
+                    query.merge(["nameLessThan": letter, "limit": "0", "enableTotalRecordCount": "true", "recursive": "true", "includeItemTypes": types]) { $1 }
+                    if own { query["parentId"] = id }
+                    query.merge(fixed) { $1 }
+                    let result = isArtists ? try? await client.artists(parent: id, albumArtistsOnly: true, query: query) : try? await client.items(query)
+                    return result?.totalRecordCount.map { (letter, $0) }
+                }
+            }
+            for await item in group { if let item { found.append(item) } }
+        }
+        guard !Task.isCancelled, let count = list.count else { return }
+        let sorted = found.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 < $1.1 }
+        // Drop letters that nothing starts with.
+        letters = sorted.enumerated().compactMap { place, entry in
+            let next = place + 1 < sorted.count ? sorted[place + 1].1 : count
+            return next > entry.1 ? (entry.0, entry.1) : nil
+        }
+    }
+}
+
+struct Placeholder: View {
+    @Environment(\.metrics) private var metrics
+    let shape: Artwork.Shape
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(Color.white.opacity(0.055)).aspectRatio(shape.ratio, contentMode: .fit)
+            Text(" \n ").font(.ui(metrics.body)).lineLimit(2, reservesSpace: true).padding(.top, 14)
+        }
+    }
+}
+
+/// A to Z down the edge of a long list.
+struct LetterPicker: View {
+    let letters: [(letter: String, index: Int)]
+    let pick: (Int) -> Void
+    @State private var hovered: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(letters, id: \.letter) { entry in
+                Button { pick(entry.index) } label: {
+                    Text(entry.letter).font(.ui(14, 600)).foregroundStyle(Theme.ink.opacity(hovered == entry.letter ? 1 : 0.5))
+                        .frame(width: 26).frame(maxHeight: 24).contentShape(Rectangle())
+                }
+                .buttonStyle(PlainPress(scale: 0.9))
+                .onHover { hovered = $0 ? entry.letter : nil }
+            }
+        }
+        .padding(.vertical, 80)
+    }
+}
+
+// MARK: - Sorting and filtering
+
+struct FilterPanel: View {
+    @Environment(\.metrics) private var metrics
+    @Binding var options: LibraryOptions
+    let filters: Filters?
+    let kind: String
+
+    private var sorts: [SortKey] {
+        switch kind {
+        case "music": [.name, .artist, .added, .released, .played, .playCount, .rating, .random]
+        case "movies", "tvshows", "favorites": [.name, .added, .released, .rating, .critics, .runtime, .played, .parental, .random]
+        default: [.name, .added, .released, .rating, .played, .random]
+        }
+    }
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 2) {
+            line("Sort") {
+                ForEach(sorts, id: \.self) { sort in
+                    TextOption(title: sort.title, isOn: options.sort == sort) {
+                        if options.sort == sort { options.descending.toggle() } else { options.sort = sort; options.descending = sort.defaultsToDescending }
+                    }
+                }
+                TextOption(title: options.descending ? "Descending" : "Ascending", isOn: true) { options.descending.toggle() }.padding(.leading, 18)
+            }
+            line("Show") {
+                TextOption(title: "Unwatched", isOn: options.unplayed) { options.unplayed.toggle(); options.played = false }
+                TextOption(title: "Watched", isOn: options.played) { options.played.toggle(); options.unplayed = false }
+                TextOption(title: "In progress", isOn: options.resumable) { options.resumable.toggle() }
+                TextOption(title: "Favorites", isOn: options.favorite) { options.favorite.toggle() }
+                if kind == "movies" { TextOption(title: "4K", isOn: options.only4K) { options.only4K.toggle() } }
+                if kind == "movies" || kind == "tvshows" { TextOption(title: "Has subtitles", isOn: options.hasSubtitles) { options.hasSubtitles.toggle() } }
+            }
+            choices("Genre", filters?.genres, $options.genres)
+            choices("Age rating", filters?.officialRatings, $options.ratings)
+            if let years = filters?.years, years.count > 1 {
+                line("Year", isLong: years.count > 40) {
+                    ForEach(years.sorted(by: >), id: \.self) { year in
+                        TextOption(title: String(year), isOn: options.years.contains(year)) { if options.years.remove(year) == nil { options.years.insert(year) } }
+                    }
+                }
+            }
+            choices("Tag", filters?.tags, $options.tags)
+            if options.filterCount > 0 { GridRow { Text(""); TextOption(title: "Clear filters", isOn: true) { options.clearFilters() } } }
+        }
+        .padding(.bottom, 14)
+    }
+
+    @ViewBuilder private func choices(_ title: String, _ values: [String]?, _ chosen: Binding<Set<String>>) -> some View {
+        if let values, !values.isEmpty {
+            line(title, isLong: values.count > 40) {
+                ForEach(values, id: \.self) { value in
+                    TextOption(title: value, isOn: chosen.wrappedValue.contains(value)) { if chosen.wrappedValue.remove(value) == nil { chosen.wrappedValue.insert(value) } }
+                }
+            }
+        }
+    }
+
+    private func line(_ title: String, isLong: Bool = false, @ViewBuilder _ content: () -> some View) -> some View {
+        GridRow {
+            Text(title).font(.ui(metrics.menu, 550)).foregroundStyle(Theme.soft).fixedSize()
+            FadingLine(isLong: isLong) { if isLong { LazyHStack(spacing: 0) { content() }.frame(height: 38) } else { HStack(spacing: 0) { content() } } }
+        }
+    }
+}
+
+// MARK: - Search
+
+struct SearchPage: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    @Environment(\.isActivePage) private var isActive
+    @State private var text = ""
+    @State private var results: [(title: String, items: [Item])] = []
+    @State private var suggestions: [Item] = []
+    @State private var searched = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        PageScroll {
+            VStack(alignment: .leading, spacing: metrics.rowSpacing) {
+                TextField("", text: $text, prompt: Text("Search").foregroundStyle(Theme.ink.opacity(0.32)))
+                    .textFieldStyle(.plain).font(.ui(min(64, max(34, metrics.width * 0.036)), 620)).foregroundStyle(Theme.ink).tint(Theme.ink)
+                    .focused($focused).padding(.horizontal, metrics.margin)
+                    .onSubmit { if let first = results.first?.items.first { model.open(first) } }
+                if text.trimmingCharacters(in: .whitespaces).isEmpty {
+                    if !suggestions.isEmpty {
+                        CardGrid(width: metrics.poster) { ForEach(suggestions) { Card(item: $0, shape: .poster) } }.padding(.horizontal, metrics.margin)
+                    }
+                } else {
+                    ForEach(results, id: \.title) { group in
+                        let shape: Artwork.Shape = group.title == "Episodes" || group.title == "Videos" || group.title == "On TV" ? .wide : ["Albums", "Artists", "Songs", "Playlists", "Channels"].contains(group.title) ? .square : .poster
+                        let width = group.title == "People" ? metrics.person : metrics.card(shape)
+                        Row(data: group.items, cellWidth: width, label: { RowTitle(group.title) }) { item in
+                            if item.isProgram { ProgramCard(program: item) } else { Card(item: item, shape: shape, width: width, plays: item.type == "Episode" || item.isChannel, context: item.isAudio ? [item] : []) }
+                        }
+                    }
+                    if results.isEmpty, searched == text { EmptyMessage(text: "Nothing found for “\(text)”.").padding(.horizontal, metrics.margin) }
+                }
+            }
+        }
+        .task(id: isActive) { if isActive { try? await Task.sleep(for: .milliseconds(150)); focused = true } }
+        .task { suggestions = (try? await model.client?.suggestions(types: "Movie,Series")) ?? [] }
+        .task(id: text) { await search() }
+    }
+
+    private func search() async {
+        let term = text.trimmingCharacters(in: .whitespaces)
+        guard !term.isEmpty, let client = model.client else { return results = [] }
+        try? await Task.sleep(for: .milliseconds(180))
+        guard !Task.isCancelled else { return }
+        let groups = [("Movies", "Movie"), ("Shows", "Series"), ("Episodes", "Episode"), ("Collections", "BoxSet"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"),
+                      ("Songs", "Audio"), ("Playlists", "Playlist"), ("Books", "Book,AudioBook"), ("On TV", "LiveTvProgram"), ("Channels", "LiveTvChannel")]
+        let found = await withTaskGroup(of: (Int, String, [Item]).self) { group in
+            for (index, entry) in groups.enumerated() {
+                group.addTask {
+                    let items = try? await client.items(["searchTerm": term, "includeItemTypes": entry.1, "recursive": "true", "limit": "24", "enableTotalRecordCount": "false", "minEndDate": entry.1 == "LiveTvProgram" ? isoString(.now) : nil, "sortBy": entry.1 == "LiveTvProgram" ? "StartDate" : nil, "fields": entry.1 == "LiveTvProgram" ? "ChannelInfo,PrimaryImageAspectRatio" : nil]).items
+                    return (index, entry.0, items ?? [])
+                }
+            }
+            group.addTask { (20, "People", (try? await client.people(search: term)) ?? []) }
+            group.addTask { (6, "Artists", (try? await client.artists(parent: nil, albumArtistsOnly: false, query: ["searchTerm": term, "limit": "12"]).items) ?? []) }
+            var all: [(Int, String, [Item])] = []
+            for await entry in group where !entry.2.isEmpty { all.append(entry) }
+            return all.sorted { $0.0 < $1.0 }
+        }
+        guard !Task.isCancelled else { return }
+        // A group with an exact match goes first.
+        let exact = found.first { $0.2.contains { $0.title.localizedCaseInsensitiveCompare(term) == .orderedSame } }
+        results = ([exact].compactMap { $0 } + found.filter { $0.1 != exact?.1 }).map { ($0.1, $0.2) }
+        searched = text
+    }
+}

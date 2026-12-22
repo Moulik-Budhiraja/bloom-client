@@ -1,0 +1,1232 @@
+import AppKit
+import MPVUI
+import Observation
+import SwiftUI
+
+struct QueueEntry: Identifiable, Hashable, Sendable {
+    let id = UUID()
+    var item: Item
+    /// Trailers and other clips played before a film, which don't belong in history or the queue list.
+    var isIntro = false
+}
+
+enum RepeatMode: String, CaseIterable, Sendable { case none = "RepeatNone", all = "RepeatAll", one = "RepeatOne" }
+enum PlayMethod: String, Sendable { case direct = "DirectPlay", stream = "DirectStream", transcode = "Transcode" }
+
+enum SleepTimer: Equatable {
+    case at(Date, minutes: Int)
+    case endOfItem
+}
+
+enum VideoFit: String, CaseIterable {
+    case fit, fill, stretch
+    var title: String { switch self { case .fit: "Fit"; case .fill: "Fill"; case .stretch: "Stretch" } }
+}
+
+/// Plays a queue of videos or music and keeps the server informed.
+@MainActor @Observable
+final class PlaybackManager {
+    // MARK: State the interface reads
+
+    private(set) var queue: [QueueEntry] = []
+    private(set) var index = 0
+    /// The current item with its chapters, streams and artwork.
+    private(set) var item: Item?
+    private(set) var source: MediaSource?
+    private(set) var method = PlayMethod.direct
+    private(set) var player: MPVPlayer?
+    private(set) var error: String?
+    /// True from choosing something until its first frame.
+    private(set) var isPreparing = false
+    /// What the player really has open, which lags behind `item` while the next one is being fetched.
+    private var openedID: String?
+    /// True while the player still holds the frame and clock of what was on before.
+    /// Playing a download with no server to ask.
+    @ObservationIgnored private var isOffline = false
+    var showsStaleFrame: Bool { !airPlay.isActive && openedID != item?.id }
+    private(set) var segments: [Segment] = []
+    private(set) var previews: PreviewImages?
+    private(set) var lyrics: Lyrics?
+
+    var audioIndex: Int?
+    var subtitleIndex: Int?
+    var secondSubtitleIndex: Int?
+    var audioDelay = 0.0
+    var subtitleDelay = 0.0
+    private(set) var speed = 1.0
+    private(set) var repeatMode = RepeatMode.none
+    private(set) var isShuffled = false
+    private(set) var bitrateLimit: Int?
+    var fit = VideoFit.fit
+    private(set) var sleepTimer: SleepTimer?
+    private(set) var asksStillWatching = false
+    /// Hides the "next episode" card for the current item.
+    var dismissedUpNext = false
+    private(set) var captions = TextSubtitleSnapshot()
+
+    /// Whether the video fills the window. Playback carries on in picture in picture when it doesn't.
+    var showsPlayer = false
+    var showsLyrics = false
+    var message: String?
+
+    // MARK: Collaborators
+
+    let preferences: Preferences
+    private(set) var client: JellyfinClient?
+    let airPlay = AirPlayEngine()
+    let sync = SyncPlay()
+    /// Called when a watched state or resume point changes, so lists can refresh.
+    @ObservationIgnored var onLibraryChange: (() -> Void)?
+
+    @ObservationIgnored private var originalOrder: [QueueEntry] = []
+    @ObservationIgnored private var playSession: String?
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var eventTask: Task<Void, Never>?
+    @ObservationIgnored private var captionTask: Task<Void, Never>?
+    @ObservationIgnored private var tickTask: Task<Void, Never>?
+    @ObservationIgnored private var sleepTask: Task<Void, Never>?
+    @ObservationIgnored private var autoplayed = 0
+    @ObservationIgnored private var reportedStart = false
+    @ObservationIgnored private var lastReport = Date.distantPast
+    @ObservationIgnored private var lastPosition = 0.0
+    @ObservationIgnored private var tracksApplied = false
+    @ObservationIgnored private var skipped = Set<String>()
+    @ObservationIgnored private var fallback = Fallback.none
+    /// One failure arrives as several events; only the first may move on to the next fallback.
+    @ObservationIgnored private var isRecovering = false
+    @ObservationIgnored private var loadGeneration = 0
+    @ObservationIgnored private var activity: NSObjectProtocol?
+    @ObservationIgnored private var userTracks: UserTracks?
+    @ObservationIgnored private var isAtHome = true
+    @ObservationIgnored private(set) lazy var nowPlaying = NowPlayingCenter(self)
+
+    /// What to try next when a file won't play.
+    private enum Fallback: Int { case none, metal, transcode }
+    /// The languages someone picked, carried over to the next episode.
+    private struct UserTracks { var audio: MediaStream?; var subtitle: MediaStream?; var subtitlesOff = false; var changedAudio = false; var changedSubtitle = false }
+
+    init(preferences: Preferences) {
+        self.preferences = preferences
+        sync.manager = self
+        airPlay.manager = self
+    }
+
+    func use(_ client: JellyfinClient?) {
+        if self.client?.token != client?.token || self.client?.base != client?.base { stop() }
+        self.client = client
+        sync.client = client
+        Task { isAtHome = await client?.isOnLocalNetwork() ?? true }
+    }
+
+    // MARK: Derived
+
+    var entry: QueueEntry? { queue.indices.contains(index) ? queue[index] : nil }
+    var isActive: Bool { entry != nil }
+    var isAudio: Bool { entry?.item.isAudio == true }
+    var isAudiobook: Bool { entry?.item.type == "AudioBook" }
+    var isVideo: Bool { isActive && !isAudio }
+    var isLive: Bool { entry?.item.isChannel == true || source?.isInfiniteStream == true }
+    /// How far a live channel is through what it's showing.
+    var program: Item? { isLive ? item?.currentProgram?.value : nil }
+    var programProgress: Double {
+        guard let start = program?.programStart, let end = program?.programEnd, end > start else { return 1 }
+        return min(1, max(0, clock.timeIntervalSince(start) / end.timeIntervalSince(start)))
+    }
+    private(set) var clock = Date()
+    @ObservationIgnored private var openedAt: Date?
+    var isPaused: Bool { airPlay.isActive ? airPlay.isPaused : player?.isPaused ?? true }
+    /// Always exact, but views reading it only update a few times a second. The player itself reports every frame.
+    var position: Double {
+        _ = beats
+        return airPlay.isActive ? airPlay.position : showsStaleFrame ? 0 : player?.currentPosition.seconds ?? 0
+    }
+    var bufferedEnd: Double {
+        _ = beats
+        return player?.currentBufferStatus.bufferedEnd?.seconds ?? 0
+    }
+    private var beats = 0
+    @ObservationIgnored private var beatTask: Task<Void, Never>?
+    @ObservationIgnored private var lastBeat = 0.0
+    /// The first frame is up.
+    private(set) var hasStarted = false
+    var duration: Double {
+        // Another version of the same film can be longer or shorter than the item says.
+        if let ticks = source?.runTimeTicks, ticks > 0 { return Double(ticks) / ticksPerSecond }
+        if let runtime = item?.runtime, runtime > 0 { return runtime }
+        return player?.duration.seconds ?? 0
+    }
+    var isBuffering: Bool {
+        if airPlay.isActive { return airPlay.isBuffering }
+        guard let state = player?.state else { return isPreparing }
+        return isPreparing || state == .loading || state == .buffering || state == .seeking
+    }
+    var volume: Double { player?.volume ?? preferences.volume }
+    var isMuted: Bool { player?.isMuted ?? preferences.muted }
+    /// Older servers don't list the chapters of audiobooks, but the file has them.
+    var chapters: [Chapter] {
+        if let listed = item?.chapters, !listed.isEmpty { return listed }
+        guard isAudio, !showsStaleFrame else { return [] }
+        return player?.mediaInformation.chapters.map { Chapter(startPositionTicks: Int64($0.startTime.seconds * ticksPerSecond), name: $0.title) } ?? []
+    }
+    var chapterIndex: Int? { chapters.lastIndex { $0.start <= position + 0.25 } }
+    var hasNext: Bool { index + 1 < queue.count || repeatMode == .all }
+    var hasPrevious: Bool { index > 0 }
+    var nextEntry: QueueEntry? { index + 1 < queue.count ? queue[index + 1] : nil }
+    var isInPictureInPicture: Bool { player?.pictureInPicture.isActive ?? false }
+
+    /// The intro, recap or credits under the playhead that should offer a skip button.
+    private(set) var currentSegment: Segment?
+    /// Whether to show the next episode over the credits.
+    private(set) var showsUpNext = false
+
+    private func findSegment(at time: Double) -> Segment? {
+        segments.first { segment in
+            time >= segment.start && time < segment.end - 1 && preferences.segmentActions[segment.type ?? ""] == .ask
+        }
+    }
+
+    private func isUpNext(at time: Double) -> Bool {
+        guard isVideo, !dismissedUpNext, preferences.playNext, let next = nextEntry, next.item.type == "Episode", duration > 300 else { return false }
+        let left = duration - time
+        if let credits = segments.last(where: { $0.type == "Outro" }) { return time >= credits.start && left > 0 }
+        return left > 0 && left <= (duration > 2400 ? 40 : 30)
+    }
+
+    /// Moves the interface on. Each value is only set when it changes, so that nothing redraws for no reason.
+    private func beat() {
+        let time = position
+        if time != lastBeat { lastBeat = time; beats &+= 1 }
+        let segment = findSegment(at: time), upNext = isUpNext(at: time)
+        if segment != currentSegment { currentSegment = segment }
+        if upNext != showsUpNext { showsUpNext = upNext }
+        if (time > 0) != hasStarted { hasStarted = time > 0 }
+    }
+
+    // MARK: Starting playback
+
+    /// Plays an item. Folders play their contents, and an episode queues the rest of its series.
+    func play(_ item: Item, from position: Double? = nil, source: String? = nil, audio: Int? = nil, subtitle: Int? = nil, shuffled: Bool = false) {
+        guard let client else { return }
+        error = nil
+        if !item.isAudio, !["MusicAlbum", "MusicArtist", "MusicGenre"].contains(item.type ?? ""), item.collectionType != "music" { beginPreparing(item) }
+        loadGeneration += 1
+        let generation = loadGeneration
+        loadTask?.cancel()
+        loadTask = Task {
+            do {
+                var (items, start) = try await buildQueue(client, for: item, shuffled: shuffled)
+                guard generation == loadGeneration, !Task.isCancelled else { return }
+                guard !items.isEmpty else { return fail("There's nothing to play here.") }
+                if shuffled { start = 0 }
+                try await begin(items, at: start, position: position, source: source, audio: audio, subtitle: subtitle, shuffled: shuffled)
+            } catch is CancellationError {
+            } catch { if generation == loadGeneration { fail(error.localizedDescription) } }
+        }
+    }
+
+    /// Something downloaded plays without the server, followed by whatever else of the show or album is on this Mac.
+    private func buildQueue(_ client: JellyfinClient, for item: Item, shuffled: Bool) async throws -> ([Item], Int) {
+        let downloaded = Downloads.shared.companions(of: item)
+        guard !downloaded.isEmpty else { return try await QueueBuilder(client: client).build(for: item, shuffled: shuffled) }
+        do {
+            return try await within(seconds: 4) {
+                if item.type == "Episode", !shuffled, let series = item.seriesId { _ = try await client.item(series) }
+                return try await QueueBuilder(client: client).build(for: item, shuffled: shuffled)
+            }
+        } catch let error where !(error is CancellationError) {
+            return (downloaded, downloaded.firstIndex { $0.id == item.id } ?? 0)
+        }
+    }
+
+    /// Plays a list as it stands, such as an album's tracks.
+    func play(_ items: [Item], at start: Int = 0, from position: Double? = nil, shuffled: Bool = false) {
+        guard items.indices.contains(start) else { return }
+        error = nil
+        loadGeneration += 1
+        loadTask?.cancel()
+        loadTask = Task {
+            do {
+                var list = items
+                if shuffled {
+                    if start == 0 { list.shuffle() } else { let first = list.remove(at: start); list.shuffle(); list.insert(first, at: 0) }
+                }
+                try await begin(list, at: shuffled ? 0 : start, position: position, shuffled: shuffled, original: shuffled ? items : nil)
+            } catch is CancellationError {
+            } catch { fail(error.localizedDescription) }
+        }
+    }
+
+    /// Picture in picture leaves the app free for browsing, and coming back from it opens the player.
+    func togglePictureInPicture() { player?.pictureInPicture.toggle() }
+
+    func pictureInPictureChanged(_ isOn: Bool) {
+        guard isActive, isVideo else { return }
+        // The app draws plain subtitles over its own window only, so the small one needs mpv's.
+        player?.setTextSubtitleInterceptionEnabled(!isOn)
+        showsPlayer = !isOn
+    }
+
+    private func beginPreparing(_ item: Item) {
+        isPreparing = true
+        showsPlayer = true
+        if isInPictureInPicture { player?.pictureInPicture.stop() }
+        if openedID != nil, openedID != item.id { lastPosition = position; player?.pause() }
+        if entry?.item.id != item.id, item.isVideo || item.isChannel { self.item = item }
+    }
+
+    private func begin(_ items: [Item], at start: Int, position: Double?, source: String? = nil, audio: Int? = nil, subtitle: Int? = nil,
+                       shuffled: Bool = false, original: [Item]? = nil) async throws {
+        reportStop()
+        var entries = items.map { QueueEntry(item: $0) }
+        originalOrder = original.map { list in list.compactMap { item in entries.first { $0.item.id == item.id } } } ?? entries
+        isShuffled = shuffled
+        var first = start
+        if preferences.cinemaMode, let client, entries[start].item.type == "Movie", (position ?? entries[start].item.resumePosition) == 0 {
+            let intros = (try? await client.intros(entries[start].item.id)) ?? []
+            entries.insert(contentsOf: intros.map { QueueEntry(item: $0, isIntro: true) }, at: start)
+            first = start
+        }
+        if sync.isActive {
+            await sync.setQueue(entries.map(\.item.id), at: first, position: position ?? entries[first].item.resumePosition)
+            return
+        }
+        queue = entries
+        autoplayed = 0
+        userTracks = nil
+        await load(first, position: position, source: source, audio: audio, subtitle: subtitle)
+    }
+
+    /// Replaces the queue without changing what's playing, for SyncPlay.
+    func replaceQueue(_ items: [Item], at newIndex: Int, position: Double, paused: Bool) async {
+        let sameItem = entry?.item.id == items[safe: newIndex]?.id && player != nil
+        updateQueue(items, at: newIndex)
+        guard sameItem else { return await load(newIndex, position: position, paused: paused) }
+        if paused { applyPause() }
+        if abs(self.position - position) > 0.3 { applySeek(position) }
+    }
+
+    /// Changes what comes before and after without touching what's playing.
+    func updateQueue(_ items: [Item], at newIndex: Int) {
+        queue = items.map { QueueEntry(item: $0) }
+        originalOrder = queue
+        index = newIndex
+    }
+
+    /// Opens the item at an index in the queue.
+    func load(_ newIndex: Int, position requested: Double? = nil, source sourceID: String? = nil, audio: Int? = nil, subtitle: Int? = nil,
+              paused: Bool = false, keepsFallback: Bool = false) async {
+        guard let client, queue.indices.contains(newIndex) else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        let changesItem = newIndex != index || openedID != queue[newIndex].item.id || source == nil
+        index = newIndex
+        let target = queue[newIndex].item
+        isPreparing = true
+        error = nil
+        asksStillWatching = false
+        tracksApplied = false
+        captions = TextSubtitleSnapshot()
+        if !keepsFallback { fallback = .none }
+        if changesItem {
+            // Otherwise the last item plays on behind this one, and closes the player when it ends.
+            player?.pause()
+            currentSegment = nil
+            showsUpNext = false
+            hasStarted = false
+            segments = []
+            previews = nil
+            lyrics = nil
+            skipped = []
+            dismissedUpNext = false
+            secondSubtitleIndex = nil
+            audioDelay = 0
+            subtitleDelay = 0
+            item = target
+            source = nil
+        }
+        if target.isAudio {
+            if showsPlayer { showsPlayer = false }
+            if isInPictureInPicture { player?.pictureInPicture.stop() }
+        } else if !isInPictureInPicture { showsPlayer = true }
+
+        do {
+            // Lists carry partial items, so fetch the full one while asking how to play it.
+            let full = Task { try? await client.item(target.id) }
+            var start = requested ?? target.resumePosition
+            if requested == nil, start > 0 { start = max(0, start - Double(preferences.resumeRewind)) }
+            if target.isChannel { start = 0 }
+            var wanted = sourceID ?? (changesItem ? nil : source?.id)
+            // A download is used unless another version or a lower quality was asked for.
+            var download = fallback == .transcode || bitrateLimit != nil || Downloads.shared.file(for: target.id) == nil ? nil : Downloads.shared.entry(for: target.id)
+            if let version = download?.source?.id { if wanted == nil { wanted = version } else if wanted != version { download = nil } }
+            var isOffline = false
+            var info: PlaybackInfo
+            if let download {
+                do {
+                    let (source, start) = (wanted, start)
+                    info = try await within(seconds: 3) { try await self.playbackInfo(client, item: target, source: source, start: start, audio: audio, subtitle: subtitle) }
+                } catch let error where !(error is CancellationError) {
+                    full.cancel()
+                    isOffline = true
+                    info = PlaybackInfo(mediaSources: download.source.map { [$0] })
+                    let saved = download.place.map { $0.isFinished ? 0 : $0.seconds } ?? max(target.resumePosition, download.item.resumePosition)
+                    if requested == nil { start = max(0, saved - Double(preferences.resumeRewind)) }
+                }
+            } else {
+                info = try await playbackInfo(client, item: target, source: wanted, start: start, audio: audio, subtitle: subtitle)
+            }
+            if info.errorCode == "NoCompatibleStream", target.isChannel {
+                // A server that has just started answers this until it has read its tuner's channels.
+                try await Task.sleep(for: .seconds(1))
+                info = try await playbackInfo(client, item: target, source: nil, start: start, audio: audio, subtitle: subtitle)
+            }
+            guard generation == loadGeneration else { return }
+            if let code = info.errorCode { throw JellyfinError.server(0, Self.describe(code)) }
+            guard let chosen = info.mediaSources?.first(where: { $0.id == wanted }) ?? info.mediaSources?.first else {
+                throw JellyfinError.server(0, "This item has no playable file.")
+            }
+            let (url, method) = if download != nil, let file = Downloads.shared.file(for: target.id) { (file, PlayMethod.direct) }
+                else { try streamURL(client, item: target, source: chosen, session: info.playSessionId) }
+            if isOffline, let detail = download?.item {
+                item = detail
+            } else if let detail = await full.value, generation == loadGeneration {
+                item = detail
+                if requested == nil, target.userData == nil, !target.isChannel { start = max(0, detail.resumePosition - Double(preferences.resumeRewind)) }
+            }
+            guard generation == loadGeneration else { return }
+
+            source = chosen
+            self.isOffline = isOffline
+            self.method = method
+            playSession = info.playSessionId
+            chooseTracks(in: chosen, audio: audio, subtitle: subtitle)
+            reportedStart = false
+            lastPosition = start
+            clock = .now
+
+            if airPlay.isActive {
+                await airPlay.load(item: item ?? target, at: start)
+            } else {
+                let player = preparedPlayer(for: chosen, client: client)
+                openedID = target.id
+                applySound()
+                isRecovering = false
+                openedAt = .now
+                // When a converted stream can't be opened, mpv would otherwise read its playlist as a list of files and try each in turn.
+                player.setProperty("demuxer", to: url.pathExtension == "m3u8" ? "+lavf" : "")
+                player.load(url, playAutomatically: !paused, startTime: .seconds(start))
+                player.setPlaybackRate(isLive ? 1 : speed)
+            }
+            startTicking()
+            keepAwake(true)
+            nowPlaying.itemChanged()
+            loadExtras(client, target: target, generation: generation)
+        } catch is CancellationError {
+        } catch {
+            if generation == loadGeneration { fail(error.localizedDescription) }
+        }
+    }
+
+    private func loadExtras(_ client: JellyfinClient, target: Item, generation: Int) {
+        Task {
+            if target.isVideo {
+                let found = await client.segments(target.id)
+                if generation == loadGeneration { segments = found }
+            }
+        }
+        Task {
+            if target.isAudio {
+                let found = try? await client.lyrics(target.id)
+                if generation == loadGeneration { lyrics = found }
+            } else if let item, let source {
+                let images = await PreviewImages.make(client: client, item: item, source: source)
+                if generation == loadGeneration { previews = images }
+            }
+        }
+    }
+
+    func playbackInfo(_ client: JellyfinClient, item: Item, source: String?, start: Double, audio: Int?, subtitle: Int?,
+                      profile: DeviceProfile? = nil) async throws -> PlaybackInfo {
+        let automatic = item.isAudio ? preferences.musicBitrate : (isAtHome ? preferences.homeBitrate : preferences.awayBitrate)
+        let limit = bitrateLimit ?? automatic
+        var request = PlaybackInfoRequest(
+            userId: client.userID, maxStreamingBitrate: limit > 0 ? limit : 1_000_000_000, startTimeTicks: Int64(start * ticksPerSecond),
+            audioStreamIndex: audio, subtitleStreamIndex: subtitle, mediaSourceId: source,
+            deviceProfile: profile ?? .mpv(bitrate: limit, maxHeight: preferences.maxHeight, channels: preferences.audioChannels, startsClockAgain: !client.isModern)
+        )
+        if preferences.audioChannels > 0 { request.maxAudioChannels = preferences.audioChannels }
+        if preferences.burnInSubtitles { request.alwaysBurnInSubtitleWhenTranscoding = true }
+        if fallback == .transcode {
+            request.enableDirectPlay = false
+            request.enableDirectStream = false
+            request.allowVideoStreamCopy = false
+        }
+        return try await client.post("/Items/\(item.id)/PlaybackInfo", ["userId": client.userID], body: request, as: PlaybackInfo.self)
+    }
+
+    private func streamURL(_ client: JellyfinClient, item: Item, source: MediaSource, session: String?) throws -> (URL, PlayMethod) {
+        if source.supportsDirectPlay == true, fallback != .transcode {
+            let container = source.container?.split(separator: ",").first.map { "." + $0 } ?? ""
+            let url = client.url("/\(item.isAudio ? "Audio" : "Videos")/\(item.id)/stream\(container)", [
+                "static": "true", "mediaSourceId": source.id, "tag": source.eTag, "playSessionId": session,
+                "liveStreamId": source.liveStreamId, "deviceId": client.deviceID,
+            ])
+            return (url, .direct)
+        }
+        if let path = source.transcodingUrl, let url = client.resolve(path) {
+            return (url, source.supportsDirectStream == true ? .stream : .transcode)
+        }
+        throw JellyfinError.server(0, "The server can't stream this file.")
+    }
+
+    private static func describe(_ code: String) -> String {
+        switch code {
+        case "NotAllowed": "You don't have permission to play this."
+        case "NoCompatibleStream": "The server has no version of this that can be played."
+        case "RateLimitExceeded": "The server is streaming to as many devices as it allows."
+        default: "The server can't play this."
+        }
+    }
+
+    // MARK: The player
+
+    /// Reuses the player when its settings still fit, so picture in picture carries on into the next episode.
+    private func preparedPlayer(for source: MediaSource, client: JellyfinClient) -> MPVPlayer {
+        let configuration = configuration(for: source, client: client)
+        if let player, player.configuration == configuration { return player }
+        let previous = player
+        previous?.stop()
+        eventTask?.cancel()
+        captionTask?.cancel()
+        let player = MPVPlayer(configuration: configuration)
+        player.setTextSubtitleInterceptionEnabled(true)
+        #if DEBUG
+        player.logHandler = { NSLog("mpv: %@", String(describing: $0)) }
+        #endif
+        self.player = player
+        player.pictureInPicture.userInterfaceRestorationHandler = { [weak self] in
+            // Stopping playback also closes the small window; there's nothing to come back to then.
+            guard let self, isVideo else { return false }
+            showsPlayer = true
+            NSApp.activate()
+            // The picture flies back to the player's own view, which needs a moment to appear.
+            try? await Task.sleep(for: .milliseconds(350))
+            return true
+        }
+        eventTask = Task { [weak self] in
+            for await event in player.makeEventStream() { self?.handle(event) }
+        }
+        captionTask = Task { [weak self] in
+            for await snapshot in player.makeTextSubtitleStream() { self?.captions = snapshot }
+        }
+        return player
+    }
+
+    private func configuration(for source: MediaSource, client: JellyfinClient) -> MPVPlayerConfiguration {
+        let output: MPVPlayerConfiguration.VideoOutput = switch preferences.renderer {
+        case .metal: .metal
+        case .native: .sampleBuffer
+        case .automatic: fallback == .none && !(source.video?.rangeLabel == "Dolby Vision" && Self.lacksNativeDolbyVision) ? .sampleBuffer : .metal
+        }
+        var options = [
+            // The header keeps the token out of URLs and logs.
+            "http-header-fields": "Authorization: MediaBrowser Token=\"\(client.token ?? "")\"",
+            "user-agent": "Bloom/\(Device.version)",
+            "sub-auto": "no", "audio-file-auto": "no", "cover-art-auto": "no",
+            "sub-visibility": "yes",
+            "replaygain": preferences.normalization == .off ? "no" : preferences.normalization.rawValue,
+        ]
+        // mpv's own menus and overlays are Lua, whose compiler a hardened app may not run. They'd be hidden here anyway.
+        options["ytdl"] = "no"
+        for script in ["scripts", "console", "stats-overlay", "select", "positioning", "commands", "auto-profiles", "context-menu"] { options["load-" + script] = "no" }
+        if preferences.audioChannels == 2 { options["audio-channels"] = "stereo" }
+        if preferences.audioChannels == 6 { options["audio-channels"] = "5.1,stereo" }
+        if preferences.passthrough { options["audio-spdif"] = "ac3,eac3,dts-hd,truehd" }
+        if preferences.subtitleOverrideStyled { options["sub-ass-override"] = "force" }
+        if !preferences.subtitleFont.isEmpty { options["sub-font"] = preferences.subtitleFont }
+        return MPVPlayerConfiguration(
+            additionalOptions: options, automaticallyPlays: true,
+            cache: .init(mode: .automatic, maximumBytes: 400 << 20, maximumBackBytes: 100 << 20),
+            dolbyVisionPolicy: .profile7Compatibility,
+            hardwareDecoding: preferences.hardwareDecoding ? .automatic : .disabled,
+            hdrPolicy: preferences.hdr == .off ? .disabled : .automatic,
+            logLevel: ProcessInfo.processInfo.environment["BLOOM_MPV_LOG"] == nil ? .warning : .verbose,
+            networkCacheDuration: .seconds(60),
+            renderingQuality: .init(preset: .highQuality),
+            videoOutput: output
+        )
+    }
+
+    private func handle(_ event: MPVPlaybackEvent) {
+        guard let player, event.generation == player.generation else { return }
+        switch event.change {
+        case let .stateChanged(state):
+            switch state {
+            case .playing, .paused, .ready:
+                if isPreparing { isPreparing = false }
+                applyTracksIfReady()
+                if !reportedStart { reportStart() }
+                nowPlaying.stateChanged()
+            case .ended:
+                if !isPreparing, error == nil { finished() }
+            case let .failed(failure):
+                recover(from: failure.localizedDescription)
+            default: break
+            }
+        case .mediaInformationChanged, .snapshot:
+            applyTracksIfReady()
+        case .pauseChanged:
+            if reportedStart { report() }
+            keepAwake(!player.isPaused)
+            nowPlaying.stateChanged()
+        case .seekCompleted:
+            report()
+            nowPlaying.stateChanged()
+        case let .error(failure, fatal):
+            if fatal { recover(from: failure.localizedDescription) } else { NSLog("Bloom: playback warning: %@", failure.localizedDescription) }
+        default: break
+        }
+    }
+
+    /// Some versions of macOS don't hand over Dolby Vision's own metadata. mpv then does the mapping itself, still in HDR.
+    /// Remembered so that later films don't start with an attempt that can't work, and forgotten when macOS is updated.
+    private static var lacksNativeDolbyVision: Bool {
+        get { UserDefaults.standard.string(forKey: "noNativeDolbyVision") == ProcessInfo.processInfo.operatingSystemVersionString }
+        set { UserDefaults.standard.set(newValue ? ProcessInfo.processInfo.operatingSystemVersionString : nil, forKey: "noNativeDolbyVision") }
+    }
+
+    /// Tries the GPU renderer and then the server's transcoder before giving up.
+    private func recover(from reason: String) {
+        guard !isRecovering else { return }
+        isRecovering = true
+        NSLog("Bloom: playback failed (%@, stage %d)", reason, fallback.rawValue)
+        guard entry != nil, !isAudio || fallback != .transcode else { return fail(reason) }
+        switch fallback {
+        case .none:
+            if reason.contains("Dolby Vision") { Self.lacksNativeDolbyVision = true }
+            fallback = isAudio || preferences.renderer == .metal ? .transcode : .metal
+        case .metal: fallback = .transcode
+        case .transcode: return fail("This video can't be played. \(reason)")
+        }
+        let position = max(lastPosition, self.position)
+        Task { await load(index, position: position, source: source?.id, audio: audioIndex, subtitle: subtitleIndex, keepsFallback: true) }
+    }
+
+    private func fail(_ text: String) {
+        isPreparing = false
+        error = text
+        if showsStaleFrame { player?.stop() }
+        if !showsPlayer { message = text }
+    }
+
+    // MARK: Controls
+
+    func togglePlay() { isPaused ? resume() : pause() }
+
+    func pause() {
+        if sync.isActive { return sync.requestPause() }
+        applyPause()
+    }
+
+    func resume() {
+        asksStillWatching = false
+        autoplayed = 0
+        if sync.isActive { return sync.requestPlay() }
+        applyPlay()
+    }
+
+    func applyPause() { if airPlay.isActive { airPlay.pause() } else { player?.pause() } }
+    func applyPlay() {
+        if airPlay.isActive { return airPlay.play() }
+        guard let player else { return }
+        if player.state == .ended || player.state == .stopped { Task { await load(index, position: 0) } } else { player.play() }
+    }
+
+    func seek(to time: Double, exact: Bool = true) {
+        guard !isLive || player?.isSeekable == true else { return }
+        let end = duration > 0 ? duration - 0.5 : .greatestFiniteMagnitude
+        let target = min(max(0, time), max(0, end))
+        if sync.isActive { return sync.requestSeek(target) }
+        applySeek(target, exact: exact)
+    }
+
+    func applySeek(_ target: Double, exact: Bool = true) {
+        lastPosition = target
+        // Going back to before a segment should offer or skip it again.
+        for segment in segments where segment.start > target { skipped.remove(segment.id ?? "") }
+        if airPlay.isActive { airPlay.seek(to: target) } else { player?.seek(to: .seconds(target), precision: exact ? .exact : .keyframes) }
+    }
+
+    func skip(_ seconds: Double) { seek(to: position + seconds) }
+
+    func next() {
+        if sync.isActive { return sync.requestNext() }
+        guard queue.count > 0 else { return }
+        if index + 1 < queue.count { advance(to: index + 1) } else if repeatMode == .all { advance(to: 0) }
+    }
+
+    /// Goes back to the start first, and to the previous item when already near it.
+    func previous() {
+        if sync.isActive { return sync.requestPrevious() }
+        if position > 5 || index == 0 { seek(to: 0) } else { advance(to: index - 1) }
+    }
+
+    func jump(to entry: QueueEntry) {
+        guard let target = queue.firstIndex(where: { $0.id == entry.id }) else { return }
+        advance(to: target)
+    }
+
+    private func advance(to target: Int, automatic: Bool = false) {
+        guard queue.indices.contains(target) else { return }
+        if !automatic { autoplayed = 0 }
+        reportStop()
+        Task { await load(target, position: automatic || queue[target].item.isAudio ? 0 : nil) }
+    }
+
+    func nextChapter() {
+        guard let next = chapters.first(where: { $0.start > position + 0.5 }) else { return self.next() }
+        seek(to: next.start)
+    }
+
+    func previousChapter() {
+        guard let previous = chapters.last(where: { $0.start < position - 3 }) else { return seek(to: 0) }
+        seek(to: previous.start)
+    }
+
+    func skipSegment() {
+        guard let segment = currentSegment else { return }
+        leave(segment)
+    }
+
+    private func leave(_ segment: Segment) {
+        skipped.insert(segment.id ?? "")
+        if segment.type == "Outro", segment.end >= duration - 5, nextEntry != nil { return next() }
+        seek(to: segment.end)
+    }
+
+    func setSpeed(_ value: Double) {
+        speed = min(4, max(0.25, value))
+        if preferences.rememberSpeed { preferences.speed = speed }
+        if airPlay.isActive { airPlay.setSpeed(speed) } else { player?.setPlaybackRate(speed) }
+        nowPlaying.stateChanged()
+    }
+
+    func setVolume(_ value: Double) {
+        let value = min(100, max(0, value))
+        preferences.volume = value
+        player?.setVolume(value)
+        airPlay.setVolume(value / 100)
+        if value > 0, isMuted { setMuted(false) }
+    }
+
+    func setMuted(_ muted: Bool) {
+        preferences.muted = muted
+        player?.setMuted(muted)
+        airPlay.setMuted(muted)
+    }
+
+    private func applySound() {
+        guard let player else { return }
+        player.setVolume(preferences.volume)
+        player.setMuted(preferences.muted)
+        let gain = switch preferences.normalization {
+        case .off: 0.0
+        case .track: entry?.item.normalizationGain ?? 0
+        case .album: entry?.item.albumNormalizationGain ?? entry?.item.normalizationGain ?? 0
+        }
+        player.setProperty("volume-gain", to: String(format: "%.2f", min(12, max(-40, gain))))
+        if preferences.rememberSpeed, speed == 1 { speed = preferences.speed }
+    }
+
+    func setRepeat(_ mode: RepeatMode) { repeatMode = mode; report() }
+    func cycleRepeat() { setRepeat(repeatMode == .none ? .all : repeatMode == .all ? .one : .none) }
+
+    func toggleShuffle() {
+        guard let current = entry else { return }
+        isShuffled.toggle()
+        if isShuffled {
+            originalOrder = queue
+            queue = [current] + queue.filter { $0.id != current.id }.shuffled()
+            index = 0
+        } else {
+            let known = Set(originalOrder.map(\.id)), present = Set(queue.map(\.id))
+            queue = originalOrder.filter { present.contains($0.id) } + queue.filter { !known.contains($0.id) }
+            index = queue.firstIndex { $0.id == current.id } ?? 0
+        }
+    }
+
+    func setBitrate(_ limit: Int?) {
+        bitrateLimit = limit
+        reload()
+    }
+
+    /// Opens the stream again at the same place, after a change that needs a new one.
+    func reload(source newSource: String? = nil) {
+        guard isActive else { return }
+        let position = position, paused = isPaused
+        let keepTracks = newSource == nil || newSource == source?.id
+        Task {
+            await load(index, position: position, source: newSource ?? source?.id, audio: keepTracks ? audioIndex : nil,
+                       subtitle: keepTracks ? subtitleIndex ?? -1 : nil, paused: paused, keepsFallback: true)
+        }
+    }
+
+    func stepFrame(forward: Bool) { forward ? player?.stepForward() : player?.stepBackward() }
+
+    func stop() {
+        sync.stepAway()
+        loadGeneration += 1
+        loadTask?.cancel()
+        reportStop()
+        eventTask?.cancel()
+        captionTask?.cancel()
+        tickTask?.cancel()
+        beatTask?.cancel()
+        currentSegment = nil
+        showsUpNext = false
+        hasStarted = false
+        if player?.pictureInPicture.isActive == true { player?.pictureInPicture.stop() }
+        player?.stop()
+        player = nil
+        airPlay.stop()
+        queue = []
+        originalOrder = []
+        index = 0
+        item = nil
+        openedID = nil
+        source = nil
+        isPreparing = false
+        error = nil
+        showsPlayer = false
+        showsLyrics = false
+        bitrateLimit = nil
+        fit = .fit
+        if !preferences.rememberSpeed { speed = 1 }
+        setSleepTimer(nil)
+        keepAwake(false)
+        nowPlaying.clear()
+    }
+
+    // MARK: Queue editing
+
+    func playNext(_ items: [Item]) {
+        guard isActive else { return play(items) }
+        let entries = items.map { QueueEntry(item: $0) }
+        queue.insert(contentsOf: entries, at: index + 1)
+        originalOrder.insert(contentsOf: entries, at: min(originalOrder.count, (originalOrder.firstIndex { $0.id == entry?.id } ?? 0) + 1))
+        message = items.count == 1 ? "Playing next" : "\(items.count) items playing next"
+    }
+
+    func addToQueue(_ items: [Item]) {
+        guard isActive else { return play(items) }
+        let entries = items.map { QueueEntry(item: $0) }
+        queue += entries
+        originalOrder += entries
+        message = items.count == 1 ? "Added to queue" : "\(items.count) items added to queue"
+    }
+
+    func remove(_ entry: QueueEntry) {
+        guard let target = queue.firstIndex(where: { $0.id == entry.id }), target != index else { return }
+        queue.remove(at: target)
+        originalOrder.removeAll { $0.id == entry.id }
+        if target < index { index -= 1 }
+    }
+
+    func move(from offsets: IndexSet, to destination: Int) {
+        let current = entry?.id
+        queue.move(fromOffsets: offsets, toOffset: destination)
+        index = queue.firstIndex { $0.id == current } ?? index
+    }
+
+    func clearUpcoming() {
+        guard index + 1 < queue.count else { return }
+        let removed = Set(queue[(index + 1)...].map(\.id))
+        queue.removeSubrange((index + 1)...)
+        originalOrder.removeAll { removed.contains($0.id) }
+    }
+
+    // MARK: Sleep timer
+
+    func setSleepTimer(_ timer: SleepTimer?) {
+        sleepTask?.cancel()
+        sleepTimer = timer
+        guard case let .at(date, _) = timer else { return }
+        sleepTask = Task {
+            try? await Task.sleep(for: .seconds(max(0, date.timeIntervalSinceNow)))
+            guard !Task.isCancelled else { return }
+            sleepTimer = nil
+            applyPause()
+        }
+    }
+
+    // MARK: Moving on
+
+    private func finished() {
+        guard let entry else { return }
+        if isLive { return fail("This channel stopped.") }
+        if repeatMode == .one, !sync.isActive {
+            Task { await load(index, position: 0) }
+            return
+        }
+        lastPosition = duration
+        if sleepTimer == .endOfItem {
+            setSleepTimer(nil)
+            return closeAfterFinish()
+        }
+        if sync.isActive { return sync.requestNext(automatic: true) }
+        let isLast = index + 1 >= queue.count
+        if isLast, repeatMode != .all { return closeAfterFinish() }
+        if entry.item.type == "Episode" {
+            guard preferences.playNext else { return closeAfterFinish() }
+            autoplayed += 1
+            if preferences.stillWatchingAfter > 0, autoplayed >= preferences.stillWatchingAfter {
+                reportStop()
+                asksStillWatching = true
+                return
+            }
+        }
+        advance(to: isLast ? 0 : index + 1, automatic: true)
+    }
+
+    func keepWatching() {
+        asksStillWatching = false
+        autoplayed = 0
+        advance(to: min(index + 1, queue.count - 1))
+    }
+
+    private func closeAfterFinish() {
+        let wasAudio = isAudio
+        reportStop()
+        if wasAudio {
+            // Leave the queue in place so it can be started again.
+            player?.pause()
+            nowPlaying.stateChanged()
+        } else {
+            stop()
+        }
+    }
+
+    private func startTicking() {
+        beatTask?.cancel()
+        beatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.beat()
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        tickTask?.cancel()
+        tickTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                self?.tick()
+            }
+        }
+    }
+
+    private func tick() {
+        // A server that can't convert something may only ever answer with errors, which the player keeps skipping past.
+        if isActive, isPreparing, error == nil, !airPlay.isActive, let openedAt, Date().timeIntervalSince(openedAt) > 60 {
+            self.openedAt = nil
+            recover(from: "The server didn't send anything to play.")
+        }
+        guard isActive, !isPreparing else { return }
+        let time = position
+        if isLive, Date().timeIntervalSince(clock) >= 15 {
+            clock = .now
+            if let end = program?.programEnd, end < clock { refreshProgram() }
+        }
+        if time > 0 { lastPosition = time }
+        if airPlay.isActive, !reportedStart, time > 0 { reportStart() }
+        if !isPaused, Date().timeIntervalSince(lastReport) >= 10 { report() }
+        guard !isPaused, !sync.isActive else { return }
+        for segment in segments where time >= segment.start && time < segment.end - 1 && !skipped.contains(segment.id ?? "") {
+            guard preferences.segmentActions[segment.type ?? ""] == .skip else { continue }
+            leave(segment)
+            break
+        }
+    }
+
+    /// Finds out what a channel shows next once a programme ends.
+    private func refreshProgram() {
+        guard let client, let id = item?.id else { return }
+        let generation = loadGeneration
+        Task {
+            guard let fresh = try? await client.item(id), generation == loadGeneration else { return }
+            item?.currentProgram = fresh.currentProgram
+            nowPlaying.itemChanged()
+        }
+    }
+
+    // MARK: Tracks
+
+    private func chooseTracks(in source: MediaSource, audio: Int?, subtitle: Int?) {
+        audioIndex = audio ?? Self.match(userTracks?.audio, in: source.audio) ?? source.defaultAudioStreamIndex ?? source.audio.first?.index
+        if let subtitle {
+            subtitleIndex = subtitle >= 0 ? subtitle : nil
+        } else if userTracks?.subtitlesOff == true {
+            subtitleIndex = nil
+        } else {
+            let standard = source.defaultSubtitleStreamIndex.flatMap { $0 >= 0 ? $0 : nil }
+            subtitleIndex = Self.match(userTracks?.subtitle, in: source.subtitles) ?? standard
+        }
+    }
+
+    /// Finds the closest track in another episode: same language and title, then same language.
+    static func match(_ wanted: MediaStream?, in streams: [MediaStream]) -> Int? {
+        guard let wanted else { return nil }
+        let sameLanguage = streams.filter { $0.language == wanted.language }
+        let kind = sameLanguage.filter { ($0.isForced ?? false) == (wanted.isForced ?? false) && ($0.isHearingImpaired ?? false) == (wanted.isHearingImpaired ?? false) }
+        return (kind.first { $0.title == wanted.title && $0.codec == wanted.codec } ?? kind.first { $0.title == wanted.title } ?? kind.first ?? sameLanguage.first)?.index
+    }
+
+    private func applyTracksIfReady() {
+        guard !tracksApplied, let player, !player.mediaInformation.tracks.isEmpty else { return }
+        tracksApplied = true
+        if method == .direct {
+            if let id = trackID(for: audioIndex, type: .audio), player.audioTracks.first(where: \.isSelected)?.id != id { player.selectTrack(id) }
+        }
+        applySubtitle(subtitleIndex, role: .primary)
+        if secondSubtitleIndex != nil { applySubtitle(secondSubtitleIndex, role: .secondary) }
+        if audioDelay != 0 { player.setAudioDelay(.seconds(audioDelay)) }
+        if subtitleDelay != 0 { player.setSubtitleDelay(.seconds(subtitleDelay)) }
+        applyFit()
+    }
+
+    /// Pairs the server's stream with mpv's track by position, because the two number them differently.
+    private func trackID(for index: Int?, type: MPVTrackType) -> MPVMediaTrackIdentifier? {
+        guard let index, let source, let player else { return nil }
+        let streams = (type == .audio ? source.audio : source.subtitles).filter { $0.isExternal != true }.sorted { ($0.index ?? 0) < ($1.index ?? 0) }
+        let tracks = (type == .audio ? player.audioTracks : player.subtitleTracks).filter { !$0.isExternal }
+        guard let place = streams.firstIndex(where: { $0.index == index }), tracks.indices.contains(place) else { return nil }
+        return tracks[place].id
+    }
+
+    func selectAudio(_ index: Int) {
+        guard index != audioIndex, let source else { return }
+        audioIndex = index
+        if userTracks == nil { userTracks = UserTracks() }
+        userTracks?.audio = source.audio.first { $0.index == index }
+        if airPlay.isActive || method != .direct { reload() } else if let id = trackID(for: index, type: .audio) { player?.selectTrack(id) }
+        report()
+    }
+
+    func selectSubtitle(_ index: Int?) {
+        guard index != subtitleIndex, let source else { return }
+        let old = source.subtitles.first { $0.index == subtitleIndex }
+        subtitleIndex = index
+        if userTracks == nil { userTracks = UserTracks() }
+        userTracks?.subtitle = source.subtitles.first { $0.index == index }
+        userTracks?.subtitlesOff = index == nil
+        let new = source.subtitles.first { $0.index == index }
+        // Burnt-in subtitles are part of the transcoded picture, so changing them needs a new stream.
+        if airPlay.isActive || (method != .direct && [old, new].contains { $0?.deliveryMethod == "Encode" || ($0 != nil && preferences.burnInSubtitles) }) {
+            reload()
+        } else {
+            applySubtitle(index, role: .primary)
+        }
+        report()
+    }
+
+    func selectSecondSubtitle(_ index: Int?) {
+        secondSubtitleIndex = index
+        applySubtitle(index, role: .secondary)
+    }
+
+    private func applySubtitle(_ index: Int?, role: MPVSubtitleRole) {
+        guard let player, let source else { return }
+        guard let index, let stream = source.subtitles.first(where: { $0.index == index }) else {
+            player.selectSubtitle(nil, for: role)
+            if role == .primary { captions = TextSubtitleSnapshot() }
+            return
+        }
+        if method == .direct, stream.isExternal != true, let id = trackID(for: index, type: .subtitle) {
+            player.selectSubtitle(id, for: role)
+            return
+        }
+        if stream.deliveryMethod == "Encode" { return }
+        let key = "subtitle-\(index)"
+        if let loaded = player.subtitleTracks.first(where: { $0.clientID == key }) {
+            player.selectSubtitle(loaded.id, for: role)
+            return
+        }
+        guard let url = subtitleURL(stream, source: source) else { return }
+        let track = MPVExternalTrack(url: url, type: .subtitle, clientID: key, title: stream.title, language: stream.language,
+                                     selection: role == .primary ? .selected : .secondarySubtitle)
+        Task {
+            do { _ = try await player.loadExternalTrack(track) } catch {
+                NSLog("Bloom: subtitle failed: %@", error.localizedDescription)
+                message = "Those subtitles couldn't be loaded."
+            }
+        }
+    }
+
+    func subtitleURL(_ stream: MediaStream, source: MediaSource) -> URL? {
+        guard let client, let id = entry?.item.id, let index = stream.index else { return nil }
+        if isOffline { return Downloads.shared.subtitle(index, for: id) }
+        if let path = stream.deliveryUrl, !path.isEmpty { return client.resolve(path) }
+        return client.url("/Videos/\(id)/\(source.id ?? id)/Subtitles/\(index)/0/Stream.\(stream.fileFormat)", ["ApiKey": client.token])
+    }
+
+    func setSubtitleDelay(_ seconds: Double) {
+        subtitleDelay = (seconds * 10).rounded() / 10
+        player?.setSubtitleDelay(.seconds(subtitleDelay))
+    }
+
+    func setAudioDelay(_ seconds: Double) {
+        audioDelay = (seconds * 20).rounded() / 20
+        player?.setAudioDelay(.seconds(audioDelay))
+    }
+
+    /// Adds a subtitle file from this Mac.
+    func addSubtitleFile(_ url: URL) {
+        subtitleIndex = nil
+        player?.loadExternalSubtitle(url)
+    }
+
+    /// Reads the item's streams again after subtitles are downloaded to the server.
+    @discardableResult
+    func refreshStreams(selectNewSubtitle: Bool) async -> Bool {
+        guard let client, let id = entry?.item.id, let old = source else { return false }
+        let known = Set(old.subtitles.compactMap(\.path))
+        guard let fresh = try? await client.item(id), let updated = fresh.mediaSources?.first(where: { $0.id == old.id }) else { return false }
+        source?.mediaStreams = updated.mediaStreams
+        guard selectNewSubtitle, let added = updated.subtitles.first(where: { $0.isExternal == true && !known.contains($0.path ?? "") }) else { return false }
+        selectSubtitle(added.index)
+        return true
+    }
+
+    func applyFit() {
+        guard let player else { return }
+        player.setProperty("keepaspect", to: fit == .stretch ? "no" : "yes")
+        player.setProperty("panscan", to: fit == .fill ? "1" : "0")
+        player.videoGravity = switch fit { case .fit: .resizeAspect; case .fill: .resizeAspectFill; case .stretch: .resize }
+    }
+
+    // MARK: Reporting to the server
+
+    private struct Report: Encodable, Sendable {
+        struct Entry: Encodable, Sendable { var id: String; var playlistItemId: String }
+        var itemId: String
+        var mediaSourceId: String?
+        var playSessionId: String?
+        var liveStreamId: String?
+        var positionTicks: Int64
+        var isPaused: Bool?
+        var isMuted: Bool?
+        var canSeek: Bool?
+        var volumeLevel: Int?
+        var audioStreamIndex: Int?
+        var subtitleStreamIndex: Int?
+        var playMethod: String?
+        var repeatMode: String?
+        var playbackOrder: String?
+        var playlistItemId: String?
+        var nowPlayingQueue: [Entry]?
+    }
+
+    private func makeReport(full: Bool) -> Report? {
+        guard let entry, let source else { return nil }
+        var report = Report(itemId: entry.item.id, mediaSourceId: source.id, playSessionId: playSession, liveStreamId: source.liveStreamId,
+                            positionTicks: Int64(lastPosition * ticksPerSecond), playlistItemId: "playlistItem\(index)")
+        if full {
+            report.isPaused = isPaused
+            report.isMuted = isMuted
+            report.canSeek = !isLive
+            report.volumeLevel = Int(volume)
+            report.audioStreamIndex = audioIndex
+            report.subtitleStreamIndex = subtitleIndex ?? -1
+            report.playMethod = method.rawValue
+            report.repeatMode = repeatMode.rawValue
+            report.playbackOrder = isShuffled ? "Shuffle" : "Default"
+            report.nowPlayingQueue = queue.prefix(200).enumerated().map { .init(id: $1.item.id, playlistItemId: "playlistItem\($0)") }
+        }
+        return report
+    }
+
+    private func send(_ path: String, _ report: Report?) {
+        guard let client, let report else { return }
+        Task { try? await client.post(path, body: report) }
+    }
+
+    private func reportStart() {
+        guard !reportedStart, source != nil else { return }
+        reportedStart = true
+        lastReport = .now
+        send("/Sessions/Playing", makeReport(full: true))
+    }
+
+    func report() {
+        guard reportedStart else { return }
+        lastReport = .now
+        lastPosition = position > 0 ? position : lastPosition
+        send("/Sessions/Playing/Progress", makeReport(full: true))
+        nowPlaying.stateChanged()
+    }
+
+    /// Saves the resume point. Safe to call more than once.
+    func reportStop() {
+        guard reportedStart, let client, let report = makeReport(full: false) else { return }
+        reportedStart = false
+        let transcoding = method != .direct, session = playSession, live = source?.liveStreamId, closes = source?.requiresClosing == true
+        let id = report.itemId, place = lastPosition, isFinished = duration > 0 && lastPosition > duration * 0.9
+        Task {
+            do { try await client.post("/Sessions/Playing/Stopped", body: report) }
+            catch JellyfinError.unreachable { Downloads.shared.keepPlace(place, of: id, isFinished: isFinished) } catch {}
+            if transcoding, let session {
+                _ = try? await client.data("DELETE", "/Videos/ActiveEncodings", ["deviceId": client.deviceID, "playSessionId": session])
+            }
+            if closes, let live { try? await client.post("/LiveStreams/Close", ["liveStreamId": live]) }
+            onLibraryChange?()
+        }
+    }
+
+    /// Waits for the last report to go out before the app quits.
+    func finishBeforeQuitting() async {
+        guard reportedStart, let client, let report = makeReport(full: false) else { return }
+        reportedStart = false
+        try? await client.post("/Sessions/Playing/Stopped", body: report)
+    }
+
+    private func keepAwake(_ on: Bool) {
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
+        guard on else { return }
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: isAudio ? .userInitiatedAllowingIdleSystemSleep.union(.idleSystemSleepDisabled) : [.userInitiated, .idleDisplaySleepDisabled],
+            reason: "Playing media"
+        )
+    }
+}
+
+extension Collection {
+    subscript(safe index: Index) -> Element? { indices.contains(index) ? self[index] : nil }
+}
+
+extension JellyfinClient {
+    /// Whether the server is on this network, which decides between the home and away quality settings.
+    func isOnLocalNetwork() async -> Bool {
+        guard let host = base.host() else { return true }
+        return await Task.detached {
+            var hints = addrinfo()
+            hints.ai_socktype = SOCK_STREAM
+            var list: UnsafeMutablePointer<addrinfo>?
+            guard getaddrinfo(host, nil, &hints, &list) == 0 else { return true }
+            defer { freeaddrinfo(list) }
+            var current = list
+            while let entry = current {
+                defer { current = entry.pointee.ai_next }
+                var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                guard getnameinfo(entry.pointee.ai_addr, entry.pointee.ai_addrlen, &name, socklen_t(name.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+                if Self.isPrivate(String(cString: name)) { return true }
+            }
+            return false
+        }.value
+    }
+
+    static func isPrivate(_ address: String) -> Bool {
+        if address == "::1" || address.hasPrefix("fe80") || address.hasPrefix("fd") || address.hasPrefix("fc") { return true }
+        let parts = address.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        return parts[0] == 10 || parts[0] == 127 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16 ... 31).contains(parts[1]))
+    }
+}

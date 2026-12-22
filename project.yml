@@ -1,0 +1,56 @@
+name: Bloom
+options:
+  bundleIdPrefix: dev.moulik
+  deploymentTarget: { macOS: "15.0" }
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    DEAD_CODE_STRIPPING: YES
+packages:
+  MPVUI: { path: Packages/MPVUI }
+targets:
+  Bloom:
+    type: application
+    platform: macOS
+    sources:
+      - { path: App, excludes: [Fonts] }
+      - { path: App/Fonts, type: folder }
+    dependencies:
+      - { package: MPVUI, product: MPVUI }
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Bloom
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.entertainment
+        NSHumanReadableCopyright: ""
+        NSLocalNetworkUsageDescription: Bloom finds and connects to Jellyfin servers on your network.
+        # Many home servers have no certificate.
+        NSAppTransportSecurity: { NSAllowsArbitraryLoads: true }
+        ATSApplicationFontsPath: Fonts
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moulik.Bloom
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: App/Bloom.entitlements
+        CODE_SIGN_STYLE: Manual
+        GENERATE_INFOPLIST_FILE: NO
+      configs:
+        Debug: { PRODUCT_BUNDLE_IDENTIFIER: dev.moulik.Bloom.debug, PRODUCT_NAME: Bloom, SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG }
+  BloomTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests]
+    dependencies: [{ target: Bloom }]
+    settings: { base: { GENERATE_INFOPLIST_FILE: YES, CODE_SIGN_STYLE: Manual } }
+schemes:
+  Bloom:
+    build: { targets: { Bloom: all, BloomTests: [test] } }
+    run: { config: Debug }
+    test: { config: Debug, targets: [BloomTests] }
