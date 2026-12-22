@@ -16,12 +16,13 @@ struct BloomApp: App {
         .windowBackgroundDragBehavior(.disabled)
         .defaultSize(width: 1440, height: 900)
         .windowResizability(.contentMinSize)
-        .commands { BloomCommands(model: model) }
+        .commands { BloomCommands(model: model, updates: delegate.updates) }
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     var model: AppModel?
+    let updates = Updates()
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { true }
 
@@ -43,9 +44,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct BloomCommands: Commands {
     let model: AppModel
+    let updates: Updates
 
     var body: some Commands {
         let playback = model.playback
+        CommandGroup(after: .appInfo) { if updates.isAvailable { Button("Check for updates…") { updates.check() } } }
         CommandGroup(replacing: .appSettings) { Button("Settings…") { model.jump(to: .settings) }.keyboardShortcut(",").disabled(model.client == nil) }
         CommandGroup(replacing: .newItem) {}
         CommandGroup(after: .toolbar) {

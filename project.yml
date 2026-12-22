@@ -12,6 +12,7 @@ settings:
     DEAD_CODE_STRIPPING: YES
 packages:
   MPVUI: { path: Packages/MPVUI }
+  Sparkle: { url: https://github.com/sparkle-project/Sparkle, from: 2.6.0 }
 targets:
   Bloom:
     type: application
@@ -21,6 +22,7 @@ targets:
       - { path: App/Fonts, type: folder }
     dependencies:
       - { package: MPVUI, product: MPVUI }
+      - { package: Sparkle }
     info:
       path: App/Info.plist
       properties:
@@ -33,6 +35,10 @@ targets:
         # Many home servers have no certificate.
         NSAppTransportSecurity: { NSAllowsArbitraryLoads: true }
         ATSApplicationFontsPath: Fonts
+        # Without a key, which only release builds have, the app doesn't look for updates.
+        SUFeedURL: $(UPDATE_FEED)
+        SUPublicEDKey: $(UPDATE_KEY)
+        SUEnableAutomaticChecks: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.moulik.Bloom
@@ -41,6 +47,8 @@ targets:
         CODE_SIGN_ENTITLEMENTS: App/Bloom.entitlements
         CODE_SIGN_STYLE: Manual
         GENERATE_INFOPLIST_FILE: NO
+        UPDATE_FEED: ""
+        UPDATE_KEY: ""
       configs:
         Debug: { PRODUCT_BUNDLE_IDENTIFIER: dev.moulik.Bloom.debug, PRODUCT_NAME: Bloom, SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG }
   BloomTests:
