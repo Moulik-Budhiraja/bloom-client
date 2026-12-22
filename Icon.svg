@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<defs>
+<linearGradient id="plate" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2A2D32"/><stop offset="1" stop-color="#0E0F11"/></linearGradient>
+<linearGradient id="petal" gradientUnits="userSpaceOnUse" x1="364" y1="370" x2="660" y2="280"><stop offset="0" stop-color="#FFE6C4"/><stop offset=".45" stop-color="#FFB27A"/><stop offset="1" stop-color="#EE5350"/></linearGradient>
+<radialGradient id="heart" gradientUnits="userSpaceOnUse" cx="512" cy="490" r="170"><stop offset="0" stop-color="#FFF6E8"/><stop offset="1" stop-color="#FFDDB5"/></radialGradient>
+<clipPath id="left"><rect x="300" y="150" width="212" height="362"/></clipPath>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#plate)"/>
+<g transform="rotate(0 512 512)"><circle cx="512" cy="340" r="148" fill="url(#petal)" /></g><g transform="rotate(72 512 512)"><circle cx="512" cy="340" r="148" fill="url(#petal)" /></g><g transform="rotate(144 512 512)"><circle cx="512" cy="340" r="148" fill="url(#petal)" /></g><g transform="rotate(216 512 512)"><circle cx="512" cy="340" r="148" fill="url(#petal)" /></g><g transform="rotate(288 512 512)"><circle cx="512" cy="340" r="148" fill="url(#petal)" /></g><g transform="rotate(0 512 512)" clip-path="url(#left)"><circle cx="512" cy="340" r="148" fill="url(#petal)"/></g>
+<circle cx="512" cy="512" r="152" fill="url(#heart)"/>
+<polygon points="612.0,512.0 480.0,588.2 480.0,435.8" fill="#17191C" stroke="#17191C" stroke-width="46" stroke-linejoin="round"/>
+</svg>
