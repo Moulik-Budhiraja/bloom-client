@@ -1,4 +1,162 @@
 import XCTest
 @testable import Bloom
 
-final class ModelTests: XCTestCase {}
+final class ModelTests: XCTestCase {
+    private func item(_ json: String) throws -> Item { try JSONDecoder.jellyfin.decode(Item.self, from: Data(json.utf8)) }
+    private func stream(_ json: String) throws -> MediaStream { try JSONDecoder.jellyfin.decode(MediaStream.self, from: Data(json.utf8)) }
+
+    func testDatesWithSevenDigits() {
+        XCTAssertEqual(parseDate("2026-12-22T10:30:00.1234567Z")!.timeIntervalSince(parseDate("2026-12-22T10:30:00Z")!), 0.1234567, accuracy: 0.0001)
+        XCTAssertEqual(parseDate("2026-12-22T10:30:00+02:00"), parseDate("2026-12-22T08:30:00Z"))
+        // 10.8 leaves the zone out of some dates.
+        XCTAssertEqual(parseDate("2026-12-22T08:30:00.0000000"), parseDate("2026-12-22T08:30:00Z"))
+        XCTAssertNil(parseDate("soon"))
+    }
+
+    func testMusicGenresStartWithACapital() {
+        XCTAssertEqual(Item(id: "1", name: "trip hop", type: "MusicGenre").title, "Trip hop")
+        XCTAssertEqual(Item(id: "1", name: "eraserhead", type: "Movie").title, "eraserhead")
+    }
+
+    func testArtistsHaveNoYear() {
+        var artist = Item(id: "1", name: "Björk", type: "MusicArtist")
+        artist.productionYear = 1965
+        XCTAssertEqual(artist.subtitle, "")
+        artist.type = "Movie"
+        XCTAssertEqual(artist.subtitle, "1965")
+    }
+
+    func testEpisodeCodes() throws {
+        XCTAssertEqual(try item(#"{"Id":"1","Type":"Episode","ParentIndexNumber":2,"IndexNumber":5}"#).episodeCode, "S2 E5")
+        XCTAssertEqual(try item(#"{"Id":"1","Type":"Episode","ParentIndexNumber":2,"IndexNumber":5,"IndexNumberEnd":6}"#).episodeCode, "S2 E5–6")
+        XCTAssertEqual(try item(#"{"Id":"1","Type":"Episode","ParentIndexNumber":0,"IndexNumber":3}"#).episodeCode, "Special 3")
+        XCTAssertNil(try item(#"{"Id":"1","Type":"Episode"}"#).episodeCode)
+    }
+
+    func testShowYears() throws {
+        XCTAssertEqual(try item(#"{"Id":"1","Type":"Series","ProductionYear":2022,"Status":"Continuing"}"#).yearLine, "2022 – Present")
+        XCTAssertEqual(try item(#"{"Id":"1","Type":"Series","ProductionYear":2008,"Status":"Ended","EndDate":"2013-09-29T00:00:00Z"}"#).yearLine, "2008 – 2013")
+        XCTAssertEqual(try item(#"{"Id":"1","Type":"Series","ProductionYear":2019,"Status":"Ended","EndDate":"2019-06-03T00:00:00Z"}"#).yearLine, "2019")
+    }
+
+    func testPictureLabels() throws {
+        let wide = try stream(#"{"Type":"Video","Width":3840,"Height":1600,"VideoRange":"HDR","VideoRangeType":"DOVIWithHDR10"}"#)
+        XCTAssertEqual(wide.resolution, "4K")
+        XCTAssertEqual(wide.rangeLabel, "Dolby Vision")
+        XCTAssertTrue(wide.isHDR)
+        // 10.8 has no range type, only the transfer curve.
+        XCTAssertEqual(try stream(#"{"Type":"Video","ColorTransfer":"smpte2084"}"#).rangeLabel, "HDR10")
+        XCTAssertNil(try stream(#"{"Type":"Video","VideoRange":"SDR","VideoRangeType":"SDR"}"#).rangeLabel)
+    }
+
+    @MainActor func testVersionNames() throws {
+        func source(_ id: String, _ name: String, _ width: Int) throws -> MediaSource {
+            try JSONDecoder.jellyfin.decode(MediaSource.self, from: Data(#"{"Id":"\#(id)","Name":"\#(name)","MediaStreams":[{"Type":"Video","Width":\#(width),"Height":\#(width * 9 / 16)}]}"#.utf8))
+        }
+        XCTAssertEqual(AppModel.versionNames([try source("a", "Film", 3840), try source("b", "Film", 1920)]), ["4K", "1080p"])
+        XCTAssertEqual(AppModel.versionNames([try source("a", "Director's cut", 1920), try source("b", "Theatrical", 1920)]), ["Director's cut", "Theatrical"])
+        XCTAssertEqual(AppModel.versionNames([try source("a", "Film", 1920), try source("b", "Film", 1920)]), ["Film (1)", "Film (2)"])
+    }
+
+    func testTimes() {
+        XCTAssertEqual(Format.clock(65), "1:05")
+        XCTAssertEqual(Format.clock(3 * 3600 + 5), "3:00:05")
+        XCTAssertEqual(Format.clock(.nan), "0:00")
+        XCTAssertEqual(Format.left(59), "1 min left")
+        XCTAssertEqual(Format.left(7200), "2 hr left")
+        XCTAssertEqual(Format.runtime(148 * 60), "2h 28m")
+    }
+
+    /// Lists where a film's versions each have a place show it once, with the place.
+    @MainActor func testContinueWatchingShowsATitleOnce() {
+        var untouched = Item(id: "a", name: "Dune", type: "Movie"), started = Item(id: "b", name: "Dune", type: "Movie")
+        untouched.productionYear = 2021
+        started.productionYear = 2021
+        started.userData = UserData(playbackPositionTicks: 900)
+        var older = Item(id: "c", name: "Dune", type: "Movie")
+        older.productionYear = 1984
+        XCTAssertEqual(HomePage.withoutVersions([untouched, started, older]).map(\.id), ["b", "c"])
+    }
+
+    @MainActor func testPeopleAreListedOnceWithDirectorsFirst() throws {
+        let people = try JSONDecoder.jellyfin.decode([Person].self, from: Data("""
+        [{"Id":"1","Name":"Bradley Cooper","Role":"Jack","Type":"Actor"},{"Id":"2","Name":"Lady Gaga","Role":"Ally","Type":"Actor"},
+         {"Id":"1","Name":"Bradley Cooper","Type":"Director"},{"Id":"1","Name":"Bradley Cooper","Type":"Writer"}]
+        """.utf8))
+        let credits = DetailPage.oneTileEach(people)
+        XCTAssertEqual(credits.map(\.person.id), ["1", "2"])
+        XCTAssertEqual(credits[0].roles, ["Director", "Jack", "Writer"])
+    }
+}
+
+final class ServerTests: XCTestCase {
+    func testVersionsCompareByNumber() {
+        XCTAssertLessThan(ServerVersion("10.8.13"), ServerVersion("10.10.0"))
+        XCTAssertGreaterThanOrEqual(ServerVersion("12.4"), ServerVersion("12.4.0"))
+        XCTAssertFalse(JellyfinClient(base: URL(string: "http://a")!, version: "10.8.10").isModern)
+        XCTAssertTrue(JellyfinClient(base: URL(string: "http://a")!, version: "10.9.0").isModern)
+    }
+
+    func testTypedAddresses() {
+        XCTAssertEqual(Discovery.candidates(for: "192.168.1.5").first?.absoluteString, "http://192.168.1.5:8096")
+        XCTAssertEqual(Discovery.candidates(for: "media.example.com").first?.absoluteString, "https://media.example.com")
+        XCTAssertEqual(Discovery.candidates(for: "https://media.example.com/jellyfin/web/index.html").map(\.absoluteString), ["https://media.example.com/jellyfin"])
+        XCTAssertEqual(Discovery.candidates(for: "https://media.example.com/web/#/home.html").map(\.absoluteString), ["https://media.example.com"])
+        XCTAssertTrue(Discovery.candidates(for: "not an address").isEmpty)
+        XCTAssertTrue(Discovery.candidates(for: " ").isEmpty)
+    }
+
+    func testAddressesKeepTheirPathAndEscapes() {
+        let client = JellyfinClient(base: URL(string: "https://example.com/jellyfin/")!)
+        XCTAssertEqual(client.url("/Items", ["searchTerm": "a+b & c"]).absoluteString, "https://example.com/jellyfin/Items?searchTerm=a%2Bb%20%26%20c")
+        XCTAssertEqual(client.resolve("/videos/1/master.m3u8?x=1")?.absoluteString, "https://example.com/jellyfin/videos/1/master.m3u8?x=1")
+    }
+
+    /// Two people on one Mac would otherwise sign each other out, because a server keeps one token per device.
+    func testEachUserIsADeviceOfTheirOwn() {
+        let base = URL(string: "http://a")!
+        XCTAssertNotEqual(JellyfinClient(base: base, userID: "11111111aa").deviceID, JellyfinClient(base: base, userID: "22222222aa").deviceID)
+    }
+
+    /// 10.8 restarts the clock of MP4 segments after a seek.
+    func testOldServersAreAskedForTransportStreams() {
+        let old = DeviceProfile.mpv(bitrate: 0, startsClockAgain: true).transcodingProfiles.filter { $0.type == "Video" }
+        XCTAssertEqual(old.map(\.container), ["ts"])
+        XCTAssertEqual(old.first?.videoCodec, "h264")
+        XCTAssertEqual(DeviceProfile.mpv(bitrate: 0).transcodingProfiles.first?.container, "mp4")
+        XCTAssertEqual(DeviceProfile.airPlay(bitrate: 0, startsClockAgain: true).transcodingProfiles.first?.container, "ts")
+    }
+
+    func testIntrosFromThePlugin() async throws {
+        let server = try FakeServer { request in
+            switch request.path {
+            case "/Episode/both/IntroSkipperSegments": .json(#"{"Introduction":{"EpisodeId":"both","Valid":true,"IntroStart":10.5,"IntroEnd":40},"Credits":{"Valid":false,"IntroStart":0,"IntroEnd":0}}"#)
+            case "/Episode/old/IntroTimestamps/v1": .json(#"{"EpisodeId":"old","Valid":true,"IntroStart":5,"IntroEnd":35}"#)
+            default: .status(404)
+            }
+        }
+        let client = JellyfinClient(base: server.url, version: "10.8.10")
+        let both = await client.segments("both"), old = await client.segments("old"), none = await client.segments("none")
+        XCTAssertEqual(both.map(\.type), ["Intro"])
+        XCTAssertEqual(both.first?.start, 10.5)
+        XCTAssertEqual(old.first?.end, 35)
+        XCTAssertTrue(none.isEmpty)
+    }
+
+    func testIntrosFromTheServer() async throws {
+        let server = try FakeServer { request in
+            request.path == "/MediaSegments/1" ? .json(#"{"Items":[{"Id":"a","Type":"Recap","StartTicks":0,"EndTicks":300000000}],"TotalRecordCount":1}"#) : .status(404)
+        }
+        let found = await JellyfinClient(base: server.url, version: "12.4.0").segments("1")
+        XCTAssertEqual(found.map(\.end), [30])
+        XCTAssertEqual(server.requests.count, 1)
+    }
+
+    func testErrorsSayWhatHappened() async throws {
+        let server = try FakeServer { .status($0.path == "/a" ? 401 : 500) }
+        let client = JellyfinClient(base: server.url)
+        do { _ = try await client.data("GET", "/a"); XCTFail("expected an error") } catch { XCTAssertEqual(error as? JellyfinError, .unauthorized) }
+        do { _ = try await client.data("GET", "/b"); XCTFail("expected an error") } catch { XCTAssertEqual(error as? JellyfinError, .server(500, "")) }
+        do { _ = try await JellyfinClient(base: URL(string: "http://127.0.0.1:1")!).data("GET", "/c"); XCTFail("expected an error") } catch { XCTAssertEqual(error as? JellyfinError, .unreachable) }
+    }
+}

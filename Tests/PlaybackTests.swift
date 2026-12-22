@@ -1,0 +1,135 @@
+import XCTest
+@testable import Bloom
+
+/// Plays silent files from a pretend server.
+@MainActor
+final class PlaybackTests: XCTestCase {
+    private var manager: PlaybackManager!
+
+    /// Items are named by their length in seconds: "song-3" is a three-second file. Ones starting with "broken" have no file.
+    private func server(sourceTicks: Int64? = nil) throws -> FakeServer {
+        try FakeServer { request in
+            let words = request.path.split(separator: "/").map(String.init)
+            guard let id = words.first(where: { $0.contains("-") }) else { return request.path == "/GetUtcTime" ? .status(500) : .json("{}") }
+            let seconds = Int(id.split(separator: "-").last ?? "") ?? 1
+            let kind = id.hasPrefix("song") ? "Audio" : id.hasPrefix("episode") ? "Episode" : "Movie"
+            let item = #"{"Id":"\#(id)","Name":"\#(id)","Type":"\#(kind)","RunTimeTicks":\#(seconds * 10_000_000)}"#
+            if request.path.hasSuffix("/PlaybackInfo") {
+                let converts = (request.json["EnableDirectPlay"] as? Bool) == false
+                let ticks = sourceTicks ?? Int64(seconds) * 10_000_000
+                return .json(#"{"MediaSources":[{"Id":"\#(id)","Container":"wav","RunTimeTicks":\#(ticks),"SupportsDirectPlay":\#(!converts),"SupportsTranscoding":true,"TranscodingUrl":"/videos/\#(id)/master.m3u8","MediaStreams":[]}],"PlaySessionId":"s"}"#)
+            }
+            if request.path.contains("/stream") { return id.hasPrefix("broken") ? .status(404) : .data(silence(seconds: seconds)) }
+            if request.path.contains("/master.m3u8") { return .status(500) }
+            if words.count <= 4, words.contains("Items") { return .json(item) }
+            return .status(404)
+        }
+    }
+
+    private func start(_ server: FakeServer) {
+        let defaults = UserDefaults(suiteName: "tests")!
+        defaults.removePersistentDomain(forName: "tests")
+        let preferences = Preferences(defaults: defaults)
+        preferences.muted = true
+        manager = PlaybackManager(preferences: preferences)
+        manager.use(JellyfinClient(base: server.url, token: "t", userID: "user", version: "12.4.0"))
+    }
+
+    override func tearDown() async throws {
+        manager?.stop()
+        manager = nil
+    }
+
+    private func item(_ id: String) -> Item {
+        var item = Item(id: id, name: id, type: id.hasPrefix("song") ? "Audio" : id.hasPrefix("episode") ? "Episode" : "Movie")
+        item.runTimeTicks = 10_000_000 * (Int64(id.split(separator: "-").last ?? "") ?? 1)
+        return item
+    }
+
+    private func ids(_ requests: [FakeServer.Request]) -> [String] { requests.compactMap { $0.json["ItemId"] as? String } }
+
+    func testAnAlbumPlaysThroughAndIsReported() async throws {
+        let server = try server()
+        start(server)
+        manager.play([item("song-2"), item("songb-2")])
+        let moved = await eventually { self.manager.index == 1 && self.manager.position > 0.5 }
+        XCTAssertTrue(moved)
+        let finished = await eventually { self.ids(server.requests(to: "/Sessions/Playing/Stopped")).count >= 2 }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing")), ["song-2", "songb-2"])
+        XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing/Stopped")), ["song-2", "songb-2"])
+    }
+
+    func testPlayingSomethingElseEndsTheFirst() async throws {
+        let server = try server()
+        start(server)
+        manager.play([item("song-30")])
+        _ = await eventually { self.manager.position > 0.5 }
+        manager.play([item("songb-30")])
+        let changed = await eventually { self.manager.openedID == "songb-30" && self.manager.position > 0.3 && self.manager.position < 5 }
+        XCTAssertTrue(changed)
+        XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing/Stopped")), ["song-30"])
+        XCTAssertEqual(manager.entry?.item.id, "songb-30")
+    }
+
+    func testAnotherVersionsLengthIsUsed() async throws {
+        let server = try server(sourceTicks: 120_000_000)
+        start(server)
+        manager.play([item("song-30")])
+        _ = await eventually { self.manager.source != nil }
+        XCTAssertEqual(manager.duration, 12)
+    }
+
+    /// Each failure arrives as several events. Every fallback must be tried once, in order, and then it must stop.
+    func testABrokenFileIsConvertedOnceAndThenGivenUp() async throws {
+        let server = try server()
+        start(server)
+        manager.play([item("broken-30")])
+        let gaveUp = await eventually(within: 40) { self.manager.error != nil }
+        XCTAssertTrue(gaveUp)
+        try await Task.sleep(for: .seconds(1))
+        let asked = server.requests(to: "/Items/broken-30/PlaybackInfo").map { $0.json["EnableDirectPlay"] as? Bool }
+        XCTAssertEqual(asked.filter { $0 == false }.count, 1)
+        XCTAssertEqual(asked.last, false)
+        XCTAssertLessThanOrEqual(asked.count, 3)
+        XCTAssertEqual(manager.isPreparing, false)
+    }
+
+    /// Playing from the question goes on to the next episode, and doesn't repeat the one that ended.
+    func testPlayAnswersStillWatching() async throws {
+        let server = try server()
+        start(server)
+        manager.preferences.stillWatchingAfter = 1
+        manager.play([item("episode-1"), item("episodeb-30")])
+        let asked = await eventually(within: 20) { self.manager.asksStillWatching }
+        XCTAssertTrue(asked)
+        XCTAssertEqual(manager.index, 0)
+        manager.togglePlay()
+        let went = await eventually { self.manager.openedID == "episodeb-30" && !self.manager.asksStillWatching }
+        XCTAssertTrue(went)
+    }
+
+    /// The server answers "ready" from the wrong place with another seek, so it may be sent only once the place is reached.
+    func testWatchingTogetherReportsReadyAtTheRightPlace() async throws {
+        let server = try server()
+        start(server)
+        manager.sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
+        XCTAssertTrue(manager.sync.isActive)
+        manager.sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"""
+        {"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","LastUpdate":"2026-01-01T00:00:00Z","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p1"}],"PlayingItemIndex":0,"StartPositionTicks":100000000}}
+        """#.utf8)))
+        let sent = await eventually(within: 15) { !server.requests(to: "/SyncPlay/Ready").isEmpty }
+        XCTAssertTrue(sent)
+        try await Task.sleep(for: .seconds(2))
+        let ready = server.requests(to: "/SyncPlay/Ready")
+        XCTAssertEqual(ready.count, 1)
+        XCTAssertEqual(Double(ready.first?.json["PositionTicks"] as? Int64 ?? 0) / ticksPerSecond, 10, accuracy: 0.4)
+        XCTAssertTrue(manager.isPaused)
+        // An older update that arrives late changes nothing.
+        manager.sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"""
+        {"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","LastUpdate":"2025-01-01T00:00:00Z","Playlist":[{"ItemId":"song-5","PlaylistItemId":"p0"}],"PlayingItemIndex":0,"StartPositionTicks":0}}
+        """#.utf8)))
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(manager.entry?.item.id, "song-30")
+    }
+}

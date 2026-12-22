@@ -4,11 +4,13 @@ import SwiftUI
 @main
 struct BloomApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var model = AppModel()
+    @State private var model = AppModel(defaults: Self.isTesting ? UserDefaults(suiteName: "tests.app")! : .standard)
+    /// Unit tests run inside the app, which should leave the signed-in accounts alone meanwhile.
+    private static let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
     var body: some Scene {
         Window("Bloom", id: "main") {
-            RootView().environment(model).onAppear { delegate.model = model }
+            if Self.isTesting { Color.black } else { RootView().environment(model).onAppear { delegate.model = model } }
         }
         .windowStyle(.hiddenTitleBar)
         .windowBackgroundDragBehavior(.disabled)

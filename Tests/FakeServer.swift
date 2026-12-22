@@ -1,0 +1,87 @@
+import Foundation
+import Network
+
+/// A tiny HTTP server that answers like Jellyfin, for tests that need one.
+final class FakeServer: @unchecked Sendable {
+    struct Request: Sendable { let method: String; let path: String; let query: [String: String]; let body: Data
+        var json: [String: Any] { (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:] }
+    }
+    enum Reply: Sendable { case json(String), data(Data), status(Int) }
+
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "fake server")
+    private let lock = NSLock()
+    private var seen: [Request] = []
+    private let answer: @Sendable (Request) -> Reply
+
+    var requests: [Request] { lock.withLock { seen } }
+    func requests(to path: String) -> [Request] { requests.filter { $0.path == path } }
+
+    init(_ answer: @escaping @Sendable (Request) -> Reply) throws {
+        self.answer = answer
+        listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { return }
+            connection.start(queue: queue)
+            read(connection, Data())
+        }
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.start(queue: queue)
+        _ = ready.wait(timeout: .now() + 5)
+    }
+
+    deinit { listener.cancel() }
+
+    var url: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)")! }
+
+    private func read(_ connection: NWConnection, _ received: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, isDone, error in
+            guard let self, error == nil else { return connection.cancel() }
+            var all = received
+            if let data { all.append(data) }
+            guard let end = all.range(of: Data("\r\n\r\n".utf8)) else { return isDone ? connection.cancel() : read(connection, all) }
+            let lines = String(decoding: all[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
+            func header(_ name: String) -> String? { lines.dropFirst().first { $0.lowercased().hasPrefix(name + ":") }.map { $0.dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces) } }
+            let body = all[end.upperBound...]
+            guard body.count >= Int(header("content-length") ?? "") ?? 0 else { return isDone ? connection.cancel() : read(connection, all) }
+            let words = lines[0].split(separator: " "), parts = URLComponents(string: String(words[1]))
+            let query = Dictionary((parts?.queryItems ?? []).map { ($0.name, $0.value ?? "") }) { $1 }
+            let request = Request(method: String(words[0]), path: parts?.path ?? "", query: query, body: Data(body))
+            lock.withLock { self.seen.append(request) }
+            connection.send(content: response(answer(request), range: header("range")), completion: .contentProcessed { _ in connection.cancel() })
+        }
+    }
+
+    private func response(_ reply: Reply, range: String?) -> Data {
+        func make(_ status: Int, _ type: String, _ body: Data, _ extra: String = "") -> Data {
+            Data("HTTP/1.1 \(status) X\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\(extra)\r\n".utf8) + body
+        }
+        switch reply {
+        case let .json(text): return make(200, "application/json", Data(text.utf8))
+        case let .status(code): return make(code, "text/html", Data())
+        case let .data(data):
+            guard let range, let start = Int(range.dropFirst(6).prefix { $0.isNumber }), start < data.count else { return make(200, "application/octet-stream", data, "Accept-Ranges: bytes\r\n") }
+            return make(206, "application/octet-stream", data.dropFirst(start), "Accept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n")
+        }
+    }
+}
+
+/// Silence as a WAV file.
+func silence(seconds: Int) -> Data {
+    let rate = 8000, size = rate * 2 * seconds
+    var data = Data("RIFF".utf8)
+    func add<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+    add(UInt32(36 + size)); data.append(Data("WAVEfmt ".utf8)); add(UInt32(16)); add(UInt16(1)); add(UInt16(1))
+    add(UInt32(rate)); add(UInt32(rate * 2)); add(UInt16(2)); add(UInt16(16)); data.append(Data("data".utf8)); add(UInt32(size))
+    data.append(Data(count: size))
+    return data
+}
+
+/// Waits for something to become true.
+@MainActor
+func eventually(within seconds: Double = 10, _ condition: () -> Bool) async -> Bool {
+    let end = Date().addingTimeInterval(seconds)
+    while Date() < end { if condition() { return true }; try? await Task.sleep(for: .milliseconds(50)) }
+    return condition()
+}

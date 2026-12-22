@@ -39,7 +39,7 @@ final class PlaybackManager {
     /// True from choosing something until its first frame.
     private(set) var isPreparing = false
     /// What the player really has open, which lags behind `item` while the next one is being fetched.
-    private var openedID: String?
+    private(set) var openedID: String?
     /// True while the player still holds the frame and clock of what was on before.
     /// Playing a download with no server to ask.
     @ObservationIgnored private var isOffline = false
