@@ -14,9 +14,10 @@ struct SettingsPage: View {
     var body: some View {
         PageScroll {
             VStack(alignment: .leading, spacing: 26) {
-                HStack(alignment: .firstTextBaseline, spacing: 18) {
-                    PageTitle("Settings")
-                    HStack(spacing: 0) { ForEach(Tab.allCases, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { tab = item } } }
+                AdaptiveStack(alignment: .firstTextBaseline, spacing: 18) {
+                    PlaceTitle("Settings")
+                    TabLine(tab: $tab)
+                        .padding(.leading, metrics.isCompact ? -11 : 0).padding(.trailing, metrics.isCompact ? -metrics.margin : 0)
                 }
                 switch tab {
                 case .playback: playback
@@ -57,7 +58,9 @@ struct SettingsPage: View {
             choice("Skip forward", [5, 10, 15, 30, 60].map { ("\($0) s", $0) }, \.skipForward)
             choice("Rewind when resuming", [("Off", 0), ("5 s", 5), ("10 s", 10), ("20 s", 20)], \.resumeRewind)
             toggle("Remember the speed", \.rememberSpeed)
+            #if os(macOS)
             toggle("Start in full screen", \.openFullScreen)
+            #endif
             toggle("Trailers before movies", \.cinemaMode)
         }
         SettingsBlock("Skipping") {
@@ -70,8 +73,16 @@ struct SettingsPage: View {
         SettingsBlock("Another player") {
             SettingsLine("Play videos in") {
                 TextOption(title: "Bloom", isOn: preferences.externalPlayer.isEmpty) { preferences.externalPlayer = "" }
+                #if os(macOS)
                 if !preferences.externalPlayer.isEmpty { TextOption(title: ((preferences.externalPlayer as NSString).lastPathComponent as NSString).deletingPathExtension, isOn: true) {} }
                 TextOption(title: "Choose an app…") { choosePlayer() }
+                #else
+                ForEach(ExternalPlayer.allCases, id: \.self) { player in
+                    TextOption(title: player.title, isOn: preferences.externalPlayer == player.rawValue) {
+                        if player.isInstalled { preferences.externalPlayer = player.rawValue } else { model.show("\(player.title) isn't on \(Platform.thisDevice.lowercased().replacingOccurrences(of: "ip", with: "iP")).") }
+                    }
+                }
+                #endif
             }
         }
     }
@@ -86,12 +97,14 @@ struct SettingsPage: View {
         }
     }
 
+    #if os(macOS)
     private func choosePlayer() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.application]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         if panel.runModal() == .OK, let url = panel.url { preferences.externalPlayer = url.path }
     }
+    #endif
 
     // MARK: Sound
 
@@ -204,11 +217,17 @@ struct SettingsLine<Content: View>: View {
     let content: Content
     init(_ title: String, @ViewBuilder content: () -> Content) { self.title = title; self.content = content() }
     var body: some View {
-        HStack(spacing: 14) {
+        if metrics.isCompact {
+            VStack(alignment: .leading, spacing: 0) {
+                if !title.isEmpty { Text(title).font(.ui(metrics.body, 550)).foregroundStyle(Theme.soft) }
+                FadingLine { HStack(spacing: 0) { content } }.padding(.leading, -11).padding(.trailing, -metrics.margin)
+            }
+            .padding(.bottom, 6)
+        } else { HStack(spacing: 14) {
             Text(title).font(.ui(metrics.menu, 550)).foregroundStyle(Theme.soft).lineLimit(1).minimumScaleFactor(0.8).frame(width: min(330, metrics.width * 0.23), alignment: .leading)
             FadingLine { HStack(spacing: 0) { content } }
         }
-        .frame(minHeight: 42)
+        .frame(minHeight: 42) }
     }
 }
 
@@ -286,10 +305,12 @@ private struct AccountSettings: View {
                 SettingsLine("") { TextOption(title: "Sign out") { model.accounts.signOut(account) } }
             }
         }
-        SettingsBlock("This Mac") {
+        SettingsBlock(Platform.thisDevice) {
             SettingsLine("Downloads") {
                 TextOption(title: Downloads.shared.entries.isEmpty ? "None" : "\(Downloads.shared.entries.count) items, \(Format.bytes(Downloads.shared.totalBytes))", isOn: true) { model.open(.downloads) }
-                TextOption(title: "Show in Finder") { NSWorkspace.shared.open(Downloads.shared.folder) }
+                #if os(macOS)
+                TextOption(title: "Show in Finder") { Platform.open(Downloads.shared.folder) }
+                #endif
             }
             SettingsLine("Saved artwork") { TextOption(title: "Clear") { ImageLoader.clear(); Task { await DiskCache.shared.clear(); model.show("Cleared") } } }
             line("Bloom", Device.version)
@@ -323,7 +344,7 @@ struct DownloadsPage: View {
         PageScroll {
             VStack(alignment: .leading, spacing: 22) {
                 HStack(alignment: .firstTextBaseline, spacing: 18) {
-                    PageTitle("Downloads")
+                    PlaceTitle("Downloads")
                     if downloads.totalBytes > 0 { Text(Format.bytes(downloads.totalBytes)).font(.ui(metrics.nav)).foregroundStyle(Theme.soft) }
                 }
                 if downloads.entries.isEmpty { EmptyMessage(text: "Movies, episodes and music you download play here without a connection.") }
@@ -343,14 +364,14 @@ private struct DownloadRow: View {
 
     var body: some View {
         let progress = Downloads.shared.progress(for: entry.item.id), item = entry.item
-        HStack(spacing: 20) {
+        HStack(spacing: metrics.isCompact ? 0 : 20) {
             Button { if entry.isComplete { play(item) } } label: {
-                HStack(spacing: 20) {
+                HStack(spacing: metrics.isCompact ? 14 : 20) {
                     ZStack {
                         Cover(item: item, url: Downloads.shared.picture(for: item.id) ?? model.client.flatMap { client in item.isAudio ? Artwork.poster(item, client: client, width: 400) : Artwork.wide(item, client: client, width: 400) }, hash: Artwork.hash(item, .wide))
                         if entry.isComplete, hovering { Image(systemName: "play.fill").font(.system(size: 20)).foregroundStyle(.white).artShadow(0.8) }
                     }
-                    .frame(width: item.isAudio ? 72 : 128, height: 72).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .frame(width: item.isAudio ? 72 : metrics.isCompact ? 112 : 128, height: metrics.isCompact && !item.isAudio ? 63 : 72).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     VStack(alignment: .leading, spacing: 3) {
                         Text(item.title).font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(1)
                         Text(status(progress)).font(.ui(metrics.body)).monospacedDigit().foregroundStyle(Theme.soft).lineLimit(1)
@@ -361,8 +382,9 @@ private struct DownloadRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(PlainPress(scale: 1))
-            if entry.failed != nil, let client = model.client { TextOption(title: "Try again", size: metrics.body) { Downloads.shared.retry(entry, client: client) } }
-            TextOption(title: entry.isComplete ? "Remove" : "Cancel", size: metrics.body) { Downloads.shared.remove(entry) }
+            if entry.failed != nil, let client = model.client { if metrics.isCompact { IconButton("arrow.clockwise", "Try again", size: 17, box: 44) { Downloads.shared.retry(entry, client: client) } } else { TextOption(title: "Try again", size: metrics.body) { Downloads.shared.retry(entry, client: client) } } }
+            if metrics.isCompact { IconButton(entry.isComplete ? "trash" : "xmark", entry.isComplete ? "Remove" : "Cancel", size: 17, box: 44) { Downloads.shared.remove(entry) }.padding(.trailing, -12) }
+            else { TextOption(title: entry.isComplete ? "Remove" : "Cancel", size: metrics.body) { Downloads.shared.remove(entry) } }
         }
         .frame(height: 92)
         .onHover { hovering = $0 }

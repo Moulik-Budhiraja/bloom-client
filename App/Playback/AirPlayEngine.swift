@@ -22,7 +22,30 @@ final class AirPlayEngine {
             player.observe(\.isExternalPlaybackActive) { [weak self] _, _ in Task { @MainActor in self?.routeChanged() } },
             player.observe(\.timeControlStatus) { [weak self] _, _ in Task { @MainActor in self?.statusChanged() } },
         ]
+        #if os(iOS)
+        routeObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.receiverChanged() } }
+        #endif
     }
+
+    #if os(iOS)
+    @ObservationIgnored private var routeObserver: NSObjectProtocol?
+    @ObservationIgnored private var wasOnReceiver = false
+
+    /// iOS sends the whole phone's sound to the chosen receiver. One with a screen also takes the video once something plays to it; a speaker never does, and mpv keeps playing.
+    private func receiverChanged() {
+        let isOnReceiver = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+        defer { wasOnReceiver = isOnReceiver }
+        guard isOnReceiver, !wasOnReceiver, !isActive, let manager, manager.isVideo, let item = manager.item else { return }
+        Task {
+            preparedItem = item.id
+            player.isMuted = true
+            await open(item, at: manager.position, playing: true)
+            for _ in 0 ..< 20 where !isActive { try? await Task.sleep(for: .milliseconds(250)) }
+            player.isMuted = isActive && manager.isMuted
+            if !isActive { player.pause(); player.replaceCurrentItem(with: nil); preparedItem = nil }
+        }
+    }
+    #endif
 
     /// Loads the current item, paused, so that a receiver chosen from the menu has something to play.
     func prepare() {

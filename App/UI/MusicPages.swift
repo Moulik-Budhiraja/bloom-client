@@ -29,17 +29,23 @@ struct SongRow: View {
                     }
                     .frame(width: 30)
                 }
-                Text(item?.title ?? " ").fontWeight(.semibold).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                if showsArtist { Text(item?.artistLine ?? "").foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
+                if metrics.isCompact {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item?.title ?? " ").fontWeight(.semibold).lineLimit(1)
+                        if showsArtist, let artist = item?.artistLine, !artist.isEmpty { Text(artist).foregroundStyle(Theme.soft).lineLimit(1) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else { Text(item?.title ?? " ").fontWeight(.semibold).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
+                if showsArtist, !metrics.isCompact { Text(item?.artistLine ?? "").foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
                 if showsAlbum, metrics.width > 1000 { Text(item?.album ?? "").foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
                 let isFavorite = item.map(model.isFavorite) == true
-                Image(systemName: "heart.fill").font(.system(size: 12)).foregroundStyle(Theme.soft).opacity(isFavorite ? 1 : 0).accessibilityLabel("Favorite").accessibilityHidden(!isFavorite)
-                Text(item.map { Format.clock($0.runtime) } ?? "").monospacedDigit().foregroundStyle(Theme.soft).frame(width: 58, alignment: .trailing)
+                if !metrics.isCompact || isFavorite { Image(systemName: "heart.fill").font(.system(size: 12)).foregroundStyle(Theme.soft).opacity(isFavorite ? 1 : 0).accessibilityLabel("Favorite").accessibilityHidden(!isFavorite) }
+                Text(item.map { Format.clock($0.runtime) } ?? "").monospacedDigit().foregroundStyle(Theme.soft).frame(width: metrics.isCompact ? 50 : 58, alignment: .trailing)
             }
             .font(.ui(metrics.body))
             .foregroundStyle(Theme.ink)
             .padding(.horizontal, 12)
-            .frame(height: showsArt ? 58 : 46)
+            .frame(height: showsArt || metrics.isCompact ? 58 : 46)
             .background(Color.white.opacity(hovering ? 0.06 : 0), in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
             .contentShape(Rectangle())
         }
@@ -63,10 +69,10 @@ struct AlbumPage: View {
     private var isPlaylist: Bool { item.type == "Playlist" }
 
     var body: some View {
-        let art = metrics.poster * 1.35
+        let art = metrics.isCompact ? min(260, metrics.width * 0.6) : metrics.poster * 1.35
         PageScroll {
-            HStack(alignment: .top, spacing: metrics.gap * 2) {
-                if metrics.width > 820 {
+            AdaptiveStack(alignment: .top, spacing: metrics.isCompact ? 20 : metrics.gap * 2) {
+                if metrics.isCompact || metrics.width > 820 {
                     ZStack {
                         Cover(item: item, url: model.client.flatMap { client in Artwork.poster(item, client: client, width: Artwork.pixels(art)) }, hash: Artwork.hash(item, .square))
                     }
@@ -77,7 +83,7 @@ struct AlbumPage: View {
                     HStack(spacing: 0) {
                         if let artist = item.albumArtists?.first ?? item.artistItems?.first {
                             WordLink(text: artist.name ?? "") { model.open(id: artist.id, name: artist.name, type: "MusicArtist") }.foregroundStyle(Theme.ink)
-                            Text("    ")
+                            Text("   ")
                         }
                         Text([item.yearLine, songs.isEmpty ? nil : "\(songs.count) \(songs.allSatisfy(\.isAudio) ? "song" : "item")\(songs.count == 1 ? "" : "s")", total].compactMap { $0 }.joined(separator: "    ")).foregroundStyle(Theme.soft)
                     }
@@ -88,7 +94,7 @@ struct AlbumPage: View {
                         IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
                         ActionMenu(item: item, skips: ["Play", "Shuffle", "Add to favorites", "Remove from favorites"])
                     }
-                    .padding(.vertical, 24)
+                    .padding(.vertical, metrics.isCompact ? 16 : 24)
                     list
                     if let overview = item.overview, !overview.isEmpty { LongText(text: overview, lines: 4).frame(maxWidth: 860, alignment: .leading).padding(.top, 34) }
                 }
@@ -164,7 +170,7 @@ struct ArtistPage: View {
         let item = data.value?.item ?? initial
         PageScroll {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
-                HStack(alignment: .center, spacing: metrics.gap * 1.6) {
+                AdaptiveStack(alignment: .center, spacing: metrics.gap * 1.6) {
                     if let client = model.client, item.imageTags?["Primary"] != nil {
                         Picture(url: Artwork.poster(item, client: client, width: 600)).frame(width: metrics.poster * 1.1, height: metrics.poster * 1.1).clipShape(Circle())
                     }
@@ -215,20 +221,23 @@ struct PlayingBar: View {
     @Environment(\.metrics) private var metrics
 
     var body: some View {
+        let height = model.playingBarHeight + 40 + model.bottomInset + (model.isImmersive ? 0 : model.tabBarHeight)
         ZStack(alignment: .bottom) {
+            // Solid from where the bar's own text starts.
             Rectangle().fill(Material.ultraThin).materialActiveAppearance(.active)
-                .mask(LinearGradient(gradient: .eased(.black, from: 0, to: 1), startPoint: .top, endPoint: .center))
+                .mask(LinearGradient(gradient: .eased(.black, from: 0, to: 1), startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 50 / height)))
                 .allowsHitTesting(false)
             Group { if let target = model.devices.target { RemoteBar(session: target) } else { music } }
-                .padding(.horizontal, metrics.margin).frame(height: 84)
+                .padding(.horizontal, metrics.margin).frame(height: model.playingBarHeight).touchRow()
+                .padding(.bottom, model.isImmersive ? model.bottomInset : model.tabBarHeight + model.bottomInset)
         }
-        .frame(height: 124)
+        .frame(height: height)
         .frame(maxHeight: .infinity, alignment: .bottom)
     }
 
     private var music: some View {
         let playback = model.playback, item = playback.item ?? playback.entry?.item
-        return HStack(spacing: 18) {
+        return HStack(spacing: metrics.isCompact ? 2 : 18) {
             Button { model.open(.nowPlaying) } label: {
                 HStack(spacing: 14) {
                     ZStack {
@@ -243,18 +252,18 @@ struct PlayingBar: View {
                     }
                 }
             }
-            .buttonStyle(PlainPress()).frame(maxWidth: 300, alignment: .leading).help("Now playing")
+            .buttonStyle(PlainPress()).frame(maxWidth: metrics.isCompact ? .infinity : 300, alignment: .leading).help("Now playing")
             HStack(spacing: 0) {
                 let back = model.preferences.skipBack, forward = model.preferences.skipForward
                 if playback.isAudiobook { IconButton(PlayerView.symbol("gobackward", back), "Back \(back) seconds", size: 20) { playback.skip(-Double(back)) } }
-                else { IconButton("backward.fill", "Previous", size: 17) { playback.previous() } }
+                else if !metrics.isCompact { IconButton("backward.fill", "Previous", size: 17) { playback.previous() } }
                 IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 23, box: 46) { playback.togglePlay() }
                 if playback.isAudiobook { IconButton(PlayerView.symbol("goforward", forward), "Forward \(forward) seconds", size: 20) { playback.skip(Double(forward)) } }
                 else { IconButton("forward.fill", "Next", size: 17) { playback.next() } }
             }
-            Scrubber(position: playback.position, duration: playback.duration) { playback.seek(to: $0) }
-            if metrics.width > 1000 { VolumeControl(volume: playback.volume, isMuted: playback.isMuted, set: playback.setVolume, mute: { playback.setMuted(!playback.isMuted) }) }
-            IconButton("xmark", "Stop", size: 15) { playback.stop() }
+            if !metrics.isCompact { Scrubber(position: playback.position, duration: playback.duration) { playback.seek(to: $0) } }
+            if Platform.isMac, metrics.width > 1000 { VolumeControl(volume: playback.volume, isMuted: playback.isMuted, set: playback.setVolume, mute: { playback.setMuted(!playback.isMuted) }) }
+            IconButton("xmark", "Stop", size: 15) { playback.stop() }.padding(.trailing, metrics.isCompact ? -10 : 0)
         }
     }
 }
@@ -329,37 +338,63 @@ struct VolumeControl: View {
 
 struct RemoteBar: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
     let session: RemoteSession
 
     var body: some View {
-        let item = session.nowPlayingItem, state = session.playState
-        HStack(spacing: 18) {
-            HStack(spacing: 14) {
-                if let item, let client = model.client {
-                    Picture(url: Artwork.wide(item, client: client, width: 240)).frame(width: 84, height: 48).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item?.title ?? "Nothing playing").font(.ui(16, 600)).foregroundStyle(Theme.ink).lineLimit(1)
-                    Text("On \(session.deviceName ?? session.client ?? "another device")").font(.ui(15)).foregroundStyle(Theme.softOnArt).lineLimit(1)
-                }
-            }
-            .frame(maxWidth: 340, alignment: .leading)
-            if let item {
+        let item = session.nowPlayingItem
+        if metrics.isCompact {
+            VStack(spacing: 6) {
                 HStack(spacing: 0) {
-                    IconButton("backward.fill", "Previous", size: 17) { model.devices.command("PreviousTrack") }
-                    IconButton(state?.isPaused == true ? "play.fill" : "pause.fill", state?.isPaused == true ? "Play" : "Pause", size: 23, box: 46) { model.devices.command("PlayPause") }
-                    IconButton("forward.fill", "Next", size: 17) { model.devices.command("NextTrack") }
-                    IconButton("stop.fill", "Stop", size: 17) { model.devices.command("Stop") }
+                    title
+                    Spacer(minLength: 8)
+                    if item != nil { buttons }
+                    IconButton("xmark", "Disconnect", size: 15) { model.devices.disconnect() }.padding(.trailing, -10)
                 }
-                Scrubber(position: Double(state?.positionTicks ?? 0) / ticksPerSecond, duration: item.runtime) { model.devices.command("Seek", seek: $0) }
-                if let volume = state?.volumeLevel {
-                    VolumeControl(volume: Double(volume), isMuted: state?.isMuted ?? false, set: { model.devices.setVolume(Int($0)) }, mute: {
-                        if let id = session.id { Task { try? await model.client?.sendCommand("ToggleMute", to: id) } }
-                    })
-                }
-            } else { Spacer() }
-            TextOption(title: "Disconnect", size: 16) { model.devices.disconnect() }
+                if let item { scrubber(item) }
+            }
+        } else {
+            HStack(spacing: 18) {
+                title.frame(maxWidth: 340, alignment: .leading)
+                if let item {
+                    buttons
+                    scrubber(item)
+                    if let volume = session.playState?.volumeLevel {
+                        VolumeControl(volume: Double(volume), isMuted: session.playState?.isMuted ?? false, set: { model.devices.setVolume(Int($0)) }, mute: {
+                            if let id = session.id { Task { try? await model.client?.sendCommand("ToggleMute", to: id) } }
+                        })
+                    }
+                } else { Spacer() }
+                TextOption(title: "Disconnect", size: 16) { model.devices.disconnect() }
+            }
         }
+    }
+
+    private var title: some View {
+        let item = session.nowPlayingItem
+        return HStack(spacing: 14) {
+            if let item, let client = model.client, !metrics.isCompact {
+                Picture(url: Artwork.wide(item, client: client, width: 240)).frame(width: 84, height: 48).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item?.title ?? "Nothing playing").font(.ui(16, 600)).foregroundStyle(Theme.ink).lineLimit(1)
+                Text("On \(session.deviceName ?? session.client ?? "another device")").font(.ui(15)).foregroundStyle(Theme.softOnArt).lineLimit(1)
+            }
+        }
+    }
+
+    private var buttons: some View {
+        let isPaused = session.playState?.isPaused == true
+        return HStack(spacing: 0) {
+            IconButton("backward.fill", "Previous", size: 17) { model.devices.command("PreviousTrack") }
+            IconButton(isPaused ? "play.fill" : "pause.fill", isPaused ? "Play" : "Pause", size: 23, box: 46) { model.devices.command("PlayPause") }
+            IconButton("forward.fill", "Next", size: 17) { model.devices.command("NextTrack") }
+            IconButton("stop.fill", "Stop", size: 17) { model.devices.command("Stop") }
+        }
+    }
+
+    private func scrubber(_ item: Item) -> some View {
+        Scrubber(position: Double(session.playState?.positionTicks ?? 0) / ticksPerSecond, duration: item.runtime) { model.devices.command("Seek", seek: $0) }
     }
 }
 
@@ -368,6 +403,7 @@ struct NowPlayingPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     @State private var tab = Tab.queue
+    @State private var showsSide = false
 
     private enum Tab: String { case chapters = "Chapters", lyrics = "Lyrics", queue = "Queue", options = "Options" }
 
@@ -383,50 +419,80 @@ struct NowPlayingPage: View {
                     .id(item.albumId ?? item.id).transition(.opacity)
             }
             if let item {
-                HStack(alignment: .center, spacing: metrics.margin * 1.5) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ZStack {
-                            Cover(item: item, url: playback.cover(of: item, width: 1280), hash: Artwork.hash(item, .square))
+                if metrics.isCompact { upright(item) } else {
+                    HStack(alignment: .center, spacing: metrics.margin * 1.5) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            cover(item, art)
+                            controls(item)
                         }
-                        .frame(width: art, height: art).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
-                        HStack(alignment: .top) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(item.title).font(.ui(metrics.heading * 1.1, 640)).foregroundStyle(Theme.ink).lineLimit(2)
-                                WordLink(text: item.artistLine) { if let artist = item.artistItems?.first ?? item.albumArtists?.first { model.open(id: artist.id, name: artist.name, type: "MusicArtist") } }
-                                    .font(.ui(metrics.body * 1.1)).foregroundStyle(Theme.softOnArt).lineLimit(1)
-                            }
-                            Spacer()
-                            IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
-                        }
-                        .padding(.top, 22)
-                        Scrubber(position: playback.position, duration: playback.duration) { playback.seek(to: $0) }.padding(.top, 12)
-                        HStack(spacing: 4) {
-                            if playback.isAudiobook {
-                                let back = model.preferences.skipBack, forward = model.preferences.skipForward
-                                Spacer()
-                                IconButton(PlayerView.symbol("gobackward", back), "Back \(back) seconds", size: 27, box: 54) { playback.skip(-Double(back)) }
-                                IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
-                                IconButton(PlayerView.symbol("goforward", forward), "Forward \(forward) seconds", size: 27, box: 54) { playback.skip(Double(forward)) }
-                                Spacer()
-                            } else {
-                                IconButton("shuffle", "Shuffle", size: 18, isOn: playback.isShuffled) { playback.toggleShuffle() }.opacity(playback.isShuffled ? 1 : 0.55)
-                                Spacer()
-                                IconButton("backward.fill", "Previous", size: 24, box: 54) { playback.previous() }
-                                IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
-                                IconButton("forward.fill", "Next", size: 24, box: 54) { playback.next() }
-                                Spacer()
-                                IconButton(playback.repeatMode == .one ? "repeat.1" : "repeat", "Repeat", size: 18, isOn: playback.repeatMode != .none) { playback.cycleRepeat() }.opacity(playback.repeatMode == .none ? 0.55 : 1)
-                            }
-                        }
-                        .padding(.top, 8)
+                        .frame(width: art)
+                        side
                     }
-                    .frame(width: art)
-                    side
+                    .padding(.horizontal, metrics.margin).padding(.top, metrics.bar).padding(.bottom, 30 + metrics.safe.bottom)
                 }
-                .padding(.horizontal, metrics.margin).padding(.top, Theme.barHeight).padding(.bottom, 30)
             }
         }
         .onAppear { tab = playback.isAudiobook && playback.chapters.count > 1 ? .chapters : playback.lyrics == nil ? .queue : .lyrics }
+    }
+
+    /// On a phone the picture gives way to the words, the queue or the options.
+    private func upright(_ item: Item) -> some View {
+        VStack(spacing: 0) {
+            if showsSide { side.transition(.opacity) } else {
+                Spacer(minLength: 0)
+                cover(item, min(metrics.width - 2 * metrics.margin, metrics.height * 0.42)).transition(.opacity)
+                Spacer(minLength: 0)
+            }
+            controls(item)
+            HStack(spacing: 0) {
+                ForEach(tabs, id: \.self) { entry in
+                    TextOption(title: entry.rawValue, isOn: showsSide && tab == entry, size: metrics.nav) { withAnimation(.easeOut(duration: 0.22)) { showsSide = !(showsSide && tab == entry); tab = entry } }
+                }
+            }
+            .padding(.top, 10)
+        }
+        .padding(.horizontal, metrics.margin).padding(.top, metrics.bar + 6).padding(.bottom, metrics.safe.bottom + 6)
+    }
+
+    private func cover(_ item: Item, _ size: CGFloat) -> some View {
+        ZStack { Cover(item: item, url: model.playback.cover(of: item, width: 1280), hash: Artwork.hash(item, .square)) }
+            .frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+    }
+
+    private func controls(_ item: Item) -> some View {
+        let playback = model.playback
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.title).font(.ui(metrics.heading * 1.1, 640)).foregroundStyle(Theme.ink).lineLimit(2)
+                    WordLink(text: item.artistLine) { if let artist = item.artistItems?.first ?? item.albumArtists?.first { model.open(id: artist.id, name: artist.name, type: "MusicArtist") } }
+                        .font(.ui(metrics.body * 1.1)).foregroundStyle(Theme.softOnArt).lineLimit(1)
+                }
+                Spacer()
+                IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
+            }
+            .padding(.top, 22)
+            Scrubber(position: playback.position, duration: playback.duration) { playback.seek(to: $0) }.padding(.top, 12)
+            HStack(spacing: 4) {
+                if playback.isAudiobook {
+                    let back = model.preferences.skipBack, forward = model.preferences.skipForward
+                    Spacer()
+                    IconButton(PlayerView.symbol("gobackward", back), "Back \(back) seconds", size: 27, box: 54) { playback.skip(-Double(back)) }
+                    IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
+                    IconButton(PlayerView.symbol("goforward", forward), "Forward \(forward) seconds", size: 27, box: 54) { playback.skip(Double(forward)) }
+                    Spacer()
+                } else {
+                    IconButton("shuffle", "Shuffle", size: 18, isOn: playback.isShuffled) { playback.toggleShuffle() }.opacity(playback.isShuffled ? 1 : 0.55)
+                    Spacer()
+                    IconButton("backward.fill", "Previous", size: 24, box: 54) { playback.previous() }
+                    IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
+                    IconButton("forward.fill", "Next", size: 24, box: 54) { playback.next() }
+                    Spacer()
+                    IconButton(playback.repeatMode == .one ? "repeat.1" : "repeat", "Repeat", size: 18, isOn: playback.repeatMode != .none) { playback.cycleRepeat() }.opacity(playback.repeatMode == .none ? 0.55 : 1)
+                }
+            }
+            .padding(.top, 8)
+        }
     }
 
     private var tabs: [Tab] {
@@ -445,7 +511,7 @@ struct NowPlayingPage: View {
         let playback = model.playback, hasLyrics = playback.lyrics?.lyrics?.isEmpty == false
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 0) {
-                ForEach(tabs, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { tab = item } }
+                if !metrics.isCompact { ForEach(tabs, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { tab = item } } }
                 Spacer()
                 if tab == .queue, playback.nextEntry != nil { TextOption(title: "Clear", size: metrics.nav) { playback.clearUpcoming() } }
             }
@@ -524,7 +590,7 @@ struct QueueList: View {
                 .onMove { playback.move(from: $0, to: $1) }
             }
             .listStyle(.plain).scrollContentBackground(.hidden).scrollIndicators(.never)
-            .padding(.horizontal, -8) // the list's own inset
+            .padding(.horizontal, Platform.isMac ? -8 : 0) // the list's own inset
             .onAppear { if let id = playback.entry?.id { reader.scrollTo(id, anchor: .top) } }
         }
     }

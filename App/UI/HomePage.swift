@@ -87,7 +87,7 @@ struct HomePage: View {
             ForEach(data.latest) { shelf in
                 let shape = Artwork.shape(shelf.items[0]), width = metrics.card(shape)
                 Row(data: shelf.items, cellWidth: width, label: {
-                    Button { model.jump(to: shelf.library.collectionType == "livetv" ? .liveTV(shelf.library) : .library(shelf.library)) } label: { RowTitle("Recently added in \(shelf.library.title)") }.buttonStyle(PlainPress(scale: 1))
+                    Button { model.jump(to: AppModel.place(shelf.library)) } label: { RowTitle("Recently added in \(shelf.library.title)") }.buttonStyle(PlainPress(scale: 1))
                 }) { item in Card(item: item, shape: shape, width: width, subtitle: Self.latestLine(item)) }
             }
         case .recordings:

@@ -1,5 +1,5 @@
-import AppKit
 import MediaPlayer
+import SwiftUI
 
 /// Control Center, media keys and headphone buttons.
 @MainActor
@@ -67,7 +67,13 @@ final class NowPlayingCenter {
     /// MediaPlayer calls the handler on its own queue, so the closure can't belong to the main actor.
     nonisolated private static func artwork(_ image: CGImage) -> MPMediaItemArtwork {
         let size = CGSize(width: image.width, height: image.height)
-        return MPMediaItemArtwork(boundsSize: size) { _ in NSImage(cgImage: image, size: size) }
+        return MPMediaItemArtwork(boundsSize: size) { _ in
+            #if os(macOS)
+            NSImage(cgImage: image, size: size)
+            #else
+            UIImage(cgImage: image)
+            #endif
+        }
     }
 
     func stateChanged() {

@@ -13,16 +13,16 @@ struct CollectionPage: View {
     var body: some View {
         PageScroll {
             VStack(alignment: .leading, spacing: 22) {
-                HStack(alignment: .firstTextBaseline, spacing: 18) {
+                AdaptiveStack(alignment: .firstTextBaseline, spacing: metrics.isCompact ? 4 : 18) {
                     PageTitle(data.value?.item.title ?? initial.title)
-                    Spacer()
+                    if !metrics.isCompact { Spacer() }
                     if let items = data.value?.items, !items.isEmpty {
                         HStack(spacing: 0) {
                             TextOption(title: "Play all", size: metrics.nav) { model.play(initial) }
                             TextOption(title: "Shuffle", size: metrics.nav) { model.play(initial, shuffled: true) }
-                            ActionMenu(item: data.value?.item ?? initial, skips: ["Play", "Resume", "Shuffle"], opensLeft: true, textSize: metrics.nav).frame(height: 38)
+                            ActionMenu(item: data.value?.item ?? initial, skips: ["Play", "Resume", "Shuffle"], opensLeft: !metrics.isCompact, textSize: metrics.nav).frame(height: 38)
                         }
-                        .padding(.trailing, -14)
+                        .padding(metrics.isCompact ? .leading : .trailing, metrics.isCompact ? -11 : -14)
                     }
                 }
                 if let overview = data.value?.item.overview, !overview.isEmpty {
@@ -63,13 +63,15 @@ struct ActionMenu: View {
     var opensLeft = false
     var size: CGFloat = 20
     var textSize: CGFloat?
+    /// For a row that makes room while this is open.
+    var opened: Binding<Bool>?
     @State private var isOpen = false
     @State private var submenu: ItemAction?
 
     var body: some View {
         HStack(spacing: opensLeft ? 0 : 6) {
             if isOpen, opensLeft { line.transition(.opacity.combined(with: .offset(x: 14))) }
-            IconButton("ellipsis", "More", size: size, box: 48, isOn: isOpen) { withAnimation(.easeOut(duration: 0.22)) { isOpen.toggle(); submenu = nil } }
+            IconButton("ellipsis", "More", size: size, box: 48, isOn: isOpen) { withAnimation(.easeOut(duration: 0.22)) { isOpen.toggle(); opened?.wrappedValue = isOpen; submenu = nil } }
             if isOpen, !opensLeft { line.transition(.opacity.combined(with: .offset(x: -14))) }
         }
     }
@@ -93,7 +95,7 @@ struct ActionMenu: View {
         .id(submenu?.id ?? "")
     }
 
-    private func close() { withAnimation(.easeOut(duration: 0.18)) { isOpen = false; submenu = nil } }
+    private func close() { withAnimation(.easeOut(duration: 0.18)) { isOpen = false; opened?.wrappedValue = false; submenu = nil } }
 }
 
 struct PersonPage: View {
@@ -108,7 +110,7 @@ struct PersonPage: View {
         let item = data.value?.item ?? initial
         PageScroll {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
-                HStack(alignment: .top, spacing: metrics.gap * 1.6) {
+                AdaptiveStack(alignment: .top, spacing: metrics.gap * 1.6) {
                     if let client = model.client, item.imageTags?["Primary"] != nil {
                         Picture(url: Artwork.poster(item, client: client, width: 900), alignment: .top)
                             .frame(width: metrics.poster * 1.15, height: metrics.poster * 1.15 * 1.5).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
@@ -191,7 +193,7 @@ struct FavoritesPage: View {
     var body: some View {
         PageScroll {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
-                PageTitle("Favorites").padding(.horizontal, metrics.margin)
+                PlaceTitle("Favorites").padding(.horizontal, metrics.margin)
                 if let shelves = data.value {
                     if shelves.isEmpty { EmptyMessage(text: "Anything you mark with a heart shows up here.").padding(.horizontal, metrics.margin) }
                     ForEach(shelves) { shelf in

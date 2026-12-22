@@ -1,4 +1,3 @@
-import AppKit
 import Observation
 import Network
 import SwiftUI
@@ -15,6 +14,8 @@ enum Route: Hashable {
     case liveTV(Item)
     case nowPlaying
 }
+
+enum Tab: CaseIterable { case home, library, search, downloads }
 
 struct Page: Identifiable, Equatable {
     let id = UUID()
@@ -54,13 +55,27 @@ final class AppModel {
 
     var libraries: [Item] = []
     private(set) var stack: [Page] = [Page(route: .home)]
+    /// A phone has a bar of places at the bottom, each with pages of its own. `stack` is the one in front and the others wait here.
+    private(set) var usesTabs = false
+    private(set) var tab = Tab.home
+    private var parked: [Tab: [Page]] = [:]
+    /// Every page that's kept alive, in an order that doesn't change as places are switched.
+    var pages: [Page] { usesTabs ? Tab.allCases.flatMap { $0 == tab ? stack : parked[$0] ?? [] } : stack }
+    func isRoot(_ page: Page) -> Bool { page.id == stack[0].id || !stack.contains { $0.id == page.id } }
+    /// Goes up when the place that's already open is tapped again.
+    private(set) var topRequests = 0
+    /// What the system keeps for itself at the foot of the screen.
+    var bottomInset: CGFloat = 0
     private(set) var playlists: [Item] = []
     private(set) var collections: [Item] = []
     /// Watched and favourite states that changed since a list was loaded.
     private(set) var userData: [String: UserData] = [:]
     /// Goes up when the server's library or someone's progress changes, so open pages reload.
     private(set) var revision = 0
-    private(set) var isOffline = false
+    private(set) var isOffline = false {
+        // Pages show their last copy, which looks as if nothing's wrong. Without one they say so themselves.
+        didSet { if isOffline, !oldValue, !libraries.isEmpty { show("Can't reach \(accounts.current?.serverName ?? "the server").") } }
+    }
     var user: User?
 
     var barMenu: BarMenu?
@@ -69,7 +84,8 @@ final class AppModel {
     var barGlass = 0.0
     /// True when the art behind the back arrow is too bright for a light arrow.
     var hasBrightArt = false
-    var isFullScreen = false
+    /// Whether anything of the window's own is in the corner of the bar.
+    var isFullScreen = !Platform.isMac
     var photo: PhotoShow?
     var book: Item?
     /// The page or chapter that's open in the reader, and how many there are.
@@ -106,6 +122,15 @@ final class AppModel {
         network.start(queue: .main)
     }
 
+    /// Back from the background, where the connection was cut and time passed.
+    func returned() {
+        guard client != nil else { return }
+        socket?.stop()
+        socket?.start()
+        networkChanged()
+        libraryChanged()
+    }
+
     /// Leaving home or coming back can call for the server's other address.
     private func networkChanged() {
         networkTask?.cancel()
@@ -124,7 +149,8 @@ final class AppModel {
     var canGoBack: Bool { stack.count > 1 }
     /// The bar already says where you are on its own places, and an arrow there would push them all aside.
     var showsBack: Bool {
-        switch page.route {
+        if usesTabs { return canGoBack }
+        return switch page.route {
         case .home, .liveTV, .favorites, .search: false
         // Folders inside a library open the same way but aren't in the bar.
         case .library(let item): canGoBack && !libraries.contains { $0.id == item.id }
@@ -155,6 +181,7 @@ final class AppModel {
         openAccount = accounts.current?.id
         devices.disconnect()
         Downloads.shared.account = accounts.current?.id
+        isOffline = false
         libraries = []
         playlists = []
         collections = []
@@ -163,6 +190,8 @@ final class AppModel {
         user = nil
         barMenu = nil
         stack = [Page(route: .home)]
+        parked = [:]
+        tab = .home
         guard let account = accounts.current else { return }
         if let saved: [Item] = await DiskCache.shared.read("views/" + account.id) { libraries = saved }
         await loadAccount()
@@ -199,7 +228,7 @@ final class AppModel {
             show("Your sign-in has expired.")
             accounts.showSignIn()
         } catch is CancellationError {
-        } catch { isOffline = true }
+        } catch { if self.client === client { isOffline = true } }
     }
 
     func loadLists() async {
@@ -216,10 +245,12 @@ final class AppModel {
 
     func open(_ route: Route) {
         guard page.route != route else { return }
+        // Before the page goes, or the keyboard comes back along with it.
+        if !Platform.isMac { Platform.endEditing() }
         barMenu = nil
         selection = []
         hasBrightArt = false
-        withAnimation(.easeOut(duration: 0.3)) { stack.append(Page(route: route)); barGlass = 0 }
+        withAnimation(turning) { stack.append(Page(route: route)); barGlass = 0 }
     }
 
     func back() {
@@ -227,13 +258,75 @@ final class AppModel {
         if !selection.isEmpty { return selection = [] }
         guard canGoBack else { return }
         hasBrightArt = false
-        withAnimation(.easeOut(duration: 0.25)) { _ = stack.removeLast() }
+        withAnimation(turning) { _ = stack.removeLast() }
+    }
+
+    /// How pages change places: they slide on a phone and fade everywhere else.
+    private var turning: Animation { usesTabs ? .spring(response: 0.36, dampingFraction: 1) : .easeOut(duration: 0.28) }
+
+    /// The page has already been swiped away by hand.
+    func finishSwipe() {
+        guard canGoBack else { return }
+        hasBrightArt = false
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still) { _ = stack.removeLast() }
+    }
+
+    func select(_ new: Tab) {
+        barMenu = nil
+        selection = []
+        if new == tab {
+            if canGoBack { withAnimation(turning) { stack = [stack[0]] } } else { topRequests += 1 }
+            return
+        }
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still) {
+            hasBrightArt = false
+            parked[tab] = stack
+            stack = parked[new] ?? [Page(route: root(of: new))]
+            parked[new] = nil
+            tab = new
+        }
+    }
+
+    private func root(of tab: Tab) -> Route {
+        switch tab {
+        case .home: .home
+        case .search: .search
+        case .downloads: .downloads
+        case .library: (visibleLibraries.first { $0.id == preferences.lastLibrary[accounts.current?.id ?? ""] } ?? visibleLibraries.first { ["movies", "tvshows"].contains($0.collectionType ?? "") } ?? visibleLibraries.first).map(Self.place) ?? .favorites
+        }
+    }
+
+    static func place(_ library: Item) -> Route { library.collectionType == "livetv" ? .liveTV(library) : .library(library) }
+
+    /// Moves between the layout with a bar of places at the bottom and the one with it at the top, without losing the page that's open.
+    func useTabs(_ on: Bool) {
+        guard usesTabs != on else { return }
+        if on {
+            guard stack.count > 1 else { return usesTabs = true }
+            tab = switch stack[1].route {
+            case .library, .liveTV, .favorites: .library
+            case .search: .search
+            case .downloads: .downloads
+            default: .home
+            }
+            if tab != .home { parked[.home] = [stack.removeFirst()] }
+        } else {
+            if tab != .home { stack.insert(parked[.home]?.first ?? Page(route: .home), at: 0) }
+            parked = [:]
+            tab = .home
+        }
+        usesTabs = on
     }
 
     /// The page about the current song has nothing to show once the music is over or a video took its place.
     func leaveNowPlaying() {
+        for (tab, pages) in parked { parked[tab] = pages.filter { $0.route != .nowPlaying } }
         guard stack.contains(where: { $0.route == .nowPlaying }) else { return }
-        withAnimation(.easeOut(duration: 0.25)) { stack.removeAll { $0.route == .nowPlaying } }
+        withAnimation(turning) { stack.removeAll { $0.route == .nowPlaying } }
     }
 
     /// Goes straight to one of the places in the bar.
@@ -241,9 +334,31 @@ final class AppModel {
         barMenu = nil
         selection = []
         hasBrightArt = false
+        if usesTabs { return jumpInTabs(to: route) }
         withAnimation(.easeOut(duration: 0.25)) {
             barGlass = 0
             stack = route == .home ? [Page(route: .home)] : [stack.first { $0.route == .home } ?? Page(route: .home), Page(route: route)]
+        }
+    }
+
+    private func jumpInTabs(to route: Route) {
+        switch route {
+        case .home:
+            if tab != .home { select(.home) }
+            if canGoBack { withAnimation(turning) { stack = [stack[0]] } }
+        case .search: select(.search)
+        case .downloads: if tab != .downloads { select(.downloads) }
+        case .library, .liveTV, .favorites:
+            if tab != .library { select(.library) }
+            guard stack[0].route != route || canGoBack else { return }
+            switch route {
+            case .library(let item), .liveTV(let item): preferences.lastLibrary[accounts.current?.id ?? ""] = item.id
+            default: break
+            }
+            var still = Transaction()
+            still.disablesAnimations = true
+            withTransaction(still) { stack = [stack[0].route == route ? stack[0] : Page(route: route)] }
+        default: open(route)
         }
     }
 
@@ -280,6 +395,7 @@ final class AppModel {
     // MARK: Playing
 
     func play(_ item: Item, from position: Double? = nil, source: String? = nil, shuffled: Bool = false) {
+        if !Platform.isMac { Platform.endEditing() }
         if item.isBook, item.type != "AudioBook" { book = item; return }
         if item.isPhoto { photo = PhotoShow(items: [item], index: 0); return }
         if devices.target != nil { return devices.play(item, from: position, shuffled: shuffled) }
@@ -288,16 +404,22 @@ final class AppModel {
     }
 
     func play(_ items: [Item], at index: Int = 0, shuffled: Bool = false) {
+        if !Platform.isMac { Platform.endEditing() }
         if devices.target != nil { return devices.play(items, at: index) }
         playback.play(items, at: index, shuffled: shuffled)
     }
 
     private func openExternally(_ item: Item, client: JellyfinClient) {
+        #if os(macOS)
         let app = URL(fileURLWithPath: preferences.externalPlayer)
         NSWorkspace.shared.open([client.streamURL(item)], withApplicationAt: app, configuration: .init()) { _, error in
             guard error != nil else { return }
             Task { @MainActor in self.show("\(app.deletingPathExtension().lastPathComponent) couldn't open this.") }
         }
+        #else
+        guard let player = ExternalPlayer(rawValue: preferences.externalPlayer), let url = player.link(to: client.streamURL(item)) else { return playback.play(item) }
+        UIApplication.shared.open(url) { opened in if !opened { self.show("\(player.title) couldn't open this.") } }
+        #endif
     }
 
     private func contents(_ item: Item) async -> [Item] {
@@ -469,8 +591,7 @@ final class AppModel {
 
     private func copyStream(_ item: Item) {
         guard let client else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(client.streamURL(item).absoluteString, forType: .string)
+        Platform.copy(client.streamURL(item).absoluteString)
         show("Copied")
     }
 
@@ -532,7 +653,9 @@ final class AppModel {
     private func connect(_ client: JellyfinClient) {
         let socket = ServerSocket(client: client)
         socket.onConnect = { [weak self] in
-            self?.isOffline = false
+            guard let self else { return }
+            // What's on the screen is from before it went away.
+            if isOffline { isOffline = false; libraryChanged() }
             Task { try? await client.announce(); await Downloads.shared.sendPlaces(to: client) }
         }
         socket.onMessage = { [weak self] message in self?.handle(message) }
@@ -568,7 +691,8 @@ final class AppModel {
                 default:
                     let start = Double(request.startPositionTicks ?? 0) / ticksPerSecond
                     if items.count == 1, items[0].isPlayableFolder || items[0].isVideo { playback.play(items[0], from: start) } else {
-                        playback.play(items, at: min(request.startIndex ?? 0, max(0, items.count - 1)), from: start, shuffled: request.playCommand == "PlayShuffle")
+                        let (list, index) = QueueBuilder.sent(items, start: min(request.startIndex ?? 0, max(0, items.count - 1)))
+                        playback.play(list, at: index, from: start, shuffled: request.playCommand == "PlayShuffle")
                     }
                 }
             }
@@ -603,7 +727,7 @@ final class AppModel {
             case "SetShuffleQueue", "SetPlaybackOrder":
                 let wants = (argument("ShuffleMode") ?? argument("PlaybackOrder")) == "Shuffle"
                 if wants != playback.isShuffled { playback.toggleShuffle() }
-            case "ToggleFullscreen": NSApp.mainWindow?.toggleFullScreen(nil)
+            case "ToggleFullscreen": Platform.toggleFullScreen()
             case "DisplayMessage": if let text = argument("Text") { show(text) }
             case "DisplayContent":
                 if let id = argument("ItemId") { Task { if let item = try? await client?.item(id) { open(item) } } }
@@ -616,7 +740,7 @@ final class AppModel {
     }
 }
 
-/// Another screen or speaker that this Mac is controlling.
+/// Another screen or speaker that this device is controlling.
 @MainActor @Observable
 final class Devices {
     private(set) var available: [RemoteSession] = []
@@ -681,7 +805,7 @@ final class Devices {
 }
 
 extension JellyfinClient {
-    /// Tells the server what this Mac can be asked to do from another device.
+    /// Tells the server what this device can be asked to do from another device.
     func announce() async throws {
         struct Body: Encodable, Sendable {
             let playableMediaTypes = ["Video", "Audio", "Photo", "Book"]

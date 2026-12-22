@@ -3,7 +3,7 @@ import Network
 
 enum JellyfinError: LocalizedError, Equatable {
     case unreachable
-    /// macOS asks before an app may use the local network, and the answer was no or is still waiting.
+    /// The system asks before an app may use the local network, and the answer was no or is still waiting.
     case blocked
     case notJellyfin
     case unauthorized
@@ -13,7 +13,11 @@ enum JellyfinError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unreachable: "Can't reach the server."
+        #if os(macOS)
         case .blocked: "macOS is keeping Bloom off your local network. Allow it in System Settings, under Privacy & Security, Local Network."
+        #else
+        case .blocked: "Bloom isn't allowed on your local network. Turn on Local Network for it in Settings."
+        #endif
         case .notJellyfin: "There's no Jellyfin server at that address."
         case .unauthorized: "Your sign-in has expired."
         case let .server(code, message): message.isEmpty ? "The server returned error \(code)." : message
@@ -37,7 +41,18 @@ struct ServerVersion: Comparable, Sendable {
 enum Device {
     static let client = "Bloom"
     static let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
-    static let name = (Host.current().localizedName ?? "Mac")
+    #if os(macOS)
+    private static let ownName = Host.current().localizedName ?? "Mac"
+    #else
+    /// iOS keeps the name its owner gave it to itself.
+    private static let ownName = {
+        var system = utsname()
+        uname(&system)
+        let machine = withUnsafeBytes(of: &system.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return (ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? machine).hasPrefix("iPad") ? "iPad" : "iPhone"
+    }()
+    #endif
+    static let name = ownName
         .folding(options: .diacriticInsensitive, locale: nil)
         .filter { $0.isASCII && $0 != "\"" && $0 != "," }
     static let id: String = {
@@ -124,7 +139,7 @@ final class JellyfinClient: Sendable {
         return request
     }
 
-    /// Whether it's macOS that refuses the connection. The error itself looks the same as having no network.
+    /// Whether it's the system that refuses the connection. The error itself looks the same as having no network.
     private func isBlocked() async -> Bool {
         guard let host = base.host() else { return false }
         let port = base.port ?? (base.scheme == "https" ? 443 : 80)

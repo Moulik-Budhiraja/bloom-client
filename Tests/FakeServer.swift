@@ -6,7 +6,10 @@ final class FakeServer: @unchecked Sendable {
     struct Request: Sendable { let method: String; let path: String; let query: [String: String]; let body: Data
         var json: [String: Any] { (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:] }
     }
-    enum Reply: Sendable { case json(String), data(Data), status(Int) }
+    enum Reply: Sendable { case json(String), data(Data), status(Int)
+        /// Promises everything and goes away after so many bytes.
+        case cut(Data, after: Int)
+    }
 
     private let listener: NWListener
     private let queue = DispatchQueue(label: "fake server")
@@ -60,6 +63,10 @@ final class FakeServer: @unchecked Sendable {
         switch reply {
         case let .json(text): return make(200, "application/json", Data(text.utf8))
         case let .status(code): return make(code, "text/html", Data())
+        case let .cut(data, limit):
+            let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
+            guard start < limit else { return make(503, "text/html", Data()) }
+            return Data("HTTP/1.1 206 X\r\nContent-Type: application/octet-stream\r\nContent-Length: \(data.count - start)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n\r\n".utf8) + data[start ..< limit]
         case let .data(data):
             guard let range, let start = Int(range.dropFirst(6).prefix { $0.isNumber }), start < data.count else { return make(200, "application/octet-stream", data, "Accept-Ranges: bytes\r\n") }
             return make(206, "application/octet-stream", data.dropFirst(start), "Accept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n")

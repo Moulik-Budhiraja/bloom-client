@@ -70,6 +70,11 @@ enum Artwork {
         shape(item) == .poster && item.imageTags?["Primary"] != nil && item.imageTags?["Thumb"] == nil && item.parentThumbImageTag == nil && backdrop(item, client: client, width: 400) == nil
     }
 
+    /// Whether there's nothing at all to show behind a title.
+    static func hasNothing(_ item: Item, client: JellyfinClient) -> Bool {
+        backdrop(item, client: client, width: 400) == nil && wide(item, client: client, width: 400) == nil && poster(item, client: client, width: 400) == nil
+    }
+
     static func logo(_ item: Item, client: JellyfinClient, width: Int = 1200) -> URL? {
         if let tag = item.imageTags?["Logo"] { return client.imageURL(item.id, .logo, tag: tag, width: width, fill: false) }
         if let id = item.parentLogoItemId, let tag = item.parentLogoImageTag { return client.imageURL(id, .logo, tag: tag, width: width, fill: false) }

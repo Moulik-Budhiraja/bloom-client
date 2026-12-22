@@ -58,6 +58,12 @@ struct QueueBuilder: Sendable {
         return (kept, kept.firstIndex { $0.id == first.id } ?? 0)
     }
 
+    /// A list another device asked for. For an episode the server sends the rest of the show along, copies included.
+    static func sent(_ items: [Item], start: Int) -> ([Item], Int) {
+        guard let show = items.first?.seriesId, items.allSatisfy({ $0.type == "Episode" && $0.seriesId == show }) else { return (items, start) }
+        return withoutCopies(items, start: start)
+    }
+
     /// Everything playable inside a folder, in its natural order.
     func contents(of item: Item) async throws -> [Item] {
         switch item.type {

@@ -14,15 +14,22 @@ final class PlayerControls {
     var trayHeight: CGFloat = 0
     /// Time that keyboard skips have added up to, shown briefly in place of the controls.
     private(set) var skipText: String?
+    /// The side of the picture that was tapped twice, which is where the time shows.
+    private(set) var skipSide: HorizontalEdge?
+    /// Where a finger sliding across the picture has got to.
+    var slideTime: Double?
+    /// Ignores touches until it's held down, for watching in bed or handing the phone to a child.
+    var isLocked = false { didSet { if isLocked { tray = nil; hide() } } }
     @ObservationIgnored private var hideTask: Task<Void, Never>?
     @ObservationIgnored private var skipTask: Task<Void, Never>?
     @ObservationIgnored var isPointerOnControls = false
 
     func wake() {
+        guard !isLocked else { return }
         if !isVisible { withAnimation(.easeOut(duration: 0.2)) { isVisible = true } }
         hideTask?.cancel()
         hideTask = Task {
-            try? await Task.sleep(for: .seconds(2.8))
+            try? await Task.sleep(for: .seconds(Platform.isMac ? 2.8 : 3.6))
             guard !Task.isCancelled else { return }
             guard tray == nil, !isScrubbing, !isPointerOnControls else { return wake() }
             hide()
@@ -33,15 +40,15 @@ final class PlayerControls {
         hideTask?.cancel()
         guard isVisible else { return }
         withAnimation(.easeOut(duration: 0.35)) { isVisible = false }
-        NSCursor.setHiddenUntilMouseMoves(true)
+        Platform.hidePointer()
     }
 
     func toggle(_ new: Tray) { withAnimation(.easeOut(duration: 0.22)) { tray = tray == new ? nil : new } }
     func close() { withAnimation(.easeOut(duration: 0.18)) { tray = nil } }
 
-    func flash(_ text: String) {
+    func flash(_ text: String, side: HorizontalEdge? = nil) {
         skipTask?.cancel()
-        withAnimation(.easeOut(duration: 0.12)) { skipText = text }
+        withAnimation(.easeOut(duration: 0.12)) { skipText = text; skipSide = side }
         skipTask = Task {
             try? await Task.sleep(for: .seconds(0.8))
             guard !Task.isCancelled else { return }
@@ -56,6 +63,7 @@ struct PlayerView: View {
     @Bindable var controls: PlayerControls
 
     private var playback: PlaybackManager { model.playback }
+    private var isShort: Bool { metrics.height < 500 }
 
     var body: some View {
         ZStack {
@@ -66,21 +74,26 @@ struct PlayerView: View {
             }
             shades
             captions
+            #if os(macOS)
             Color.clear.contentShape(Rectangle())
                 .onTapGesture(count: 1) { point in tap(point) }
+            #else
+            TouchSurface(model: model, controls: controls)
+            #endif
             if playback.isBuffering, playback.error == nil, !playback.asksStillWatching { Spinner(size: 44).artShadow(0.6).transition(.opacity) }
-            if let text = controls.skipText, !controls.isVisible { Text(text).font(.ui(metrics.heading * 1.1, 640)).monospacedDigit().foregroundStyle(Theme.ink).artShadow(0.8).transition(.opacity) }
-            if controls.showsStats {
+            if let text = controls.skipText, !controls.isVisible || controls.skipSide != nil { Text(text).font(.ui(metrics.heading * 1.1, 640)).monospacedDigit().foregroundStyle(Theme.ink).artShadow(0.8).frame(maxWidth: metrics.width * 0.68, alignment: controls.skipSide.map { $0 == .leading ? .leading : .trailing } ?? .center).transition(.opacity).allowsHitTesting(false) }
+            // On a phone the options need the whole picture, so what lies under them steps aside.
+            if controls.showsStats, !(isShort && controls.tray != nil && controls.isVisible) {
                 RadialGradient(gradient: .eased(.black, from: 0.8, to: 0), center: UnitPoint(x: 0.08, y: 0.18), startRadius: 60, endRadius: 520).allowsHitTesting(false)
-                StatsView().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(.leading, metrics.margin).padding(.top, 92).allowsHitTesting(false)
+                StatsView().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(.leading, metrics.margin).padding(.top, metrics.bar + (isShort ? 4 : 40)).allowsHitTesting(false)
             }
             if let error = playback.error { failure(error) }
             if playback.asksStillWatching { stillWatching }
             offers
-            hud.opacity(controls.isVisible ? 1 : 0).allowsHitTesting(controls.isVisible).accessibilityHidden(!controls.isVisible)
+            if playback.showsPlayer || !playback.isInPictureInPicture { hud.opacity(controls.isVisible ? 1 : 0).allowsHitTesting(controls.isVisible).accessibilityHidden(!controls.isVisible) }
         }
         .environment(\.softInk, Theme.softOnArt)
-        .onAppear { controls.wake() }
+        .onAppear { controls.isLocked = false; controls.slideTime = nil; controls.wake() }
         .onChange(of: playback.entry?.id) { _, _ in controls.tray = nil; controls.wake() }
         .onChange(of: playback.isPaused) { _, paused in if paused { controls.wake() } }
     }
@@ -101,12 +114,21 @@ struct PlayerView: View {
         let size = playback.player?.mediaInformation.presentationDimensions
         let preferences = model.preferences.settings
         // Subtitles rise to stay clear of the controls.
-        let lift: CGFloat = controls.isVisible ? max(150, controls.tray == nil ? 0 : controls.trayHeight + 24) : 0
-        let base = metrics.height * (0.055 + preferences.subtitlePosition / 100 * 0.6)
+        let lift: CGFloat = controls.isVisible ? max(Platform.isMac ? 150 : 96 + metrics.safe.bottom, controls.tray == nil ? 0 : controls.trayHeight + 24) : 0
+        // On an upright screen the picture is a band in the middle, and the subtitles belong right under it.
+        let scale = min(metrics.height, metrics.width * 0.75)
+        var base: CGFloat = metrics.height * 0.055
+        if metrics.height > metrics.width {
+            let shape: CGFloat = size.map { CGFloat($0.height) / max(CGFloat($0.width), 1) } ?? 9 / 16
+            let band = (metrics.height - metrics.width * shape) / 2
+            base = max(base, band - max(18, scale * 0.044) * 3.2)
+        }
+        base += metrics.height * preferences.subtitlePosition / 100 * 0.6
         return MPVTextSubtitleOverlay(
             snapshot: playback.captions, videoSize: size.map { CGSize(width: $0.width, height: $0.height) }, automaticPlacement: .container,
             insets: EdgeInsets(top: controls.isVisible ? 90 : metrics.height * 0.055, leading: metrics.margin, bottom: max(base, lift), trailing: metrics.margin)
-        ) { region in CaptionText(text: region.text, settings: preferences, height: metrics.height, isSecond: region.role == .secondary) }
+        ) { region in CaptionText(text: region.text, settings: preferences, height: scale, isSecond: region.role == .secondary) }
+            .opacity(isShort && lift > metrics.height * 0.64 ? 0 : 1)
             .animation(.easeOut(duration: 0.3), value: lift)
     }
 
@@ -125,6 +147,7 @@ struct PlayerView: View {
         .allowsHitTesting(false)
     }
 
+    #if os(macOS)
     private func tap(_: CGPoint) {
         guard controls.tray == nil else { return controls.close() }
         guard playback.error == nil, !playback.asksStillWatching else { return }
@@ -132,18 +155,31 @@ struct PlayerView: View {
         playback.togglePlay()
         controls.wake()
     }
+    #endif
 
     // MARK: Controls
 
     private var hud: some View {
+        ZStack {
+            #if os(iOS)
+            transport.opacity(controls.tray == nil && !controls.isScrubbing ? 1 : 0).allowsHitTesting(controls.tray == nil)
+            #endif
+            edges
+        }
+    }
+
+    /// How tall the options can be before they'd reach the title.
+    private var trayRoom: CGFloat { metrics.height - metrics.bar - 118 - metrics.safe.bottom }
+
+    private var edges: some View {
         VStack(alignment: .leading, spacing: 0) {
             head
             Spacer(minLength: 0)
             VStack(alignment: .leading, spacing: 0) {
                 if controls.tray != nil {
-                    TrayView(controls: controls)
+                    tray
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controls.trayHeight = $0 + 130 }
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .frame(maxWidth: .infinity, alignment: Platform.isMac ? .trailing : .leading)
                         .transition(.opacity.combined(with: .offset(y: 12)))
                         .padding(.bottom, 10)
                 }
@@ -151,10 +187,42 @@ struct PlayerView: View {
                 buttons
             }
             .padding(.horizontal, metrics.margin)
-            .padding(.bottom, min(34, max(14, metrics.height * 0.022)))
-            .onHover { controls.isPointerOnControls = $0 }
+            .padding(.bottom, max(metrics.safe.bottom, min(34, max(14, metrics.height * 0.022))))
+            .onHover { controls.isPointerOnControls = Platform.isMac && $0 }
         }
     }
+
+    @ViewBuilder private var tray: some View {
+        #if os(macOS)
+        TrayView(controls: controls)
+        #else
+        ViewThatFits(in: .vertical) {
+            TrayView(controls: controls)
+            FadingColumn { TrayView(controls: controls) }
+        }
+        .frame(maxHeight: trayRoom)
+        .fixedSize(horizontal: false, vertical: true)
+        #endif
+    }
+
+    #if os(iOS)
+    /// The big buttons in the middle of the picture, where thumbs reach from either side.
+    private var transport: some View {
+        let size: CGFloat = min(metrics.width, metrics.height) < 500 ? 32 : 42, box = size * 2.1
+        let back = model.preferences.skipBack, forward = model.preferences.skipForward
+        // Room is kept for both, so that play stays in the middle.
+        let steps = playback.hasPrevious || playback.hasNext
+        return HStack(spacing: metrics.width < 500 ? 2 : size * 0.7) {
+            if steps { IconButton("backward.end.fill", "Previous", size: size * 0.72, box: box * 0.86) { playback.goPrevious(); controls.wake() }.opacity(playback.hasPrevious ? 1 : 0).disabled(!playback.hasPrevious).accessibilityHidden(!playback.hasPrevious) }
+            if !playback.isLive { IconButton(Self.symbol("gobackward", back), "Back \(back) seconds", size: size, box: box) { playback.skip(-Double(back)); controls.wake() } }
+            IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: size * 1.45, box: box * 1.2) { playback.togglePlay(); controls.wake() }
+                .opacity(playback.isBuffering ? 0 : 1)
+            if !playback.isLive { IconButton(Self.symbol("goforward", forward), "Forward \(forward) seconds", size: size, box: box) { playback.skip(Double(forward)); controls.wake() } }
+            if steps { IconButton("forward.end.fill", "Next", size: size * 0.72, box: box * 0.86) { playback.next() }.opacity(playback.hasNext ? 1 : 0).disabled(!playback.hasNext).accessibilityHidden(!playback.hasNext) }
+        }
+        .touchRow()
+    }
+    #endif
 
     private var head: some View {
         HStack(spacing: 6) {
@@ -168,13 +236,15 @@ struct PlayerView: View {
             }
         }
         .padding(.leading, model.isFullScreen ? metrics.margin - 12 : 84).padding(.trailing, metrics.margin - 9)
-        .frame(height: Theme.barHeight)
+        .frame(height: Theme.barHeight).touchRow().padding(.top, metrics.safe.top)
     }
 
     private var title: some View {
         let item = playback.item ?? playback.entry?.item
         let size = min(25, max(18, metrics.width * 0.013))
-        return HStack(alignment: .firstTextBaseline, spacing: 12) {
+        let isNarrow = metrics.width < 500
+        let layout = isNarrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
+        return layout {
             Text(item?.title ?? "").font(.ui(size, 640)).foregroundStyle(Theme.ink)
             if let item, item.type == "Episode" {
                 Text([item.seriesName, item.parentIndexNumber.map { $0 == 0 ? "special" : "season \($0)" }, item.indexNumber.map { "episode \($0)" }].compactMap { $0 }.joined(separator: ", ")).font(.ui(size)).foregroundStyle(Theme.ink.opacity(0.72))
@@ -184,9 +254,10 @@ struct PlayerView: View {
     }
 
     private var buttons: some View {
-        let box = min(60, max(46, metrics.width * 0.029)), size = min(30, max(21, metrics.width * 0.0142))
-        let back = model.preferences.skipBack, forward = model.preferences.skipForward
+        let box = min(60, max(46, metrics.width * 0.029)), size = min(30, max(Platform.isMac ? 21 : 23, metrics.width * 0.0142))
         return HStack(spacing: 4) {
+            #if os(macOS)
+            let back = model.preferences.skipBack, forward = model.preferences.skipForward
             IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: size * 1.25, box: box + 6) { playback.togglePlay() }
             if playback.hasPrevious { IconButton("backward.end.fill", "Previous", size: size * 0.86, box: box) { playback.goPrevious() } }
             if !playback.isLive {
@@ -195,15 +266,19 @@ struct PlayerView: View {
             }
             if playback.hasNext { IconButton("forward.end.fill", "Next", size: size * 0.86, box: box) { playback.next() } }
             VolumeControl(volume: playback.volume, isMuted: playback.isMuted, iconSize: size * 0.9, box: box, showsSlider: metrics.width > 1000, set: playback.setVolume, mute: { playback.setMuted(!playback.isMuted) })
-            PlayerClock(controls: controls).padding(.leading, 12)
+            #endif
+            PlayerClock(controls: controls).padding(.leading, Platform.isMac ? 12 : 9)
             Spacer()
             IconButton("rectangle.stack", playback.isLive ? "Channels" : "Episodes and chapters", size: size * 0.9, box: box, isOn: controls.tray == .browse) { controls.toggle(.browse) }
             IconButton("captions.bubble", "Audio and subtitles", size: size * 0.92, box: box, isOn: [.tracks, .timing, .findSubtitles].contains(controls.tray)) {
                 controls.toggle([.timing, .findSubtitles].contains(controls.tray) ? controls.tray! : .tracks)
             }
             IconButton("ellipsis", "More", size: size, box: box, isOn: controls.tray == .more) { controls.toggle(.more) }
+            #if os(macOS)
             IconButton(model.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", "Full screen", size: size * 0.84, box: box) { NSApp.keyWindow?.toggleFullScreen(nil) }
+            #endif
         }
+        .touchRow()
         .padding(.horizontal, -9)
     }
 
@@ -223,7 +298,7 @@ struct PlayerView: View {
         .animation(.easeOut(duration: 0.3), value: playback.showsUpNext)
         .padding(.trailing, metrics.margin)
         // Always clear of the timeline: reaching for the button brings the controls up, and it mustn't move away or leave the line under the pointer.
-        .padding(.bottom, 150)
+        .padding(.bottom, Platform.isMac ? 150 : 100 + metrics.safe.bottom)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         .opacity(controls.tray == nil ? 1 : 0)
     }
@@ -239,11 +314,28 @@ struct PlayerView: View {
         }
     }
 
-    private func upNext(_ next: Item) -> some View {
+    @ViewBuilder private func upNext(_ next: Item) -> some View {
+        let title = [next.indexNumber.map { "\($0)." }, next.title].compactMap { $0 }.joined(separator: " ")
+        if isShort {
+            // One line, between the play button and the timeline.
+            HStack(spacing: 6) {
+                VStack(alignment: .trailing, spacing: 2) {
+                    NextIn()
+                    Text(title).font(.ui(19, 640)).foregroundStyle(Theme.ink).lineLimit(1).artShadow(0.8)
+                }
+                .padding(.trailing, 10)
+                SolidButton(title: "Play now", symbol: "play.fill") { playback.next() }
+                TextOption(title: "Dismiss", dim: 0.85) { playback.dismissedUpNext = true }.padding(.trailing, -10)
+            }
+            .background { RadialGradient(colors: [.black.opacity(0.6), .clear], center: .center, startRadius: 0, endRadius: 300).frame(width: 700, height: 300).allowsHitTesting(false) }
+        } else { wideUpNext(next, title: title) }
+    }
+
+    private func wideUpNext(_ next: Item, title: String) -> some View {
         HStack(alignment: .bottom, spacing: 20) {
             VStack(alignment: .leading, spacing: 6) {
                 NextIn()
-                Text([next.indexNumber.map { "\($0)." }, next.title].compactMap { $0 }.joined(separator: " ")).font(.ui(metrics.heading, 640)).foregroundStyle(Theme.ink).lineLimit(2).artShadow(0.8)
+                Text(title).font(.ui(metrics.heading, 640)).foregroundStyle(Theme.ink).lineLimit(2).artShadow(0.8)
                 HStack(spacing: 6) {
                     SolidButton(title: "Play now", symbol: "play.fill") { playback.next() }
                     TextOption(title: "Dismiss", dim: 0.85) { playback.dismissedUpNext = true }
@@ -251,7 +343,7 @@ struct PlayerView: View {
                 .padding(.top, 8)
             }
             .frame(width: 280, alignment: .leading)
-            if let client = model.client {
+            if min(metrics.width, metrics.height) > 500, let client = model.client {
                 Button { playback.next() } label: { Picture(url: Artwork.wide(next, client: client, width: 600), hash: Artwork.hash(next, .wide)).frame(width: 248, height: 139.5).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)) }
                     .buttonStyle(PlainPress())
             }
@@ -374,9 +466,9 @@ struct Timeline: View {
         let position = held.position, bufferedEnd = held.buffered
         return GeometryReader { geometry in
             let width = geometry.size.width
-            let shown = dragged ?? position, share = playback.isLive ? playback.programProgress : duration > 0 ? min(1, max(0, shown / duration)) : 0
+            let shown = dragged ?? controls.slideTime ?? position, share = playback.isLive ? playback.programProgress : duration > 0 ? min(1, max(0, shown / duration)) : 0
             let buffered = min(1, bufferedEnd / max(1, duration))
-            let isActive = !playback.isLive && (pointer != nil || dragged != nil)
+            let isActive = !playback.isLive && (pointer != nil || dragged != nil || controls.slideTime != nil)
             ZStack(alignment: .leading) {
                 ZStack(alignment: .leading) {
                     Color.white.opacity(0.24)
@@ -429,7 +521,11 @@ struct Timeline: View {
     }
 
     @State private var lineWidth: CGFloat = 1
-    private var pointer: CGFloat? { dragX ?? hover }
+    private var pointer: CGFloat? {
+        if let known = dragX ?? hover { return known }
+        guard let time = controls.slideTime else { return nil }
+        return lineWidth * time / max(1, model.playback.duration)
+    }
     private var hoverTime: Double? { pointer.map { min(1, max(0, $0 / lineWidth)) * model.playback.duration } }
     private var hoverSlot: Int? { hoverTime.map { Int($0) } }
 
@@ -440,7 +536,7 @@ struct Timeline: View {
 
     private func peek(at x: CGFloat, width: CGFloat, duration: Double) -> some View {
         let playback = model.playback, time = min(1, max(0, x / width)) * duration
-        let aspect = playback.previews?.aspect ?? 16 / 9, frame: CGFloat = 240
+        let aspect = playback.previews?.aspect ?? 16 / 9, frame: CGFloat = min(240, max(160, width * 0.27))
         let chapter = playback.chapters.count > 1 ? playback.chapters.last { $0.start <= time }?.name : nil
         return VStack(spacing: 7) {
             if let preview, playback.previews != nil {
@@ -465,9 +561,22 @@ struct Timeline: View {
 // MARK: - AirPlay
 
 /// The system's own AirPlay button, in the player's colours.
-struct AirPlayButton: NSViewRepresentable {
+struct AirPlayButton: PlatformViewRepresentable {
     let engine: AirPlayEngine
     func makeCoordinator() -> Coordinator { Coordinator(engine) }
+
+    #if os(iOS)
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.prioritizesVideoDevices = true
+        view.tintColor = UIColor(Theme.ink).withAlphaComponent(0.85)
+        view.activeTintColor = .white
+        view.delegate = context.coordinator
+        return view
+    }
+
+    func updateUIView(_: AVRoutePickerView, context _: Context) {}
+    #else
     func makeNSView(context: Context) -> AVRoutePickerView {
         let view = AVRoutePickerView()
         view.player = engine.player
@@ -480,6 +589,7 @@ struct AirPlayButton: NSViewRepresentable {
     }
 
     func updateNSView(_: AVRoutePickerView, context _: Context) {}
+    #endif
 
     final class Coordinator: NSObject, AVRoutePickerViewDelegate {
         let engine: AirPlayEngine

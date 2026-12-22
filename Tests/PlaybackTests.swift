@@ -19,7 +19,10 @@ final class PlaybackTests: XCTestCase {
                 let ticks = sourceTicks ?? Int64(seconds) * 10_000_000
                 return .json(#"{"MediaSources":[{"Id":"\#(id)","Container":"wav","RunTimeTicks":\#(ticks),"SupportsDirectPlay":\#(!converts),"SupportsTranscoding":true,"TranscodingUrl":"/videos/\#(id)/master.m3u8","MediaStreams":[]}],"PlaySessionId":"s"}"#)
             }
-            if request.path.contains("/stream") { return id.hasPrefix("broken") ? .status(404) : .data(silence(seconds: seconds)) }
+            if request.path.contains("/stream") { 
+                if id.hasPrefix("broken") { return .status(404) }
+                return id.contains("cut") ? .cut(silence(seconds: 120), after: 16000 * seconds) : .data(silence(seconds: seconds))
+            }
             if request.path.contains("/master.m3u8") { return .status(500) }
             if words.count <= 4, words.contains("Items") { return .json(item) }
             return .status(404)
@@ -93,6 +96,31 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(asked.last, false)
         XCTAssertLessThanOrEqual(asked.count, 3)
         XCTAssertEqual(manager.isPreparing, false)
+    }
+
+    /// A server that goes away looks like the end of the file. The episode isn't finished and the next one mustn't start.
+    func testAStreamThatBreaksOffIsNotTheEnd() async throws {
+        let server = try server(sourceTicks: 1_200_000_000)
+        start(server)
+        manager.play([item("episodecut-2"), item("episodeb-2")])
+        let stopped = await eventually(within: 60) { self.manager.error != nil }
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(manager.position, 120, accuracy: 1, "The player should be claiming to be at the end")
+        XCTAssertEqual(manager.index, 0)
+        XCTAssertEqual(server.requests(to: "/Items/episodecut-2/PlaybackInfo").count, 2)
+        manager.stop()
+        _ = await eventually { !server.requests(to: "/Sessions/Playing/Stopped").isEmpty }
+        let place = try XCTUnwrap(server.requests(to: "/Sessions/Playing/Stopped").last?.json["PositionTicks"] as? Int64)
+        XCTAssertLessThan(Double(place) / ticksPerSecond, 5)
+    }
+
+    /// Songs often say the wrong length, so an album goes on.
+    func testAnAlbumGoesOnAfterAShortSong() async throws {
+        let server = try server(sourceTicks: 1_200_000_000)
+        start(server)
+        manager.play([item("song-2"), item("songb-30")])
+        let went = await eventually(within: 20) { self.manager.openedID == "songb-30" && self.manager.position > 0.3 }
+        XCTAssertTrue(went)
     }
 
     /// Playing from the question goes on to the next episode, and doesn't repeat the one that ended.

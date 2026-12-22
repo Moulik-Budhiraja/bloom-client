@@ -25,7 +25,7 @@ struct Settings: Codable, Equatable {
         var title: String { self == .automatic ? "Automatic" : "Off" }
     }
     enum Renderer: String, Codable, CaseIterable { case automatic, native, metal
-        var title: String { switch self { case .automatic: "Automatic"; case .native: "macOS"; case .metal: "mpv" } }
+        var title: String { switch self { case .automatic: "Automatic"; case .native: "System"; case .metal: "mpv" } }
     }
     enum Normalization: String, Codable, CaseIterable { case off, track, album
         var title: String { switch self { case .off: "Off"; case .track: "By track"; case .album: "By album" } }
@@ -40,6 +40,8 @@ struct Settings: Codable, Equatable {
     var nextUpDays = 365
     var nextUpRewatching = false
     var hiddenLibraries: [String] = []
+    /// The library each account looked at last.
+    var lastLibrary: [String: String] = [:]
 
     // Playback
     var homeBitrate = 0
@@ -92,7 +94,7 @@ struct Settings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         func read<T: Decodable>(_ key: CodingKeys, _ value: inout T) { if let v = try? c.decode(T.self, forKey: key) { value = v } }
         read(.showBackdropMusic, &showBackdropMusic); read(.backdropMusicVolume, &backdropMusicVolume)
-        read(.homeSections, &homeSections); read(.nextUpDays, &nextUpDays); read(.nextUpRewatching, &nextUpRewatching); read(.hiddenLibraries, &hiddenLibraries)
+        read(.homeSections, &homeSections); read(.nextUpDays, &nextUpDays); read(.nextUpRewatching, &nextUpRewatching); read(.hiddenLibraries, &hiddenLibraries); read(.lastLibrary, &lastLibrary)
         read(.homeBitrate, &homeBitrate); read(.awayBitrate, &awayBitrate); read(.musicBitrate, &musicBitrate); read(.maxHeight, &maxHeight)
         read(.hdr, &hdr); read(.renderer, &renderer); read(.hardwareDecoding, &hardwareDecoding)
         read(.playNext, &playNext); read(.stillWatchingAfter, &stillWatchingAfter); read(.cinemaMode, &cinemaMode); read(.openFullScreen, &openFullScreen)

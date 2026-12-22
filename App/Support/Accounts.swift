@@ -12,13 +12,13 @@ struct Account: Codable, Hashable, Identifiable, Sendable {
     var userImageTag: String?
     /// Other addresses that reach the same server, such as one for home and one for away.
     var otherURLs: [URL]?
-    /// Whether opening this account on this Mac asks for a passcode.
+    /// Whether opening this account on this device asks for a passcode.
     var hasPasscode: Bool?
 
     var id: String { serverID + "/" + userID }
 }
 
-/// The people signed in on this Mac, and which one is active.
+/// The people signed in on this device, and which one is active.
 @MainActor @Observable
 final class Accounts {
     private(set) var all: [Account] = []

@@ -8,13 +8,13 @@ struct LiveTVPage: View {
     @State private var tab = Tab.now
 
     var body: some View {
-        let header = HStack(alignment: .firstTextBaseline, spacing: 18) {
-            PageTitle(library.title)
-            HStack(spacing: 0) { ForEach(Tab.allCases, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { tab = item } } }
+        let header = AdaptiveStack(alignment: .firstTextBaseline, spacing: metrics.isCompact ? 4 : 18) {
+            PlaceTitle(library.title)
+            TabLine(tab: $tab).padding(.leading, metrics.isCompact ? -11 : 0)
         }
         .padding(.horizontal, metrics.margin)
         if tab == .guide {
-            VStack(alignment: .leading, spacing: 18) { header; GuideView() }.padding(.top, Theme.barHeight + 34)
+            VStack(alignment: .leading, spacing: metrics.isCompact ? 6 : 18) { header; GuideView() }.padding(.top, metrics.bar + (metrics.isCompact ? 14 : 34))
         } else {
             PageScroll {
                 VStack(alignment: .leading, spacing: 26) {
@@ -99,18 +99,19 @@ private struct GuideView: View {
     @State private var selected: Item?
     @State private var failure: String?
     @State private var isLoaded = false
-    private let hours = 12.0, minute: CGFloat = 6, rowHeight: CGFloat = 74, side: CGFloat = 190
+    private let hours = 12.0, minute: CGFloat = 6, rowHeight: CGFloat = 74
+    private var side: CGFloat { metrics.isCompact ? 84 : 190 }
 
     static func halfHour(_ date: Date) -> Date { Date(timeIntervalSinceReferenceDate: (date.timeIntervalSinceReferenceDate / 1800).rounded(.down) * 1800) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 0) {
+            FadingLine { HStack(spacing: 0) {
                 ForEach(0 ..< 7, id: \.self) { day in
                     let date = Calendar.current.date(byAdding: .day, value: day, to: Calendar.current.startOfDay(for: .now))!
                     TextOption(title: day == 0 ? "Today" : date.formatted(.dateTime.weekday(.wide)), isOn: Calendar.current.isDate(start, inSameDayAs: date), size: metrics.nav) { followsNow = day == 0; start = day == 0 ? Self.halfHour(.now) : date.addingTimeInterval(18 * 3600) }
                 }
-            }
+            } }
             .padding(.horizontal, metrics.margin - 11).padding(.bottom, 10)
             if let failure { EmptyMessage(text: failure).padding(.horizontal, metrics.margin) }
             else if isLoaded, channels.isEmpty { EmptyMessage(text: "There are no channels on this server.").padding(.horizontal, metrics.margin) }
@@ -171,7 +172,7 @@ private struct GuideView: View {
             ForEach(programs[channel.id] ?? []) { program in
                 if let from = program.programStart, let to = program.programEnd, to > start, from < end {
                     let left = max(0, from.timeIntervalSince(start) / 60) * minute, right = min(hours * 60, to.timeIntervalSince(start) / 60) * minute
-                    GuideCell(program: program, isSelected: selected?.id == program.id, elapsed: from <= now && to > now ? nowOffset - left : nil) { withAnimation(.easeOut(duration: 0.2)) { selected = selected?.id == program.id ? nil : program } }
+                    GuideCell(program: program, width: max(8, right - left - 4), isSelected: selected?.id == program.id, elapsed: from <= now && to > now ? nowOffset - left : nil) { withAnimation(.easeOut(duration: 0.2)) { selected = selected?.id == program.id ? nil : program } }
                         .frame(width: max(8, right - left - 4), height: rowHeight).offset(x: left)
                 }
             }
@@ -195,6 +196,7 @@ private struct GuideView: View {
 private struct ChannelName: View {
     @Environment(AppModel.self) private var model
     let channel: Item
+    @Environment(\.metrics) private var metrics
     @State private var hovering = false
     var body: some View {
         Button { model.play(channel) } label: {
@@ -204,19 +206,21 @@ private struct ChannelName: View {
                     else if let client = model.client, channel.imageTags?["Primary"] != nil { Picture(url: Artwork.poster(channel, client: client, width: 240), contentMode: .fit) }
                     else { Text(channel.number ?? channel.channelNumber ?? "").font(.ui(18, 640)).foregroundStyle(Theme.ink) }
                 }
-                .frame(width: 48, height: 40)
-                Text(channel.title).font(.ui(16, 600)).foregroundStyle(Theme.ink).lineLimit(2)
+                .frame(width: metrics.isCompact ? 64 : 48, height: 40)
+                if !metrics.isCompact { Text(channel.title).font(.ui(16, 600)).foregroundStyle(Theme.ink).lineLimit(2) }
                 Spacer(minLength: 0)
             }
             .frame(maxHeight: .infinity)
         }
         .buttonStyle(PlainPress()).onHover { hovering = $0 }
+        .accessibilityLabel("Play \(channel.title)")
         .contextMenu { ItemMenu(items: [channel]) }
     }
 }
 
 private struct GuideCell: View {
     let program: Item
+    let width: CGFloat
     let isSelected: Bool
     /// The width that has already been shown, while it's on.
     let elapsed: CGFloat?
@@ -230,6 +234,10 @@ private struct GuideCell: View {
                     Text(program.title).font(.ui(16, 600)).lineLimit(1)
                 }
                 Text(program.episodeTitle ?? program.programStart?.formatted(date: .omitted, time: .shortened) ?? "").font(.ui(15)).foregroundStyle(Theme.soft).lineLimit(1)
+            }
+            // The name of a long programme stays in view for as long as any of it does.
+            .visualEffect { [width] content, proxy in
+                content.offset(x: min(max(0, 12 - proxy.frame(in: .scrollView(axis: .horizontal)).minX), max(0, width - 24 - proxy.size.width)))
             }
             .foregroundStyle(Theme.ink).padding(.horizontal, 12)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -263,23 +271,25 @@ private struct ProgramLine: View {
 
     var body: some View {
         let shown = full ?? program, isOn = (program.programStart ?? .distantFuture) <= .now && (program.programEnd ?? .distantPast) > .now
-        HStack(alignment: .center, spacing: 26) {
+        AdaptiveStack(alignment: .center, spacing: metrics.isCompact ? 12 : 26) {
             VStack(alignment: .leading, spacing: 5) {
                 Text(program.title).font(.ui(metrics.heading, 640)).foregroundStyle(Theme.ink).lineLimit(1)
                 Text([program.episodeTitle, program.channelName, "\(program.programStart?.formatted(date: .omitted, time: .shortened) ?? "") to \(program.programEnd?.formatted(date: .omitted, time: .shortened) ?? "")"].compactMap { $0 }.joined(separator: " · "))
                     .font(.ui(metrics.body)).foregroundStyle(Theme.softOnArt).lineLimit(1)
                 if let overview = shown.overview { Text(overview).font(.ui(metrics.body)).foregroundStyle(Theme.ink).lineLimit(2).frame(maxWidth: 900, alignment: .leading) }
             }
-            Spacer(minLength: 0)
+            if !metrics.isCompact { Spacer(minLength: 0) }
             HStack(spacing: 0) {
                 TextOption(title: program.timerId == nil ? "Record" : "Don't record") { program.timerId == nil ? model.record(program, series: false) : model.cancelRecording(program); close() }
                 if program.isSeries == true { TextOption(title: program.seriesTimerId == nil ? "Record series" : "Stop series") { program.seriesTimerId == nil ? model.record(program, series: true) : model.cancelRecording(program, series: true); close() } }
+                if metrics.isCompact { Spacer(minLength: 0) }
                 IconButton("xmark", "Close", size: 15, action: close)
             }
-            if isOn { SolidButton(title: "Watch", symbol: "play.fill") { if let id = program.channelId { model.play(Item(id: id, name: program.channelName, type: "TvChannel")) } } }
+            .padding(.leading, metrics.isCompact ? -11 : 0)
+            if isOn { SolidButton(title: "Watch", symbol: "play.fill", isWide: metrics.isCompact) { if let id = program.channelId { model.play(Item(id: id, name: program.channelName, type: "TvChannel")) } } }
         }
         .padding(.horizontal, metrics.margin).padding(.top, 46).padding(.bottom, 26 + model.footerHeight)
-        .background { Rectangle().fill(Material.regular).materialActiveAppearance(.active).mask(LinearGradient(gradient: .eased(.black, from: 0, to: 1), startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.35))) }
+        .background { Rectangle().fill(Material.regular).materialActiveAppearance(.active).mask(LinearGradient(gradient: .eased(.black, from: 0, to: 1), startPoint: .top, endPoint: UnitPoint(x: 0.5, y: metrics.isCompact ? 0.17 : 0.35))) }
         .task(id: program.id) { full = try? await model.client?.item(program.id) }
     }
 }
@@ -361,12 +371,14 @@ private struct Scheduled: View {
             RowTitle(title)
             ForEach(list) { timer in
                 HStack(spacing: 20) {
-                    Text(timer.name ?? "").font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                    Text(timer.channelName ?? "").foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                    Text(when(timer)).foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    AdaptiveStack(spacing: metrics.isCompact ? 1 : 20) {
+                        Text(timer.name ?? "").font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        if !metrics.isCompact { Text(timer.channelName ?? "").foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
+                        Text(when(timer)).foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     TextOption(title: "Cancel", size: metrics.body) { Task { do { try await cancel(timer); await load() } catch { model.show("The server didn't cancel that recording.") } } }
                 }
-                .font(.ui(metrics.body)).frame(height: 44)
+                .font(.ui(metrics.body)).frame(height: metrics.isCompact ? 58 : 44)
             }
         }
     }

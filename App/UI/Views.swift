@@ -1,23 +1,34 @@
-import AppKit
 import SwiftUI
 
 /// Tells apart a wheel that scrolls this list from everything else, and keeps pages in step with the bar.
 struct PageScroll<Content: View>: View {
     @Environment(AppModel.self) private var model
     @Environment(\.isActivePage) private var isActive
-    var topInset: CGFloat = Theme.barHeight + 34
+    @Environment(\.metrics) private var metrics
     @ViewBuilder var content: Content
     @State private var glass = 0.0
+    #if os(iOS)
+    @Environment(\.pageGlass) private var pageGlass
+    @State private var position = ScrollPosition(edge: .top)
+    #endif
 
     var body: some View {
-        ScrollView(.vertical) { content.padding(.top, topInset).padding(.bottom, model.footerHeight + 70) }
+        ScrollView(.vertical) { content.padding(.top, metrics.bar + (metrics.isCompact ? 14 : 34)).padding(.bottom, model.footerHeight + (metrics.isCompact ? 34 : 70)) }
             .scrollIndicators(.automatic)
+            #if os(iOS)
+            .scrollPosition($position)
+            .onChange(of: model.topRequests) { if isActive { withAnimation(.easeOut(duration: 0.35)) { position.scrollTo(edge: .top) } } }
+            .scrollDismissesKeyboard(.immediately)
+            #endif
             .onScrollGeometryChange(for: Double.self) { geometry in
                 let scrolled = Double(geometry.contentOffset.y + geometry.contentInsets.top)
                 let amount: Double = min(1, max(0, scrolled / 60))
                 return (amount * 20).rounded() / 20
             } action: { _, new in
                 glass = new
+                #if os(iOS)
+                pageGlass?.amount = new
+                #endif
                 if isActive { model.barGlass = new }
             }
             .onChange(of: isActive) { _, active in if active { model.barGlass = glass } }
@@ -30,7 +41,11 @@ extension EnvironmentValues {
 
 extension AppModel {
     /// Room for the music bar or the remote control at the foot of the window.
-    var footerHeight: CGFloat { showsFooter ? 84 : 0 }
+    var footerHeight: CGFloat { playingBarHeight + tabBarHeight + bottomInset }
+    /// The same for pages of their own, which have no bar of places under them.
+    var pageFooterHeight: CGFloat { playingBarHeight + bottomInset }
+    var playingBarHeight: CGFloat { !showsFooter ? 0 : usesTabs ? (devices.target == nil ? 68 : 116) : 84 }
+    var tabBarHeight: CGFloat { usesTabs ? 52 : 0 }
     var showsFooter: Bool { (playback.isActive && playback.isAudio && page.route != .nowPlaying) || devices.target != nil }
 }
 
@@ -61,10 +76,21 @@ struct Card: View {
                 ZStack {
                     let url = model.client.flatMap { Artwork.url(item, shape, client: $0, width: Artwork.pixels(picture)) }
                     Cover(item: item, url: url, hash: Artwork.hash(item, shape), contentMode: item.isChannel ? .fit : .fill, inset: item.isChannel ? 18 : 0)
+                    #if os(macOS)
                     if plays { playMark }
+                    #else
+                    if plays { LinearGradient(gradient: .eased(.black, from: 0, to: 0.5), startPoint: UnitPoint(x: 0.5, y: 0.6), endPoint: .bottom) }
+                    #endif
                 }
                 .aspectRatio(shape.ratio, contentMode: .fit)
-                .overlay(alignment: .bottom) { if let progress = model.progress(item), !item.isAudio { ProgressLine(value: progress).padding(12) } }
+                .overlay(alignment: .bottomLeading) {
+                    HStack(spacing: 9) {
+                        // There's no pointer to show it under, so a card that plays says so all the time.
+                        if !Platform.isMac, plays { Image(systemName: "play.fill").font(.system(size: 14)).foregroundStyle(.white).shadow(color: .black.opacity(0.5), radius: 4) }
+                        if let progress = model.progress(item), !item.isAudio { ProgressLine(value: progress) }
+                    }
+                    .padding(12)
+                }
                 .overlay(alignment: .topTrailing) { badge }
                 .overlay(alignment: .topLeading) {
                     if !model.selection.isEmpty {
@@ -101,14 +127,16 @@ struct Card: View {
         .frame(width: width)
         .onHover { hovering = $0 }
         .contextMenu { ItemMenu(items: menuItems, canSelect: true, extra: extra) }
+        #if os(macOS)
         .draggable(item.title)
+        #endif
     }
 
     private var isSelected: Bool { model.selection.contains { $0.id == item.id } }
     private var menuItems: [Item] { isSelected && model.selection.count > 1 ? model.selection : [item] }
 
     private func tap(picture: Bool) {
-        if (NSApp.currentEvent?.modifierFlags ?? []).contains(.command) || !model.selection.isEmpty { return model.toggleSelection(item) }
+        if Platform.isSelecting || !model.selection.isEmpty { return model.toggleSelection(item) }
         if picture, let action { return action() }
         if picture, plays { return model.play(item) }
         if item.isPhoto { return model.photo = PhotoShow(items: context.filter { $0.isPhoto }, item: item) }
@@ -229,7 +257,7 @@ struct Row<Data: RandomAccessCollection, Label: View, Cell: View>: View where Da
             HStack(spacing: 2) {
                 label
                 Spacer(minLength: 20)
-                if reach.view > 0, length > reach.view + 4 {
+                if Platform.isMac, reach.view > 0, length > reach.view + 4 {
                     IconButton("chevron.left", "Back", size: 16, box: 34) { page(-1) }.opacity(reach.offset > 4 ? 1 : 0.3).disabled(reach.offset <= 4)
                     IconButton("chevron.right", "Forward", size: 16, box: 34) { page(1) }
                         .opacity(reach.offset + reach.view < length - 4 ? 1 : 0.3).disabled(reach.offset + reach.view >= length - 4)
@@ -279,6 +307,26 @@ struct PageTitle: View {
     var body: some View { Text(text).font(.ui(metrics.title, 640)).tracking(-0.6).foregroundStyle(Theme.ink).lineLimit(1).accessibilityAddTraits(.isHeader) }
 }
 
+/// The title of one of the app's places, unless the bar already has it.
+struct PlaceTitle: View {
+    @Environment(\.barHasTitle) private var barHasTitle
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View { if !barHasTitle { PageTitle(text) } }
+}
+
+/// Side by side, or one under the other where there's only a phone's width.
+struct AdaptiveStack<Content: View>: View {
+    @Environment(\.metrics) private var metrics
+    var alignment = VerticalAlignment.center
+    var leading = HorizontalAlignment.leading
+    var spacing: CGFloat
+    @ViewBuilder var content: Content
+    var body: some View {
+        if metrics.isCompact { VStack(alignment: leading, spacing: spacing) { content } } else { HStack(alignment: alignment, spacing: spacing) { content } }
+    }
+}
+
 /// Says that there's nothing here, or that something went wrong and what to do.
 struct EmptyMessage: View {
     @Environment(\.metrics) private var metrics
@@ -299,8 +347,9 @@ struct CardGrid<Content: View>: View {
     @Environment(\.metrics) private var metrics
     var width: CGFloat
     @ViewBuilder var content: Content
+    private var gap: CGFloat { metrics.isCompact ? 12 : metrics.gap }
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: width), spacing: metrics.gap, alignment: .top)], alignment: .leading, spacing: min(44, max(26, metrics.width * 0.023))) { content }
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: metrics.isCompact ? width * 0.8 : width), spacing: gap, alignment: .top)], alignment: .leading, spacing: min(44, max(metrics.isCompact ? 20 : 26, metrics.width * 0.023))) { content }
     }
 }
 

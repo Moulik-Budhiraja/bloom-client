@@ -11,7 +11,7 @@ concurrency:
 jobs:
   check:
     runs-on: [self-hosted, macos-ephemeral]
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Install xcodegen
@@ -21,5 +21,10 @@ jobs:
           set -o pipefail
           ./test.sh | tee test.log | grep -E "error:|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)"
           grep -q "TEST SUCCEEDED" test.log
+      - name: iPhone and iPad tests
+        run: |
+          set -o pipefail
+          ./build-ios.sh test | tee ios.log | grep -E "error:|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)"
+          grep -q "TEST SUCCEEDED" ios.log
       - name: Release build
         run: ./release.sh

@@ -16,7 +16,8 @@ struct FoundServer: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// Finds servers on the local network with Jellyfin's UDP broadcast.
+/// Finds servers on the local network with Jellyfin's UDP broadcast. iPhone and iPad apps need Apple's permission to
+/// broadcast, so there every address nearby is asked one by one as well.
 enum Discovery {
     static func search(for duration: Double = 3) -> AsyncStream<FoundServer> {
         AsyncStream { continuation in
@@ -37,7 +38,7 @@ enum Discovery {
                 var buffer = [UInt8](repeating: 0, count: 4096)
                 while Date() < end {
                     if Date() >= nextSend {
-                        for target in broadcastAddresses() {
+                        for target in targets() {
                             var address = sockaddr_in()
                             address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
                             address.sin_family = sa_family_t(AF_INET)
@@ -62,7 +63,13 @@ enum Discovery {
         }
     }
 
-    private static func broadcastAddresses() -> [in_addr] {
+    /// The other addresses in the same block of 256, which is as large as home networks usually are.
+    static func neighbours(of address: in_addr) -> [in_addr] {
+        let own = UInt32(bigEndian: address.s_addr)
+        return (1...254).map { own & 0xFFFF_FF00 | $0 }.filter { $0 != own }.map { in_addr(s_addr: $0.bigEndian) }
+    }
+
+    private static func targets() -> [in_addr] {
         var result = [in_addr(s_addr: INADDR_BROADCAST), in_addr(s_addr: inet_addr("127.0.0.1"))]
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0 else { return result }
@@ -73,6 +80,12 @@ enum Discovery {
             guard entry.pointee.ifa_flags & UInt32(IFF_BROADCAST) != 0, let address = entry.pointee.ifa_dstaddr,
                   address.pointee.sa_family == sa_family_t(AF_INET) else { continue }
             address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { result.append($0.pointee.sin_addr) }
+            #if os(iOS)
+            // Wi-Fi and wired networks, but not the phone network.
+            if String(cString: entry.pointee.ifa_name).hasPrefix("en"), let own = entry.pointee.ifa_addr {
+                own.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { result += neighbours(of: $0.pointee.sin_addr) }
+            }
+            #endif
         }
         return result
     }
@@ -99,7 +112,7 @@ enum Discovery {
                     if best == nil || index < best!.index { best = (index, info) }
                 case .failure(let index, let error):
                     waiting.remove(index)
-                    // The most telling reason: something else answered, or macOS stood in the way.
+                    // The most telling reason: something else answered, or the system stood in the way.
                     let rank: (any Error) -> Int = { switch $0 as? JellyfinError { case .blocked: 2; case .notJellyfin: 1; default: 0 } }
                     if problem.map({ rank(error) > rank($0) }) ?? true { problem = error }
                 case .patienceOver:

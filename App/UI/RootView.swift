@@ -3,33 +3,74 @@ import SwiftUI
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @State private var controls = PlayerControls()
+    /// The last upright size of a phone, which the pages keep while a video is turned on its side over them.
+    @State private var upright: Metrics?
+    @State private var swipe: CGFloat = 0
 
     var body: some View {
         GeometryReader { geometry in
-            let metrics = Metrics(width: geometry.size.width, height: geometry.size.height)
+            let metrics = Self.metrics(geometry)
             ZStack {
                 Theme.background
                 if let locked = model.accounts.locked { PasscodePage(account: locked) }
                 else if model.client == nil { SignInPage() }
                 else {
-                    browsing.id(model.accounts.current?.id)
+                    browsing(metrics).id(model.accounts.current?.id)
                 }
                 NoticeLine()
             }
             .environment(\.metrics, metrics)
             .environment(controls)
+            #if os(iOS)
+            .ignoresSafeArea()
+            .onChange(of: metrics, initial: true) { _, new in
+                if new.height > new.width { upright = new }
+                // A phone on its side for a video is still a phone underneath.
+                let pages = pageMetrics(new)
+                model.useTabs(pages.isCompact)
+                model.bottomInset = pages.safe.bottom
+            }
+            #endif
         }
+        #if os(macOS)
         .ignoresSafeArea()
+        #else
+        // Pages keep their size when the keyboard comes up. What it would cover makes room by itself.
+        .ignoresSafeArea(.keyboard)
+        .readsKeyboard()
+        .statusBarHidden(hidesSystemBars).persistentSystemOverlays(hidesSystemBars ? .hidden : .automatic)
+        .modifier(MobileSetup(model: model, controls: controls))
+        #endif
         .preferredColorScheme(.dark)
         .tint(Theme.ink)
         .task(id: model.accounts.connection) { await model.connectionChanged() }
         .task(id: model.accounts.current?.id) { await model.accounts.refresh() }
         .onChange(of: model.playback.message) { _, text in if let text { model.show(text); model.playback.message = nil } }
         // A field left focused underneath would swallow the player's keys.
-        .onChange(of: isCovered) { _, covered in if covered { NSApp.keyWindow?.makeFirstResponder(nil) } }
-        .onChange(of: model.page.id) { if model.page.route != .search { NSApp.keyWindow?.makeFirstResponder(nil) } }
-        .background(WindowSetup(model: model, controls: controls, showsButtons: showsWindowButtons))
+        .onChange(of: isCovered) { _, covered in if covered { Platform.endEditing() } }
+        .onChange(of: model.page.id) { if model.page.route != .search { Platform.endEditing() } }
+        #if os(macOS)
+        .background(WindowSetup(model: model, controls: controls, showsButtons: showsWindowButtons, showsPlayer: model.playback.showsPlayer))
+        #endif
     }
+
+    private static func metrics(_ geometry: GeometryProxy) -> Metrics {
+        #if os(macOS)
+        Metrics(width: geometry.size.width, height: geometry.size.height)
+        #else
+        let safe = geometry.safeAreaInsets
+        return Metrics(width: geometry.size.width + safe.leading + safe.trailing, height: geometry.size.height + safe.top + safe.bottom, safe: safe)
+        #endif
+    }
+
+    #if os(iOS)
+    private var hidesSystemBars: Bool { model.playback.showsPlayer && !controls.isVisible || model.trailer != nil }
+
+    private func pageMetrics(_ now: Metrics) -> Metrics {
+        guard Platform.isPhone, now.width > now.height else { return now }
+        return upright ?? Metrics(width: now.height, height: now.width, safe: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0))
+    }
+    #endif
 
     /// Close, minimise and full screen fade out with the player's controls.
     private var showsWindowButtons: Bool {
@@ -37,24 +78,72 @@ struct RootView: View {
         return !playback.showsPlayer || controls.isVisible || playback.error != nil || playback.asksStillWatching
     }
 
-    private var browsing: some View {
+    // Earlier pages stay alive underneath, so going back is instant and lands where you left.
+    @ViewBuilder private func pages(_ metrics: Metrics) -> some View {
+        #if os(iOS)
+        let under = model.usesTabs && model.canGoBack ? model.stack[model.stack.count - 2].id : nil
+        ForEach(model.pages) { page in
+            let isTop = page.id == model.page.id, isUnder = page.id == under
+            Group { if model.usesTabs { PhonePage(page: page, isRoot: model.isRoot(page)) } else { PageView(page: page) } }
+                .environment(\.isActivePage, isTop && !isCovered)
+                .offset(x: isTop ? swipe : isUnder && swipe > 0 ? (swipe - metrics.width) * 0.28 : 0)
+                .opacity(isTop || isUnder ? 1 : 0).allowsHitTesting(isTop && !isCovered && swipe == 0).accessibilityElement(children: .contain).accessibilityHidden(!isTop || isCovered)
+                .transition(model.usesTabs ? .move(edge: .trailing) : .opacity)
+                .zIndex(isTop ? 1 : 0)
+        }
+        #else
+        ForEach(model.stack) { page in
+            let isTop = page.id == model.page.id
+            PageView(page: page)
+                .environment(\.isActivePage, isTop && !isCovered)
+                .opacity(isTop ? 1 : 0).allowsHitTesting(isTop && !isCovered).accessibilityHidden(!isTop || isCovered)
+                .transition(.opacity)
+        }
+        #endif
+    }
+
+    private func browsing(_ metrics: Metrics) -> some View {
         ZStack {
-            // Earlier pages stay alive underneath, so going back is instant and lands where you left.
-            ForEach(model.stack) { page in
-                let isTop = page.id == model.page.id
-                PageView(page: page)
-                    .environment(\.isActivePage, isTop && !isCovered)
-                    .opacity(isTop ? 1 : 0).allowsHitTesting(isTop && !isCovered).accessibilityHidden(!isTop || isCovered)
-                    .transition(.opacity)
+            #if os(iOS)
+            let upright = pageMetrics(metrics)
+            ZStack {
+                pages(upright)
+                if model.showsFooter { PlayingBar().transition(.opacity.combined(with: .offset(y: 30))).zIndex(2) }
+                if model.usesTabs { TabBar().accessibilityElement(children: .contain).accessibilityHidden(isCovered || model.isImmersive).zIndex(3) } else if !isCovered { TopBar().zIndex(3) }
             }
+            .environment(\.metrics, upright)
+            .frame(width: upright.width, height: upright.height)
+            .clipped()
+            .gesture(EdgeSwipe(isEnabled: model.canGoBack && !isCovered) { swipe = $0 } finish: { leaves in
+                withAnimation(.spring(response: 0.3, dampingFraction: 1)) { swipe = leaves ? upright.width : 0 } completion: {
+                    if leaves { model.finishSwipe() }
+                    swipe = 0
+                }
+            })
+            // The upright pages mustn't push a player that lies on its side out of place.
+            .frame(width: metrics.width, height: metrics.height, alignment: .top)
+            #else
+            pages(metrics)
             if model.showsFooter { PlayingBar().transition(.opacity.combined(with: .offset(y: 30))) }
-            TopBar().accessibilityHidden(isCovered)
+            TopBar().accessibilityElement(children: .contain).accessibilityHidden(isCovered)
+            #endif
             if let show = model.photo { PhotoViewer(show: show).transition(.opacity).zIndex(2) }
             if let book = model.book { BookReader(item: book).transition(.opacity).zIndex(2) }
             if let trailer = model.trailer { TrailerView(url: trailer).transition(.opacity).zIndex(2) }
+            #if os(iOS)
+            // The small window's picture belongs to the player's own view, which has to stay for as long as the window does.
+            let isAside = !model.playback.showsPlayer
+            if !isAside || model.playback.isInPictureInPicture {
+                PlayerView(controls: controls).allowsHitTesting(!isAside).accessibilityHidden(isAside).transition(.opacity).zIndex(isAside ? -1 : 3)
+                    .onChange(of: isAside) { _, isAside in if isAside { controls.tray = nil; controls.isVisible = false } else { controls.wake() } }
+            }
+            #else
             if model.playback.showsPlayer { PlayerView(controls: controls).transition(.opacity).zIndex(3) }
+            #endif
         }
         .animation(.easeOut(duration: 0.3), value: model.playback.showsPlayer)
+        // What was open or locked over one video has no place over the next.
+        .onChange(of: model.playback.showsPlayer) { _, shows in if !shows { controls.tray = nil; controls.isLocked = false } }
         .onChange(of: model.playback.isInPictureInPicture) { _, isOn in model.playback.pictureInPictureChanged(isOn) }
         .onChange(of: model.playback.isActive && model.playback.isAudio) { _, isOn in if !isOn { model.leaveNowPlaying() } }
         .animation(.easeOut(duration: 0.3), value: model.showsFooter)
@@ -93,8 +182,19 @@ struct PageView: View {
 
 // MARK: - The bar
 
+/// What the page scrolls under: thin glass that fades out below the bar.
+struct BarGlass: View {
+    @Environment(\.metrics) private var metrics
+    var body: some View {
+        // Solid behind the status bar of a phone, where a title would shine through otherwise.
+        let height = metrics.bar + 44, solid = max(0.3, (metrics.safe.top + 26) / height)
+        Rectangle().fill(Material.ultraThin).materialActiveAppearance(.active)
+            .mask(LinearGradient(stops: Gradient.eased(.black, from: 1, to: 0).stops.map { .init(color: $0.color, location: solid + $0.location * (1 - solid)) }, startPoint: .top, endPoint: .bottom))
+            .frame(height: height).allowsHitTesting(false)
+    }
+}
+
 struct TopBar: View {
-    @State private var submenu: String?
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
 
@@ -103,47 +203,73 @@ struct TopBar: View {
         // A title's own page has no bar until something on it, such as an episode, is selected.
         let isImmersive = model.isImmersive && !isSelecting
         ZStack(alignment: .top) {
-            Rectangle().fill(Material.ultraThin).materialActiveAppearance(.active)
-                .mask(LinearGradient(stops: Gradient.eased(.black, from: 1, to: 0).stops.map { .init(color: $0.color, location: 0.3 + $0.location * 0.7) }, startPoint: .top, endPoint: .bottom))
-                .frame(height: Theme.barHeight + 44).opacity(isImmersive ? 0 : isSelecting && model.isImmersive ? 1 : model.barGlass).allowsHitTesting(false)
+            #if os(iOS)
+            ClockShade(isOn: isImmersive && model.hasBrightArt)
+            #endif
+            BarGlass().opacity(isImmersive ? 0 : isSelecting && model.isImmersive ? 1 : model.barGlass)
             HStack(spacing: 10) {
                 if model.showsBack {
                     IconButton("chevron.left", "Back", size: 20) { model.back() }
                         .environment(\.colorScheme, .dark)
-                        .colorInvert(model.hasBrightArt && isImmersive)
+                        .colorInvert(Platform.isMac && model.hasBrightArt && isImmersive)
                 }
                 if !isImmersive {
-                    if isSelecting { selection } else {
-                        if let menu = model.barMenu { Spacer(minLength: 0); BarMenuLine(menu: menu).transition(.opacity.combined(with: .offset(x: 14))) } else { places.transition(.opacity); Spacer(minLength: 0) }
-                        icons
+                    if isSelecting { SelectionLine() } else {
+                        if let menu = model.barMenu { Spacer(minLength: 0); BarMenuLine(menu: menu).transition(.opacity.combined(with: .offset(x: 14))) } else { Places(current: current).transition(.opacity); Spacer(minLength: 0) }
+                        BarIcons()
                     }
                 } else { Spacer() }
             }
             .padding(.leading, model.isFullScreen ? metrics.margin - 12 : 84).padding(.trailing, metrics.margin - 4)
-            .frame(height: Theme.barHeight)
+            .frame(height: Theme.barHeight).touchRow().padding(.top, metrics.safe.top)
         }
         .frame(maxHeight: .infinity, alignment: .top)
     }
 
-    private var places: some View {
-        FadingLine {
-            HStack(spacing: 0) {
-                place("Home", .home)
-                ForEach(model.visibleLibraries) { library in place(library.title, library.collectionType == "livetv" ? .liveTV(library) : .library(library)) }
-                place("Favorites", .favorites)
+    private var current: String? {
+        if model.isAt(.home) { return "home" }
+        if model.isAt(.favorites) { return "favorites" }
+        return model.visibleLibraries.first { model.isAt(AppModel.place($0)) }?.id
+    }
+}
+
+/// Home, the libraries and favourites. The bar says which one is current: a line that had to find out for itself kept the old one marked when a menu closed and the page changed at once.
+private struct Places: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let current: String?
+
+    var body: some View {
+        ScrollViewReader { reader in
+            FadingLine {
+                HStack(spacing: 0) {
+                    place("Home", "home", .home)
+                    ForEach(model.visibleLibraries) { library in place(library.title, library.id, AppModel.place(library)) }
+                    place("Favorites", "favorites", .favorites)
+                }
             }
+            // A narrow window can't show them all, but always the one you're in.
+            .onAppear { if let current { reader.scrollTo(current, anchor: .center) } }
+            .onChange(of: metrics.width) { _, _ in if let current { reader.scrollTo(current, anchor: .center) } }
+            .onChange(of: current) { _, new in if let new { withAnimation(.easeOut(duration: 0.25)) { reader.scrollTo(new, anchor: .center) } } }
         }
     }
 
-    private func place(_ title: String, _ route: Route) -> some View {
-        TextOption(title: title, isOn: model.isAt(route), size: metrics.nav, dim: 0.66, padding: 12) { model.jump(to: route) }.artShadow()
+    private func place(_ title: String, _ id: String, _ route: Route) -> some View {
+        TextOption(title: title, isOn: current == id, size: metrics.nav, dim: 0.66, padding: 12) { model.jump(to: route) }.artShadow().id(id)
     }
+}
 
-    private var icons: some View {
+/// Watching together, playing on something else, search and who's signed in.
+struct BarIcons: View {
+    @Environment(AppModel.self) private var model
+    var showsSearch = true
+
+    var body: some View {
         HStack(spacing: 4) {
             if model.user?.policy?.syncPlayAccess != "None" { IconButton("person.2", "SyncPlay", size: 18, isOn: model.barMenu == .together || model.playback.sync.isActive) { model.toggleBarMenu(.together) } }
             IconButton("tv.badge.wifi", "Play on", size: 18, isOn: model.barMenu == .devices || model.devices.target != nil) { model.toggleBarMenu(.devices) }
-            IconButton("magnifyingglass", "Search", size: 18, isOn: model.page.route == .search) { model.page.route == .search ? model.back() : model.open(.search) }
+            if showsSearch { IconButton("magnifyingglass", "Search", size: 18, isOn: model.page.route == .search) { model.page.route == .search ? model.back() : model.open(.search) } }
             Button { model.toggleBarMenu(.account) } label: {
                 Avatar(name: model.accounts.current?.userName ?? "", url: model.user.flatMap { model.client?.userImageURL($0) }, size: 30)
                     .overlay(alignment: .bottomTrailing) { if Downloads.shared.isBusy { Circle().fill(Theme.ink).frame(width: 9, height: 9) } }
@@ -151,8 +277,15 @@ struct TopBar: View {
             .buttonStyle(PlainPress(scale: 0.93)).padding(.leading, 8).help("Account").accessibilityLabel("Account")
         }
     }
+}
 
-    private var selection: some View {
+/// What can be done to the chosen items, in place of the bar.
+struct SelectionLine: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    @State private var submenu: String?
+
+    var body: some View {
         HStack(spacing: 0) {
             Text(model.selection.count == 1 ? "1 selected" : "\(model.selection.count) selected").font(.ui(metrics.nav, 640)).foregroundStyle(Theme.ink).monospacedDigit().fixedSize().padding(.leading, 12).padding(.trailing, 14)
             FadingLine {
@@ -195,11 +328,11 @@ extension AppModel {
     /// Whether the bar should mark a place as the one we're in, including pages opened from it.
     func isAt(_ route: Route) -> Bool {
         // What was found by searching has no place in the bar.
-        if stack.contains(where: { $0.route == .search }) { return false }
-        if route == .home { return stack.count == 1 }
-        guard stack.count > 1 else { return false }
+        if !usesTabs, stack.contains(where: { $0.route == .search }) { return false }
+        if route == .home { return usesTabs ? tab == .home : stack.count == 1 }
+        guard usesTabs ? tab == .library : stack.count > 1 else { return false }
         // A library's details change when it's scanned; it's still the same place.
-        switch (stack[1].route, route) {
+        switch (stack[usesTabs ? 0 : 1].route, route) {
         case let (.library(a), .library(b)), let (.liveTV(a), .liveTV(b)): return a.id == b.id
         case let (a, b): return a == b
         }
@@ -218,14 +351,14 @@ struct BarMenuLine: View {
         HStack(spacing: 0) {
             switch menu {
             case .account:
-                option("Downloads") { model.jump(to: .downloads) }
+                if !model.usesTabs { option("Downloads") { model.jump(to: .downloads) } }
                 option("Settings") { model.jump(to: .settings) }
                 ForEach(model.accounts.all.filter { $0.id != model.accounts.current?.id }) { account in option(name(account)) { model.accounts.open(account) } }
                 option("Add account") { model.accounts.showSignIn() }
                 option("Sign out") { if let account = model.accounts.current { model.accounts.signOut(account) } }
             case .devices:
                 label("Play on")
-                option("This Mac", isOn: model.devices.target == nil) { model.devices.choose(nil) }
+                option(Platform.thisDevice, isOn: model.devices.target == nil) { model.devices.choose(nil) }
                 ForEach(model.devices.available) { device in option(device.deviceName ?? device.client ?? "Device", isOn: model.devices.target?.id == device.id) { model.devices.choose(device) } }
                 if !isLoading, model.devices.available.isEmpty { Text("Open Jellyfin on another device to control it here").font(.ui(metrics.nav)).foregroundStyle(Theme.soft).padding(.leading, 11) }
             case .together:
@@ -289,30 +422,48 @@ struct NoticeLine: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     @State private var text = ""
+    @Environment(\.keyboard) private var keyboard
     @FocusState private var focused: Bool
 
+    /// A title's page on a phone has its buttons at the foot, so there the line comes in from the top.
+    private var isAtTop: Bool { metrics.isCompact && model.isImmersive && !model.playback.showsPlayer && model.notice?.placeholder == nil }
+
     var body: some View {
-        ZStack(alignment: .bottom) {
+        let isAtTop = isAtTop
+        // How far the line is from its edge, and the shade behind it: at full strength where the words are, so that nothing reads through them.
+        let foot: CGFloat = isAtTop || keyboard > 0 || model.playback.showsPlayer ? 0 : model.isImmersive ? model.pageFooterHeight : model.footerHeight
+        let edge: CGFloat = isAtTop ? metrics.bar : keyboard > 0 ? keyboard + 14 : (metrics.isCompact ? 18 : 34) + (model.playback.showsPlayer ? 110 : foot)
+        let line: CGFloat = metrics.isCompact && model.notice?.placeholder != nil ? 130 : 44
+        // Above a bar the shade fades out again, so the bar stays as it was.
+        let hasBar = foot > 40
+        let under: CGFloat = hasBar ? foot - 14 : 0
+        let shade = edge + line + 130 - under
+        ZStack(alignment: isAtTop ? .top : .bottom) {
             if let notice = model.notice {
-                LinearGradient(gradient: .eased(.black, from: 0, to: 0.85), startPoint: .top, endPoint: .bottom).frame(height: 190).allowsHitTesting(false)
-                HStack(spacing: 8) {
-                    Text(notice.text).font(.ui(metrics.menu, 580)).foregroundStyle(Theme.ink).lineLimit(2)
+                LinearGradient(gradient: .band(.black.opacity(model.playback.showsPlayer ? 0.7 : 0.93), rising: 118 / shade, falling: hasBar ? (edge - under) / shade : 0), startPoint: isAtTop ? .bottom : .top, endPoint: isAtTop ? .top : .bottom)
+                    .frame(height: shade).padding(.bottom, under).allowsHitTesting(false)
+                AdaptiveStack(leading: .center, spacing: metrics.isCompact ? 2 : 8) {
+                    Text(notice.text).font(.ui(metrics.menu, 580)).foregroundStyle(Theme.ink).lineLimit(metrics.isCompact ? 4 : 2).multilineTextAlignment(.center)
                     if let placeholder = notice.placeholder {
                         Group { if notice.isSecret { SecureField("", text: $text, prompt: prompt(placeholder)) } else { TextField("", text: $text, prompt: prompt(placeholder)) } }
-                            .textFieldStyle(.plain).font(.ui(metrics.menu, 640)).foregroundStyle(Theme.ink).tint(Theme.ink).frame(width: 260).padding(.leading, 12)
+                            .textFieldStyle(.plain).font(.ui(metrics.menu, 640)).foregroundStyle(Theme.ink).tint(Theme.ink).multilineTextAlignment(metrics.isCompact ? .center : .leading)
+                            .frame(width: 260, height: metrics.isCompact ? 44 : nil).padding(.leading, metrics.isCompact ? 0 : 12)
                             .focused($focused).onSubmit { submit(notice) }
                             .onAppear { text = "" }.focusesOnArrival($focused)
-                        TextOption(title: "Done", isOn: true) { submit(notice) }
-                        TextOption(title: "Cancel", dim: 0.8) { model.dismissNotice() }
+                        HStack(spacing: 0) {
+                            TextOption(title: "Done", isOn: true) { submit(notice) }
+                            TextOption(title: "Cancel", dim: 0.8) { model.dismissNotice() }
+                        }
                     }
-                    ForEach(notice.answers) { answer in TextOption(title: answer.title, isOn: answer.id == notice.answers.first?.id, dim: 0.85) { model.dismissNotice(); answer.run() } }
+                    HStack(spacing: 0) { ForEach(notice.answers) { answer in TextOption(title: answer.title, isOn: answer.id == notice.answers.first?.id, dim: 0.85) { model.dismissNotice(); answer.run() } } }
                 }
                 .id(notice.id)
-                .padding(.bottom, 34 + (model.playback.showsPlayer ? 110 : model.footerHeight))
-                .transition(.opacity.combined(with: .offset(y: 12)))
+                .padding(.horizontal, metrics.margin)
+                .padding(isAtTop ? .top : .bottom, edge)
+                .transition(.opacity.combined(with: .offset(y: isAtTop ? -12 : 12)))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isAtTop ? .top : .bottom)
     }
 
     private func prompt(_ text: String) -> Text { Text(text).foregroundStyle(Theme.ink.opacity(0.36)) }

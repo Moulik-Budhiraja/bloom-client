@@ -100,7 +100,8 @@ struct LibraryPage: View {
                         list.need(index)
                         withAnimation(.easeOut(duration: 0.3)) { reader.scrollTo(index, anchor: .center) }
                     }
-                    .padding(.trailing, max(4, (metrics.margin - 26) / 2 - 2))
+                    .padding(.trailing, metrics.isCompact ? 0 : max(4, (metrics.margin - 26) / 2 - 2))
+                    .padding(.top, metrics.bar).padding(.bottom, metrics.isCompact ? model.footerHeight : 0)
                 }
             }
         }
@@ -114,15 +115,25 @@ struct LibraryPage: View {
         .onChange(of: tab) { _, _ in Task { filters = try? await model.client?.filters(parent: library.id, types: types) } }
     }
 
-    private var showsLetters: Bool { options.sort == .name && !options.descending && (list.count ?? 0) > 60 && metrics.height > 560 && !(isMusic && (tab == .genres || tab == .songs)) }
+    private var showsLetters: Bool { options.sort == .name && !options.descending && (list.count ?? 0) > 60 && (metrics.isCompact || metrics.height > 560) && !(isMusic && (tab == .genres || tab == .songs)) }
 
     // MARK: Header
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 18) {
-            PageTitle(library.title)
-            if let count = list.count, count > 0, !isMusic { Text(count.formatted()).font(.ui(metrics.nav, 500)).foregroundStyle(Theme.soft).contentTransition(.numericText()) }
-            if isMusic { HStack(spacing: 0) { ForEach(MusicTab.allCases, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { tab = item } } } }
+        VStack(alignment: .leading, spacing: 4) {
+            if metrics.isCompact {
+                PlaceTitle(library.title)
+                if isMusic { TabLine(tab: $tab).padding(.leading, -11) }
+            }
+            line
+        }
+    }
+
+    private var line: some View {
+        HStack(alignment: .firstTextBaseline, spacing: metrics.isCompact ? 0 : 18) {
+            if !metrics.isCompact { PlaceTitle(library.title) }
+            if let count = list.count, count > 0, !isMusic || metrics.isCompact { Text(count.formatted()).font(.ui(metrics.nav, 500)).foregroundStyle(Theme.soft).contentTransition(.numericText()) }
+            if isMusic, !metrics.isCompact { TabLine(tab: $tab) }
             Spacer(minLength: 12)
             if !(isMusic && tab == .genres) {
                 HStack(spacing: 0) {
@@ -276,19 +287,34 @@ struct LetterPicker: View {
     let letters: [(letter: String, index: Int)]
     let pick: (Int) -> Void
     @State private var hovered: String?
+    @Environment(\.metrics) private var metrics
+    #if os(iOS)
+    @State private var height: CGFloat = 1
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {
             ForEach(letters, id: \.letter) { entry in
                 Button { pick(entry.index) } label: {
                     Text(entry.letter).font(.ui(14, 600)).foregroundStyle(Theme.ink.opacity(hovered == entry.letter ? 1 : 0.5))
-                        .frame(width: 26).frame(maxHeight: 24).contentShape(Rectangle())
+                        .frame(width: metrics.isCompact ? 20 : 26).frame(maxHeight: metrics.isCompact ? 21 : 24).contentShape(Rectangle())
                 }
                 .buttonStyle(PlainPress(scale: 0.9))
                 .onHover { hovered = $0 ? entry.letter : nil }
             }
         }
-        .padding(.vertical, 80)
+        #if os(iOS)
+        // Sliding along the letters goes through them.
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+        .highPriorityGesture(DragGesture(minimumDistance: 4).onChanged { value in
+            let place = Int(value.location.y / max(1, height) * CGFloat(letters.count)), entry = letters[min(letters.count - 1, max(0, place))]
+            guard hovered != entry.letter else { return }
+            hovered = entry.letter
+            UISelectionFeedbackGenerator().selectionChanged()
+            pick(entry.index)
+        }.onEnded { _ in hovered = nil })
+        #endif
+        .padding(.vertical, metrics.isCompact ? 10 : 80)
     }
 }
 
@@ -300,6 +326,8 @@ struct FilterPanel: View {
     let filters: Filters?
     let kind: String
 
+    private var isCompact: Bool { metrics.isCompact }
+
     private var sorts: [SortKey] {
         switch kind {
         case "music": [.name, .artist, .added, .released, .played, .playCount, .rating, .random]
@@ -309,7 +337,7 @@ struct FilterPanel: View {
     }
 
     var body: some View {
-        Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 2) {
+        Lines {
             line("Sort") {
                 ForEach(sorts, id: \.self) { sort in
                     TextOption(title: sort.title, isOn: options.sort == sort) {
@@ -336,7 +364,7 @@ struct FilterPanel: View {
                 }
             }
             choices("Tag", filters?.tags, $options.tags)
-            if options.filterCount > 0 { GridRow { Text(""); TextOption(title: "Clear filters", isOn: true) { options.clearFilters() } } }
+            if options.filterCount > 0 { GridRow { if !isCompact { Text("") }; TextOption(title: "Clear filters", isOn: true) { options.clearFilters() } } }
         }
         .padding(.bottom, 14)
     }
@@ -352,8 +380,7 @@ struct FilterPanel: View {
     }
 
     private func line(_ title: String, isLong: Bool = false, @ViewBuilder _ content: () -> some View) -> some View {
-        GridRow {
-            Text(title).font(.ui(metrics.menu, 550)).foregroundStyle(Theme.soft).fixedSize()
+        LabelledRow(title: title, tint: Theme.soft) {
             FadingLine(isLong: isLong) { if isLong { LazyHStack(spacing: 0) { content() }.frame(height: 38) } else { HStack(spacing: 0) { content() } } }
         }
     }
@@ -374,10 +401,17 @@ struct SearchPage: View {
     var body: some View {
         PageScroll {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
-                TextField("", text: $text, prompt: Text("Search").foregroundStyle(Theme.ink.opacity(0.32)))
-                    .textFieldStyle(.plain).font(.ui(min(64, max(34, metrics.width * 0.036)), 620)).foregroundStyle(Theme.ink).tint(Theme.ink)
-                    .focused($focused).padding(.horizontal, metrics.margin)
-                    .onSubmit { if let first = results.first?.items.first { model.open(first) } }
+                HStack(spacing: 0) {
+                    TextField("", text: $text, prompt: Text("Search").foregroundStyle(Theme.ink.opacity(0.32)))
+                        .textFieldStyle(.plain).font(.ui(min(64, max(34, metrics.width * 0.036)), 620)).foregroundStyle(Theme.ink).tint(Theme.ink)
+                        .focused($focused)
+                        .autocorrectionDisabled().submitLabel(.search)
+                        .onSubmit { if !Platform.isMac { focused = false } else if let first = results.first?.items.first { model.open(first) } }
+                    if !Platform.isMac, !text.isEmpty { IconButton("xmark", "Clear", size: 18) { text = ""; focused = true }.padding(.trailing, -10) }
+                }
+                .frame(minHeight: 44).padding(.horizontal, metrics.margin)
+                // On a phone it takes the line where the other places have their title.
+                .padding(.top, model.usesTabs ? -62 : 0)
                 if text.trimmingCharacters(in: .whitespaces).isEmpty {
                     if !suggestions.isEmpty {
                         CardGrid(width: metrics.poster) { ForEach(suggestions) { Card(item: $0, shape: .poster) } }.padding(.horizontal, metrics.margin)
@@ -394,7 +428,10 @@ struct SearchPage: View {
                 }
             }
         }
-        .task(id: isActive) { if isActive { try? await Task.sleep(for: .milliseconds(150)); focused = true } }
+        .task(id: isActive) { if isActive, !model.usesTabs { try? await Task.sleep(for: .milliseconds(150)); focused = true } }
+        .onChange(of: model.topRequests) { if isActive, model.usesTabs { focused = true } }
+        // Otherwise the keyboard comes back up along with the page.
+        .onChange(of: isActive) { if !isActive { focused = false } }
         .task { suggestions = (try? await model.client?.suggestions(types: "Movie,Series")) ?? [] }
         .task(id: text) { await search() }
     }

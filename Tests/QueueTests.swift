@@ -27,6 +27,18 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(QueueBuilder.withoutCopies([], start: 0).0, [])
     }
 
+    func testAShowSentFromAnotherDevicePlaysEachEpisodeOnce() {
+        func of(_ show: String, _ items: [Item]) -> [Item] { items.map { var item = $0; item.seriesId = show; return item } }
+        let show = of("show", [episode("a1", 1, 1), episode("b1", 1, 1), episode("a2", 1, 2), episode("b2", 1, 2)])
+        XCTAssertEqual(QueueBuilder.sent(show, start: 0).0.map(\.id), ["a1", "a2"])
+        XCTAssertEqual(QueueBuilder.sent(show, start: 3).0.map(\.id), ["b1", "b2"])
+        XCTAssertEqual(QueueBuilder.sent(show, start: 3).1, 1)
+        // Two shows that share their numbers are a list someone made, and stay as they are.
+        let mixed = of("show", [episode("a1", 1, 1)]) + of("other", [episode("b1", 1, 1)])
+        XCTAssertEqual(QueueBuilder.sent(mixed, start: 1).0.map(\.id), ["a1", "b1"])
+        XCTAssertEqual(QueueBuilder.sent(mixed, start: 1).1, 1)
+    }
+
     func testSpecialsDoNotFollowTheLastEpisode() async throws {
         let server = try FakeServer { _ in .json(#"""
         {"Items":[{"Id":"s1","Type":"Episode","ParentIndexNumber":0,"IndexNumber":1},{"Id":"e1","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1},

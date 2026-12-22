@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// Films, episodes and music kept on this Mac.
+/// Films, episodes and music kept on this device.
 @MainActor @Observable
 final class Downloads {
     static let shared = Downloads()
@@ -12,7 +12,7 @@ final class Downloads {
         var bytes: Int64 = 0
         var isComplete = false
         var failed: String?
-        /// Whose download this is. Everyone signed in on this Mac has their own.
+        /// Whose download this is. Everyone signed in on this device has their own.
         var account: String?
         /// Subtitles the server keeps beside the video, by stream index.
         var subtitles: [Int: String]?
@@ -39,19 +39,59 @@ final class Downloads {
     private var running: [String: Double] = [:]
     @ObservationIgnored private var tasks: [String: URLSessionDownloadTask] = [:]
     @ObservationIgnored private var waiting: [(Entry, URLRequest)] = []
-    @ObservationIgnored private lazy var session = URLSession(configuration: .default, delegate: Watcher(owner: self), delegateQueue: .main)
+    @ObservationIgnored private lazy var session = URLSession(configuration: configuration, delegate: Watcher(owner: self), delegateQueue: .main)
+    /// On a phone the system carries on with the downloads while the app is away, or not even running.
+    @ObservationIgnored private let runsInBackground: Bool
+    /// Told when the system has nothing more to say about what it did meanwhile.
+    @ObservationIgnored var caughtUp: (() -> Void)?
     @ObservationIgnored private var isSendingPlaces = false
     @ObservationIgnored let folder: URL
 
     init(folder: URL? = nil) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        runsInBackground = !Platform.isMac && folder == nil
         self.folder = folder ?? support.appending(path: (Bundle.main.bundleIdentifier ?? "Bloom") + "/Downloads")
         try? FileManager.default.createDirectory(at: self.folder, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: self.folder.appending(path: "downloads.json")), let saved = try? JSONDecoder().decode([Entry].self, from: data) {
             all = saved.map { entry in
                 var entry = entry
-                if !entry.isComplete, entry.failed == nil { entry.failed = "Interrupted" }
+                if !entry.isComplete, entry.failed == nil, !runsInBackground { entry.failed = "Interrupted" }
                 return entry
+            }
+        }
+        #if os(iOS)
+        // They can be fetched again, so they don't belong in a backup.
+        var place = self.folder
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? place.setResourceValues(values)
+        #endif
+        if runsInBackground { pickUp() }
+    }
+
+    private var configuration: URLSessionConfiguration {
+        guard runsInBackground else { return .default }
+        let configuration = URLSessionConfiguration.background(withIdentifier: (Bundle.main.bundleIdentifier ?? "Bloom") + ".downloads")
+        configuration.httpMaximumConnectionsPerHost = 2
+        configuration.sessionSendsLaunchEvents = true
+        return configuration
+    }
+
+    /// Finds the downloads the system kept going while the app wasn't running.
+    private func pickUp() {
+        let unfinished = all.filter { !$0.isComplete && $0.failed == nil }.map(\.id)
+        for id in unfinished { running[id] = 0 }
+        session.getAllTasks { found in
+            let found = found.compactMap { task in (task as? URLSessionDownloadTask).flatMap { task in task.taskDescription.map { ($0, task) } } }
+            Task { @MainActor in
+                for (id, task) in found where unfinished.contains(id) { self.tasks[id] = task }
+                // Whatever ended meanwhile is reported in the first moments.
+                try? await Task.sleep(for: .seconds(2))
+                for id in unfinished where self.tasks[id] == nil {
+                    self.running[id] = nil
+                    if let index = self.all.firstIndex(where: { $0.id == id }), !self.all[index].isComplete, self.all[index].failed == nil { self.all[index].failed = "Interrupted" }
+                }
+                self.save()
             }
         }
     }
@@ -120,7 +160,8 @@ final class Downloads {
     }
 
     private func startNext() {
-        while tasks.count < 2, !waiting.isEmpty {
+        // The system does its own queueing, and must have all of them before the app goes away.
+        while runsInBackground || tasks.count < 2, !waiting.isEmpty {
             let (entry, request) = waiting.removeFirst()
             let task = session.downloadTask(with: request)
             task.taskDescription = entry.id
@@ -220,6 +261,12 @@ final class Downloads {
                 owner?.finished(id, file: status == 200 ? location : nil, error: status == 200 ? nil : status == 403 ? "Your account can't download." : "The server returned error \(status).")
             }
         }
+
+        #if os(iOS)
+        nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession _: URLSession) {
+            MainActor.assumeIsolated { owner?.caughtUp?(); owner?.caughtUp = nil }
+        }
+        #endif
 
         nonisolated func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             guard let error, (error as? URLError)?.code != .cancelled else { return }

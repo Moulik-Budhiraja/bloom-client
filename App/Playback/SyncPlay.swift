@@ -7,10 +7,10 @@ final class SyncPlay {
     private(set) var groupName: String?
     private(set) var participants: [String] = []
     private(set) var isWaiting = false
-    /// Closed the video but stayed in the group, which carries on without this Mac.
+    /// Closed the video but stayed in the group, which carries on without this device.
     private(set) var isAway = false
     var isActive: Bool { groupName != nil }
-    /// There's something on that this Mac can come back to.
+    /// There's something on that this device can come back to.
     var canRejoin: Bool { isAway && lastQueue != nil }
 
     @ObservationIgnored weak var manager: PlaybackManager?
@@ -59,7 +59,7 @@ final class SyncPlay {
         reset()
     }
 
-    /// The video was closed here. Without this the server would hold everyone else up waiting for this Mac.
+    /// The video was closed here. Without this the server would hold everyone else up waiting for this device.
     func stepAway() {
         guard isActive, !isAway else { return }
         isAway = true
@@ -239,7 +239,7 @@ final class SyncPlay {
         return StateBody(when: isoString(Date().addingTimeInterval(offset)), positionTicks: Int64(manager.position * ticksPerSecond), isPlaying: playing, playlistItemId: id)
     }
 
-    /// Tells the group this Mac has the video loaded. The server starts everyone once all are ready.
+    /// Tells the group this device has the video loaded. The server starts everyone once all are ready.
     ///
     /// It has to wait until the video is really at `target`: the server answers a "ready" from anywhere else
     /// with another seek, and the two would go back and forth many times a second.
@@ -274,7 +274,7 @@ final class SyncPlay {
         }
     }
 
-    /// Measures how far this Mac's clock is from the server's.
+    /// Measures how far this device's clock is from the server's.
     private func startClock() {
         clockTask?.cancel()
         clockTask = Task {

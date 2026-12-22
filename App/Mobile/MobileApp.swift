@@ -1,0 +1,115 @@
+import AVFoundation
+import SwiftUI
+
+@main
+struct MobileApp: App {
+    @UIApplicationDelegateAdaptor(MobileDelegate.self) private var delegate
+    @State private var model = AppModel()
+
+    var body: some Scene {
+        WindowGroup { RootView().environment(model) }
+    }
+}
+
+final class MobileDelegate: NSObject, UIApplicationDelegate {
+    func application(_: UIApplication, supportedInterfaceOrientationsFor _: UIWindow?) -> UIInterfaceOrientationMask { Orientation.allowed }
+
+    func application(_: UIApplication, handleEventsForBackgroundURLSession _: String, completionHandler: @escaping () -> Void) { Downloads.shared.caughtUp = completionHandler }
+}
+
+/// Pages stay upright on a phone. Videos, trailers and photos turn with it, and a video starts on its side.
+@MainActor
+enum Orientation {
+    private(set) static var allowed: UIInterfaceOrientationMask = Platform.isPhone ? .portrait : .all
+
+    static func turn(free: Bool, sideways: Bool) {
+        guard Platform.isPhone else { return }
+        allowed = free ? .allButUpsideDown : .portrait
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            if sideways, scene.effectiveGeometry.interfaceOrientation.isPortrait { scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) }
+            if !free { scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) }
+        }
+    }
+}
+
+/// The sound of the whole app. mpv plays into whatever session the app has set up.
+@MainActor
+enum AudioSession {
+    private static var isActive = false
+
+    static func set(active: Bool, video: Bool) {
+        let session = AVAudioSession.sharedInstance()
+        if active {
+            try? session.setCategory(.playback, mode: video ? .moviePlayback : .default)
+            try? session.setActive(true)
+            isActive = true
+        } else if isActive {
+            isActive = false
+            // The player lets go of the speaker a moment after it stops.
+            Task {
+                try? await Task.sleep(for: .seconds(1))
+                if !isActive { try? session.setActive(false, options: .notifyOthersOnDeactivation) }
+            }
+        }
+    }
+}
+
+/// What the app does about calls, headphones, the background and being turned around.
+struct MobileSetup: ViewModifier {
+    let model: AppModel
+    let controls: PlayerControls
+    @Environment(\.scenePhase) private var phase
+    @State private var wasAway = false
+    @State private var resumes = false
+
+    private var turns: Bool { model.playback.showsPlayer || model.photo != nil || model.trailer != nil }
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: turns) { _, turns in Orientation.turn(free: turns, sideways: model.playback.showsPlayer || model.trailer != nil) }
+            .onChange(of: phase) { _, new in
+                if new == .background { wasAway = true; Task { await wentAway() } }
+                if new == .active, wasAway {
+                    wasAway = false
+                    model.returned()
+                    // The system puts everything upright again, going by how the phone was held meanwhile.
+                    if turns { Orientation.turn(free: true, sideways: model.playback.showsPlayer || model.trailer != nil) }
+                    if model.playback.showsPlayer { controls.wake() }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+                guard let kind = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init), model.playback.isActive else { return }
+                if kind == .began { resumes = !model.playback.isPaused; model.playback.pause(); return }
+                let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map(AVAudioSession.InterruptionOptions.init) ?? []
+                if resumes, options.contains(.shouldResume) { model.playback.resume() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification).receive(on: RunLoop.main)) { note in
+                // Pulling out the headphones shouldn't carry on out loud.
+                if (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init) == .oldDeviceUnavailable, !model.playback.airPlay.isActive { model.playback.pause() }
+            }
+    }
+
+    /// Music carries on, and so does a video in picture in picture or on another screen. Any other video waits.
+    private func wentAway() async {
+        let playback = model.playback
+        guard playback.isVideo, !playback.airPlay.isActive else { return }
+        try? await Task.sleep(for: .milliseconds(700))
+        if wasAway, !playback.isInPictureInPicture, !playback.isEnteringPictureInPicture { playback.pause() }
+    }
+}
+
+/// Other players that take a video from here.
+enum ExternalPlayer: String, CaseIterable {
+    case infuse, vlc
+    var title: String { switch self { case .infuse: "Infuse"; case .vlc: "VLC" } }
+
+    func link(to stream: URL) -> URL? {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        guard let address = stream.absoluteString.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        return URL(string: self == .infuse ? "infuse://x-callback-url/play?url=\(address)" : "vlc-x-callback://x-callback-url/stream?url=\(address)")
+    }
+
+    @MainActor var isInstalled: Bool { UIApplication.shared.canOpenURL(URL(string: self == .infuse ? "infuse://" : "vlc-x-callback://")!) }
+}

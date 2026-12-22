@@ -58,7 +58,7 @@ struct BloomCommands: Commands {
             Divider()
             Button("Home") { model.jump(to: .home) }.keyboardShortcut("1").disabled(model.client == nil)
             ForEach(Array(model.visibleLibraries.prefix(8).enumerated()), id: \.element.id) { index, library in
-                Button(library.title) { model.jump(to: library.collectionType == "livetv" ? .liveTV(library) : .library(library)) }.keyboardShortcut(KeyEquivalent(Character("\(index + 2)")))
+                Button(library.title) { model.jump(to: AppModel.place(library)) }.keyboardShortcut(KeyEquivalent(Character("\(index + 2)")))
             }
             Divider()
         }
@@ -91,6 +91,7 @@ struct WindowSetup: NSViewRepresentable {
     let model: AppModel
     let controls: PlayerControls
     let showsButtons: Bool
+    let showsPlayer: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator(model, controls) }
     func makeNSView(context: Context) -> NSView {
@@ -99,7 +100,7 @@ struct WindowSetup: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_: NSView, context: Context) { context.coordinator.showButtons(showsButtons) }
+    func updateNSView(_: NSView, context: Context) { context.coordinator.showButtons(showsButtons); context.coordinator.playerChanged(showsPlayer) }
 
     final class Finder: NSView {
         var found: ((NSWindow) -> Void)?
@@ -114,7 +115,9 @@ struct WindowSetup: NSViewRepresentable {
         private var monitor: Any?
         private var showsButtons = true
 
-        init(_ model: AppModel, _ controls: PlayerControls) { self.model = model; self.controls = controls }
+        private let keys: PlayerKeys
+
+        init(_ model: AppModel, _ controls: PlayerControls) { self.model = model; self.controls = controls; keys = PlayerKeys(model, controls) }
 
         func attach(_ window: NSWindow) {
             guard self.window !== window else { return }
@@ -146,6 +149,15 @@ struct WindowSetup: NSViewRepresentable {
                 for button in buttons { button.animator().alphaValue = on ? 1 : 0 }
             }
         }
+
+        /// Fills the screen for a video when asked to in the settings, and gives it back afterwards.
+        func playerChanged(_ shows: Bool) {
+            guard shows != showedPlayer else { return }
+            showedPlayer = shows
+            if shows, model.preferences.openFullScreen, !model.isFullScreen { filledScreen = true; window?.toggleFullScreen(nil) }
+            else if !shows, filledScreen { filledScreen = false; if model.isFullScreen { window?.toggleFullScreen(nil) } }
+        }
+        private var showedPlayer = false, filledScreen = false
 
         /// An empty toolbar gives the window a taller title bar, which centres the traffic lights in ours.
         private func tallTitleBar(_ on: Bool) {
@@ -212,57 +224,16 @@ struct WindowSetup: NSViewRepresentable {
         }
 
         private func playerKey(_ event: NSEvent, shift: Bool) -> Bool {
-            let playback = model.playback, forward = Double(model.preferences.skipForward), back = Double(model.preferences.skipBack)
-            // With a question on screen, Return and Space answer it and the playback keys wait.
-            if playback.asksStillWatching || playback.error != nil {
-                if event.keyCode == 36 || event.keyCode == 49 { if playback.asksStillWatching { playback.keepWatching() } else { playback.reload() } }
-                else if event.charactersIgnoringModifiers?.lowercased() == "f" { window?.toggleFullScreen(nil) }
-                return true
+            let key: PlayerKeys.Key = switch event.keyCode {
+            case 49: .space
+            case 36: .enter
+            case 123: .left
+            case 124: .right
+            case 126: .up
+            case 125: .down
+            default: .letter(event.charactersIgnoringModifiers?.lowercased() ?? "")
             }
-            switch event.keyCode {
-            case 49: playback.togglePlay(); controls.wake()
-            case 36: if playback.showsUpNext { playback.next() } else if playback.currentSegment != nil { playback.skipSegment() } else { window?.toggleFullScreen(nil) }
-            case 123: skip(-(shift ? 60 : back))
-            case 124: skip(shift ? 60 : forward)
-            case 126: playback.setVolume(playback.volume + 5); controls.flash("Volume \(Int(playback.volume))%")
-            case 125: playback.setVolume(playback.volume - 5); controls.flash("Volume \(Int(playback.volume))%")
-            default:
-                switch event.charactersIgnoringModifiers?.lowercased() {
-                case "k": playback.togglePlay(); controls.wake()
-                case "j": skip(-10)
-                case "l": skip(10)
-                case "f": window?.toggleFullScreen(nil)
-                case "m": playback.setMuted(!playback.isMuted); controls.flash(playback.isMuted ? "Muted" : "Sound on")
-                case "n": playback.next()
-                case "p": playback.goPrevious()
-                case "s": if playback.currentSegment != nil { playback.skipSegment() }
-                case "c": toggleSubtitles()
-                case "i": controls.showsStats.toggle()
-                case "a": let all = VideoFit.allCases; playback.fit = all[(all.firstIndex(of: playback.fit)! + 1) % all.count]; playback.applyFit(); controls.flash(playback.fit.title)
-                case ".", ">": if shift { speed(0.25) } else { playback.stepFrame(forward: true) }
-                case ",", "<": if shift { speed(-0.25) } else { playback.stepFrame(forward: false) }
-                case "]": playback.nextChapter()
-                case "[": playback.previousChapter()
-                case let key? where key.count == 1 && key.first!.isNumber && !playback.isLive: playback.seek(to: playback.duration * Double(key)! / 10); controls.wake()
-                default: return false
-                }
-            }
-            return true
+            return keys.press(key, shift: shift)
         }
-
-        private func skip(_ seconds: Double) {
-            guard !model.playback.isLive else { return }
-            model.playback.skip(seconds)
-            controls.flash("\(seconds > 0 ? "+" : "−")\(Int(abs(seconds))) s")
-        }
-
-        private func speed(_ change: Double) { model.playback.setSpeed(model.playback.speed + change); controls.flash("\(model.playback.speed.formatted())×") }
-
-        private func toggleSubtitles() {
-            let playback = model.playback
-            if playback.subtitleIndex != nil { lastSubtitle = playback.subtitleIndex; playback.selectSubtitle(nil); controls.flash("Subtitles off") }
-            else if let stream = playback.source?.subtitles.first(where: { $0.index == lastSubtitle }) ?? playback.source?.subtitles.first { playback.selectSubtitle(stream.index); controls.flash(stream.menuTitle) }
-        }
-        private var lastSubtitle: Int?
     }
 }

@@ -20,28 +20,72 @@ struct Backdrop: View {
     let item: Item
     let isFrosted: Bool
     @State private var isBright = false
+    /// Art the server named but couldn't give, so the page is as dark as one that has none.
+    @State private var missing: URL?
+
+    /// What sits on top of the art, in points: the back arrow and, on iOS, the clock and the battery.
+    private var spots: [CGRect] {
+        if Platform.isMac { return [CGRect(x: model.isFullScreen ? metrics.margin - 12 : 84, y: 6, width: 40, height: 40)] }
+        let width = metrics.width, top = max(20, metrics.safe.top)
+        let arrow = CGRect(x: 0, y: top, width: 64, height: 52)
+        let clock = metrics.isCompact ? CGRect(x: width * 0.1, y: 12, width: width * 0.16, height: top - 12) : CGRect(x: 0, y: 0, width: width * 0.16, height: top)
+        let battery = CGRect(x: width * (metrics.isCompact ? 0.74 : 0.86), y: clock.minY, width: width * (metrics.isCompact ? 0.2 : 0.14), height: clock.height)
+        return [arrow, clock, battery]
+    }
+
+    /// The size the art fills. On an upright screen it keeps to the top.
+    private var frame: CGSize { CGSize(width: metrics.width, height: metrics.isTall ? metrics.height * 0.7 : metrics.height) }
+
+    /// Which part of a picture is seen at a spot, as fractions of the picture, when the picture fills a frame and is cut off evenly at its sides.
+    static func part(at spot: CGRect, filling frame: CGSize, with picture: CGSize) -> CGRect {
+        guard picture.width > 0, picture.height > 0, frame.width > 0, frame.height > 0 else { return .zero }
+        let scale = max(frame.width / picture.width, frame.height / picture.height)
+        let width = picture.width * scale, height = picture.height * scale
+        return CGRect(x: (spot.minX + (width - frame.width) / 2) / width, y: (spot.minY + (height - frame.height) / 2) / height, width: spot.width / width, height: spot.height / height)
+    }
+
+    /// The art and how much of it shows. A new size puts other parts of it behind the arrow.
+    private struct Seen: Equatable { let url: URL; let frame: CGSize; let isFullScreen: Bool }
 
     var body: some View {
-        if let client = model.client, let url = Artwork.backdrop(item, client: client, width: 3840) ?? Artwork.wide(item, client: client, width: 1920) {
-            Picture(url: url, hash: Artwork.hash(item, .wide))
-                .overlay {
-                    Rectangle().fill(Material.regular).materialActiveAppearance(.active)
-                        .mask {
-                            LinearGradient(stops: [.init(color: .black.opacity(isFrosted ? 1 : 0), location: isFrosted ? 0 : 0.3), .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom)
+        if let client = model.client, let url = Artwork.backdrop(item, client: client, width: 3840) ?? Artwork.wide(item, client: client, width: 1920), url != missing {
+            Group {
+                if metrics.isTall { tall(url) } else {
+                    Picture(url: url, hash: Artwork.hash(item, .wide))
+                        .overlay {
+                            Rectangle().fill(Material.regular).materialActiveAppearance(.active)
+                                .mask {
+                                    LinearGradient(stops: [.init(color: .black.opacity(isFrosted ? 1 : 0), location: isFrosted ? 0 : 0.3), .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom)
+                                }
+                                .animation(.linear(duration: 0.2), value: isFrosted)
                         }
-                        .animation(.linear(duration: 0.2), value: isFrosted)
                 }
-                .clipped()
-                .task(id: url) {
-                    guard let image = await ImageLoader.shared.image(url) else { return }
-                    isBright = await Task.detached { image.brightness(in: CGRect(x: 0, y: 0, width: 0.14, height: 0.09)) > 0.62 }.value
-                    if isActive { model.hasBrightArt = isBright && !isFrosted }
-                }
-                .onChange(of: isFrosted) { _, frosted in if isActive { model.hasBrightArt = isBright && !frosted } }
-                .onChange(of: isActive) { _, active in if active { model.hasBrightArt = isBright && !isFrosted } }
+            }
+            .clipped()
+            .task(id: Seen(url: url, frame: frame, isFullScreen: model.isFullScreen)) {
+                guard let image = await ImageLoader.shared.image(url) else { if !Task.isCancelled { missing = url }; return }
+                let parts = spots.map { Self.part(at: $0, filling: frame, with: CGSize(width: image.width, height: image.height)) }
+                // On the Mac the arrow turns black. On iOS a soft shade goes under everything, which can come sooner.
+                let limit = Platform.isMac ? 0.5 : 0.4
+                isBright = await Task.detached { parts.contains { image.brightness(in: $0) > limit } }.value
+                if isActive { model.hasBrightArt = isBright && !isFrosted }
+            }
+            .onChange(of: isFrosted) { _, frosted in if isActive { model.hasBrightArt = isBright && !frosted } }
+            .onChange(of: isActive) { _, active in if active { model.hasBrightArt = isBright && !isFrosted } }
         } else {
             Theme.background
         }
+    }
+
+    /// On an upright screen the art keeps to the top, where more of it fits, and carries on below as frost.
+    private func tall(_ url: URL) -> some View {
+        Picture(url: url, hash: Artwork.hash(item, .wide))
+            .overlay { Rectangle().fill(Material.regular) }
+            .overlay(alignment: .top) {
+                Picture(url: url, hash: Artwork.hash(item, .wide)).frame(height: frame.height).clipped()
+                    .mask { LinearGradient(gradient: .eased(.black, from: 1, to: 0), startPoint: UnitPoint(x: 0.5, y: 0.52), endPoint: .bottom) }
+                    .opacity(isFrosted ? 0 : 1).animation(.linear(duration: 0.2), value: isFrosted)
+            }
     }
 }
 
@@ -69,9 +113,12 @@ struct DetailPage: View {
     @State private var episodes: [String: [Item]] = [:]
     @State private var showsDetails = false
     @State private var cover: CGImage?
+    @State private var showsMore = false
 
     private var item: Item { data.value?.item ?? initial }
     private var hasOnlyCover: Bool { model.client.map { Artwork.hasOnlyCover(item, client: $0) } ?? false }
+    /// With no picture to look at, the title starts at the top.
+    private var hasNothing: Bool { model.client.map { Artwork.hasNothing(item, client: $0) } ?? false }
     private var isShow: Bool { item.type == "Series" }
 
     var body: some View {
@@ -79,8 +126,8 @@ struct DetailPage: View {
             Backdrop(item: item, isFrosted: isFrosted || hasOnlyCover)
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 0) {
-                    front.frame(height: metrics.height)
-                    rest.padding(.bottom, 60 + model.footerHeight)
+                    front.padding(.top, hasNothing ? metrics.bar + 40 : 0).frame(height: hasNothing ? nil : metrics.height)
+                    rest.padding(.bottom, 60 + model.pageFooterHeight)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -88,7 +135,7 @@ struct DetailPage: View {
             .mask {
                 // Things that scroll up fade out before they reach the back arrow.
                 VStack(spacing: 0) {
-                    Color.black.opacity(isFrosted ? 0 : 1).frame(height: 40)
+                    Color.black.opacity(isFrosted ? 0 : 1).frame(height: metrics.safe.top + 40)
                     LinearGradient(colors: [.black.opacity(isFrosted ? 0 : 1), .black], startPoint: .top, endPoint: .bottom).frame(height: 56)
                     Color.black
                 }
@@ -113,16 +160,16 @@ struct DetailPage: View {
             if hasOnlyCover, let client = model.client, let url = Artwork.poster(item, client: client, width: 900), let image = cover ?? ImageLoader.cached(url) {
                 Image(decorative: image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .frame(maxWidth: metrics.width * 0.4, maxHeight: metrics.height * 0.42, alignment: .leading).padding(.bottom, 34).transition(.opacity)
+                    .frame(maxWidth: metrics.width * (metrics.isTall ? 0.6 : 0.4), maxHeight: metrics.height * 0.42, alignment: .leading).padding(.bottom, 34).transition(.opacity)
             }
             TitleArt(item: item)
-            HStack(spacing: 18) { ForEach(facts, id: \.self) { Text($0) } }
+            HStack(spacing: metrics.isCompact ? 14 : 18) { ForEach(facts, id: \.self) { Text($0).lineLimit(1) } }
                 .font(.ui(min(22, max(17, metrics.width * 0.0125)), 550)).foregroundStyle(Theme.ink).artShadow()
-                .padding(.top, 22).padding(.bottom, 20)
-            actions
+                .padding(.top, metrics.isCompact ? 14 : 22).padding(.bottom, metrics.isCompact ? 16 : 20)
+            if metrics.isCompact { compactActions } else { actions }
         }
         .padding(.horizontal, metrics.margin)
-        .padding(.bottom, min(56, max(30, metrics.height * 0.042)) + model.footerHeight)
+        .padding(.bottom, min(56, max(metrics.isCompact ? 12 : 30, metrics.height * (metrics.isCompact ? 0.015 : 0.042))) + model.pageFooterHeight)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -154,13 +201,52 @@ struct DetailPage: View {
     private var actions: some View {
         HStack(spacing: 6) {
             if !item.isMissing { SolidButton(title: playTitle, symbol: item.isBook ? "book.fill" : "play.fill") { model.play(playTarget) }.padding(.trailing, 10) }
-            if data.value?.trailer != nil || item.remoteTrailers?.isEmpty == false { IconButton("movieclapper", "Trailer", size: 20, box: 48) { playTrailer() } }
-            IconButton("checkmark", model.isPlayed(item) ? item.isBook ? "Read" : "Watched" : item.isBook ? "Mark as read" : "Mark as watched", size: 21, box: 48, isOn: model.isPlayed(item), weight: model.isPlayed(item) ? .bold : .regular) { model.setPlayed(!model.isPlayed(item), item) }
-                .opacity(model.isPlayed(item) ? 1 : 0.62)
-            IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 21, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
-            ActionMenu(item: item, onPage: true, size: 21)
+            trailerButton
+            marks
+            if !Platform.isMac { downloadButton }
+            ActionMenu(item: item, skips: Platform.isMac ? [] : ["Download", "Remove download"], onPage: true, size: 21)
         }
         .frame(height: 66)
+    }
+
+    /// The main thing across the whole width, and everything else spread out under it.
+    private var compactActions: some View {
+        VStack(spacing: 6) {
+            if !item.isMissing { SolidButton(title: playTitle, symbol: item.isBook ? "book.fill" : "play.fill", isWide: true) { model.play(playTarget) } }
+            HStack(spacing: 0) {
+                if !showsMore {
+                    Group {
+                        trailerButton
+                        marks
+                        downloadButton
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                ActionMenu(item: item, skips: ["Download", "Remove download"], onPage: true, size: 21, opened: $showsMore).frame(maxWidth: .infinity, alignment: showsMore ? .leading : .center)
+            }
+            .frame(height: 52)
+        }
+    }
+
+    @ViewBuilder private var trailerButton: some View {
+        if data.value?.trailer != nil || item.remoteTrailers?.isEmpty == false { IconButton("movieclapper", "Trailer", size: 20, box: 48) { playTrailer() } }
+    }
+
+    @ViewBuilder private var marks: some View {
+        IconButton("checkmark", model.isPlayed(item) ? item.isBook ? "Read" : "Watched" : item.isBook ? "Mark as read" : "Mark as watched", size: 21, box: 48, isOn: model.isPlayed(item), weight: model.isPlayed(item) ? .bold : .regular) { model.setPlayed(!model.isPlayed(item), item) }
+            .opacity(model.isPlayed(item) ? 1 : 0.62)
+        IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 21, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
+    }
+
+    @ViewBuilder private var downloadButton: some View {
+        if model.user?.policy?.enableContentDownloading != false, !item.isMissing {
+            let isHere = Downloads.shared.entry(for: item.id)?.isComplete == true
+            if Downloads.shared.progress(for: item.id) != nil { Spinner(size: 22).frame(width: 48, height: 48) } else {
+                IconButton(isHere ? "arrow.down.circle.fill" : "arrow.down.circle", isHere ? "Remove download" : "Download", size: 21, box: 48, isOn: isHere) {
+                    if isHere { Downloads.shared.remove(item: item.id) } else { model.download([item]) }
+                }
+            }
+        }
     }
 
     private func playTrailer() {
@@ -323,7 +409,7 @@ struct TitleArt: View {
         VStack(alignment: .leading, spacing: 14) {
             if let image = logo ?? url.flatMap(ImageLoader.cached) {
                 Image(decorative: image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: min(metrics.width * 0.4, 760), maxHeight: min(metrics.height * 0.27, 300), alignment: .bottomLeading)
+                    .frame(maxWidth: min(metrics.width * (metrics.isCompact ? 0.72 : 0.4), 760), maxHeight: min(metrics.height * (metrics.isTall ? 0.16 : 0.27), 300), alignment: .bottomLeading)
                     .shadow(color: .black.opacity(0.45), radius: 11, y: 2)
                     .accessibilityLabel(item.seriesName ?? item.title)
                     .transition(.opacity)
@@ -340,10 +426,10 @@ struct TitleArt: View {
 
     private var name: some View {
         let isEpisode = item.type == "Episode"
-        let size = isEpisode ? min(56, max(34, metrics.width * 0.032)) : min(132, max(54, metrics.width * 0.07)) * (item.title.count > 26 ? 0.68 : 1)
+        let size = isEpisode ? min(56, max(metrics.isCompact ? 30 : 34, metrics.width * 0.032)) : min(132, max(metrics.isCompact ? 46 : 54, metrics.width * 0.07)) * (item.title.count > 26 ? 0.68 : 1)
         return Text(item.title).font(.ui(size, 660)).tracking(size * -0.032).lineSpacing(-size * 0.12).foregroundStyle(Theme.ink)
             .lineLimit(3).minimumScaleFactor(0.6)
-            .frame(maxWidth: metrics.width * 0.72, alignment: .leading)
+            .frame(maxWidth: metrics.isCompact ? .infinity : metrics.width * 0.72, alignment: .leading)
             .artShadow()
             .accessibilityAddTraits(.isHeader)
     }
@@ -399,7 +485,7 @@ struct MediaDetails: View {
     let item: Item
 
     var body: some View {
-        Grid(alignment: .topLeading, horizontalSpacing: 34, verticalSpacing: 12) {
+        Grid(alignment: .topLeading, horizontalSpacing: metrics.isCompact ? 18 : 34, verticalSpacing: 12) {
             if let genres = item.genreItems, !genres.isEmpty {
                 line("Genres") { WordList(words: genres.map { genre in (genre.name ?? "", { model.open(id: genre.id, name: genre.name, type: "Genre") }) }) }
             }
@@ -421,7 +507,7 @@ struct MediaDetails: View {
             text("Added", item.dateCreated.flatMap(parseDate)?.formatted(.dateTime.day().month(.wide).year()))
             text("Tags", item.tags?.joined(separator: ", "))
             if let links = item.externalUrls, !links.isEmpty {
-                line("Links") { WordList(words: links.compactMap { link in link.url.flatMap(URL.init).map { url in (link.name ?? "", { NSWorkspace.shared.open(url) }) } }) }
+                line("Links") { WordList(words: links.compactMap { link in link.url.flatMap(URL.init).map { url in (link.name ?? "", { Platform.open(url) }) } }) }
             }
         }
         .font(.ui(min(21, max(16, metrics.width * 0.012))))

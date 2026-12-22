@@ -20,6 +20,7 @@ struct SignInPage: View {
     @State private var quickTask: Task<Void, Never>?
     @State private var permissionTask: Task<Void, Never>?
     @FocusState private var focus: Field?
+    @Environment(\.keyboard) private var keyboard
 
     /// A field that's still fading in can't take the keyboard yet, so this asks until it can.
     private func aim(_ field: Field) {
@@ -40,20 +41,21 @@ struct SignInPage: View {
                     if let server { signIn(server) } else { chooseServer }
                     if let failure { Text(failure).font(.ui(metrics.reading * 0.86, 520)).foregroundStyle(Theme.ink).padding(.top, 24).transition(.opacity) }
                     if failure != nil, isBlocked {
-                        TextOption(title: "Open System Settings", isOn: true) { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork")!) }.padding(.leading, -11)
+                        TextOption(title: "Open \(Platform.settingsName)", isOn: true) { Platform.open(Platform.networkSettings) }.padding(.leading, -11)
                     }
                 }
                 .frame(maxWidth: 760, alignment: .leading)
-                .frame(maxWidth: .infinity, minHeight: metrics.height - 120, alignment: .center)
-                .padding(.horizontal, metrics.margin).padding(.vertical, 60)
+                .frame(maxWidth: .infinity, minHeight: metrics.height - 120 - keyboard, alignment: keyboard > 0 ? .bottom : .center)
+                .padding(.horizontal, metrics.margin).padding(.top, metrics.bar).padding(.bottom, (keyboard > 0 ? 20 : 60) + keyboard)
             }
+            .scrollDismissesKeyboard(.interactively)
             .scrollBounceBehavior(.basedOnSize)
             if server != nil || model.accounts.canReturn {
-                IconButton("chevron.left", "Back", size: 20) { goBack() }.padding(.leading, model.isFullScreen ? 20 : 84).frame(height: Theme.barHeight)
+                IconButton("chevron.left", "Back", size: 20) { goBack() }.barInsets(metrics, isFullScreen: model.isFullScreen)
             }
         }
         .task { for await item in Discovery.search(for: 6) { withAnimation(.easeOut(duration: 0.2)) { if !found.contains(where: { $0.id == item.id }) { found.append(item) } } } }
-        .onAppear { aim(.address) }
+        .onAppear { if model.accounts.all.isEmpty || Platform.isMac { aim(.address) } }
         .onDisappear { quickTask?.cancel(); permissionTask?.cancel() }
     }
 
@@ -97,6 +99,10 @@ struct SignInPage: View {
         }
         .textFieldStyle(.plain).font(.ui(min(40, max(28, metrics.width * 0.024)), 600)).foregroundStyle(Theme.ink).tint(Theme.ink).autocorrectionDisabled()
         .focused($focus, equals: target).onSubmit(submit).frame(height: 56).accessibilityLabel(prompt)
+        #if os(iOS)
+        .textInputAutocapitalization(.never).keyboardType(target == .address ? .URL : .default)
+        .textContentType(target == .name ? .username : target == .password ? .password : nil).submitLabel(target == .name ? .next : .go)
+        #endif
     }
 
     private func connect(_ text: String) { connect(Discovery.candidates(for: text)) }
@@ -129,7 +135,7 @@ struct SignInPage: View {
         }
     }
 
-    /// Carries on by itself once the question from macOS has been answered.
+    /// Carries on by itself once the system's question has been answered.
     private func waitForPermission(_ candidates: [URL], all: Bool) {
         permissionTask?.cancel()
         permissionTask = Task {
@@ -149,7 +155,7 @@ struct SignInPage: View {
         if let code {
             PageTitle("Quick Connect").padding(.bottom, 14)
             Text("Enter this code in Jellyfin on a device where you're already signed in.").font(.ui(metrics.reading * 0.86, 480)).foregroundStyle(Theme.soft)
-            Text(code).font(.ui(84, 660)).monospacedDigit().tracking(8).foregroundStyle(Theme.ink).textSelection(.enabled).padding(.vertical, 26)
+            Text(code).font(.ui(metrics.isCompact ? 68 : 84, 660)).monospacedDigit().tracking(metrics.isCompact ? 5 : 8).foregroundStyle(Theme.ink).textSelection(.enabled).padding(.vertical, 26)
             Spinner()
         } else {
             PageTitle(server.info.serverName ?? "Sign in").padding(.bottom, 26)
@@ -282,6 +288,7 @@ struct PasscodePage: View {
     @State private var text = ""
     @State private var failed = false
     @FocusState private var focused: Bool
+    @Environment(\.keyboard) private var keyboard
 
     var body: some View {
         ZStack {
@@ -291,10 +298,11 @@ struct PasscodePage: View {
                 Text(account.userName).font(.ui(metrics.heading, 640)).foregroundStyle(Theme.ink)
                 SecureField("", text: $text, prompt: Text("Passcode").foregroundStyle(Theme.ink.opacity(0.32)))
                     .textFieldStyle(.plain).multilineTextAlignment(.center).font(.ui(30, 600)).foregroundStyle(Theme.ink).tint(Theme.ink).frame(width: 340).focused($focused)
-                    .onSubmit { failed = !model.accounts.unlock(text); if failed { text = "" } }
+                    .onSubmit { failed = !model.accounts.unlock(text); if failed { text = ""; Task { focused = true } } }
                 Text(failed ? "That isn't the passcode." : " ").font(.ui(metrics.body)).foregroundStyle(Theme.softOnArt)
                 TextOption(title: "Use another account") { model.accounts.showSignIn() }
             }
+            .padding(.bottom, keyboard)
         }
         .focusesOnArrival($focused)
     }

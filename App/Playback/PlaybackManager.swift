@@ -1,4 +1,3 @@
-import AppKit
 import MPVUI
 import Observation
 import SwiftUI
@@ -95,6 +94,8 @@ final class PlaybackManager {
     /// One failure arrives as several events; only the first may move on to the next fallback.
     @ObservationIgnored private var isRecovering = false
     @ObservationIgnored private var loadGeneration = 0
+    /// Where the stream broke off before its end, so a file that really is short is only tried again once.
+    @ObservationIgnored private var brokeOffAt: Double?
     @ObservationIgnored private var activity: NSObjectProtocol?
     @ObservationIgnored private var userTracks: UserTracks?
     @ObservationIgnored private var isAtHome = true
@@ -174,6 +175,7 @@ final class PlaybackManager {
     var hasPrevious: Bool { index > 0 }
     var nextEntry: QueueEntry? { index + 1 < queue.count ? queue[index + 1] : nil }
     var isInPictureInPicture: Bool { player?.pictureInPicture.isActive ?? false }
+    var isEnteringPictureInPicture: Bool { player?.pictureInPicture.isTransitioning ?? false }
 
     /// The intro, recap or credits under the playhead that should offer a skip button.
     private(set) var currentSegment: Segment?
@@ -231,7 +233,7 @@ final class PlaybackManager {
         }
     }
 
-    /// Something downloaded plays without the server, followed by whatever else of the show or album is on this Mac.
+    /// Something downloaded plays without the server, followed by whatever else of the show or album is on this device.
     private func buildQueue(_ client: JellyfinClient, for item: Item, shuffled: Bool) async throws -> ([Item], Int) {
         let downloaded = Downloads.shared.companions(of: item)
         guard !downloaded.isEmpty else { return try await QueueBuilder(client: client).build(for: item, shuffled: shuffled) }
@@ -264,12 +266,16 @@ final class PlaybackManager {
     }
 
     /// Picture in picture leaves the app free for browsing, and coming back from it opens the player.
-    func togglePictureInPicture() { player?.pictureInPicture.toggle() }
+    func togglePictureInPicture() {
+        player?.pictureInPicture.toggle()
+    }
 
     func pictureInPictureChanged(_ isOn: Bool) {
         guard isActive, isVideo else { return }
-        // The app draws plain subtitles over its own window only, so the small one needs mpv's.
-        player?.setTextSubtitleInterceptionEnabled(!isOn)
+        // The app draws plain subtitles over its own window only, so the small one needs mpv's. On iPhone and iPad mpv can fail
+        // to draw them into a picture that doesn't say what its colours are, which would end the video: that one goes without.
+        let canDraw = Platform.isMac || source?.video?.colorTransfer != nil
+        player?.setTextSubtitleInterceptionEnabled(!isOn || !canDraw)
         showsPlayer = !isOn
     }
 
@@ -345,6 +351,7 @@ final class PlaybackManager {
             lyrics = nil
             skipped = []
             dismissedUpNext = false
+            brokeOffAt = nil
             secondSubtitleIndex = nil
             audioDelay = 0
             subtitleDelay = 0
@@ -500,7 +507,10 @@ final class PlaybackManager {
     /// Reuses the player when its settings still fit, so picture in picture carries on into the next episode.
     private func preparedPlayer(for source: MediaSource, client: JellyfinClient) -> MPVPlayer {
         let configuration = configuration(for: source, client: client)
-        if let player, player.configuration == configuration { return player }
+        if let player, player.configuration == configuration {
+            player.pictureInPicture.allowsAutomaticStartFromInline = source.isReadyForSmallWindow
+            return player
+        }
         let previous = player
         previous?.stop()
         eventTask?.cancel()
@@ -511,11 +521,12 @@ final class PlaybackManager {
         player.logHandler = { NSLog("mpv: %@", String(describing: $0)) }
         #endif
         self.player = player
+        player.pictureInPicture.allowsAutomaticStartFromInline = source.isReadyForSmallWindow
         player.pictureInPicture.userInterfaceRestorationHandler = { [weak self] in
             // Stopping playback also closes the small window; there's nothing to come back to then.
             guard let self, isVideo else { return false }
             showsPlayer = true
-            NSApp.activate()
+            Platform.activate()
             // The picture flies back to the player's own view, which needs a moment to appear.
             try? await Task.sleep(for: .milliseconds(350))
             return true
@@ -544,8 +555,11 @@ final class PlaybackManager {
             "replaygain": preferences.normalization == .off ? "no" : preferences.normalization.rawValue,
         ]
         // mpv's own menus and overlays are Lua, whose compiler a hardened app may not run. They'd be hidden here anyway.
+        // The iPhone and iPad build has no Lua, and refuses options it doesn't know.
+        #if os(macOS)
         options["ytdl"] = "no"
         for script in ["scripts", "console", "stats-overlay", "select", "positioning", "commands", "auto-profiles", "context-menu"] { options["load-" + script] = "no" }
+        #endif
         if preferences.audioChannels == 2 { options["audio-channels"] = "stereo" }
         if preferences.audioChannels == 6 { options["audio-channels"] = "5.1,stereo" }
         if preferences.passthrough { options["audio-spdif"] = "ac3,eac3,dts-hd,truehd" }
@@ -595,8 +609,8 @@ final class PlaybackManager {
         }
     }
 
-    /// Some versions of macOS don't hand over Dolby Vision's own metadata. mpv then does the mapping itself, still in HDR.
-    /// Remembered so that later films don't start with an attempt that can't work, and forgotten when macOS is updated.
+    /// Some versions of the system don't hand over Dolby Vision's own metadata. mpv then does the mapping itself, still in HDR.
+    /// Remembered so that later films don't start with an attempt that can't work, and forgotten when the system is updated.
     private static var lacksNativeDolbyVision: Bool {
         get { UserDefaults.standard.string(forKey: "noNativeDolbyVision") == ProcessInfo.processInfo.operatingSystemVersionString }
         set { UserDefaults.standard.set(newValue ? ProcessInfo.processInfo.operatingSystemVersionString : nil, forKey: "noNativeDolbyVision") }
@@ -616,7 +630,21 @@ final class PlaybackManager {
         case .transcode: return fail("This video can't be played. \(reason)")
         }
         let position = max(lastPosition, self.position)
-        Task { await load(index, position: position, source: source?.id, audio: audioIndex, subtitle: subtitleIndex, keepsFallback: true) }
+        guard isInPictureInPicture || isEnteringPictureInPicture else {
+            Task { await load(index, position: position, source: source?.id, audio: audioIndex, subtitle: subtitleIndex, keepsFallback: true) }
+            return
+        }
+        // The small window belongs to the output that just failed, and has to close before the next one takes over or it stays
+        // on the screen, empty. The system closes it only while the app is in front, so until then it holds the last picture.
+        let generation = loadGeneration
+        Task {
+            await Platform.isInFront()
+            let wasOpen = isInPictureInPicture
+            player?.pictureInPicture.stop()
+            for _ in 0..<30 where isInPictureInPicture || isEnteringPictureInPicture { try? await Task.sleep(for: .milliseconds(100)) }
+            guard generation == loadGeneration else { return }
+            await load(index, position: position, source: source?.id, audio: audioIndex, subtitle: subtitleIndex, paused: !wasOpen, keepsFallback: true)
+        }
     }
 
     private func fail(_ text: String) {
@@ -770,10 +798,12 @@ final class PlaybackManager {
     /// Opens the stream again at the same place, after a change that needs a new one.
     func reload(source newSource: String? = nil) {
         guard isActive else { return }
-        let position = position, paused = isPaused
+        // After a failure the player's own place can be anywhere, and until something new has opened it still has the last one's.
+        let place: Double? = airPlay.isActive ? position : openedID != item?.id ? nil : error == nil && position > 0 ? position : lastPosition
+        let paused = isPaused && error == nil
         let keepTracks = newSource == nil || newSource == source?.id
         Task {
-            await load(index, position: position, source: newSource ?? source?.id, audio: keepTracks ? audioIndex : nil,
+            await load(index, position: place, source: newSource ?? source?.id, audio: keepTracks ? audioIndex : nil,
                        subtitle: keepTracks ? subtitleIndex ?? -1 : nil, paused: paused, keepsFallback: true)
         }
     }
@@ -871,6 +901,18 @@ final class PlaybackManager {
     private func finished() {
         guard let entry else { return }
         if isLive { return fail("This channel stopped.") }
+        let reached = lastPosition
+        if Self.brokeOff(at: reached, of: duration), !airPlay.isActive {
+            // The player gives up on a server that stays away and calls it the end. It mustn't count as watched.
+            guard let last = brokeOffAt, reached < last + 30 else {
+                brokeOffAt = reached
+                // A little earlier, as nothing can be opened at the very end of what there is.
+                Task { await load(index, position: max(0, reached - 2), source: source?.id, audio: audioIndex, subtitle: subtitleIndex, keepsFallback: true) }
+                return
+            }
+            // Songs with a wrong length are common, and the next one can play.
+            if !isAudio { return fail("The rest of this video can't be read.") }
+        }
         if repeatMode == .one, !sync.isActive {
             Task { await load(index, position: 0) }
             return
@@ -894,6 +936,9 @@ final class PlaybackManager {
         }
         advance(to: isLast ? 0 : index + 1, automatic: true)
     }
+
+    /// Whether playback stopped well before the end. Lengths are often a little off, so the last stretch counts as the end.
+    static func brokeOff(at place: Double, of duration: Double) -> Bool { duration > 0 && place < duration * 0.9 && duration - place > 20 }
 
     func keepWatching() {
         asksStillWatching = false
@@ -930,6 +975,12 @@ final class PlaybackManager {
         }
     }
 
+    /// Remembers where playback is. A player that has stopped gives the length as its place, wherever it got to.
+    private func notePlace() {
+        let time = position
+        if time > 0, airPlay.isActive || player?.state != .ended { lastPosition = time }
+    }
+
     private func tick() {
         // A server that can't convert something may only ever answer with errors, which the player keeps skipping past.
         if isActive, isPreparing, error == nil, !airPlay.isActive, let openedAt, Date().timeIntervalSince(openedAt) > 60 {
@@ -942,7 +993,7 @@ final class PlaybackManager {
             clock = .now
             if let end = program?.programEnd, end < clock { refreshProgram() }
         }
-        if time > 0 { lastPosition = time }
+        notePlace()
         if airPlay.isActive, !reportedStart, time > 0 { reportStart() }
         if !isPaused, Date().timeIntervalSince(lastReport) >= 10 { report() }
         guard !isPaused, !sync.isActive else { return }
@@ -1084,7 +1135,7 @@ final class PlaybackManager {
         player?.setAudioDelay(.seconds(audioDelay))
     }
 
-    /// Adds a subtitle file from this Mac.
+    /// Adds a subtitle file from this device.
     func addSubtitleFile(_ url: URL) {
         subtitleIndex = nil
         player?.loadExternalSubtitle(url)
@@ -1165,7 +1216,7 @@ final class PlaybackManager {
     func report() {
         guard reportedStart else { return }
         lastReport = .now
-        lastPosition = position > 0 ? position : lastPosition
+        notePlace()
         send("/Sessions/Playing/Progress", makeReport(full: true))
         nowPlaying.stateChanged()
     }
@@ -1197,6 +1248,10 @@ final class PlaybackManager {
     private func keepAwake(_ on: Bool) {
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
+        #if !os(macOS)
+        UIApplication.shared.isIdleTimerDisabled = on && !isAudio
+        AudioSession.set(active: on || isActive, video: !isAudio)
+        #endif
         guard on else { return }
         activity = ProcessInfo.processInfo.beginActivity(
             options: isAudio ? .userInitiatedAllowingIdleSystemSleep.union(.idleSystemSleepDisabled) : [.userInitiated, .idleDisplaySleepDisabled],

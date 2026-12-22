@@ -7,8 +7,12 @@ struct TrayView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     let controls: PlayerControls
+    #if os(iOS)
+    @State private var choosesFile = false
+    #endif
 
     private var playback: PlaybackManager { model.playback }
+    private var isTight: Bool { !Platform.isMac }
 
     var body: some View {
         switch controls.tray {
@@ -24,12 +28,11 @@ struct TrayView: View {
     // MARK: Building blocks
 
     private func lines(@ViewBuilder _ content: () -> some View) -> some View {
-        Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 2) { content() }.fixedSize(horizontal: false, vertical: true)
+        Lines { content() }.fixedSize(horizontal: false, vertical: true)
     }
 
     private func line(_ title: String, @ViewBuilder _ content: () -> some View) -> some View {
-        GridRow {
-            Text(title).font(.ui(metrics.menu, 550)).foregroundStyle(Theme.softOnArt).fixedSize()
+        LabelledRow(title: title, tint: Theme.softOnArt) {
             FadingLine { HStack(spacing: 0) { content() } }.frame(minHeight: 44)
         }
         .artShadow()
@@ -79,14 +82,32 @@ struct TrayView: View {
                 turn("Open a subtitle file") { openFile() }
             }
         }
-        .frame(maxWidth: metrics.width * 0.7, alignment: .trailing).fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: isTight ? .infinity : metrics.width * 0.7, alignment: isTight ? .leading : .trailing).fixedSize(horizontal: false, vertical: true)
+        #if os(iOS)
+        .fileImporter(isPresented: $choosesFile, allowedContentTypes: Self.subtitleTypes) { result in
+            guard case let .success(url) = result, url.startAccessingSecurityScopedResource() else { return }
+            defer { url.stopAccessingSecurityScopedResource() }
+            // The file can only be read now, so the player gets a copy.
+            let copy = FileManager.default.temporaryDirectory.appending(path: url.lastPathComponent)
+            try? FileManager.default.removeItem(at: copy)
+            guard (try? FileManager.default.copyItem(at: url, to: copy)) != nil else { return model.show("That file can't be opened.") }
+            playback.addSubtitleFile(copy)
+            controls.close()
+        }
+        #endif
     }
 
+    private static let subtitleTypes = ["srt", "ass", "ssa", "vtt", "sup", "sub"].compactMap { UTType(filenameExtension: $0) }
+
     private func openFile() {
+        #if os(iOS)
+        choosesFile = true
+        #else
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = ["srt", "ass", "ssa", "vtt", "sup", "sub"].compactMap { UTType(filenameExtension: $0) }
+        panel.allowedContentTypes = Self.subtitleTypes
         panel.message = "Choose a subtitle file"
         if panel.runModal() == .OK, let url = panel.url { playback.addSubtitleFile(url); controls.close() }
+        #endif
     }
 
     private var timing: some View {
@@ -142,9 +163,15 @@ struct TrayView: View {
                     TextOption(title: "Off", isOn: !controls.showsStats) { controls.showsStats = false }
                     TextOption(title: "On", isOn: controls.showsStats) { controls.showsStats = true }
                 }
+                #if os(iOS)
+                line("Touch") {
+                    TextOption(title: "On", isOn: true) {}
+                    TextOption(title: "Locked") { controls.isLocked = true; controls.flash("Hold to unlock") }
+                }
+                #endif
             }
         }
-        .frame(maxWidth: metrics.width * 0.62, alignment: .trailing).fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: isTight ? .infinity : metrics.width * 0.62, alignment: isTight ? .leading : .trailing).fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -217,7 +244,7 @@ private struct FindSubtitles: View {
             .buttonStyle(PlainPress())
         }
         .artShadow()
-        .frame(width: min(900, metrics.width * 0.62))
+        .frame(width: Platform.isMac ? min(900, metrics.width * 0.62) : min(900, metrics.width - 2 * metrics.margin))
         .task(id: language) { await search() }
         .onAppear { if let wanted = model.user?.configuration?.subtitleLanguagePreference, !wanted.isEmpty { language = wanted } }
     }
@@ -262,7 +289,7 @@ private struct BrowseTray: View {
     }
 
     var body: some View {
-        let playback = model.playback, current = tab ?? tabs[0], width = min(300, max(200, metrics.width * 0.17))
+        let playback = model.playback, current = tab ?? tabs[0], width = cardWidth
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 0) { ForEach(tabs, id: \.self) { item in TextOption(title: item.rawValue, isOn: current == item, size: metrics.heading * 0.92) { tab = item } } }.padding(.leading, -11).artShadow()
             switch current {
@@ -299,6 +326,8 @@ private struct BrowseTray: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var cardWidth: CGFloat { metrics.height < 500 ? 168 : min(300, max(200, metrics.width * 0.17)) }
+
     private struct ChapterEntry: Identifiable { let id: Int; let chapter: Chapter }
 
     private func strip<Entry: Identifiable>(_ entries: [Entry], current: Entry.ID?, cardWidth: CGFloat, hasPictures: Bool = true, @ViewBuilder card: @escaping (Entry) -> some View) -> some View {
@@ -308,11 +337,11 @@ private struct BrowseTray: View {
             }
             .contentMargins(.horizontal, metrics.margin, for: .scrollContent)
             .scrollIndicators(.never).padding(.horizontal, -metrics.margin)
-            .frame(height: (hasPictures ? min(300, max(200, metrics.width * 0.17)) * 9 / 16 : 0) + 74)
+            .frame(height: (hasPictures ? self.cardWidth * 9 / 16 : 0) + 74)
             .onAppear {
                 // Stays at the start while the current card is already in view there.
                 guard let current, let index = entries.firstIndex(where: { $0.id == current }), CGFloat(index + 1) * (cardWidth + metrics.gap) > metrics.width - 2 * metrics.margin else { return }
-                reader.scrollTo(current, anchor: UnitPoint(x: metrics.margin / max(1, metrics.width - 2 * metrics.margin - min(300, max(200, metrics.width * 0.17))), y: 0.5))
+                reader.scrollTo(current, anchor: UnitPoint(x: metrics.margin / max(1, metrics.width - 2 * metrics.margin - self.cardWidth), y: 0.5))
             }
         }
     }
