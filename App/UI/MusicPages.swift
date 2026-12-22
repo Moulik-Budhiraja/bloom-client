@@ -233,7 +233,7 @@ struct PlayingBar: View {
                 HStack(spacing: 14) {
                     ZStack {
                         if let item {
-                            Cover(item: item, url: model.client.flatMap { client in Artwork.poster(item, client: client, width: 240) })
+                            Cover(item: item, url: playback.cover(of: item, width: 240))
                         }
                     }
                     .frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -376,8 +376,8 @@ struct NowPlayingPage: View {
         let art = min(metrics.width * 0.36, metrics.height * 0.52)
         ZStack {
             Theme.background
-            if let item, let client = model.client {
-                Picture(url: Artwork.poster(item, client: client, width: 600), hash: Artwork.hash(item, .square))
+            if let item {
+                Picture(url: playback.cover(of: item, width: 600), hash: Artwork.hash(item, .square))
                     .overlay { Rectangle().fill(Material.regular).materialActiveAppearance(.active) }
                     .overlay { Color.black.opacity(0.18) }
                     .id(item.albumId ?? item.id).transition(.opacity)
@@ -386,7 +386,7 @@ struct NowPlayingPage: View {
                 HStack(alignment: .center, spacing: metrics.margin * 1.5) {
                     VStack(alignment: .leading, spacing: 0) {
                         ZStack {
-                            Cover(item: item, url: model.client.flatMap { client in Artwork.poster(item, client: client, width: 1280) }, hash: Artwork.hash(item, .square))
+                            Cover(item: item, url: playback.cover(of: item, width: 1280), hash: Artwork.hash(item, .square))
                         }
                         .frame(width: art, height: art).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
                         HStack(alignment: .top) {

@@ -13,20 +13,20 @@ struct QueueBuilder: Sendable {
             // Specials come first in the list, and shouldn't follow the last regular episode or be reached from the first.
             if item.parentIndexNumber != 0 {
                 let regular = episodes.filter { $0.parentIndexNumber != 0 }
-                return (regular, regular.firstIndex { $0.id == item.id } ?? 0)
+                return Self.withoutCopies(regular, start: regular.firstIndex { $0.id == item.id } ?? 0)
             }
-            return (episodes, index)
+            return Self.withoutCopies(episodes, start: index)
         case "Series":
             let episodes = try await client.episodes(of: item.id).filter { !$0.isMissing && $0.parentIndexNumber != 0 }
-            if shuffled { return (episodes.shuffled(), 0) }
+            if shuffled { return (Self.withoutCopies(episodes, start: 0).0.shuffled(), 0) }
             let next = try? await client.nextUp(series: item.id, limit: 1).first
             let resuming = episodes.firstIndex { $0.resumePosition > 0 }
             let start = resuming ?? next.flatMap { next in episodes.firstIndex { $0.id == next.id } } ?? episodes.firstIndex { !$0.isPlayed } ?? 0
-            return (episodes, start)
+            return Self.withoutCopies(episodes, start: start)
         case "Season":
             let episodes = try await client.episodes(of: item.seriesId ?? item.parentId ?? "", season: item.id).filter { !$0.isMissing }
-            if shuffled { return (episodes.shuffled(), 0) }
-            return (episodes, episodes.firstIndex { $0.resumePosition > 0 } ?? episodes.firstIndex { !$0.isPlayed } ?? 0)
+            if shuffled { return (Self.withoutCopies(episodes, start: 0).0.shuffled(), 0) }
+            return Self.withoutCopies(episodes, start: episodes.firstIndex { $0.resumePosition > 0 } ?? episodes.firstIndex { !$0.isPlayed } ?? 0)
         case "TvChannel", "LiveTvChannel":
             // The other channels come along so that next and previous change channel.
             let channels = (try? await client.channels()) ?? []
@@ -43,6 +43,19 @@ struct QueueBuilder: Sendable {
             if item.isProgram, let channel = item.channelId { return try await build(for: Item(id: channel, name: item.channelName, type: "TvChannel")) }
             return ([item], 0)
         }
+    }
+
+    /// A library can hold the same episode twice, say in 1080p and 4K. Plays each one once, staying with the copy that was started.
+    static func withoutCopies(_ episodes: [Item], start: Int) -> ([Item], Int) {
+        guard episodes.indices.contains(start) else { return (episodes, 0) }
+        func number(_ item: Item) -> String { item.indexNumber.map { "\(item.parentIndexNumber ?? -1)/\($0)" } ?? item.id }
+        let copies = Dictionary(grouping: episodes, by: number), first = episodes[start]
+        let place = copies[number(first)]?.firstIndex { $0.id == first.id } ?? 0
+        let kept = episodes.filter { episode in
+            let same = copies[number(episode)] ?? []
+            return same[min(place, same.count - 1)].id == episode.id
+        }
+        return (kept, kept.firstIndex { $0.id == first.id } ?? 0)
     }
 
     /// Everything playable inside a folder, in its natural order.

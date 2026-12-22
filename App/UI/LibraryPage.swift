@@ -113,7 +113,7 @@ struct LibraryPage: View {
         .onChange(of: tab) { _, _ in Task { filters = try? await model.client?.filters(parent: library.id, types: types) } }
     }
 
-    private var showsLetters: Bool { options.sort == .name && !options.descending && (list.count ?? 0) > 60 && metrics.height > 560 && !(isMusic && tab == .genres) }
+    private var showsLetters: Bool { options.sort == .name && !options.descending && (list.count ?? 0) > 60 && metrics.height > 560 && !(isMusic && (tab == .genres || tab == .songs)) }
 
     // MARK: Header
 
@@ -185,7 +185,8 @@ struct LibraryPage: View {
 
     private var shape: Artwork.Shape {
         switch kind {
-        case "movies", "tvshows", "boxsets", "books", "favorites": .poster
+        case "movies", "tvshows", "boxsets", "books": .poster
+        case "favorites": fixed["includeItemTypes"] == "MusicAlbum" ? .square : .poster
         case "music", "playlists": .square
         case "homevideos", "musicvideos": .wide
         default: list.items[0].map(Artwork.shape) ?? .poster
@@ -208,10 +209,12 @@ struct LibraryPage: View {
             query.merge(["startIndex": "\(start)", "limit": "\(limit)"]) { $1 }
             if isMusic, tab == .artists { return try await client.artists(parent: library.id, albumArtistsOnly: true, query: query) }
             if isMusic, tab == .genres {
-                let genres = try await client.genres(parent: library.id, types: "MusicAlbum")
+                let genres = try await client.musicGenres(parent: library.id)
                 return ItemsResult(items: genres, totalRecordCount: genres.count)
             }
             if own { query["parentId"] = library.id }
+            // A song's sort name starts with its track number.
+            if isMusic, tab == .songs { query["sortBy"] = options.sort.rawValue.replacingOccurrences(of: "SortName", with: "Name") }
             if isFolderView {
                 // A folder's own order, with folders before the files next to them.
                 query["sortBy"] = "IsFolder," + options.sort.rawValue

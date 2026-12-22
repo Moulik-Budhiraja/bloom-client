@@ -202,6 +202,12 @@ final class PlaybackManager {
         if (time > 0) != hasStarted { hasStarted = time > 0 }
     }
 
+    /// The picture for what's playing: the one saved with a download when the server can't be reached.
+    func cover(of item: Item, width: Int) -> URL? {
+        if isOffline, let saved = Downloads.shared.picture(for: item.id) { return saved }
+        return client.flatMap { Artwork.poster(item, client: $0, width: width) }
+    }
+
     // MARK: Starting playback
 
     /// Plays an item. Folders play their contents, and an episode queues the rest of its series.
@@ -621,7 +627,7 @@ final class PlaybackManager {
 
     // MARK: Controls
 
-    func togglePlay() { isPaused ? resume() : pause() }
+    func togglePlay() { isPaused || asksStillWatching ? resume() : pause() }
 
     func pause() {
         if sync.isActive { return sync.requestPause() }
@@ -629,7 +635,7 @@ final class PlaybackManager {
     }
 
     func resume() {
-        asksStillWatching = false
+        if asksStillWatching { return keepWatching() }
         autoplayed = 0
         if sync.isActive { return sync.requestPlay() }
         applyPlay()

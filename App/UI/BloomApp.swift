@@ -208,6 +208,12 @@ struct WindowSetup: NSViewRepresentable {
 
         private func playerKey(_ event: NSEvent, shift: Bool) -> Bool {
             let playback = model.playback, forward = Double(model.preferences.skipForward), back = Double(model.preferences.skipBack)
+            // With a question on screen, Return and Space answer it and the playback keys wait.
+            if playback.asksStillWatching || playback.error != nil {
+                if event.keyCode == 36 || event.keyCode == 49 { if playback.asksStillWatching { playback.keepWatching() } else { playback.reload() } }
+                else if event.charactersIgnoringModifiers?.lowercased() == "f" { window?.toggleFullScreen(nil) }
+                return true
+            }
             switch event.keyCode {
             case 49: playback.togglePlay(); controls.wake()
             case 36: if playback.showsUpNext { playback.next() } else if playback.currentSegment != nil { playback.skipSegment() } else { window?.toggleFullScreen(nil) }

@@ -47,7 +47,7 @@ struct RootView: View {
                     .transition(.opacity)
             }
             if model.showsFooter { PlayingBar().transition(.opacity.combined(with: .offset(y: 30))) }
-            TopBar()
+            TopBar().accessibilityHidden(isCovered)
             if let show = model.photo { PhotoViewer(show: show).transition(.opacity).zIndex(2) }
             if let book = model.book { BookReader(item: book).transition(.opacity).zIndex(2) }
             if let trailer = model.trailer { TrailerView(url: trailer).transition(.opacity).zIndex(2) }

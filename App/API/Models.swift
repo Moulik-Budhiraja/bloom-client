@@ -441,7 +441,11 @@ let ticksPerSecond = 10_000_000.0
 // MARK: - Derived values
 
 extension Item {
-    var title: String { name ?? "Untitled" }
+    var title: String {
+        guard let name else { return "Untitled" }
+        // Music files often have their genres in lower case.
+        return type == "MusicGenre" ? name.prefix(1).uppercased() + name.dropFirst() : name
+    }
     var runtime: Double { Double(runTimeTicks ?? 0) / ticksPerSecond }
     var resumePosition: Double { Double(userData?.playbackPositionTicks ?? 0) / ticksPerSecond }
     var isPlayed: Bool { userData?.played ?? false }
@@ -501,6 +505,8 @@ extension Item {
             guard let count = childCount, count > 0 else { return "" }
             return count == 1 ? "1 item" : "\(count) items"
         case "Program", "LiveTvProgram": return channelName ?? ""
+        // Their "year" is when they were born.
+        case "MusicArtist", "Person": return ""
         default: return yearLine ?? ""
         }
     }

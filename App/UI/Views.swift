@@ -224,9 +224,8 @@ struct Row<Data: RandomAccessCollection, Label: View, Cell: View>: View where Da
     @ViewBuilder var cell: (Data.Element) -> Cell
     @State private var position = ScrollPosition(edge: .leading)
     @State private var reach = Reach()
-    @State private var hovering = false
 
-    private struct Reach: Equatable { var offset: CGFloat = 0, view: CGFloat = 0 }
+    private struct Reach { var offset: CGFloat = 0, view: CGFloat = 0 }
     /// Worked out here, because a lazy row only guesses its length until every card has been on screen.
     private var length: CGFloat { CGFloat(data.count) * (cellWidth + metrics.gap) - metrics.gap + 2 * metrics.margin }
 
@@ -242,7 +241,6 @@ struct Row<Data: RandomAccessCollection, Label: View, Cell: View>: View where Da
                 }
             }
             .buttonStyle(.plain)
-            .opacity(1)
             .padding(.horizontal, metrics.margin)
             .frame(height: 34)
 
@@ -256,17 +254,19 @@ struct Row<Data: RandomAccessCollection, Label: View, Cell: View>: View where Da
             .scrollIndicators(.never)
             .scrollClipDisabled()
             .scrollPosition($position)
-            .onScrollGeometryChange(for: Reach.self) { Reach(offset: $0.contentOffset.x + $0.contentInsets.leading, view: $0.containerSize.width) } action: { _, new in reach = new }
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x + $0.contentInsets.leading } action: { _, new in reach.offset = new }
+            // The scroll view's own idea of its width leaves the margins out.
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { reach.view = $0 }
             .onAppear { if let start, start != data.first?.id { position.scrollTo(id: start, anchor: .leading) } }
             .onChange(of: start) { _, new in if let new { position.scrollTo(id: new, anchor: .leading) } }
         }
-        .onHover { hovering = $0 }
     }
 
     private func page(_ direction: CGFloat) {
         let step = cellWidth + metrics.gap, count = max(1, floor((reach.view - 2 * metrics.margin + metrics.gap) / step))
-        let target = min(max(0, reach.offset + direction * count * step), length - reach.view)
-        withAnimation(.spring(response: 0.5, dampingFraction: 0.95)) { position.scrollTo(x: target - metrics.margin) }
+        let card = (reach.offset / step).rounded() + direction * count
+        let target = min(max(0, card * step), length - reach.view)
+        withAnimation(.spring(response: 0.5, dampingFraction: 0.95)) { position.scrollTo(x: target) }
     }
 }
 

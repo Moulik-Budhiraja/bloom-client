@@ -204,6 +204,25 @@ extension JellyfinClient {
         return result.items
     }
 
+    /// Genres with the cover of an album from each, because most have no picture of their own.
+    func musicGenres(parent: String?) async throws -> [Item] {
+        async let genres = genres(parent: parent, types: "MusicAlbum")
+        let albums = try? await items(["parentId": parent, "recursive": "true", "includeItemTypes": "MusicAlbum", "imageTypes": "Primary", "fields": "Genres", "limit": "2000", "enableTotalRecordCount": "false"]).items
+        var covers: [String: [Item]] = [:], used: Set<String> = []
+        for album in albums ?? [] { for genre in album.genres ?? [] { covers[genre.lowercased(), default: []].append(album) } }
+        return try await genres.map { genre in
+            var genre = genre
+            let choices = covers[genre.title.lowercased()] ?? []
+            if let album = choices.first(where: { !used.contains($0.id) }) ?? choices.first, let tag = album.imageTags?["Primary"] {
+                used.insert(album.id)
+                genre.imageTags = nil
+                genre.parentPrimaryImageItemId = album.id
+                genre.parentPrimaryImageTag = tag
+            }
+            return genre
+        }
+    }
+
     func artists(parent: String?, albumArtistsOnly: Bool, query: Query = [:]) async throws -> ItemsResult {
         var full: Query = ["userId": userID, "parentId": parent, "sortBy": "SortName", "fields": Self.gridFields]
         full.merge(query) { $1 }

@@ -114,7 +114,11 @@ struct PersonPage: View {
                             .frame(width: metrics.poster * 1.15, height: metrics.poster * 1.15 * 1.5).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
                     }
                     VStack(alignment: .leading, spacing: 14) {
-                        PageTitle(item.title)
+                        HStack(spacing: 8) {
+                            PageTitle(item.title)
+                            IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
+                        }
+                        .frame(height: metrics.title * 1.25)
                         let life = Self.life(item)
                         if !life.isEmpty { Text(life).font(.ui(metrics.body * 1.1)).foregroundStyle(Theme.soft) }
                         if let overview = item.overview, !overview.isEmpty {
@@ -162,7 +166,8 @@ struct LongText: View {
     @State private var isOpen = false
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(text).font(.ui(metrics.body * 1.1, 480)).lineSpacing(5).foregroundStyle(Theme.ink).lineLimit(isOpen ? nil : lines).textSelection(.enabled)
+            // Folded, an empty line between paragraphs would only leave a hole at the end.
+            Text(isOpen ? text : text.split(whereSeparator: \.isNewline).joined(separator: "\n")).font(.ui(metrics.body * 1.1, 480)).lineSpacing(5).foregroundStyle(Theme.ink).lineLimit(isOpen ? nil : lines).textSelection(.enabled)
             if text.count > lines * 95 { TextOption(title: isOpen ? "Less" : "More", size: metrics.body * 1.1) { withAnimation(.easeOut(duration: 0.2)) { isOpen.toggle() } }.padding(.leading, -11) }
         }
     }

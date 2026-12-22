@@ -363,6 +363,7 @@ struct Timeline: View {
     @Environment(AppModel.self) private var model
     let controls: PlayerControls
     @State private var hover: CGFloat?
+    @State private var dragX: CGFloat?
     @State private var dragged: Double?
     @State private var preview: CGImage?
     @State private var held = HeldTime()
@@ -375,7 +376,7 @@ struct Timeline: View {
             let width = geometry.size.width
             let shown = dragged ?? position, share = playback.isLive ? playback.programProgress : duration > 0 ? min(1, max(0, shown / duration)) : 0
             let buffered = min(1, bufferedEnd / max(1, duration))
-            let isActive = !playback.isLive && (hover != nil || dragged != nil)
+            let isActive = !playback.isLive && (pointer != nil || dragged != nil)
             ZStack(alignment: .leading) {
                 ZStack(alignment: .leading) {
                     Color.white.opacity(0.24)
@@ -398,7 +399,7 @@ struct Timeline: View {
                     guard !playback.isLive else { return }
                     let time = min(1, max(0, value.location.x / width)) * duration
                     dragged = time
-                    hover = value.location.x
+                    dragX = value.location.x
                     controls.isScrubbing = true
                     if playback.previews == nil { playback.seek(to: time, exact: false) }
                 }
@@ -411,12 +412,13 @@ struct Timeline: View {
                         if dragged == target, !controls.isScrubbing { dragged = nil }
                     }
                     // Let go away from the line: nothing is under the pointer any more.
-                    if !CGRect(origin: .zero, size: geometry.size).contains(value.location) { hover = nil }
+                    if hover != nil { hover = CGRect(origin: .zero, size: geometry.size).contains(value.location) ? value.location.x : nil }
+                    dragX = nil
                     controls.isScrubbing = false
                 })
             .onContinuousHover { phase in if case let .active(point) = phase { hover = point.x } else { hover = nil } }
             .overlay(alignment: .topLeading) {
-                if let hover, duration > 0, !playback.isLive, controls.tray == nil { peek(at: hover, width: width, duration: duration) }
+                if let pointer, duration > 0, !playback.isLive, controls.tray == nil { peek(at: pointer, width: width, duration: duration) }
             }
         }
         .frame(height: 34)
@@ -427,7 +429,8 @@ struct Timeline: View {
     }
 
     @State private var lineWidth: CGFloat = 1
-    private var hoverTime: Double? { hover.map { min(1, max(0, $0 / lineWidth)) * model.playback.duration } }
+    private var pointer: CGFloat? { dragX ?? hover }
+    private var hoverTime: Double? { pointer.map { min(1, max(0, $0 / lineWidth)) * model.playback.duration } }
     private var hoverSlot: Int? { hoverTime.map { Int($0) } }
 
     private func loadPreview() async {

@@ -57,7 +57,7 @@ final class NowPlayingCenter {
         stateChanged()
 
         artworkTask?.cancel()
-        guard let client = manager.client, let url = Artwork.poster(item, client: client, width: 600) else { return }
+        guard let url = manager.cover(of: item, width: 600) else { return }
         artworkTask = Task { [weak self] in
             guard let image = await ImageLoader.shared.image(url), !Task.isCancelled, self?.manager.item?.id == item.id else { return }
             MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] = Self.artwork(image)
