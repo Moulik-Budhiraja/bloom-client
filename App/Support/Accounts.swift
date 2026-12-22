@@ -23,7 +23,12 @@ struct Account: Codable, Hashable, Identifiable, Sendable {
 final class Accounts {
     private(set) var all: [Account] = []
     private(set) var current: Account?
-    private(set) var client: JellyfinClient? { didSet { connection += 1 } }
+    private(set) var client: JellyfinClient? {
+        didSet {
+            connection += 1
+            MissingArtwork.use(client)
+        }
+    }
     /// Goes up whenever there's a new client, for another account or for another address of the same server.
     private(set) var connection = 0
     /// Set while a passcode-protected account waits to be unlocked.

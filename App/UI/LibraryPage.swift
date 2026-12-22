@@ -80,6 +80,7 @@ struct LibraryPage: View {
     private var isFolderView: Bool { types == nil || kind == "books" }
 
     private struct Key: Hashable { var id: String; var options: String; var tab: String; var revision: Int; var ready: Bool }
+    private var account: String { model.accounts.current?.id ?? "" }
     private var loadKey: Key { Key(id: library.id, options: "\(options.query.sorted { $0.key < $1.key })", tab: tab.rawValue, revision: model.revision, ready: isReady) }
 
     var body: some View {
@@ -104,12 +105,12 @@ struct LibraryPage: View {
             }
         }
         .task(id: library.id) {
-            options = model.preferences.libraryOptions(key ?? library.id) ?? LibraryOptions(sort: kind == "homevideos" ? .released : .name, descending: false)
+            options = model.preferences.libraryOptions(key ?? library.id, account: account) ?? LibraryOptions(sort: kind == "homevideos" ? .released : .name, descending: false)
             isReady = true
             filters = try? await model.client?.filters(parent: key == nil ? library.id : nil, types: types)
         }
         .task(id: loadKey) { await load() }
-        .onChange(of: options) { _, new in if isReady { model.preferences.setLibraryOptions(new, key ?? library.id) } }
+        .onChange(of: options) { _, new in if isReady { model.preferences.setLibraryOptions(new, key ?? library.id, account: account) } }
         .onChange(of: tab) { _, _ in Task { filters = try? await model.client?.filters(parent: library.id, types: types) } }
     }
 

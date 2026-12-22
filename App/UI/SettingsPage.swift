@@ -164,9 +164,9 @@ struct SettingsPage: View {
         SettingsBlock("Libraries") {
             ForEach(model.allLibraries.isEmpty ? model.libraries : model.allLibraries) { library in
                 SettingsLine(library.title) {
-                    let hidden = preferences.hiddenLibraries.contains(library.id)
-                    TextOption(title: "Show", isOn: !hidden) { preferences.hiddenLibraries.removeAll { $0 == library.id } }
-                    TextOption(title: "Hide", isOn: hidden) { if !hidden { preferences.hiddenLibraries.append(library.id) } }
+                    let hidden = model.isHidden(library)
+                    TextOption(title: "Show", isOn: !hidden) { model.hide(library, false) }
+                    TextOption(title: "Hide", isOn: hidden) { model.hide(library, true) }
                 }
             }
             UserToggle(title: "Show missing episodes", path: \.displayMissingEpisodes)

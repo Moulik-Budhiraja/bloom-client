@@ -60,12 +60,7 @@ struct Card: View {
             Button { tap(picture: true) } label: {
                 ZStack {
                     let url = model.client.flatMap { Artwork.url(item, shape, client: $0, width: Artwork.pixels(picture)) }
-                    ArtworkFallback(item: item, expectsPicture: url != nil)
-                    if let url {
-                        Picture(url: url, hash: Artwork.hash(item, shape),
-                                contentMode: item.isChannel ? .fit : .fill)
-                            .padding(item.isChannel ? 18 : 0)
-                    }
+                    Cover(item: item, url: url, hash: Artwork.hash(item, shape), contentMode: item.isChannel ? .fit : .fill, inset: item.isChannel ? 18 : 0)
                     if plays { playMark }
                 }
                 .aspectRatio(shape.ratio, contentMode: .fit)

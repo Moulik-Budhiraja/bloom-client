@@ -33,17 +33,32 @@ actor ImageLoader {
         if let image = Self.cached(url) { return image }
         if let task = running[url] { return await task.value }
         let task = Task.detached(priority: .userInitiated) { [session] () -> CGImage? in
-            var request = URLRequest(url: url)
-            for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-            guard let (data, response) = try? await session.data(for: request),
-                  (response as? HTTPURLResponse).map({ $0.statusCode == 200 }) ?? true else { return nil }
-            return Self.decode(data, maxPixels: maxPixels)
+            await Self.data(url, headers: headers, session: session).flatMap { Self.decode($0, maxPixels: maxPixels) }
         }
         running[url] = task
         let image = await task.value
         running[url] = nil
         if let image { Self.memory.setObject(image, forKey: url as NSURL, cost: image.bytesPerRow * image.height) }
         return image
+    }
+
+    func data(_ url: URL) async -> Data? { await Self.data(url, headers: [:], session: session) }
+
+    nonisolated private static func data(_ url: URL, headers: [String: String], session: URLSession) async -> Data? {
+        if !MissingArtwork.isMissing(url) {
+            var request = URLRequest(url: url)
+            for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+            guard let (data, response) = try? await session.data(for: request) else { return nil }
+            guard let status = (response as? HTTPURLResponse)?.statusCode, status != 200 else { return data }
+        }
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        let width = query?.first { ["maxWidth", "fillWidth"].contains($0.name) }?.value.flatMap(Int.init)
+        for wanted in MissingArtwork.wanted(url) {
+            guard let found = await MissingArtwork.shared.url(wanted, width: width), let (data, response) = try? await session.data(from: found),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else { continue }
+            return data
+        }
+        return nil
     }
 
     nonisolated static func decode(_ data: Data, maxPixels: Int?) -> CGImage? {

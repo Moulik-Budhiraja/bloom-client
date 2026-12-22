@@ -182,7 +182,15 @@ private extension View {
 
 extension AppModel {
     var allLibraries: [Item] { libraries }
-    var visibleLibraries: [Item] { libraries.filter { !preferences.hiddenLibraries.contains($0.id) } }
+    /// Two servers can give a library the same ID, so a hidden one is remembered with its account.
+    private func hiddenKey(_ library: Item) -> String { (accounts.current?.id ?? "") + "/" + library.id }
+    func isHidden(_ library: Item) -> Bool { preferences.hiddenLibraries.contains(hiddenKey(library)) }
+    func hide(_ library: Item, _ hidden: Bool) {
+        preferences.hiddenLibraries.removeAll { $0 == hiddenKey(library) }
+        if hidden { preferences.hiddenLibraries.append(hiddenKey(library)) }
+    }
+
+    var visibleLibraries: [Item] { libraries.filter { !isHidden($0) } }
 
     /// Whether the bar should mark a place as the one we're in, including pages opened from it.
     func isAt(_ route: Route) -> Bool {

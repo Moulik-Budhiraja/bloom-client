@@ -125,12 +125,12 @@ final class Preferences {
 
     private func save() { if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: "settings") } }
 
-    // Sort and filter choices for each library.
-    func libraryOptions(_ id: String) -> LibraryOptions? {
-        defaults.data(forKey: "library/" + id).flatMap { try? JSONDecoder().decode(LibraryOptions.self, from: $0) }
+    // Sort and filter choices for each library. Two servers can give a library the same ID, so each account keeps its own.
+    func libraryOptions(_ id: String, account: String) -> LibraryOptions? {
+        defaults.data(forKey: "library/\(account)/\(id)").flatMap { try? JSONDecoder().decode(LibraryOptions.self, from: $0) }
     }
-    func setLibraryOptions(_ options: LibraryOptions, _ id: String) {
-        defaults.set(try? JSONEncoder().encode(options), forKey: "library/" + id)
+    func setLibraryOptions(_ options: LibraryOptions, _ id: String, account: String) {
+        defaults.set(try? JSONEncoder().encode(options), forKey: "library/\(account)/\(id)")
     }
 }
 

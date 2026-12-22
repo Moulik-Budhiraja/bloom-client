@@ -214,4 +214,61 @@ final class ServerTests: XCTestCase {
         XCTAssertGreaterThan(accounts.connection, before)
         accounts.signOut(accounts.current!)
     }
+
+    func testMissingArtworkIsLookedUp() async throws {
+        let film = try JSONDecoder.jellyfin.decode(Item.self, from: Data(#"{"Id":"film","Type":"Movie","ImageTags":{},"BackdropImageTags":[]}"#.utf8))
+        let episode = try JSONDecoder.jellyfin.decode(Item.self, from: Data(#"{"Id":"episode","Type":"Episode","SeriesId":"show"}"#.utf8))
+        let known = try JSONDecoder.jellyfin.decode(Item.self, from: Data(#"{"Id":"known","Type":"Movie","ImageTags":{"Primary":"tag"}}"#.utf8))
+        let video = try JSONDecoder.jellyfin.decode(Item.self, from: Data(#"{"Id":"video","Type":"Video"}"#.utf8))
+        let client = JellyfinClient(base: URL(string: "http://localhost")!, version: "10.8.10")
+        func wanted(_ url: URL?) -> [String] { url.map { MissingArtwork.wanted($0).map { $0.id + " " + $0.kind } } ?? [] }
+
+        XCTAssertEqual(wanted(Artwork.poster(film, client: client, width: 400)), ["film Primary"])
+        XCTAssertEqual(wanted(Artwork.wide(film, client: client, width: 400)), ["film Backdrop"])
+        XCTAssertEqual(wanted(Artwork.wide(episode, client: client, width: 400)), ["episode Primary", "show Backdrop"])
+        XCTAssertEqual(wanted(Artwork.logo(episode, client: client)), ["show Logo"])
+        // A title with a picture keeps to what the server has, and a home video can't be looked up.
+        XCTAssertFalse(MissingArtwork.isMissing(Artwork.poster(known, client: client, width: 400)!))
+        XCTAssertNil(Artwork.backdrop(known, client: client, width: 400))
+        XCTAssertNil(Artwork.poster(video, client: client, width: 400))
+    }
+
+    func testTheBestMissingArtworkIsChosen() throws {
+        let list = try JSONDecoder.jellyfin.decode([RemoteImage].self, from: Data(#"""
+        [{"Type":"Primary","Url":"https://image.tmdb.org/t/p/original/plain.jpg"},{"Type":"Primary","Language":"en","Url":"https://image.tmdb.org/t/p/original/titled.jpg"},
+        {"Type":"Backdrop","Language":"en","Url":"https://image.tmdb.org/t/p/original/titled-back.jpg"},{"Type":"Backdrop","Url":"https://image.tmdb.org/t/p/original/back.jpg"}]
+        """#.utf8))
+        let best = MissingArtwork.best(list)
+        XCTAssertEqual(best["Primary"]?.lastPathComponent, "titled.jpg")
+        XCTAssertEqual(best["Backdrop"]?.lastPathComponent, "back.jpg")
+        XCTAssertNil(best["Logo"])
+        XCTAssertEqual(MissingArtwork.sized(best["Primary"]!, width: 400).absoluteString, "https://image.tmdb.org/t/p/w500/titled.jpg")
+        XCTAssertEqual(MissingArtwork.sized(best["Primary"]!, width: 3840), best["Primary"])
+    }
+
+    @MainActor func testAPictureTheServerLostIsFoundAgain() async throws {
+        let pixel = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
+        let pictures = try FakeServer { $0.path == "/found.png" ? .data(pixel) : .status(404) }
+        let address = pictures.url.absoluteString
+        let server = try FakeServer { $0.path.hasSuffix("/RemoteImages") ? .json(#"{"Images":[{"Type":"Primary","Url":"\#(address)/found.png"}]}"#) : .status(404) }
+        let client = JellyfinClient(base: server.url, token: "t", version: "10.8.10"), id = UUID().uuidString
+        MissingArtwork.use(client)
+        defer { MissingArtwork.use(nil) }
+        let lost = await ImageLoader.shared.image(client.imageURL(id, .primary, tag: "gone", width: 400))
+        XCTAssertNotNil(lost)
+        let missing = await ImageLoader.shared.image(client.missingImageURL([("nothing" + id, .logo), (id, .primary)], width: 400))
+        XCTAssertNotNil(missing)
+        XCTAssertEqual(server.requests(to: "/Items/\(id)/RemoteImages").count, 1)
+    }
+
+    @MainActor func testEachAccountKeepsItsOwnLibraryChoices() {
+        let defaults = UserDefaults(suiteName: "tests.choices")!
+        defaults.removePersistentDomain(forName: "tests.choices")
+        let preferences = Preferences(defaults: defaults)
+        var options = LibraryOptions()
+        options.unplayed = true
+        preferences.setLibraryOptions(options, "movies", account: "one/me")
+        XCTAssertEqual(preferences.libraryOptions("movies", account: "one/me"), options)
+        XCTAssertNil(preferences.libraryOptions("movies", account: "two/me"))
+    }
 }

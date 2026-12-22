@@ -414,6 +414,18 @@ extension JellyfinClient {
         return url("/Items/\(id)/Images/\(kind.rawValue)" + (index.map { "/\($0)" } ?? ""), query)
     }
 
+    /// Stands for pictures the server has none of, best first. See `MissingArtwork`.
+    func missingImageURL(_ wanted: [(id: String, kind: ImageKind)], width: Int) -> URL {
+        url("/Items/\(wanted[0].id)/Images/\(wanted[0].kind.rawValue)",
+            ["missing": wanted.map { "\($0.id)/\($0.kind.rawValue)" }.joined(separator: ","), "maxWidth": String(width)])
+    }
+
+    /// What the server's image sources have for an item.
+    func remoteImages(_ id: String) async throws -> [RemoteImage] {
+        struct Result: Decodable { let images: [RemoteImage]? }
+        return try await get("/Items/\(id)/RemoteImages", as: Result.self).images ?? []
+    }
+
     func userImageURL(_ user: User) -> URL? {
         guard let tag = user.primaryImageTag else { return nil }
         return isModern

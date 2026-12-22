@@ -30,7 +30,15 @@ enum Artwork {
         if let url = primary(item, client, width) { return url }
         if let series = item.seriesId, let tag = item.seriesPrimaryImageTag { return client.imageURL(series, .primary, tag: tag, width: width, fill: false) }
         if let channel = item.channelId, let tag = item.channelPrimaryImageTag { return client.imageURL(channel, .primary, tag: tag, width: width, fill: false) }
-        return nil
+        guard hasNoPicture(item) else { return nil }
+        let own = item.type == "Episode" ? nil : item.id
+        return client.missingImageURL([own, item.seriesId].compactMap { $0 }.map { ($0, .primary) } + (item.type == "Episode" ? [(item.id, .primary)] : []), width: width)
+    }
+
+    /// Whether the server has nothing at all for a title that could be looked up. One that only lacks some kinds of picture is left as it is.
+    private static func hasNoPicture(_ item: Item) -> Bool {
+        ["Movie", "Series", "Season", "Episode", "BoxSet"].contains(item.type ?? "") && item.extraType == nil && (item.imageTags ?? [:]).isEmpty && (item.backdropImageTags ?? []).isEmpty
+            && item.seriesPrimaryImageTag == nil && item.parentPrimaryImageTag == nil && (item.parentBackdropImageTags ?? []).isEmpty && item.parentThumbImageTag == nil
     }
 
     /// A 16:9 picture: the episode's still, or a film's backdrop.
@@ -41,6 +49,12 @@ enum Artwork {
             ?? item.imageTags?["Thumb"].map { client.imageURL(item.id, .thumb, tag: $0, width: width, fill: false) }
             ?? item.parentThumbItemId.flatMap { id in item.parentThumbImageTag.map { client.imageURL(id, .thumb, tag: $0, width: width, fill: false) } }
             ?? primary(item, client, width)
+            ?? missingBackdrop(item, client, width, own: own)
+    }
+
+    private static func missingBackdrop(_ item: Item, _ client: JellyfinClient, _ width: Int, own: Bool) -> URL? {
+        guard hasNoPicture(item) else { return nil }
+        return client.missingImageURL((own ? [(item.id, .primary)] : []) + [(item.seriesId ?? item.id, .backdrop)] + (item.type == "Season" || item.type == "BoxSet" ? [(item.id, .primary)] : []), width: width)
     }
 
     static func backdrop(_ item: Item, client: JellyfinClient, width: Int) -> URL? {
@@ -48,7 +62,7 @@ enum Artwork {
         if let id = item.parentBackdropItemId, let tag = item.parentBackdropImageTags?.first {
             return client.imageURL(id, .backdrop, tag: tag, width: width, index: 0, fill: false)
         }
-        return nil
+        return missingBackdrop(item, client, width, own: item.type == "Episode")
     }
 
     /// Whether an upright cover is all there is, which would be blown up past recognition behind a whole window.
@@ -59,7 +73,7 @@ enum Artwork {
     static func logo(_ item: Item, client: JellyfinClient, width: Int = 1200) -> URL? {
         if let tag = item.imageTags?["Logo"] { return client.imageURL(item.id, .logo, tag: tag, width: width, fill: false) }
         if let id = item.parentLogoItemId, let tag = item.parentLogoImageTag { return client.imageURL(id, .logo, tag: tag, width: width, fill: false) }
-        return nil
+        return hasNoPicture(item) ? client.missingImageURL([(item.seriesId ?? item.id, .logo)], width: width) : nil
     }
 
     static func url(_ item: Item, _ shape: Shape, client: JellyfinClient, width: Int) -> URL? {
@@ -90,6 +104,7 @@ struct Picture: View {
     var hash: String?
     var contentMode = ContentMode.fill
     var alignment = Alignment.center
+    var onFailure: (() -> Void)?
     @State private var loaded: (url: URL, image: CGImage)?
 
     var body: some View {
@@ -107,7 +122,9 @@ struct Picture: View {
             }
             .task(id: url) {
                 guard let url, ImageLoader.cached(url) == nil else { return }
-                guard let image = await ImageLoader.shared.image(url), !Task.isCancelled else { return }
+                let image = await ImageLoader.shared.image(url)
+                guard !Task.isCancelled else { return }
+                guard let image else { onFailure?(); return }
                 withAnimation(.easeOut(duration: 0.25)) { loaded = (url, image) }
             }
     }
@@ -146,9 +163,12 @@ struct Cover: View {
     let item: Item
     let url: URL?
     var hash: String?
+    var contentMode = ContentMode.fill
     var alignment: Alignment = .center
+    var inset: CGFloat = 0
+    @State private var failed: URL?
     var body: some View {
-        ArtworkFallback(item: item, expectsPicture: url != nil)
-        if let url { Picture(url: url, hash: hash, alignment: alignment) }
+        ArtworkFallback(item: item, expectsPicture: url != nil && failed != url)
+        if let url { Picture(url: url, hash: hash, contentMode: contentMode, alignment: alignment) { failed = url }.padding(inset) }
     }
 }

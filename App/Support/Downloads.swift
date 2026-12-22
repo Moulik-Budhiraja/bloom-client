@@ -105,7 +105,7 @@ final class Downloads {
                     entry.subtitles = (entry.subtitles ?? [:]).merging([index: file]) { $1 }
                 }
                 if let url = full.isAudio || full.isBook ? Artwork.poster(full, client: client, width: 480) : Artwork.wide(full, client: client, width: 800),
-                   let (data, response) = try? await URLSession.shared.data(from: url), (response as? HTTPURLResponse)?.statusCode == 200 {
+                   let data = await ImageLoader.shared.data(url) {
                     entry.picture = name + ".picture"
                     try? data.write(to: folder.appending(path: name + ".picture"), options: .atomic)
                 }
