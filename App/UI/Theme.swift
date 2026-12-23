@@ -124,7 +124,7 @@ extension View {
     /// its last button, and the tap goes to what's behind. On the Mac the empty part of a row has to stay free for moving the window.
     @ViewBuilder func touchRow() -> some View {
         #if os(iOS)
-        contentShape(Rectangle()).accessibilityElement(children: .contain)
+        accessibilityElement(children: .contain).contentShape(Rectangle())
         #else
         self
         #endif
