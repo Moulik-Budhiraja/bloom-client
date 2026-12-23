@@ -6,3 +6,4 @@ App/Mobile/Info.plist
 xcuserdata/
 .build/
 design/
+node_modules/

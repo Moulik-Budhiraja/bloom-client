@@ -1,0 +1,426 @@
+// The pages to browse: home, libraries, people, search and settings.
+import { app, changed, close, idle, load, open, prepare, serverName, signOut, start, swap, trouble } from './app.js'
+import * as art from './art.js'
+import { ServerError } from './api.js'
+import { prefs, setPref } from './store.js'
+import * as text from './text.js'
+import { Buttons, button, Grid, h, icon, Page, Row } from './ui.js'
+import { SignInPage } from './signin.js'
+import { getReady, titleData, TitlePage } from './title.js'
+import { play } from './player.js'
+
+const WATCHABLE = ['movies', 'tvshows', 'homevideos', 'musicvideos', 'boxsets', 'livetv', 'playlists', 'folders', undefined, null, '']
+const libraries = () => app.libraries.filter((x) => WATCHABLE.includes(x.CollectionType))
+
+// Cards
+
+export const posterCard = (item) => ({ picture: art.poster(item, 268), title: item.Type === 'Episode' ? item.SeriesName || item.Name : item.Name, line: text.line(item, true), progress: item.Type === 'Movie' ? text.progress(item) : 0, isPlayed: text.isPlayed(item) })
+export const wideCard = (item) => ({ picture: art.wide(item, 530), title: item.Name, line: text.line(item), progress: text.progress(item), isPlayed: text.isPlayed(item) })
+export const watchCard = (item) => ({ picture: art.wide(item, 530), title: item.Type === 'Episode' ? item.SeriesName || item.Name : item.Name, line: text.watchLine(item), progress: text.progress(item) })
+const channelCard = (item) => ({ picture: art.poster(item, 300), title: item.Name, line: text.line(item) })
+
+const WIDE_TYPES = ['Video', 'MusicVideo', 'Episode', 'Trailer', 'Recording', 'CollectionFolder', 'Folder', 'Playlist']
+export const shapeOf = (item) => (item.Type === 'TvChannel' ? 'square' : WIDE_TYPES.includes(item.Type) ? 'wide' : 'poster')
+export const cardFor = (item) => (item.Type === 'TvChannel' ? channelCard : shapeOf(item) === 'wide' ? wideCard : posterCard)
+
+/** Opens whatever an item is. */
+export function show(item) {
+  switch (item.Type) {
+    case 'Movie': case 'Series': case 'Video': case 'MusicVideo': return open(new TitlePage(item))
+    case 'Season': return open(new TitlePage({ Id: item.SeriesId, Name: item.SeriesName, Type: 'Series' }, { season: item.Id }))
+    case 'Episode': return item.SeriesId ? open(new TitlePage({ Id: item.SeriesId, Name: item.SeriesName, Type: 'Series' }, { season: item.SeasonId, episode: item.Id })) : play(item)
+    case 'TvChannel': case 'Trailer': case 'Recording': return play(item)
+    case 'Person': return open(new ListPage(item.Name, { personIds: item.Id, recursive: true, includeItemTypes: 'Movie,Series', sortBy: 'PremiereDate,SortName', sortOrder: 'Descending' }))
+    case 'BoxSet': return open(new ListPage(item.Name, { parentId: item.Id, sortBy: 'PremiereDate,ProductionYear,SortName' }))
+    default: return open(new ListPage(item.Name, { parentId: item.Id, sortBy: 'IsFolder,SortName' }))
+  }
+}
+
+/** Gets ready for a title that has focus, once it's clear that it isn't just being passed. */
+let cancelReady = () => {}
+export function pointedAt(item, next) {
+  cancelReady()
+  if (!item) return
+  cancelReady = idle(() => {
+    for (const one of [item, next]) {
+      if (!one || !['Movie', 'Series', 'Video'].includes(one.Type)) continue
+      prepare(`title ${one.Id}`, () => titleData(one))
+      art.prefetch(art.find(art.backdrop(one, 300), 300, one === item))
+      art.prefetch(art.find(art.logo(one, 760), 500, one === item))
+      if (one === item) art.prefetch(art.find(art.backdrop(one, 1920), 1920))
+    }
+    if (['Movie', 'Episode', 'Video'].includes(item.Type)) getReady(item)
+  }, 160)
+}
+
+// The bar at the top
+
+function barFor(current) {
+  const place = (name, key, make) => {
+    const one = button(name, () => { if (current !== key) go(make) }, () => current === key)
+    // The page behind the word is there by the time it's pressed.
+    one.focused = () => { if (key !== 'home') prepareLibrary(key) }
+    return one
+  }
+  const go = (make) => { if (app.pages.length > 1) close(); if (make === home) return start(app.pages[0]); if (current === 'home') open(make()); else swap(make()) }
+  const home = () => new HomePage()
+  const find = { el: h('div', 'button find', icon('search')), run: () => go(() => new SearchPage()) }
+  const me = { el: h('div', 'button me', (app.account.userName || '?').slice(0, 1).toUpperCase()), run: () => open(new SettingsPage()) }
+  const bar = new Buttons([
+    { el: h('div', 'button', 'Home'), run: () => { if (current !== 'home') close() }, isOn: () => current === 'home' },
+    ...libraries().map((x) => place(x.Name, x.Id, () => new LibraryPage(x))), find, me,
+  ], 'bar')
+  bar.isBar = true
+  bar.refresh()
+  return bar
+}
+
+// Home
+
+export class HomePage extends Page {
+  constructor() {
+    super('home')
+    this.rows = {}
+    this.bar = this.add(barFor('home'))
+  }
+  shown() {
+    // Back from a library, the bar is at home again.
+    if (this.line === this.bar) { this.bar.at = 0; this.bar.focus() }
+    this.load()
+    clearInterval(this.timer)
+    this.timer = setInterval(() => this.load(), 300000)
+  }
+  hidden() { clearInterval(this.timer); cancelReady() }
+  back() { if (this.line === this.bar) return false; const first = this.lines.find((l) => l.isReady && !l.isBar); return this.line === first ? this.focus(this.bar) : this.focus(first) }
+
+  async load() {
+    if (this.isLoading) return
+    this.isLoading = true
+    try {
+      await load('views', () => app.client.views(), (views) => {
+        const same = JSON.stringify(app.libraries.map((x) => x.Id + x.Name)) === JSON.stringify(views.map((x) => x.Id + x.Name))
+        app.libraries = views
+        if (!same || !this.hasBar) this.newBar()
+      }, { keeps: true })
+      await load('home', homeData, (data) => this.show(data), { keeps: true })
+      if (this.message) { this.message.remove(); this.message = null }
+      this.prepareOthers()
+    } catch (e) {
+      if (e instanceof ServerError && e.status === 401) { await signOut(); start(new SignInPage()) }
+      // With a copy of the page there's still something to look at.
+      else if (!Object.keys(this.rows).length && app.pages.length === 1) {
+        start(trouble(e.status ? e.message : `${serverName()} isn’t answering`, [button('Try again', () => start(new HomePage())), button('Change server', async () => { await signOut(); start(new SignInPage()) })]))
+      }
+    }
+    this.isLoading = false
+  }
+  newBar() {
+    this.hasBar = true
+    const hadFocus = this.line === this.bar, bar = barFor('home')
+    this.add(bar, this.bar)
+    this.drop(this.bar)
+    this.bar = bar
+    if (hadFocus || this.at < 0) this.focus(bar)
+  }
+  show(data) {
+    const wanted = []
+    if (data.resume.length) wanted.push(['resume', 'Continue watching', data.resume, 'wide', watchCard, play])
+    if (data.next.length) wanted.push(['next', 'Next up', data.next, 'still', watchCard, play])
+    for (const shelf of data.shelves) {
+      const shape = shapeOf(shelf.items[0])
+      wanted.push([shelf.id, shelf.id === 'live' ? 'On now' : `Recently added in ${shelf.name}`, shelf.items, shape, cardFor(shelf.items[0]), show])
+    }
+    for (const id of Object.keys(this.rows)) if (!wanted.some((w) => w[0] === id)) { const row = this.rows[id]; delete this.rows[id]; this.drop(row) }
+    wanted.forEach(([id, title, items, shape, draw, run], i) => {
+      if (this.rows[id]) return this.rows[id].set(items)
+      const after = wanted.slice(i + 1).map((w) => this.rows[w[0]]).find(Boolean)
+      this.rows[id] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: run, hold: show, focused: pointedAt }), after)
+    })
+    if (!wanted.length && !this.message) this.message = this.scroll.appendChild(h('h2', 'quiet', 'This server has nothing to watch yet.'))
+    // The bar has focus only until there's something to watch, unless someone went there.
+    if (!this.wasUsed && wanted.length) { this.wasUsed = true; this.focus(this.rows[wanted[0][0]]) }
+  }
+  /** The first screen of each library, and the pictures further along the rows. */
+  prepareOthers() {
+    if (this.isPrepared) return
+    this.isPrepared = true
+    idle(() => {
+      for (const row of Object.keys(this.rows).map((id) => this.rows[id])) for (const item of row.items.slice(4, 12)) art.prefetch(art.find(row.draw(item).picture, row.size.width, false))
+      for (const library of libraries()) prepareLibrary(library.Id)
+    }, 2500)
+  }
+}
+
+async function homeData() {
+  const { client } = app, quiet = (p) => p.catch(() => [])
+  const order = { movies: 0, tvshows: 1, homevideos: 3, musicvideos: 5 }
+  const sources = app.libraries.filter((x) => WATCHABLE.includes(x.CollectionType) && !['livetv', 'boxsets', 'playlists', 'folders'].includes(x.CollectionType))
+    .map((x, i) => ({ id: x.Id, name: x.Name, rank: (order[x.CollectionType] == null ? 2 : order[x.CollectionType]) * 1000 + i })).sort((a, b) => a.rank - b.rank)
+  const [resume, next, live, ...latest] = await Promise.all([
+    client.resume(), client.nextUp(),
+    app.libraries.some((x) => x.CollectionType === 'livetv') ? quiet(client.channels()) : [],
+    ...sources.map((x) => quiet(client.latest(x.id))),
+  ])
+  const resumed = withoutVersions(resume), seen = resumed.map((x) => x.Id)
+  const shelves = sources.map((x, i) => ({ id: x.id, name: x.name, items: latest[i] || [] })).filter((x) => x.items.length)
+  if (live.length) shelves.push({ id: 'live', name: 'Live TV', items: live.slice(0, 20) })
+  return { resume: resumed, next: next.filter((x) => !seen.includes(x.Id)), shelves }
+}
+
+/** Jellyfin 10.8 lists a title once for each of its files that was started. The one with the progress is the one to carry on. */
+export function withoutVersions(items) {
+  const best = new Map()
+  for (const item of items) {
+    const key = item.Type === 'Episode' ? (item.IndexNumber == null ? item.Id : [item.SeriesId || item.SeriesName, item.ParentIndexNumber, item.IndexNumber].join('/')) : [item.Type, item.Name, item.ProductionYear].join('/')
+    if (!best.has(key) || (!text.place(best.get(key)) && text.place(item))) best.set(key, item)
+  }
+  return Array.from(best.values())
+}
+
+// Lists
+
+const PAGE = 100
+/** A heading over a grid of everything a query finds. */
+export class ListPage extends Page {
+  constructor(name, query, { className = '', key } = {}) {
+    super(`list ${className}`)
+    this.name = name
+    this.query = query
+    this.key_ = key
+    this.build()
+  }
+  build() {
+    this.scroll.style.paddingTop = this.hasBar ? '0' : '96px'
+    this.scroll.appendChild(h('div', 'head', h('h1', '', this.name)))
+  }
+  shown(isNew) { if (isNew || this.isOld) this.load(); else if (this.grid) this.again() }
+  hidden() { cancelReady() }
+  /** What was watched on the way may have changed. */
+  async again() { try { await this.load() } catch (e) { /* What's there stays. */ } }
+  async load() {
+    const query = this.query, name = this.key_ || JSON.stringify(query)
+    const fetcher = () => app.client.items(Object.assign({ startIndex: 0, limit: PAGE }, query))
+    try {
+      await load(`list ${name}`, fetcher, (first) => { if (query === this.query) this.show(first) }, { keeps: !!this.key_, freshFor: 20000 })
+    } catch (e) {
+      if (!this.grid && query === this.query) this.say(e.message)
+    }
+  }
+  say(words) {
+    if (this.note) this.note.remove()
+    this.note = this.scroll.appendChild(h('h2', 'quiet', words))
+  }
+  show(first) {
+    if (this.note) { this.note.remove(); this.note = null }
+    const count = Math.max(first.TotalRecordCount || 0, first.Items.length)
+    if (this.grid) this.drop(this.grid)
+    this.grid = null
+    if (!count) return this.say('Nothing here')
+    const asked = {}, query = this.query, shape = this.shape || shapeOf(first.Items[0])
+    const grid = new Grid({
+      shape, size: prefs.posters, draw: (item) => cardFor(item)(item), open: show, focused: pointedAt,
+      need: (i) => {
+        const page = Math.floor(i / PAGE)
+        if (asked[page]) return
+        asked[page] = app.client.items(Object.assign({}, query, { startIndex: page * PAGE, limit: PAGE })).then((more) => {
+          more.Items.forEach((item, n) => { grid.items[page * PAGE + n] = item })
+          grid.fill(page * PAGE, (page + 1) * PAGE)
+        }, () => { asked[page] = null })
+      },
+    })
+    grid.at = this.keptAt || 0
+    this.grid = this.add(grid)
+    grid.set(first.Items.slice(), count)
+    if (this.at < 0) this.focus(grid)
+    // The rest of a list of a usual length, so that going down never catches up with it.
+    if (count > PAGE && count <= 2000) idle(() => { for (let i = PAGE; i < count; i += PAGE) grid.need(i) }, 600)
+  }
+  drop(line) { if (line === this.grid) this.keptAt = line.at; super.drop(line) }
+  back() { if (this.grid && this.line === this.grid && this.grid.at >= this.grid.columns) { this.grid.at %= this.grid.columns; this.grid.focus(); this.reveal(); return true } return false }
+}
+
+const SORTS = [['Name', 'SortName', false], ['Date added', 'DateCreated,SortName', true], ['Release date', 'PremiereDate,ProductionYear,SortName', true], ['Rating', 'CommunityRating,SortName', true], ['Length', 'Runtime,SortName', false], ['Random', 'Random', false]]
+const KEEPS = [['All', ''], ['Unwatched', 'IsUnplayed'], ['Watched', 'IsPlayed'], ['Favorites', 'IsFavorite']]
+const TYPES = { movies: 'Movie', tvshows: 'Series', musicvideos: 'MusicVideo', boxsets: 'BoxSet', playlists: 'Playlist' }
+
+const usualQuery = (library) => {
+  const types = TYPES[library.CollectionType]
+  return Object.assign({ parentId: library.Id, sortBy: types ? 'SortName' : 'IsFolder,SortName' }, types ? { recursive: true, includeItemTypes: types } : {})
+}
+function prepareLibrary(id) {
+  const library = app.libraries.find((x) => x.Id === id)
+  if (!library || library.CollectionType === 'livetv') return
+  prepare(`list library ${id}`, () => app.client.items(Object.assign({ startIndex: 0, limit: PAGE }, usualQuery(library))), { keeps: true }).then((first) => {
+    if (first) for (const item of first.Items.slice(0, 12)) art.prefetch(art.find(cardFor(item)(item).picture, shapeOf(item) === 'wide' ? 530 : 268, false))
+  })
+}
+
+export class LibraryPage extends ListPage {
+  constructor(library) {
+    super(library.Name, usualQuery(library), { key: `library ${library.Id}` })
+    this.library = library
+    this.picked = { sort: 0, keep: 0, genre: null }
+    this.showChoices()
+  }
+  get hasBar() { return true }
+  build() {
+    super.build()
+    // Added to the page before its heading, where the bar goes.
+  }
+  shown(isNew) {
+    if (!this.bar) {
+      this.bar = barFor(this.key_.slice(8))
+      this.lines.unshift(this.bar)
+      if (this.at >= 0) this.at++
+      this.scroll.insertBefore(this.bar.el, this.scroll.firstChild)
+    }
+    super.shown(isNew)
+  }
+  async load() {
+    if (this.library && this.library.CollectionType === 'livetv') {
+      try { const list = await app.client.channels(); this.show({ Items: list, TotalRecordCount: list.length }) } catch (e) { if (!this.grid) this.say(e.message) }
+      return
+    }
+    return super.load()
+  }
+  // How it's sorted and what's left out: three words, each of which opens its choices in the same line.
+  showChoices(which) {
+    const types = TYPES[this.library.CollectionType], { sort, keep, genre } = this.picked
+    let list
+    if (!types) return
+    if (!which) {
+      list = [button(SORTS[sort][0], () => this.showChoices('sort')), button(KEEPS[keep][0], () => this.showChoices('keep')), button(genre ? genre.Name : 'Any genre', () => this.showChoices('genre'))]
+    } else if (which === 'sort') list = SORTS.map((x, i) => button(x[0], () => this.pick({ sort: i }), () => i === sort))
+    else if (which === 'keep') list = KEEPS.map((x, i) => button(x[0], () => this.pick({ keep: i }), () => i === keep))
+    else {
+      const any = button('Any genre', () => this.pick({ genre: null }), () => !genre)
+      list = [any]
+      load(`genres ${this.library.Id}`, () => app.client.genres(this.library.Id, types), (genres) => {
+        if (this.opened !== 'genre') return
+        this.choices.set([any].concat(genres.map((x) => button(x.Name, () => this.pick({ genre: x }), () => genre && genre.Id === x.Id))))
+        this.choices.refresh()
+        const on = this.choices.list.findIndex((b) => b.isOn())
+        if (this.choices.hasFocus && on > 0) { this.choices.at = on; this.choices.focus() }
+      }, { freshFor: 600000 }).catch(() => {})
+    }
+    const last = this.opened
+    this.opened = which || null
+    if (!this.choices) this.choices = this.add(new Buttons(list, 'choices'), this.grid)
+    else {
+      const on = which ? list.findIndex((b) => b.isOn()) : { sort: 0, keep: 1, genre: 2 }[last] || 0
+      this.choices.at = Math.max(0, on)
+      this.choices.set(list)
+    }
+    this.choices.el.classList.toggle('open', !!which)
+    this.choices.refresh()
+  }
+  pick(change) {
+    Object.assign(this.picked, change)
+    const { sort, keep, genre } = this.picked, query = usualQuery(this.library)
+    if (sort) Object.assign(query, { sortBy: SORTS[sort][1], sortOrder: SORTS[sort][2] ? 'Descending' : 'Ascending' })
+    if (keep) query.filters = KEEPS[keep][1]
+    if (genre) query.genreIds = genre.Id
+    this.query = query
+    this.key_ = sort || keep || genre ? null : `library ${this.library.Id}`
+    this.showChoices()
+    this.keptAt = 0
+    if (this.grid) this.grid.at = 0
+    this.load()
+  }
+  show(first) {
+    super.show(first)
+    if (this.line === this.bar && !this.wentToBar && this.grid) this.focus(this.grid)
+  }
+  key(key) {
+    if (key === 'up' && this.line === this.choices && this.opened) { this.showChoices(); return true }
+    if (key === 'down' && this.line === this.choices && this.opened) this.showChoices()
+    const used = super.key(key)
+    if (this.line === this.bar) this.wentToBar = true
+    return used
+  }
+  back() {
+    if (this.opened) { this.showChoices(); return true }
+    if (super.back()) return true
+    if (this.line !== this.bar) { this.wentToBar = true; return this.focus(this.bar, 0) }
+    return false
+  }
+}
+
+// Search
+
+class Input {
+  constructor(placeholder, changed, done) {
+    this.el = h('input')
+    this.el.type = 'text'
+    this.el.placeholder = placeholder
+    this.el.setAttribute('autocomplete', 'off')
+    this.el.oninput = () => changed(this.el.value)
+    this.done = done
+    this.isReady = true
+  }
+  get isTyping() { return document.activeElement === this.el }
+  focus() { this.el.classList.add('f'); this.el.focus() }
+  blur() { this.el.classList.remove('f'); this.el.blur() }
+  get x() { return 200 }
+  key(key) { if (key === 'ok') { if (this.isTyping && this.done) this.done(); else this.el.focus(); return true } return key === 'left' || key === 'right' }
+}
+export { Input }
+
+export class SearchPage extends Page {
+  constructor() {
+    super('search')
+    this.rows = {}
+    this.input = new Input('Search', (words) => this.changed(words), () => { this.input.el.blur(); this.key('down') })
+  }
+  shown() {
+    if (!this.bar) { this.bar = this.add(barFor('search')); this.add(this.input); this.focus(this.input) }
+  }
+  hidden() { cancelReady() }
+  changed(words) {
+    clearTimeout(this.timer)
+    this.timer = setTimeout(() => this.find(words.trim()), 220)
+  }
+  async find(words) {
+    this.words = words
+    if (!words) return this.show([])
+    const { client } = app, quiet = (p) => p.then((x) => x.Items || x, () => null)
+    const items = (types, limit = 24) => quiet(client.items({ searchTerm: words, recursive: true, includeItemTypes: types, limit, enableTotalRecordCount: false }))
+    const found = await Promise.all([items('Movie'), items('Series'), items('Episode', 12), quiet(client.people(words)), items('BoxSet'), items('MusicVideo,Video', 12)])
+    if (words !== this.words) return
+    if (found.every((x) => !x)) return this.show([], `${serverName()} isn’t answering`)
+    this.show([['Movies', found[0], 'poster', posterCard], ['Shows', found[1], 'poster', posterCard], ['Episodes', found[2], 'wide', watchCard], ['People', found[3], 'person', personItem], ['Collections', found[4], 'poster', posterCard], ['Videos', found[5], 'wide', wideCard]].filter((x) => x[1] && x[1].length), 'Nothing found')
+  }
+  show(list, words) {
+    for (const name of Object.keys(this.rows)) { const row = this.rows[name]; delete this.rows[name]; if (this.line === row) this.focus(this.input); this.drop(row) }
+    if (this.note) { this.note.remove(); this.note = null }
+    if (!list.length && words) this.note = this.scroll.appendChild(h('h2', 'quiet', words))
+    for (const [title, items, shape, draw] of list) this.rows[title] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: show, focused: pointedAt }))
+  }
+  back() { if (this.line === this.input || this.line === this.bar) return false; return this.focus(this.input) }
+}
+const personItem = (item) => ({ picture: art.poster(item, 268), title: item.Name, line: '' })
+
+// Settings
+
+export class SettingsPage extends Page {
+  constructor() {
+    super('settings')
+    this.scroll.appendChild(h('h1', '', 'Settings'))
+    const line = (label, key, list) => {
+      const buttons = new Buttons(list.map(([value, name]) => button(name, () => { setPref(key, value); buttons.refresh(); this.isChanged = true }, () => prefs[key] === value)), '', label)
+      buttons.refresh()
+      return this.add(buttons)
+    }
+    this.preferred = line('Subtitle size', 'subtitleSize', [[0, 'Small'], [1, 'Medium'], [2, 'Large'], [3, 'Extra large']])
+    line('Poster size', 'posters', [[0, 'Small'], [1, 'Medium'], [2, 'Large']])
+    line('Subtitles', 'subtitles', [['default', 'As the server says'], ['off', 'Off'], ['always', 'Always']])
+    line('Subtitle language', 'subtitleLanguage', text.LANGUAGES)
+    line('Audio language', 'audioLanguage', text.LANGUAGES)
+    line('Play the next episode', 'next', [[true, 'On'], [false, 'Off']])
+    line('Skip intros', 'intros', [['ask', 'Ask'], ['always', 'Always'], ['never', 'Never']])
+    line('Quality', 'bitrate', [[0, 'Original'], [40, '40 Mbps'], [20, '20 Mbps'], [10, '10 Mbps'], [5, '5 Mbps']])
+    this.add(new Buttons([button('Sign out', async () => { await signOut(); start(new SignInPage()) })], '', `${app.account.userName} on ${serverName()}`))
+    this.scroll.appendChild(h('p', 'quiet', `Bloom ${VERSION}`))
+  }
+  closed() { if (this.isChanged) { changed(); start(new HomePage()) } }
+}

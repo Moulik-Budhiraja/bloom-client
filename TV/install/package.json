@@ -1,0 +1,13 @@
+{
+  "name": "bloom-tv-install",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test *.test.mjs"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "node-forge": "^1.3.1"
+  }
+}

@@ -1,0 +1,79 @@
+// Lines of text over the video, from the server or straight from the file.
+import { app } from './app.js'
+import { TICKS } from './api.js'
+import { h } from './ui.js'
+import { canReadFile, isPGS } from './session.js'
+import { FileSubtitles } from './mkv.js'
+
+/** Turns the text of a line, with its bits of HTML and ASS, into something to show. */
+export function clean(words) {
+  return words
+    .replace(/\{[^}]*\\p[1-9][^}]*\}[^{]*/g, '').replace(/\{[^}]*\}/g, '')
+    .replace(/\\N/g, '\n').replace(/\\n/g, ' ').replace(/\\h/g, ' ')
+    .replace(/<br\s*\/?>/gi, '\n').replace(/\r/g, '')
+    .replace(/<(?!\/?i>)[^>]*>/gi, '').trim()
+}
+
+export class Subtitles {
+  constructor(el, canvas) { this.el = el; this.canvas = canvas; this.delay = 0 }
+
+  /** Shows a track, or none. `failed` hears about one that can't be read. */
+  async use(session, stream, failed) {
+    this.stop()
+    if (!stream) return
+    const mine = this.turn = {}, isMine = () => this.turn === mine
+    if (canReadFile(session.source) && !stream.IsExternal) {
+      const file = new FileSubtitles(session, stream)
+      let found = false
+      try { found = await file.open() } catch (e) { /* The server can still help. */ }
+      if (!isMine()) return
+      if (found) { this.file = file; return }
+    }
+    if (isPGS(stream)) { failed(); return }
+    try {
+      const { client } = app, answer = await client.get(`/Videos/${session.item.Id}/${session.source.Id}/Subtitles/${stream.Index}/0/Stream.js`, null, 600000)
+      if (!isMine()) return
+      this.lines = answer.TrackEvents.map((x) => ({ start: x.StartPositionTicks / TICKS, end: x.EndPositionTicks / TICKS, words: clean(x.Text) })).filter((x) => x.words).sort((a, b) => a.start - b.start)
+    } catch (e) { if (isMine()) failed() }
+  }
+  stop() {
+    this.turn = null
+    if (this.file) this.file.close()
+    this.file = null
+    this.lines = null
+    this.write([])
+    this.draw(null)
+  }
+  /** Shows what belongs to a moment. */
+  at(time) {
+    const now = time - this.delay
+    if (this.file) {
+      this.file.near(now)
+      if (this.file.isPictures) return this.draw(this.file.pictureAt(now))
+      return this.write(this.file.lines.filter((x) => now >= x.start && now < x.end))
+    }
+    if (this.lines) this.write(this.lines.filter((x) => now >= x.start && now < x.end))
+  }
+  write(lines) {
+    const words = lines.map((x) => x.words).join('\n')
+    if (words === this.words) return
+    this.words = words
+    this.el.textContent = ''
+    // Only slanted text is kept, and everything else is shown as it's written.
+    words.split(/(<i>[\s\S]*?<\/i>)/gi).forEach((part) => { const slanted = /^<i>([\s\S]*)<\/i>$/i.exec(part); const plain = (slanted ? slanted[1] : part).replace(/<\/?i>/gi, ''); if (plain) this.el.appendChild(slanted ? h('i', '', plain) : document.createTextNode(plain)) })
+  }
+  draw(picture) {
+    if (picture === this.picture) return
+    this.picture = picture
+    const pen = this.canvas.getContext('2d')
+    pen.clearRect(0, 0, 1920, 1080)
+    if (!picture) return
+    const scale = Math.min(1920 / picture.width, 1080 / picture.height), x = (1920 - picture.width * scale) / 2, y = (1080 - picture.height * scale) / 2
+    for (const part of picture.parts) {
+      const small = h('canvas')
+      small.width = part.width; small.height = part.height
+      small.getContext('2d').putImageData(new ImageData(part.pixels, part.width, part.height), 0, 0)
+      pen.drawImage(small, x + part.x * scale, y + part.y * scale, part.width * scale, part.height * scale)
+    }
+  }
+}

@@ -1,0 +1,260 @@
+// A film's or show's own page: its art behind everything, and the details further down over the same art out of focus.
+import { app, changed, load, top } from './app.js'
+import * as art from './art.js'
+import { prefs } from './store.js'
+import * as text from './text.js'
+import { Buttons, h, icon, Page, put, Row } from './ui.js'
+import { cardFor, pointedAt, shapeOf, show } from './pages.js'
+import { drop, play, ready } from './player.js'
+
+/** Everything a title's page shows. */
+export async function titleData(item) {
+  const { client } = app, quiet = (p, none) => p.catch(() => none), isShow = item.Type === 'Series'
+  const [full, seasons, half, next, similar, extras] = await Promise.all([
+    client.item(item.Id),
+    isShow ? quiet(client.seasons(item.Id), []) : [],
+    isShow ? quiet(client.items({ parentId: item.Id, recursive: true, includeItemTypes: 'Episode', limit: 1, filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' }).then((x) => x.Items), []) : [],
+    isShow ? quiet(client.nextUp(item.Id), []) : [],
+    quiet(client.similar(item.Id), []),
+    quiet(client.extras(item.Id), []),
+  ])
+  let upNext = half[0] || next[0] || null
+  if (isShow && !upNext) {
+    const all = await quiet(client.items({ parentId: item.Id, recursive: true, includeItemTypes: 'Episode', limit: 40, sortBy: 'ParentIndexNumber,IndexNumber' }).then((x) => x.Items), [])
+    upNext = all.find((x) => x.ParentIndexNumber !== 0) || all[0] || null
+  }
+  const season = seasons.find((x) => upNext && x.Id === upNext.SeasonId) || seasons.find((x) => x.IndexNumber !== 0) || seasons[0]
+  const episodes = season ? await quiet(client.episodes(item.Id, season.Id), []) : []
+  // Only what the page needs is kept.
+  const keep = (list) => list.map((x) => pick(x, ['Id', 'Name', 'Type', 'SeriesId', 'SeriesName', 'SeasonId', 'IndexNumber', 'ParentIndexNumber', 'ProductionYear', 'EndDate', 'Status', 'Overview', 'RunTimeTicks', 'UserData', 'ImageTags', 'BackdropImageTags', 'ParentBackdropItemId', 'ParentBackdropImageTags', 'ParentThumbItemId', 'ParentThumbImageTag', 'SeriesPrimaryImageTag', 'ParentPrimaryImageItemId', 'ParentPrimaryImageTag', 'ExtraType']))
+  delete full.MediaStreams
+  delete full.MediaSources
+  return { item: full, seasons: keep(seasons), upNext, season: season ? season.Id : null, episodes: keep(episodes), similar: keep(similar), extras: keep(extras) }
+}
+function pick(from, keys) {
+  const to = {}
+  for (const key of keys) if (from[key] !== undefined) to[key] = from[key]
+  return to
+}
+
+/** Asks the server how something would be played, so that Play has one thing less to wait for. */
+export function getReady(item) { ready(item, false) }
+
+/** Each person once, with everything they did. Directors come last, after the cast and the rest of the crew. */
+export function credits(people) {
+  const list = [], byId = {}
+  for (const person of people.filter((x) => x.Type !== 'Director').concat(people.filter((x) => x.Type === 'Director'))) {
+    if (!person.Name) continue
+    const role = person.Role || (person.Type === 'Actor' ? '' : person.Type === 'GuestStar' ? 'Guest' : person.Type || ''), key = person.Id || person.Name
+    if (byId[key]) { if (role && !byId[key].roles.includes(role)) byId[key].roles.push(role) } else list.push(byId[key] = { Id: person.Id, Name: person.Name, Type: 'Person', PrimaryImageTag: person.PrimaryImageTag, roles: role ? [role] : [] })
+  }
+  return list
+}
+
+/** Draws the art small and out of focus. It's stretched over the screen, so the TV never has to blur anything while it moves. */
+function blurred(image, from, shade) {
+  const canvas = h('canvas'), w = canvas.width = 480, height = canvas.height = 270, pen = canvas.getContext('2d')
+  const scale = Math.max(w / image.naturalWidth, height / image.naturalHeight) * 1.12, iw = image.naturalWidth * scale, ih = image.naturalHeight * scale
+  pen.filter = 'blur(13px)'
+  pen.drawImage(image, (w - iw) / 2, (height - ih) / 2, iw, ih)
+  pen.filter = 'none'
+  pen.fillStyle = `rgba(13,14,15,${shade})`
+  pen.fillRect(0, 0, w, height)
+  if (from) {
+    const mask = pen.createLinearGradient(0, 0, 0, height)
+    for (let i = 0; i <= 10; i++) { const t = i / 10; mask.addColorStop(from + (1 - from) * t, `rgba(0,0,0,${t})`) }
+    pen.globalCompositeOperation = 'destination-in'
+    pen.fillStyle = mask
+    pen.fillRect(0, 0, w, height)
+  }
+  return canvas
+}
+
+/** What lies behind a title's page. It stays still while the page scrolls over it, and loses its focus as the details come up. */
+export class Behind {
+  constructor(item, isCovered) {
+    this.el = h('div', 'behind')
+    this.isCovered = isCovered
+    this.set(item)
+  }
+  set(item) {
+    const wanted = art.backdrop(item, 300), key = JSON.stringify(wanted)
+    if (!wanted || key === this.key) return
+    this.key = key
+    Promise.resolve(art.find(wanted, 300)).then((url) => { if (url && key === this.key) this.small(url) })
+    if (!this.isCovered) Promise.resolve(art.find(art.backdrop(item, 1920), 1920)).then((url) => { if (url && key === this.key) this.whole(url) })
+  }
+  /** The small version is here in no time, and is all that the parts out of focus need. */
+  small(url) {
+    const image = new Image()
+    image.onload = () => {
+      this.all = blurred(image, 0, 0.5)
+      this.all.className = 'all'
+      if (!this.isCovered) {
+        if (!this.sharp) { image.className = 'on now'; this.el.insertBefore(image, this.el.firstChild) }
+        this.el.appendChild(blurred(image, 0.3, 0.36))
+      }
+      this.el.appendChild(this.all)
+      this.amount(this.level || 0)
+    }
+    image.src = url
+  }
+  whole(url) {
+    const image = this.sharp = new Image()
+    image.onload = () => { image.className = 'on'; this.el.insertBefore(image, this.el.children[this.el.firstChild && this.el.firstChild.tagName === 'IMG' ? 1 : 0] || null) }
+    image.src = url
+  }
+  amount(level) {
+    this.level = level
+    if (this.all) this.all.style.opacity = this.isCovered ? 1 : level
+  }
+}
+
+class About {
+  constructor(tagline, overview) {
+    this.words = h('p', '', overview)
+    this.el = h('div', 'about', tagline ? h('b', '', tagline) : null, this.words)
+  }
+  /** It only takes focus when some of it is cut off. */
+  get isReady() { return this.isOpen || this.words.scrollHeight > this.words.clientHeight + 10 }
+  focus() { this.el.classList.add('f') }
+  blur() { this.el.classList.remove('f') }
+  get x() { return 200 }
+  key(key) { if (key === 'ok') { this.isOpen = !this.isOpen; this.el.classList.toggle('open', this.isOpen) } return key === 'ok' || key === 'left' || key === 'right' }
+}
+
+export class TitlePage extends Page {
+  /** `place` can name a season and an episode to open at. */
+  constructor(item, place = {}) {
+    super('title')
+    this.item = item
+    this.place = place
+    this.behind = new Behind(item)
+    this.el.insertBefore(this.behind.el, this.scroll)
+    this.name = h('div')
+    this.facts = h('div', 'facts')
+    this.actions = new Buttons([], 'big')
+    this.front = h('div', 'front', this.name, this.facts, this.actions.el)
+    this.scroll.appendChild(this.front)
+    this.lines.push(this.actions)
+    this.stops = [0, 1080]
+    this.drawFront()
+  }
+  shown() {
+    load(`title ${this.item.Id}`, () => titleData(this.item), (data) => this.show(data)).catch((e) => { if (!this.data) put(this.facts, h('span', '', e.message)) })
+    if (this.target) ready(this.target, true)
+  }
+  hidden() { drop() }
+  scrolled(y) { const way = Math.min(1, y / 650); this.behind.amount(way * way * (3 - 2 * way)) }
+  /** Back from the details goes to the top first. */
+  back() { return this.y > 0 && this.focus(this.actions) }
+
+  // The first screen
+
+  drawFront() {
+    const { item } = this, wanted = JSON.stringify(art.logo(item, 760))
+    if (this.logoKey !== wanted || !this.hasName) {
+      this.logoKey = wanted
+      this.hasName = true
+      const words = () => put(this.name, h('h1', item.Name.length > 26 ? 'long' : '', item.Name))
+      const url = art.find(art.logo(item, 760), 500)
+      const show = (found) => {
+        if (this.logoKey !== wanted) return
+        if (!found) return words()
+        const image = h('img', 'logo')
+        // A logo without a size of its own, as some drawings have, fills the space there is.
+        image.onload = () => { const w = image.naturalWidth || 760, ht = image.naturalHeight || 290, fit = Math.min(760 / w, 290 / ht, w < 500 ? 1.6 : 3); image.style.width = `${Math.round(w * fit)}px`; image.style.height = `${Math.round(ht * fit)}px`; put(this.name, image) }
+        image.onerror = words
+        image.src = found
+      }
+      if (url && url.then) url.then(show); else show(url)
+    }
+    const isShow = item.Type === 'Series', seasons = this.data ? this.data.seasons.length : 0
+    put(this.facts, [text.year(item), isShow && seasons > 1 ? `${seasons} seasons` : '', !isShow && text.seconds(item) ? text.runtime(text.seconds(item)) : '', item.OfficialRating].filter(Boolean).map((x) => h('span', '', x)))
+    this.drawActions()
+  }
+  get target() { return this.item.Type === 'Series' ? this.data && this.data.upNext : this.item }
+  drawActions() {
+    const { item, target } = this, isShow = item.Type === 'Series', at = target ? text.place(target) : 0
+    const words = isShow ? `${at ? 'Resume' : 'Play'} ${target ? text.code(target) : ''}` : at && text.seconds(target) ? `Resume, ${text.left(text.seconds(target) - at)}` : 'Play'
+    const round = (name, run, isOn) => ({ el: h('div', `button round ${isOn ? 'on' : name === 'check' ? 'quiet' : ''}`, icon(name)), run })
+    const data = item.UserData || {}
+    const mark = (key, value, send) => () => {
+      item.UserData = Object.assign({}, data, { [key]: value }, key === 'Played' ? { PlaybackPositionTicks: 0 } : {})
+      this.drawActions()
+      send.then(changed, () => { item.UserData = data; this.drawActions() })
+    }
+    this.actions.set([
+      { el: h('div', 'button', icon('play'), words.trim()), run: () => { if (target) play(target) } },
+      at ? round('again', () => play(target, { from: 0 })) : null,
+      round('check', () => mark('Played', !data.Played, app.client.setPlayed(item.Id, !data.Played))(), data.Played),
+      round('heart', () => mark('IsFavorite', !data.IsFavorite, app.client.setFavorite(item.Id, !data.IsFavorite))(), data.IsFavorite),
+    ])
+  }
+
+  // Further down
+
+  show(data) {
+    const isFirst = !this.data
+    this.data = data
+    this.item = data.item
+    this.behind.set(data.item)
+    this.drawFront()
+    if (this.target && top() === this) ready(this.target, true)
+    const { item } = data, row = (key, options) => {
+      if (this[key]) return this[key].set(options.items)
+      if (options.items.length) this[key] = this.add(new Row(Object.assign({ size: prefs.posters, focused: pointedAt }, options)))
+    }
+    if (isFirst) {
+      const tagline = item.Taglines && item.Taglines[0]
+      if (tagline || item.Overview) this.add(new About(tagline, item.Overview || ''))
+      else this.scroll.appendChild(h('div', 'about'))
+    }
+    if (data.seasons.length) this.showSeasons(data)
+    row('cast', { title: 'Cast and crew', items: credits(item.People || []), shape: 'person', focused: null, draw: (x) => ({ picture: x.PrimaryImageTag ? app.client.image(x.Id, 'Primary', x.PrimaryImageTag, 268) : null, title: x.Name, line: x.roles.join(', ') }), open: show })
+    row('extras', { title: 'Extras', items: data.extras, shape: 'wide', draw: (x) => ({ picture: art.wide(x, 530), title: x.Name, line: text.seconds(x) ? text.runtime(text.seconds(x)) : '' }), open: play, focused: null })
+    if (data.similar.length) row('similar', { title: 'More like this', items: data.similar, shape: shapeOf(data.similar[0]), draw: (x) => cardFor(x)(x), open: show })
+    if (isFirst && this.place.season && this.row) this.focus(this.row)
+  }
+  showSeasons(data) {
+    const wanted = this.season || this.place.season || data.season
+    this.season = data.seasons.some((x) => x.Id === wanted) ? wanted : data.season
+    if (!this.seasons) {
+      this.seasons = this.add(new Buttons([], 'seasons'))
+      this.row = this.add(new Row({
+        items: [], shape: 'wide', size: 1, hasText: true, open: play, hold: (x) => this.markEpisode(x), focused: (x) => getReady(x),
+        draw: (x) => ({ picture: art.wide(x, 530), title: `${x.IndexNumber == null ? '' : `${x.IndexNumber}. `}${x.Name}`, line: text.place(x) ? text.left(text.seconds(x) - text.place(x)) : text.seconds(x) ? text.runtime(text.seconds(x)) : '', text: x.Overview || ' ', progress: text.progress(x), isPlayed: text.isPlayed(x) }),
+      }))
+    }
+    const pressSeason = (x) => { this.season = x.Id; this.seasons.refresh(); this.showEpisodes() }
+    this.seasons.set(data.seasons.map((x) => ({ el: h('div', 'button', x.Name), run: () => { pressSeason(x); this.key('down') }, isOn: () => this.season === x.Id, focused: () => { if (this.season !== x.Id) pressSeason(x) } })))
+    this.seasons.refresh()
+    if (this.season === data.season) this.fillEpisodes(data.episodes)
+    else this.showEpisodes()
+  }
+  showEpisodes() {
+    const { season } = this
+    clearTimeout(this.seasonTimer)
+    this.seasonTimer = setTimeout(() => {
+      load(`episodes ${season}`, () => app.client.episodes(this.item.Id, season), (list) => { if (season === this.season) this.fillEpisodes(list) }).catch(() => {})
+    }, 120)
+  }
+  fillEpisodes(list) {
+    const isOther = this.filled !== this.season
+    this.filled = this.season
+    if (isOther) { this.row.at = 0; this.row.shift = 0; this.row.wasHere = false }
+    this.row.set(list)
+    // A season opens at the episode to carry on with.
+    if (isOther && !this.row.hasFocus) {
+      const wanted = this.place.episode || (this.data.upNext && this.data.upNext.Id), at = list.findIndex((x) => x.Id === wanted)
+      if (at >= 0) { this.row.startAt(at); this.row.wasHere = true }
+    }
+  }
+  /** Holding OK on an episode marks it as watched, or as not. */
+  markEpisode(episode) {
+    const on = !text.isPlayed(episode)
+    const list = this.row.items.map((x) => (x.Id === episode.Id ? Object.assign({}, x, { UserData: Object.assign({}, x.UserData, { Played: on, PlaybackPositionTicks: 0 }) }) : x))
+    this.row.set(list)
+    app.client.setPlayed(episode.Id, on).then(() => { changed(); this.shown() }, () => {})
+  }
+}

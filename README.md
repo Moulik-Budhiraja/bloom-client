@@ -1,8 +1,8 @@
 # Bloom
 
-A Jellyfin client for the Mac, iPhone and iPad, written in Swift and SwiftUI. It plays files with mpv through the system's own video output, and asks the server to convert a file only when it can't play it or you pick a lower quality.
+A Jellyfin client for the Mac, iPhone, iPad and Samsung TVs. The Mac and iOS apps are written in Swift and SwiftUI and play files with mpv through the system's own video output. The TV app is a small web app that plays files with the TV's own player. All of them ask the server to convert a file only when they can't play it or you pick a lower quality.
 
-It needs macOS 15 on an Apple silicon Mac, or iOS 18. It works with Jellyfin 10.8 and later, and I tested it against 10.8.10 and 12.4.0.
+It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or later. It works with Jellyfin 10.8 and later, and I tested it against 10.8.10 and 12.4.0.
 
 ## What it does
 
@@ -13,6 +13,8 @@ It needs macOS 15 on an Apple silicon Mac, or iOS 18. It works with Jellyfin 10.
 - Downloads that play without a connection
 - Several servers and accounts, Quick Connect, and a passcode for an account
 - On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x
+
+The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. Downloads, SyncPlay and playback speed aren't in it either.
 
 ## Building
 
@@ -26,6 +28,18 @@ It needs macOS 15 on an Apple silicon Mac, or iOS 18. It works with Jellyfin 10.
 
 Pushing a tag like `v1.2.3` on `main` releases both apps to [apps.moulik.dev](https://apps.moulik.dev). `release.yml` signs them and `apps.json` describes the builds, using `release.sh` for the Mac and `release-ios.sh` for iOS. The tag's message is the release notes. Installed copies on the Mac, iPhone and iPad then offer the new version.
 
+## Samsung TV
+
+    ./build-tv.sh
+    ./build-tv.sh test
+    ./install-tv.sh 192.168.1.20
+
+These need Node. `install-tv.sh` signs the app and puts it on the TV at that address. The TV first needs Developer mode: open Apps, press 1 2 3 4 5, turn it on, enter the address of the Mac you install from, and hold the power button until the TV restarts. TVs from 2023 on only accept a certificate from Samsung, so the script asks you to sign in to a Samsung account in a browser on that Mac. It keeps the certificates in `~/Library/Application Support/Bloom TV`, because the TV only updates an app that the same author signed.
+
+On the remote, left and right move through a film, down goes to the subtitles and other options, and Back goes one step back. Hold OK on something in Continue watching to open its page, or on an episode to mark it as watched. Channel up and down change the channel in live TV.
+
+I tested it on Samsung's Tizen 10 emulator.
+
 ## Code
 
 - `App/API` talks to the server.
@@ -33,6 +47,7 @@ Pushing a tag like `v1.2.3` on `main` releases both apps to [apps.moulik.dev](ht
 - `App/UI` has the pages, which the Mac, iPhone and iPad share.
 - `App/Mac` and `App/Mobile` have what only one of them needs: windows, menus and updates on the Mac, and the tab bar and touch controls on iOS.
 - `App/Support` has accounts, settings, downloads, the artwork cache and what is fetched ahead of time.
+- `TV/src` is the TV app, and `TV/install` signs it and puts it on a TV.
 - `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, and a way to take single pictures from a file.
 
 ## Licences

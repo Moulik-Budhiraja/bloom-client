@@ -1,0 +1,140 @@
+// Talks to one Jellyfin server as one user.
+import { read, write } from './store.js'
+
+export const TICKS = 10000000
+const ROW = 'PrimaryImageAspectRatio,Overview,ChildCount'
+const GRID = 'PrimaryImageAspectRatio,SortName,ChildCount'
+const IMAGES = 'Primary,Backdrop,Thumb,Logo'
+
+const deviceId = read('device') || Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => (n + 256).toString(16).slice(1)).join('')
+write('device', deviceId)
+
+export class ServerError extends Error {
+  constructor(status, message) {
+    super(message || (status ? `The server returned error ${status}.` : 'Can’t reach the server.'))
+    this.status = status
+  }
+}
+
+export function isAtLeast(version, wanted) {
+  const a = String(version).split('.').map((n) => parseInt(n, 10) || 0), b = wanted.split('.').map(Number)
+  for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0)
+  return true
+}
+
+function within(ms, promise) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new ServerError(0)), ms)
+    promise.then((v) => { clearTimeout(timer); resolve(v) }, (e) => { clearTimeout(timer); reject(e) })
+  })
+}
+
+/** Turns what someone typed into the addresses it could mean, best first. */
+export function addresses(text) {
+  let typed = text.trim().replace(/\/+$/, '').replace(/\/web(\/.*)?$/, '')
+  if (!typed) return []
+  if (/^https?:\/\//i.test(typed)) return /:\d+(\/|$)/.test(typed.slice(8)) ? [typed] : [typed, typed.replace(/^(https?:\/\/[^/]+)/i, '$1:8096')]
+  const hasPort = /:\d+/.test(typed), slash = typed.indexOf('/'), host = slash < 0 ? typed : typed.slice(0, slash), path = slash < 0 ? '' : typed.slice(slash)
+  return hasPort ? [`http://${typed}`, `https://${typed}`] : [`http://${host}:8096${path}`, `https://${typed}`, `http://${typed}`]
+}
+
+export class Client {
+  /** `account` has the server's address and version, and the user's id and token once there is one. */
+  constructor(account) {
+    this.base = account.base
+    this.token = account.token || ''
+    this.user = account.user || ''
+    this.version = account.version || '10.8.0'
+    // 10.9 moved what belongs to a user from /Users/{id}/… to paths of its own.
+    this.isModern = isAtLeast(this.version, '10.9')
+    this.deviceId = this.user ? `${deviceId}-${this.user.slice(0, 8)}` : deviceId
+  }
+
+  get authorization() {
+    const parts = ['Client="Bloom"', `Device="${Client.device}"`, `DeviceId="${this.deviceId}"`, `Version="${VERSION}"`]
+    if (this.token) parts.push(`Token="${this.token}"`)
+    return 'MediaBrowser ' + parts.join(', ')
+  }
+
+  url(path, query) {
+    const words = []
+    for (const key of Object.keys(query || {})) if (query[key] != null && query[key] !== '') words.push(`${key}=${encodeURIComponent(query[key])}`)
+    return this.base + path + (words.length ? (path.includes('?') ? '&' : '?') + words.join('&') : '')
+  }
+
+  async send(method, path, query, body, wait = 20000) {
+    const headers = { Accept: 'application/json', Authorization: this.authorization }
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    let answer
+    try { answer = await within(wait, fetch(this.url(path, query), { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })) } catch (e) { throw new ServerError(0) }
+    if (!answer.ok) throw new ServerError(answer.status, answer.status === 401 ? 'Your sign-in has expired.' : '')
+    const text = await answer.text()
+    if (!text) return null
+    try { return JSON.parse(text) } catch (e) { return text }
+  }
+  get(path, query, wait) { return this.send('GET', path, query, undefined, wait) }
+  post(path, body, query) { return this.send('POST', path, query, body) }
+
+  // Signing in
+
+  info(wait) { return this.get('/System/Info/Public', null, wait) }
+  signIn(name, password) { return this.post('/Users/AuthenticateByName', { Username: name, Pw: password }) }
+  async quickConnectEnabled() { try { return String(await this.get('/QuickConnect/Enabled')) === 'true' } catch (e) { return false } }
+  startQuickConnect() { return this.send(this.isModern ? 'POST' : 'GET', '/QuickConnect/Initiate') }
+  quickConnect(secret) { return this.get('/QuickConnect/Connect', { secret }) }
+  finishQuickConnect(secret) { return this.post('/Users/AuthenticateWithQuickConnect', { Secret: secret }) }
+  signOut() { return this.post('/Sessions/Logout') }
+
+  // Browsing
+
+  async views() { return (await (this.isModern ? this.get('/UserViews', { userId: this.user }) : this.get(`/Users/${this.user}/Views`))).Items }
+  async resume() {
+    const query = { limit: 20, mediaTypes: 'Video', fields: ROW, enableImageTypes: IMAGES, recursive: true, userId: this.isModern ? this.user : null }
+    return (await this.get(this.isModern ? '/UserItems/Resume' : `/Users/${this.user}/Items/Resume`, query)).Items
+  }
+  async nextUp(seriesId) {
+    return (await this.get('/Shows/NextUp', { userId: this.user, seriesId, limit: seriesId ? 1 : 20, fields: ROW, enableImageTypes: IMAGES, enableResumable: this.isModern ? false : null, disableFirstEpisode: true })).Items
+  }
+  latest(parentId) {
+    return this.get(this.isModern ? '/Items/Latest' : `/Users/${this.user}/Items/Latest`, { parentId, limit: 20, fields: ROW, enableImageTypes: IMAGES, userId: this.isModern ? this.user : null })
+  }
+  items(query) { return this.get('/Items', Object.assign({ userId: this.user, enableImageTypes: IMAGES, fields: GRID }, query)) }
+  item(id) { return this.isModern ? this.get(`/Items/${id}`, { userId: this.user }) : this.get(`/Users/${this.user}/Items/${id}`) }
+  async seasons(id) { return (await this.get(`/Shows/${id}/Seasons`, { userId: this.user, fields: GRID, isMissing: false })).Items }
+  async episodes(id, seasonId) { return (await this.get(`/Shows/${id}/Episodes`, { userId: this.user, seasonId, fields: 'Overview,PrimaryImageAspectRatio', isMissing: false })).Items }
+  async similar(id) { return (await this.get(`/Items/${id}/Similar`, { userId: this.user, limit: 16, fields: GRID })).Items }
+  async extras(id) {
+    const list = await (this.isModern ? this.get(`/Items/${id}/SpecialFeatures`, { userId: this.user }) : this.get(`/Users/${this.user}/Items/${id}/SpecialFeatures`))
+    return Array.isArray(list) ? list : list.Items || []
+  }
+  async genres(parentId, types) { return (await this.get('/Genres', { userId: this.user, parentId, includeItemTypes: types, sortBy: 'SortName', enableTotalRecordCount: false })).Items }
+  async people(searchTerm) { return (await this.get('/Persons', { userId: this.user, searchTerm, limit: 12 })).Items }
+  async channels() { return (await this.get('/LiveTv/Channels', { userId: this.user, addCurrentProgram: true, enableFavoriteSorting: true, fields: 'PrimaryImageAspectRatio,ChannelInfo', enableUserData: true })).Items }
+  async remoteImages(id) { return (await this.get(`/Items/${id}/RemoteImages`, null, 40000)).Images || [] }
+
+  // Marks
+
+  setPlayed(id, on) { return this.isModern ? this.send(on ? 'POST' : 'DELETE', `/UserPlayedItems/${id}`, { userId: this.user }) : this.send(on ? 'POST' : 'DELETE', `/Users/${this.user}/PlayedItems/${id}`) }
+  setFavorite(id, on) { return this.isModern ? this.send(on ? 'POST' : 'DELETE', `/UserFavoriteItems/${id}`, { userId: this.user }) : this.send(on ? 'POST' : 'DELETE', `/Users/${this.user}/FavoriteItems/${id}`) }
+
+  // Playing
+
+  playbackInfo(id, body) { return this.post(`/Items/${id}/PlaybackInfo`, body, { userId: this.user }) }
+
+  async segments(id) {
+    const quiet = async (path) => { try { return await this.get(path) } catch (e) { return null } }
+    if (isAtLeast(this.version, '10.10')) {
+      const found = await quiet(`/MediaSegments/${id}`)
+      return ((found && found.Items) || []).map((s) => ({ type: s.Type, start: s.StartTicks / TICKS, end: s.EndTicks / TICKS }))
+    }
+    // Before 10.10 only the Intro Skipper plugin knew, and its first versions only knew intros.
+    const both = await quiet(`/Episode/${id}/IntroSkipperSegments`)
+    const list = both ? [[both.Introduction, 'Intro'], [both.Credits, 'Outro']] : [[await quiet(`/Episode/${id}/IntroTimestamps/v1`), 'Intro']]
+    return list.filter(([s]) => s && s.Valid && s.IntroEnd > s.IntroStart).map(([s, type]) => ({ type, start: s.IntroStart, end: s.IntroEnd }))
+  }
+
+  image(id, kind, tag, width, index) {
+    return this.url(`/Items/${id}/Images/${kind}${index == null ? '' : `/${index}`}`, { tag, quality: kind === 'Logo' ? 100 : 90, maxWidth: width })
+  }
+}
+Client.device = 'Samsung TV'

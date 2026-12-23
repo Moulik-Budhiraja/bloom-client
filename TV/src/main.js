@@ -1,0 +1,60 @@
+// Starts Bloom, and turns the remote's buttons into what pages understand.
+import { app, close, start, top, useAccount } from './app.js'
+import { read } from './store.js'
+import { isTV } from './engines.js'
+import { drop, play } from './player.js'
+import { HomePage } from './pages.js'
+import { SignInPage } from './signin.js'
+
+const KEYS = {
+  13: 'ok', 37: 'left', 38: 'up', 39: 'right', 40: 'down', 10009: 'back', 27: 'back', 8: 'back', 65385: 'back', 65376: 'done',
+  10252: 'playpause', 32: 'playpause', 415: 'play', 19: 'pause', 413: 'stop', 417: 'forward', 412: 'rewind', 10233: 'next', 10232: 'previous', 427: 'channelup', 428: 'channeldown',
+}
+
+let held = null, times = 0, okTimer = 0, okWaits = false
+
+function press(key, count) {
+  if (app.player) return app.player.key(key, count)
+  const page = top()
+  if (!page) return
+  if (key === 'back') { if (!(page.back && page.back()) && !close()) quit(); return }
+  if (key === 'play' || key === 'playpause') { if (count) return; key = 'ok' }
+  // Only what moves the focus repeats.
+  if (count && (key === 'ok' || key === 'hold')) return
+  if (['ok', 'hold', 'left', 'right', 'up', 'down'].includes(key)) page.key(key)
+}
+const quit = () => { try { window.tizen.application.getCurrentApplication().exit() } catch (e) { /* Not a TV. */ } }
+
+document.addEventListener('keydown', (event) => {
+  const key = KEYS[event.keyCode], isTyping = document.activeElement && document.activeElement.tagName === 'INPUT'
+  if (!key) return
+  // While the keyboard is up it uses the arrows, and Backspace deletes.
+  if (isTyping && (event.keyCode === 8 || event.keyCode === 32 || ((key === 'left' || key === 'right') && document.activeElement.value))) return
+  event.preventDefault()
+  // Done on the TV's keyboard goes on to the next step.
+  if (key === 'done') { const line = top() && top().line; document.activeElement.blur(); if (isTyping && line && line.done) line.done(); return }
+  if (isTyping && event.keyCode === 65385) { document.activeElement.blur(); return }
+  if (held === key) times++; else { held = key; times = 0 }
+  const line = !app.player && top() && top().line
+  if (key === 'ok' && line && line.hold) {
+    if (times === 0) { okWaits = true; clearTimeout(okTimer); okTimer = setTimeout(() => { if (okWaits) { okWaits = false; press('hold', 0) } }, 550) }
+    return
+  }
+  press(key, times)
+})
+document.addEventListener('keyup', (event) => {
+  held = null
+  times = 0
+  if (KEYS[event.keyCode] === 'ok' && okWaits) { okWaits = false; clearTimeout(okTimer); press('ok', 0) }
+})
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (app.player) app.player.sleep(); else drop() } else if (app.player) app.player.wake(); else if (top() && top().shown) top().shown(false)
+})
+
+if (isTV()) document.documentElement.classList.add('tizen')
+try { window.tizen.tvinputdevice.registerKeyBatch(['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaStop', 'MediaFastForward', 'MediaRewind', 'MediaTrackNext', 'MediaTrackPrevious', 'ChannelUp', 'ChannelDown']) } catch (e) { /* Not a TV. */ }
+
+const account = read('account')
+if (account && account.token) { useAccount(account); start(new HomePage()) } else start(new SignInPage())
+// For the web inspector.
+window.bloom = { app, play, press }
