@@ -169,6 +169,22 @@ import XCTest
         XCTAssertEqual(server.requests.filter { $0.path.hasSuffix("PlaybackInfo") }.count, 2)
     }
 
+    /// The network is looked at again a second after the app starts, which on a slow machine is just when a film is opened ahead.
+    func testAFilmStaysOpenWhenTheServerIsStillTheSame() async throws {
+        let server = try signedIn()
+        defer { signOut() }
+        model.prefetcher.point(at: film(1), true)
+        let isKnown = await eventually(within: 20) { self.asked(server, "movie-1/PlaybackInfo") != nil }
+        XCTAssertTrue(isKnown)
+        for _ in 0 ..< 10 { model.playback.use(model.client); try await Task.sleep(for: .milliseconds(100)) }
+        let opened = await eventually(within: 20) { self.asked(server, "movie-1/stream") != nil }
+        XCTAssertTrue(opened)
+        model.playback.play(film(1))
+        let plays = await eventually { self.model.playback.position > 0.3 }
+        XCTAssertTrue(plays)
+        XCTAssertEqual(server.requests.filter { $0.path.hasSuffix("PlaybackInfo") }.count, 1)
+    }
+
     func testWorkUnderWayCanOutlastTheModel() async throws {
         var owner: AppModel? = AppModel(defaults: UserDefaults(suiteName: "tests.gone")!)
         weak var gone = owner

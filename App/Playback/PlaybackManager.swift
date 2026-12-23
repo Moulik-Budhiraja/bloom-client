@@ -115,7 +115,8 @@ final class PlaybackManager {
     func use(_ client: JellyfinClient?) {
         // The same account at another address keeps playing: a download needs no server, and a stream may still be buffered.
         if self.client?.token != client?.token { stop() }
-        dropReadiness()
+        // This also comes a moment after the app starts and whenever the network changes, mostly with nothing new.
+        if self.client?.token != client?.token || self.client?.base != client?.base || self.client?.userID != client?.userID { dropReadiness() }
         self.client = client
         sync.client = client
         Task { isAtHome = await client?.isOnLocalNetwork() ?? true }
