@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The empty part of a bar at the top. On the Mac it moves the window, and a double click does what the system's settings say a title bar does.
+/// The empty part of a bar at the top. On the Mac it moves the window, and a double click maximizes it or puts it back, unless the system's settings say a title bar does something else. It never goes to full screen.
 struct WindowHandle: View {
     var body: some View {
         #if os(macOS)
@@ -32,18 +32,18 @@ struct WindowHandle: View {
             guard let window, !window.styleMask.contains(.fullScreen) else { return }
             guard event.clickCount == 2 else { return window.performDrag(with: event) }
             switch Self.doubleClick(UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick")) {
-            case .fill: window.performZoom(nil)
+            case .maximize: window.zoom(nil)
             case .minimize: window.performMiniaturize(nil)
             case .nothing: break
             }
         }
 
-        enum Action { case fill, minimize, nothing }
+        enum Action { case maximize, minimize, nothing }
         static func doubleClick(_ setting: String?) -> Action {
             switch setting {
             case "Minimize": .minimize
             case "None": .nothing
-            default: .fill
+            default: .maximize
             }
         }
     }

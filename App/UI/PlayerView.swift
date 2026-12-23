@@ -84,6 +84,8 @@ struct PlayerView: View {
             #if os(macOS)
             Color.clear.contentShape(Rectangle())
                 .onTapGesture(count: 1) { point in tap(point) }
+            // The top moves and maximizes the window, with or without the controls on the screen. A double click on the rest of the picture goes to full screen.
+            if !model.isFullScreen { WindowHandle().frame(height: Theme.barHeight).frame(maxHeight: .infinity, alignment: .top) }
             #else
             TouchSurface(model: model, controls: controls)
             #endif
