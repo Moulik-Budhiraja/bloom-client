@@ -7,7 +7,8 @@ import Foundation
 final class Prefetcher {
     enum Rank: Int { case shown, places, further }
 
-    unowned let model: AppModel
+    /// Work that's under way can outlast the app's model, as it does in tests.
+    private weak var model: AppModel?
     private struct Step { let id: String; var rank: Rank; let order: Int; let work: @MainActor () async -> Void }
     private var steps: [String: Step] = [:]
     private var done: [String: Date] = [:]
@@ -23,7 +24,7 @@ final class Prefetcher {
     var isMetered = false
     private var isSaving: Bool { isMetered || ProcessInfo.processInfo.isLowPowerModeEnabled }
     private var isResting = false
-    private var client: JellyfinClient? { model.client }
+    private var client: JellyfinClient? { model?.client }
 
     init(_ model: AppModel) { self.model = model }
 
@@ -109,11 +110,11 @@ final class Prefetcher {
         case "MusicAlbum", "Playlist": await have(.album(item, user: user), client)
         case "MusicArtist": await have(.artist(item, user: user), client)
         default:
-            let request = PageRequest.detail(item.id, user: user, missing: model.user?.configuration?.displayMissingEpisodes == true)
+            let request = PageRequest.detail(item.id, user: user, missing: model?.user?.configuration?.displayMissingEpisodes == true)
             await have(request, client)
             guard !isSaving else { return }
             let full = page(item, user)?.item ?? item
-            let art = Artwork.page(full, client: client, showsLogo: model.preferences.showsLogos)
+            let art = Artwork.page(full, client: client, showsLogo: model?.preferences.showsLogos ?? true)
             if urgency == .later { await ImageLoader.shared.fetch(art, urgency) } else {
                 // These are small enough to have decoded, which puts them in the page's first frame.
                 await withTaskGroup(of: Void.self) { group in for url in art { group.addTask { _ = await ImageLoader.shared.image(url, urgency) } } }
@@ -156,9 +157,9 @@ final class Prefetcher {
             guard !Task.isCancelled else { return }
             async let picture: Void = self.decode(item)
             let target = self.playTarget(item)
-            if let target { self.model.playback.getReady(for: target, opens: false) }
+            if let target { self.model?.playback.getReady(for: target, opens: false) }
             try? await Task.sleep(for: .milliseconds(220))
-            if !Task.isCancelled, let target, self.canPlayHere { self.leaveTask?.cancel(); self.keepTask?.cancel(); self.model.playback.getReady(for: target, opens: !self.isSaving) }
+            if !Task.isCancelled, let target, self.canPlayHere { self.leaveTask?.cancel(); self.keepTask?.cancel(); self.model?.playback.getReady(for: target, opens: !self.isSaving) }
             await picture
         })
     }
@@ -175,14 +176,14 @@ final class Prefetcher {
         return client.flatMap { page(item, $0.userID)?.upNext }
     }
 
-    private var canPlayHere: Bool { model.devices.target == nil && model.preferences.externalPlayer.isEmpty }
+    private var canPlayHere: Bool { model.map { $0.devices.target == nil && $0.preferences.externalPlayer.isEmpty } ?? false }
 
     /// A finger is on something that plays when it's let go.
     func press(_ item: Item) {
         guard canPlayHere, !isResting, let target = playTarget(item) else { return }
         leaveTask?.cancel()
         keepTask?.cancel()
-        model.playback.getReady(for: target, opens: true)
+        model?.playback.getReady(for: target, opens: true)
         if let opened { keepReady(opened, after: 5) } else { dropSoon() }
     }
 
@@ -208,7 +209,7 @@ final class Prefetcher {
             try? await Task.sleep(for: .seconds(delay))
             for _ in 0 ..< 8 {
                 guard !Task.isCancelled, !isResting, !isAway else { return }
-                model.playback.getReady(for: target, opens: !isSaving)
+                model?.playback.getReady(for: target, opens: !isSaving)
                 try? await Task.sleep(for: .seconds(PlaybackManager.readyFor + 1))
             }
         }
@@ -219,7 +220,7 @@ final class Prefetcher {
     func away(_ on: Bool) {
         guard isAway != on else { return }
         isAway = on
-        if on { keepTask?.cancel(); model.playback.dropReadiness() } else if let opened { keepReady(opened) }
+        if on { keepTask?.cancel(); model?.playback.dropReadiness() } else if let opened { keepReady(opened) }
     }
 
     /// A film that's open but not playing takes memory, so it's let go once it's no longer likely to be played.
@@ -227,7 +228,7 @@ final class Prefetcher {
         leaveTask?.cancel()
         leaveTask = Task {
             try? await Task.sleep(for: .seconds(4))
-            if !Task.isCancelled, opened == nil { model.playback.dropReadiness() }
+            if !Task.isCancelled, opened == nil { model?.playback.dropReadiness() }
         }
     }
 
@@ -235,12 +236,12 @@ final class Prefetcher {
 
     /// The first page of each library with its covers, the favourites, and what search shows.
     func preparePlaces(_ metrics: Metrics) {
-        guard client != nil else { return }
+        guard client != nil, let model else { return }
         let width = Artwork.pixels(metrics.poster)
         for library in model.visibleLibraries where library.collectionType != "livetv" {
             add("library/" + library.id, .places) { [weak self] in
-                guard let self, let client = self.client, let account = self.model.accounts.current?.id else { return }
-                let options = self.model.preferences.libraryOptions(library.id, account: account) ?? LibraryOptions.usual(for: library)
+                guard let self, let model = self.model, let client = self.client, let account = model.accounts.current?.id else { return }
+                let options = model.preferences.libraryOptions(library.id, account: account) ?? LibraryOptions.usual(for: library)
                 let list = LibraryQuery(library: library, options: options)
                 if PageStore.shared.value(list.key(client), as: ItemsResult.self) == nil {
                     guard let first = try? await list.fetch(client, 0, PagedItems.size), self.client === client else { return }

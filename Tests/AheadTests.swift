@@ -169,6 +169,24 @@ import XCTest
         XCTAssertEqual(server.requests.filter { $0.path.hasSuffix("PlaybackInfo") }.count, 2)
     }
 
+    func testWorkUnderWayCanOutlastTheModel() async throws {
+        var owner: AppModel? = AppModel(defaults: UserDefaults(suiteName: "tests.gone")!)
+        weak var gone = owner
+        let prefetcher = owner!.prefetcher
+        prefetcher.open(film(1))
+        prefetcher.point(at: film(2), true)
+        prefetcher.shown(film(3))
+        owner = nil
+        let isGone = await eventually { gone == nil }
+        XCTAssertTrue(isGone)
+        try await Task.sleep(for: .milliseconds(500))
+        prefetcher.close(film(1))
+        prefetcher.away(true)
+        prefetcher.preparePlaces(Metrics())
+        // Letting go of what was ready happens four seconds after leaving.
+        try await Task.sleep(for: .seconds(4.2))
+    }
+
     func testPassingOverAFilmFetchesNothing() async throws {
         let server = try signedIn()
         defer { signOut() }
