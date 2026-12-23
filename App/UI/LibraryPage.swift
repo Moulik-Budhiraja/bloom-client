@@ -9,23 +9,45 @@ final class PagedItems {
     @ObservationIgnored private var fetch: ((Int, Int) async throws -> ItemsResult)?
     @ObservationIgnored private var loading = Set<Int>()
     @ObservationIgnored private var generation = 0
-    private let size = 100
+    @ObservationIgnored private var key: String?
+    private var size: Int { Self.size }
+    static let size = 100
 
-    /// Starts again with a new query. What's on screen stays until the first page is in.
-    func reset(_ fetch: @escaping (Int, Int) async throws -> ItemsResult) async {
+    /// Starts again with a new query. What's on screen stays until the first page is in, unless there's a copy of the page that's wanted.
+    func reset(key: String, _ fetch: @escaping (Int, Int) async throws -> ItemsResult) async {
         generation += 1
         self.fetch = fetch
         loading = [0]
         let current = generation
+        if let saved: ItemsResult = PageStore.shared.value(key), items.isEmpty || self.key != key { show(saved) }
+        self.key = key
+        if !items.isEmpty, PageStore.shared.isFresh(key, within: 60) { return loading = [] }
         do {
             let first = try await fetch(0, size)
             guard current == generation else { return }
             failure = nil
-            items = Dictionary(uniqueKeysWithValues: first.items.enumerated().map { ($0, $1) })
-            count = max(first.totalRecordCount ?? 0, first.items.count)
+            show(first)
+            PageStore.shared.set(first, key)
             loading = []
         } catch is CancellationError {
         } catch { if current == generation { failure = error.localizedDescription; loading = [] } }
+    }
+
+    private func show(_ first: ItemsResult) {
+        let new = Dictionary(uniqueKeysWithValues: first.items.enumerated().map { ($0, $1) }), total = max(first.totalRecordCount ?? 0, first.items.count)
+        if items != new { items = new }
+        if count != total { count = total }
+    }
+
+    /// Brings in the rest of a list of a usual length a page at a time, so that scrolling through it never catches up.
+    func needRest() async {
+        guard let count, count <= 2000 else { return }
+        let current = generation
+        for start in stride(from: size, to: count, by: size) {
+            guard current == generation, !Task.isCancelled else { return }
+            need(start)
+            while loading.contains(start / size), current == generation, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(30)) }
+        }
     }
 
     func need(_ index: Int) {
@@ -44,28 +66,21 @@ final class PagedItems {
     var loaded: [Item] { items.keys.sorted().compactMap { items[$0] } }
 }
 
-struct LibraryPage: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
+/// What a library's page asks for.
+struct LibraryQuery: Sendable {
+    enum MusicTab: String, CaseIterable, Sendable { case albums = "Albums", artists = "Artists", songs = "Songs", genres = "Genres" }
     let library: Item
+    var options: LibraryOptions
     /// Overrides the library's own query, for favourites, genres and people.
     var fixed: Query = [:]
-    var key: String?
+    /// Whether the list is limited to what's in the library itself.
+    var isOwn = true
+    var tab = MusicTab.albums
 
-    private enum MusicTab: String, CaseIterable { case albums = "Albums", artists = "Artists", songs = "Songs", genres = "Genres" }
-    @State private var list = PagedItems()
-    @State private var options = LibraryOptions()
-    @State private var filters: Filters?
-    @State private var showsFilters = false
-    @State private var isReady = false
-    @State private var tab = MusicTab.albums
-    @State private var position = ScrollPosition(edge: .top)
-    @State private var letters: [(letter: String, index: Int)] = []
-
-    private var kind: String { library.collectionType ?? library.type ?? "" }
-    private var isMusic: Bool { kind == "music" }
+    var kind: String { library.collectionType ?? library.type ?? "" }
+    var isMusic: Bool { kind == "music" }
     /// Folders are shown as they are on disk; everything else lists its films, shows and so on directly.
-    private var types: String? {
+    var types: String? {
         switch kind {
         case "movies": "Movie"
         case "tvshows": "Series"
@@ -78,6 +93,74 @@ struct LibraryPage: View {
         }
     }
     private var isFolderView: Bool { types == nil || kind == "books" }
+
+    /// The shape of its pictures, when that doesn't depend on what's in it.
+    var shape: Artwork.Shape? {
+        switch kind {
+        case "movies", "tvshows", "boxsets", "books": .poster
+        case "favorites": fixed["includeItemTypes"] == "MusicAlbum" ? .square : .poster
+        case "music", "playlists": .square
+        case "homevideos", "musicvideos": .wide
+        default: nil
+        }
+    }
+
+    func key(_ client: JellyfinClient) -> String {
+        let query = options.query.merging(fixed) { $1 }.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value ?? "")" }.joined(separator: "&")
+        return "library/" + client.userID + library.id + "/" + (isMusic ? tab.rawValue : "") + "/" + query
+    }
+
+    func fetch(_ client: JellyfinClient, _ start: Int, _ limit: Int) async throws -> ItemsResult {
+        var query = options.query
+        query.merge(["startIndex": "\(start)", "limit": "\(limit)"]) { $1 }
+        if isMusic, tab == .artists { return try await client.artists(parent: library.id, albumArtistsOnly: true, query: query) }
+        if isMusic, tab == .genres {
+            let genres = try await client.musicGenres(parent: library.id)
+            return ItemsResult(items: genres, totalRecordCount: genres.count)
+        }
+        if isOwn { query["parentId"] = library.id }
+        // A song's sort name starts with its track number.
+        if isMusic, tab == .songs { query["sortBy"] = options.sort.rawValue.replacingOccurrences(of: "SortName", with: "Name") }
+        if isFolderView {
+            // A folder's own order, with folders before the files next to them.
+            query["sortBy"] = "IsFolder," + options.sort.rawValue
+            query["sortOrder"] = "Ascending," + (query["sortOrder"].flatMap { $0 } ?? "Ascending")
+            if options.filterCount > 0 { query["recursive"] = "true" }
+        } else {
+            query["recursive"] = "true"
+            query["includeItemTypes"] = types
+        }
+        query.merge(fixed) { $1 }
+        return try await client.items(query)
+    }
+}
+
+extension LibraryOptions {
+    static func usual(for library: Item) -> Self { .init(sort: library.collectionType == "homevideos" ? .released : .name, descending: false) }
+}
+
+struct LibraryPage: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let library: Item
+    /// Overrides the library's own query, for favourites, genres and people.
+    var fixed: Query = [:]
+    var key: String?
+
+    private typealias MusicTab = LibraryQuery.MusicTab
+    @State private var list = PagedItems()
+    @State private var options = LibraryOptions()
+    @State private var filters: Filters?
+    @State private var showsFilters = false
+    @State private var isReady = false
+    @State private var tab = MusicTab.albums
+    @State private var position = ScrollPosition(edge: .top)
+    @State private var letters: [(letter: String, index: Int)] = []
+
+    private var query: LibraryQuery { LibraryQuery(library: library, options: options, fixed: fixed, isOwn: key == nil, tab: tab) }
+    private var kind: String { query.kind }
+    private var isMusic: Bool { query.isMusic }
+    private var types: String? { query.types }
 
     private struct Key: Hashable { var id: String; var options: String; var tab: String; var revision: Int; var ready: Bool }
     private var account: String { model.accounts.current?.id ?? "" }
@@ -106,7 +189,7 @@ struct LibraryPage: View {
             }
         }
         .task(id: library.id) {
-            options = model.preferences.libraryOptions(key ?? library.id, account: account) ?? LibraryOptions(sort: kind == "homevideos" ? .released : .name, descending: false)
+            options = model.preferences.libraryOptions(key ?? library.id, account: account) ?? .usual(for: library)
             isReady = true
             filters = try? await model.client?.filters(parent: key == nil ? library.id : nil, types: types)
         }
@@ -195,15 +278,7 @@ struct LibraryPage: View {
         }
     }
 
-    private var shape: Artwork.Shape {
-        switch kind {
-        case "movies", "tvshows", "boxsets", "books": .poster
-        case "favorites": fixed["includeItemTypes"] == "MusicAlbum" ? .square : .poster
-        case "music", "playlists": .square
-        case "homevideos", "musicvideos": .wide
-        default: list.items[0].map(Artwork.shape) ?? .poster
-        }
-    }
+    private var shape: Artwork.Shape { query.shape ?? list.items[0].map(Artwork.shape) ?? .poster }
 
     private func playSong(_ index: Int) {
         let songs = list.loaded
@@ -215,36 +290,29 @@ struct LibraryPage: View {
 
     private func load() async {
         guard isReady, let client = model.client else { return }
-        let options = options, library = library, types = types, isFolderView = isFolderView, tab = tab, isMusic = isMusic, fixed = fixed, own = key == nil
-        await list.reset { start, limit in
-            var query = options.query
-            query.merge(["startIndex": "\(start)", "limit": "\(limit)"]) { $1 }
-            if isMusic, tab == .artists { return try await client.artists(parent: library.id, albumArtistsOnly: true, query: query) }
-            if isMusic, tab == .genres {
-                let genres = try await client.musicGenres(parent: library.id)
-                return ItemsResult(items: genres, totalRecordCount: genres.count)
-            }
-            if own { query["parentId"] = library.id }
-            // A song's sort name starts with its track number.
-            if isMusic, tab == .songs { query["sortBy"] = options.sort.rawValue.replacingOccurrences(of: "SortName", with: "Name") }
-            if isFolderView {
-                // A folder's own order, with folders before the files next to them.
-                query["sortBy"] = "IsFolder," + options.sort.rawValue
-                query["sortOrder"] = "Ascending," + (query["sortOrder"].flatMap { $0 } ?? "Ascending")
-                if options.filterCount > 0 { query["recursive"] = "true" }
-            } else {
-                query["recursive"] = "true"
-                query["includeItemTypes"] = types
-            }
-            query.merge(fixed) { $1 }
-            return try await client.items(query)
-        }
+        let query = query
+        await list.reset(key: query.key(client)) { start, limit in try await query.fetch(client, start, limit) }
+        Stopwatch.note("library there")
+        async let rest: Void = needRest()
         await loadLetters(client)
+        await rest
+    }
+
+    /// Everything further down, and its covers.
+    private func needRest() async {
+        guard !model.prefetcher.isMetered else { return }
+        await list.needRest()
+        if !Task.isCancelled { model.prefetcher.further(list.loaded, shape, width: Artwork.pixels(metrics.poster), pages: false) }
     }
 
     /// Where each letter starts, found by counting what sorts before it.
     private func loadLetters(_ client: JellyfinClient) async {
         guard showsLetters else { return letters = [] }
+        let saved = "letters/" + query.key(client)
+        if let known: [(letter: String, index: Int)] = PageStore.shared.value(saved) {
+            letters = known
+            if PageStore.shared.isFresh(saved, within: 600) { return }
+        }
         let options = options, id = library.id, types = types, fixed = fixed, own = key == nil, isArtists = isMusic && tab == .artists
         var found: [(String, Int)] = []
         await withTaskGroup(of: (String, Int)?.self) { group in
@@ -268,6 +336,7 @@ struct LibraryPage: View {
             let next = place + 1 < sorted.count ? sorted[place + 1].1 : count
             return next > entry.1 ? (entry.0, entry.1) : nil
         }
+        PageStore.shared.set(letters, saved)
     }
 }
 
@@ -394,7 +463,9 @@ struct SearchPage: View {
     @Environment(\.isActivePage) private var isActive
     @State private var text = ""
     @State private var results: [(title: String, items: [Item])] = []
-    @State private var suggestions: [Item] = []
+    @State private var suggestions = Loaded<[Item]>(PageRequest.suggestions(user: PageStore.shared.user).key)
+    /// Every film and show, so that the first results are there while the server is still searching.
+    @State private var titles = Loaded<[Item]>(PageRequest.titles(user: PageStore.shared.user).key)
     @State private var searched = ""
     @FocusState private var focused: Bool
 
@@ -413,7 +484,7 @@ struct SearchPage: View {
                 // On a phone it takes the line where the other places have their title.
                 .padding(.top, model.usesTabs ? -62 : 0)
                 if text.trimmingCharacters(in: .whitespaces).isEmpty {
-                    if !suggestions.isEmpty {
+                    if let suggestions = suggestions.value, !suggestions.isEmpty {
                         CardGrid(width: metrics.poster) { ForEach(suggestions) { Card(item: $0, shape: .poster) } }.padding(.horizontal, metrics.margin)
                     }
                 } else {
@@ -432,13 +503,32 @@ struct SearchPage: View {
         .onChange(of: model.topRequests) { if isActive, model.usesTabs { focused = true } }
         // Otherwise the keyboard comes back up along with the page.
         .onChange(of: isActive) { if !isActive { focused = false } }
-        .task { suggestions = (try? await model.client?.suggestions(types: "Movie,Series")) ?? [] }
+        .task {
+            guard let client = model.client else { return }
+            await suggestions.load(.suggestions(user: client.userID), from: client)
+            await titles.load(.titles(user: client.userID), from: client)
+        }
         .task(id: text) { await search() }
+    }
+
+    /// What matches among the titles that are already here, with the ones that start with it first.
+    static func matches(_ term: String, in titles: [Item]) -> [(title: String, items: [Item])] {
+        func place(_ name: String?) -> Int? {
+            guard let name, let range = name.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
+            return range.lowerBound == name.startIndex ? 0 : name[name.index(before: range.lowerBound)].isLetter ? 2 : 1
+        }
+        return [("Movies", "Movie"), ("Shows", "Series"), ("Collections", "BoxSet")].compactMap { title, type in
+            let found = titles.enumerated().compactMap { index, item in item.type == type ? (place(item.name) ?? place(item.originalTitle)).map { (rank: $0, index: index, item: item) } : nil }
+                .sorted { ($0.rank, $0.index) < ($1.rank, $1.index) }.prefix(24)
+            return found.isEmpty ? nil : (title, found.map(\.item))
+        }
     }
 
     private func search() async {
         let term = text.trimmingCharacters(in: .whitespaces)
         guard !term.isEmpty, let client = model.client else { return results = [] }
+        let known = Self.matches(term, in: titles.value ?? [])
+        if !known.isEmpty { results = known }
         try? await Task.sleep(for: .milliseconds(180))
         guard !Task.isCancelled else { return }
         let groups = [("Movies", "Movie"), ("Shows", "Series"), ("Episodes", "Episode"), ("Collections", "BoxSet"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"),

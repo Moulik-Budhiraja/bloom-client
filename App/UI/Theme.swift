@@ -137,11 +137,13 @@ extension View {
 
 struct PlainPress: ButtonStyle {
     var scale: CGFloat = 0.97
+    var pressed: (() -> Void)?
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed ? scale : 1)
             .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, isPressed in if isPressed { pressed?() } }
     }
 }
 

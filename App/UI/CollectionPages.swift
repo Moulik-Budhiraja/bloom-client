@@ -6,7 +6,12 @@ struct CollectionPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     let initial: Item
-    @State private var data = Loaded<Contents>()
+    @State private var data: Loaded<Contents>
+
+    init(initial: Item) {
+        self.initial = initial
+        _data = State(initialValue: Loaded(PageRequest.collection(initial.id, user: PageStore.shared.user).key))
+    }
 
     struct Contents: Codable, Equatable, Sendable { var item: Item; var items: [Item] }
 
@@ -38,11 +43,7 @@ struct CollectionPage: View {
         }
         .task(id: model.revision) {
             guard let client = model.client else { return }
-            await data.load("set/" + client.userID + initial.id) {
-                async let item = client.item(initial.id)
-                async let items = client.items(["parentId": initial.id, "sortBy": "PremiereDate,ProductionYear,SortName"]).items
-                return try await Contents(item: item, items: items)
-            }
+            await data.load(.collection(initial.id, user: client.userID), from: client)
         }
     }
 
@@ -102,7 +103,12 @@ struct PersonPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     let initial: Item
-    @State private var data = Loaded<Work>()
+    @State private var data: Loaded<Work>
+
+    init(initial: Item) {
+        self.initial = initial
+        _data = State(initialValue: Loaded(PageRequest.person(initial.id, user: PageStore.shared.user).key))
+    }
 
     struct Work: Codable, Equatable, Sendable { var item: Item; var movies: [Item]; var shows: [Item]; var episodes: [Item] }
 
@@ -140,15 +146,7 @@ struct PersonPage: View {
         }
         .task(id: model.revision) {
             guard let client = model.client else { return }
-            await data.load("person/" + client.userID + initial.id) {
-                @Sendable func work(_ type: String) async -> [Item] {
-                    (try? await client.items(["personIds": initial.id, "recursive": "true", "includeItemTypes": type, "sortBy": "PremiereDate,ProductionYear", "sortOrder": "Descending", "limit": "100"]).items) ?? []
-                }
-                async let movies = work("Movie")
-                async let shows = work("Series")
-                async let episodes = work("Episode")
-                return try await Work(item: client.item(initial.id), movies: movies, shows: shows, episodes: episodes)
-            }
+            await data.load(.person(initial.id, user: client.userID), from: client)
         }
     }
 
@@ -188,7 +186,7 @@ struct GenrePage: View {
 struct FavoritesPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
-    @State private var data = Loaded<[HomeData.Shelf]>()
+    @State private var data = Loaded<[HomeData.Shelf]>("favorites/" + PageStore.shared.user)
 
     var body: some View {
         PageScroll {

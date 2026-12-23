@@ -38,6 +38,11 @@ enum Orientation {
 enum AudioSession {
     private static var isActive = false
 
+    /// Says what kind of sound is coming without interrupting whatever else plays now.
+    static func prepare() {
+        if !isActive { try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback) }
+    }
+
     static func set(active: Bool, video: Bool) {
         let session = AVAudioSession.sharedInstance()
         if active {
@@ -73,15 +78,17 @@ struct MobileSetup: ViewModifier {
                 model.show("Bloom \(new.version) is ready", answers: [.init(title: "Install") { Updates.shared.install() }, .init(title: "Later") {}])
             }
             .onChange(of: phase) { _, new in
-                if new == .background { wasAway = true; Task { await wentAway() } }
+                if new == .background { wasAway = true; model.prefetcher.away(true); Task { await wentAway() } }
                 if new == .active, wasAway {
                     wasAway = false
+                    model.prefetcher.away(false)
                     model.returned()
                     // The system puts everything upright again, going by how the phone was held meanwhile.
                     if turns { Orientation.turn(free: true, sideways: model.playback.showsPlayer || model.trailer != nil) }
                     if model.playback.showsPlayer { controls.wake() }
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in ImageLoader.forget(); model.playback.dropReadiness() }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
                 guard let kind = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init), model.playback.isActive else { return }
                 if kind == .began { resumes = !model.playback.isPaused; model.playback.pause(); return }

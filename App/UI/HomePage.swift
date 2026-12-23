@@ -1,28 +1,5 @@
 import SwiftUI
 
-/// Something a page shows: the last copy at once, then a fresh one.
-@MainActor @Observable
-final class Loaded<Value: Codable & Equatable & Sendable> {
-    private(set) var value: Value?
-    private(set) var failure: String?
-    @ObservationIgnored private var key: String?
-
-    func load(_ key: String?, _ fetch: @MainActor () async throws -> Value) async {
-        if self.key != key { self.key = key; value = nil }
-        if value == nil, let key, let saved: Value = await DiskCache.shared.read(key) { value = saved }
-        do {
-            let fresh = try await fetch()
-            guard !Task.isCancelled else { return }
-            failure = nil
-            if fresh != value { value = fresh }
-            if let key { await DiskCache.shared.write(fresh, key) }
-        } catch is CancellationError {
-        } catch { if !Task.isCancelled { failure = error.localizedDescription } }
-    }
-
-    func edit(_ change: (inout Value) -> Void) { if var copy = value { change(&copy); value = copy } }
-}
-
 struct HomeData: Codable, Equatable, Sendable {
     struct Shelf: Codable, Equatable, Sendable, Identifiable { var library: Item; var items: [Item]; var id: String { library.id } }
     var resume: [Item] = []
@@ -63,6 +40,7 @@ struct HomePage: View {
         }
         .task(id: key) {
             await load()
+            prefetch()
             // Programs change by themselves, and titles arrive from other places.
             while !Task.isCancelled {
                 let isLive = home.value.map { !$0.onNow.isEmpty || !$0.recording.isEmpty } ?? false
@@ -143,6 +121,19 @@ struct HomePage: View {
             } else { best[key] = item; order.append(key) }
         }
         return order.compactMap { best[$0] }
+    }
+
+    /// What's further along the rows, then the other places.
+    private func prefetch() {
+        guard let data = home.value else { return }
+        let prefetcher = model.prefetcher
+        prefetcher.further(data.resume, .wide, width: Artwork.pixels(metrics.wide), pages: true)
+        prefetcher.further(data.next, .wide, width: Artwork.pixels(metrics.still), pages: true)
+        for shelf in data.latest {
+            let shape = Artwork.shape(shelf.items[0])
+            prefetcher.further(shelf.items, shape, width: Artwork.pixels(metrics.card(shape)), pages: true)
+        }
+        prefetcher.preparePlaces(metrics)
     }
 
     private func load() async {

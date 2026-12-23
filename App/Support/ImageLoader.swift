@@ -1,44 +1,152 @@
 import ImageIO
 import SwiftUI
 
-/// Loads, downsamples and caches artwork off the main thread.
+/// Loads, downsamples and caches artwork off the main thread, what's on the screen before what might be next.
 actor ImageLoader {
     static let shared = ImageLoader()
 
+    /// How soon a picture is needed.
+    enum Urgency: Int, Comparable, Sendable {
+        /// Nice to have, and big.
+        case last
+        /// Further along than what's on the screen.
+        case later
+        /// Belongs to the page behind something that's on the screen.
+        case soon
+        /// Belongs to the page behind what's being pointed at.
+        case next
+        /// On the screen.
+        case now
+        static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+    }
+
     /// Decoded images, readable without suspending so that cached artwork appears on the first frame.
-    nonisolated(unsafe) private static let memory: NSCache<NSURL, CGImage> = {
+    nonisolated(unsafe) private static let memory = cache(megabytes: Platform.isMac ? 120 : 60)
+    /// The ones that fill a window. A single one takes as much as twenty posters, and would push those out.
+    nonisolated(unsafe) private static let large = cache(megabytes: Platform.isMac ? 70 : 40)
+    private static let largeCost = 8 << 20
+    /// The longest side of the biggest screen. A picture with more in it only takes more memory.
+    nonisolated(unsafe) static var screen = 3840
+
+    private static func cache(megabytes: Int) -> NSCache<NSURL, CGImage> {
         let cache = NSCache<NSURL, CGImage>()
-        cache.totalCostLimit = 400 << 20
+        cache.totalCostLimit = megabytes << 20
         return cache
-    }()
+    }
+
+    private struct Job {
+        var urgency: Urgency
+        let order: Int
+        var headers: [String: String] = [:]
+        /// A sheet of small pictures, which has to keep its size.
+        var isSheet = false
+        var waiting: [UUID: CheckedContinuation<CGImage?, Never>] = [:]
+        /// Fetched ahead of time. Only the disk keeps it until someone asks for the picture itself.
+        var isAhead = false
+        var isRunning = false
+    }
 
     private let session: URLSession
-    private var running: [URL: Task<CGImage?, Never>] = [:]
+    private var jobs: [URL: Job] = [:]
+    private var orders = 0
+    private var running = 0
+    private var fetched = Set<URL>()
+    /// Set while a video plays, which needs the connection for itself.
+    private var isResting = false
 
-    init() {
+    init(configuration: URLSessionConfiguration? = nil) {
+        if let configuration { session = URLSession(configuration: configuration); return }
         let configuration = URLSessionConfiguration.default
         let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appending(path: (Bundle.main.bundleIdentifier ?? "Bloom") + "/Artwork")
         // Every artwork URL carries the image's tag, so a cached copy never goes stale.
-        configuration.urlCache = URLCache(memoryCapacity: 16 << 20, diskCapacity: 2 << 30, directory: folder)
+        configuration.urlCache = URLCache(memoryCapacity: 4 << 20, diskCapacity: 2 << 30, directory: folder)
         configuration.requestCachePolicy = .returnCacheDataElseLoad
         configuration.httpMaximumConnectionsPerHost = 10
         session = URLSession(configuration: configuration)
     }
 
-    nonisolated static func cached(_ url: URL) -> CGImage? { memory.object(forKey: url as NSURL) }
+    nonisolated static func cached(_ url: URL) -> CGImage? { memory.object(forKey: url as NSURL) ?? large.object(forKey: url as NSURL) }
 
-    func image(_ url: URL, maxPixels: Int? = nil, headers: [String: String] = [:]) async -> CGImage? {
+    private nonisolated static func keep(_ image: CGImage, _ url: URL) {
+        let cost = image.bytesPerRow * image.height
+        (cost > largeCost ? large : memory).setObject(image, forKey: url as NSURL, cost: cost)
+    }
+
+    /// The picture, decoded. Giving up on it before its turn takes it out of the line.
+    func image(_ url: URL, _ urgency: Urgency = .now, headers: [String: String] = [:], isSheet: Bool = false) async -> CGImage? {
         if let image = Self.cached(url) { return image }
-        if let task = running[url] { return await task.value }
-        let task = Task.detached(priority: .userInitiated) { [session] () -> CGImage? in
-            await Self.data(url, headers: headers, session: session).flatMap { Self.decode($0, maxPixels: maxPixels) }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { return continuation.resume(returning: nil) }
+                var job = jobs[url] ?? newJob(urgency)
+                job.waiting[id] = continuation
+                job.urgency = max(job.urgency, urgency)
+                if !job.isRunning { job.headers = headers }
+                if isSheet { job.isSheet = true }
+                jobs[url] = job
+                start()
+            }
+        } onCancel: { Task { await self.giveUp(url, id) } }
+    }
+
+    /// Brings pictures onto this device without decoding them, in the order given.
+    func fetch(_ urls: [URL], _ urgency: Urgency) {
+        for url in urls where !fetched.contains(url) && Self.cached(url) == nil {
+            var job = jobs[url] ?? newJob(urgency)
+            job.isAhead = true
+            job.urgency = max(job.urgency, urgency)
+            jobs[url] = job
         }
-        running[url] = task
-        let image = await task.value
-        running[url] = nil
-        if let image { Self.memory.setObject(image, forKey: url as NSURL, cost: image.bytesPerRow * image.height) }
-        return image
+        start()
+    }
+
+    func rest(_ on: Bool) {
+        isResting = on
+        start()
+    }
+
+    private func newJob(_ urgency: Urgency) -> Job {
+        orders += 1
+        return Job(urgency: urgency, order: orders)
+    }
+
+    private func giveUp(_ url: URL, _ id: UUID) {
+        guard var job = jobs[url], let continuation = job.waiting.removeValue(forKey: id) else { return }
+        continuation.resume(returning: nil)
+        if job.waiting.isEmpty, !job.isRunning, !job.isAhead { jobs[url] = nil } else {
+            if job.waiting.isEmpty { job.urgency = min(job.urgency, .soon) }
+            jobs[url] = job
+        }
+    }
+
+    /// What's on the screen may use every connection. Everything else goes a few at a time, and only once nothing on the screen is waiting.
+    private func start() {
+        while let (url, job) = jobs.filter({ !$0.value.isRunning }).min(by: { ($1.value.urgency, $0.value.order) < ($0.value.urgency, $1.value.order) }) {
+            guard running < (job.urgency == .now ? 12 : job.urgency == .next ? 6 : 3), job.urgency >= .next || !isResting else { return }
+            jobs[url]?.isRunning = true
+            running += 1
+            let headers = job.headers, session = session
+            Task.detached(priority: job.urgency >= .next ? .userInitiated : .utility) {
+                let data = await Self.data(url, headers: headers, session: session)
+                await self.arrived(url, data)
+            }
+        }
+    }
+
+    private func arrived(_ url: URL, _ data: Data?) async {
+        if data != nil { fetched.insert(url) }
+        guard let data, let job = jobs[url], !job.waiting.isEmpty else { return finish(url, nil) }
+        finish(url, await Task.detached(priority: .userInitiated) { Self.decode(data, maxPixels: job.isSheet ? nil : Self.screen) }.value)
+    }
+
+    private func finish(_ url: URL, _ image: CGImage?) {
+        running -= 1
+        if let image { Self.keep(image, url) }
+        guard let job = jobs.removeValue(forKey: url) else { return start() }
+        for continuation in job.waiting.values { continuation.resume(returning: image) }
+        start()
     }
 
     func data(_ url: URL) async -> Data? { await Self.data(url, headers: [:], session: session) }
@@ -78,8 +186,19 @@ actor ImageLoader {
     }
 
     nonisolated static func clear() {
+        forget()
+        Task { await shared.clearDisk() }
+    }
+
+    /// Lets go of the decoded copies when memory runs short.
+    nonisolated static func forget() {
         memory.removeAllObjects()
-        Task { shared.session.configuration.urlCache?.removeAllCachedResponses() }
+        large.removeAllObjects()
+    }
+
+    private func clearDisk() {
+        fetched = []
+        session.configuration.urlCache?.removeAllCachedResponses()
     }
 }
 

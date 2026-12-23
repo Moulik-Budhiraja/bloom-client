@@ -1,0 +1,259 @@
+import Foundation
+
+/// Fetches what might be opened next, so that it's there by the time it is: first what belongs to the title under the pointer,
+/// then to what's on the screen, then the places in the bar, and then whatever is further along.
+/// Pictures go to the disk and pages to a small store in memory, so having a lot ready doesn't take a lot of memory.
+@MainActor
+final class Prefetcher {
+    enum Rank: Int { case shown, places, further }
+
+    unowned let model: AppModel
+    private struct Step { let id: String; var rank: Rank; let order: Int; let work: @MainActor () async -> Void }
+    private var steps: [String: Step] = [:]
+    private var done: [String: Date] = [:]
+    private var orders = 0
+    private var running = 0
+    private var startTask: Task<Void, Never>?
+    private var pointed: (id: String, task: Task<Void, Never>)?
+    private var leaveTask: Task<Void, Never>?
+    /// What Play would start on the page that's open.
+    private var opened: Item?
+    private var keepTask: Task<Void, Never>?
+    /// On a mobile connection only what's on the screen is looked up, and nothing big is fetched.
+    var isMetered = false
+    private var isSaving: Bool { isMetered || ProcessInfo.processInfo.isLowPowerModeEnabled }
+    private var isResting = false
+    private var client: JellyfinClient? { model.client }
+
+    init(_ model: AppModel) { self.model = model }
+
+    /// Another account, or the server has something new.
+    func reset() {
+        steps = [:]
+        done = [:]
+        pointed?.task.cancel()
+        pointed = nil
+        opened = nil
+        keepTask?.cancel()
+    }
+
+    /// A video needs the server and the connection for itself.
+    func rest(_ on: Bool) {
+        guard isResting != on else { return }
+        isResting = on
+        Task { await ImageLoader.shared.rest(on) }
+        if !on { start() }
+    }
+
+    // MARK: The line
+
+    func add(_ id: String, _ rank: Rank, _ work: @escaping @MainActor () async -> Void) {
+        if let date = done[id], Date().timeIntervalSince(date) < 900 { return }
+        if let known = steps[id] {
+            if rank.rawValue < known.rank.rawValue { steps[id]?.rank = rank }
+            return
+        }
+        orders += 1
+        steps[id] = Step(id: id, rank: rank, order: orders, work: work)
+        start()
+    }
+
+    /// Waits for a moment of quiet, so that what's coming onto the screen gets the server first.
+    private func start() {
+        guard startTask == nil else { return }
+        startTask = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            startTask = nil
+            pump()
+        }
+    }
+
+    private func pump() {
+        while running < 2, !isResting, let step = steps.values.min(by: { ($0.rank.rawValue, $0.order) < ($1.rank.rawValue, $1.order) }) {
+            if isSaving, step.rank != .shown { return }
+            steps[step.id] = nil
+            done[step.id] = .now
+            running += 1
+            Task {
+                await step.work()
+                running -= 1
+                pump()
+            }
+        }
+    }
+
+    // MARK: Titles
+
+    func shown(_ item: Item) { if Self.hasPage(item) { add("page/" + item.id, .shown) { [weak self] in await self?.preparePage(item, .soon) } } }
+    func hidden(_ item: Item) { if steps["page/" + item.id] != nil { steps["page/" + item.id]?.rank = .further } }
+
+    /// Titles that aren't on the screen yet. Their covers come first, because scrolling needs those before anything is opened.
+    func further(_ items: [Item], _ shape: Artwork.Shape, width: Int, pages: Bool) {
+        guard let client, !isSaving else { return }
+        let covers = items.compactMap { Artwork.url($0, shape, client: client, width: width) }
+        Task { await ImageLoader.shared.fetch(covers, .later) }
+        if pages { for item in items where Self.hasPage(item) { add("page/" + item.id, .further) { [weak self] in await self?.preparePage(item, .later) } } }
+    }
+
+    private static func hasPage(_ item: Item) -> Bool { ["Movie", "Series", "Episode", "BoxSet", "Person", "MusicAlbum", "Playlist", "MusicArtist"].contains(item.type ?? "") }
+
+    private func page(_ item: Item, _ user: String) -> DetailData? { PageStore.shared.value(PageRequest.detail(item.id, user: user).key) }
+
+    /// Has a page's contents in memory and its pictures on the disk.
+    private func preparePage(_ item: Item, _ urgency: ImageLoader.Urgency) async {
+        guard let client else { return }
+        let user = client.userID
+        switch item.type {
+        case "BoxSet": await have(.collection(item.id, user: user), client)
+        case "Person": await have(.person(item.id, user: user), client)
+        case "MusicAlbum", "Playlist": await have(.album(item, user: user), client)
+        case "MusicArtist": await have(.artist(item, user: user), client)
+        default:
+            let request = PageRequest.detail(item.id, user: user, missing: model.user?.configuration?.displayMissingEpisodes == true)
+            await have(request, client)
+            guard !isSaving else { return }
+            let full = page(item, user)?.item ?? item
+            let art = Artwork.page(full, client: client, showsLogo: model.preferences.showsLogos)
+            if urgency == .later { await ImageLoader.shared.fetch(art, urgency) } else {
+                // These are small enough to have decoded, which puts them in the page's first frame.
+                await withTaskGroup(of: Void.self) { group in for url in art { group.addTask { _ = await ImageLoader.shared.image(url, urgency) } } }
+            }
+            // The one that fills the window is ten times as big, so it waits until everything else is in.
+            if urgency > .later, let whole = Artwork.behind(full, client: client) { await ImageLoader.shared.fetch([whole], urgency == .next ? .next : .last) }
+        }
+    }
+
+    /// Fetches a page unless there's a copy already. An old one will do, because pages get a new one when they open.
+    private func have<Value>(_ request: PageRequest<Value>, _ client: JellyfinClient) async {
+        guard !PageStore.shared.has(request.key) else { return }
+        if let saved: Value = await DiskCache.shared.read(request.key) { return PageStore.shared.set(saved, request.key, date: .distantPast) }
+        await fetch(request, client)
+    }
+
+    private func fetch<Value>(_ request: PageRequest<Value>, _ client: JellyfinClient) async {
+        guard let fresh = try? await request.fetch(client), self.client === client else { return }
+        PageStore.shared.set(fresh, request.key)
+        await DiskCache.shared.write(fresh, request.key)
+    }
+
+    // MARK: The pointer and the open page
+
+    /// The pointer is over a title, or left it. What's needed to open it comes before everything else, and playing it is next.
+    func point(at item: Item, _ isOver: Bool) {
+        guard isOver else {
+            if pointed?.id == item.id { pointed?.task.cancel(); pointed = nil }
+            // Back to what the page's own button plays, or to nothing.
+            if let opened { keepReady(opened, after: 1) } else { dropSoon() }
+            return
+        }
+        guard !isResting, pointed?.id != item.id else { return }
+        pointed?.task.cancel()
+        pointed = (item.id, Task { [weak self] in
+            // Passing over it on the way to something else isn't interest.
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, let self else { return }
+            await self.preparePage(item, .next)
+            guard !Task.isCancelled else { return }
+            async let picture: Void = self.decode(item)
+            let target = self.playTarget(item)
+            if let target { self.model.playback.getReady(for: target, opens: false) }
+            try? await Task.sleep(for: .milliseconds(220))
+            if !Task.isCancelled, let target, self.canPlayHere { self.leaveTask?.cancel(); self.keepTask?.cancel(); self.model.playback.getReady(for: target, opens: !self.isSaving) }
+            await picture
+        })
+    }
+
+    /// The picture that fills the window, ready to be shown.
+    private func decode(_ item: Item) async {
+        guard let client, !isSaving, ["Movie", "Series", "Episode"].contains(item.type ?? ""), let url = Artwork.behind(page(item, client.userID)?.item ?? item, client: client) else { return }
+        _ = await ImageLoader.shared.image(url, .next)
+    }
+
+    /// What Play would start for a title. For a show that's an episode, which its page knows.
+    private func playTarget(_ item: Item) -> Item? {
+        guard item.type == "Series" else { return item.isVideo ? item : nil }
+        return client.flatMap { page(item, $0.userID)?.upNext }
+    }
+
+    private var canPlayHere: Bool { model.devices.target == nil && model.preferences.externalPlayer.isEmpty }
+
+    /// A finger is on something that plays when it's let go.
+    func press(_ item: Item) {
+        guard canPlayHere, !isResting, let target = playTarget(item) else { return }
+        leaveTask?.cancel()
+        keepTask?.cancel()
+        model.playback.getReady(for: target, opens: true)
+        if let opened { keepReady(opened, after: 5) } else { dropSoon() }
+    }
+
+    /// A title's page is open, where playing it is the most likely thing to happen.
+    func open(_ target: Item) {
+        opened = target
+        leaveTask?.cancel()
+        keepReady(target)
+    }
+
+    func close(_ target: Item) {
+        guard opened?.id == target.id else { return }
+        opened = nil
+        keepTask?.cancel()
+        dropSoon()
+    }
+
+    /// What's ready gets old after a few minutes, so a page that stays open has it renewed. After twenty minutes nobody is looking.
+    private func keepReady(_ target: Item, after delay: Double = 0) {
+        keepTask?.cancel()
+        guard canPlayHere else { return }
+        keepTask = Task {
+            try? await Task.sleep(for: .seconds(delay))
+            for _ in 0 ..< 8 {
+                guard !Task.isCancelled, !isResting, !isAway else { return }
+                model.playback.getReady(for: target, opens: !isSaving)
+                try? await Task.sleep(for: .seconds(PlaybackManager.readyFor + 1))
+            }
+        }
+    }
+
+    private var isAway = false
+    /// Nothing is kept open for an app that isn't on the screen.
+    func away(_ on: Bool) {
+        guard isAway != on else { return }
+        isAway = on
+        if on { keepTask?.cancel(); model.playback.dropReadiness() } else if let opened { keepReady(opened) }
+    }
+
+    /// A film that's open but not playing takes memory, so it's let go once it's no longer likely to be played.
+    private func dropSoon() {
+        leaveTask?.cancel()
+        leaveTask = Task {
+            try? await Task.sleep(for: .seconds(4))
+            if !Task.isCancelled, opened == nil { model.playback.dropReadiness() }
+        }
+    }
+
+    // MARK: The places in the bar
+
+    /// The first page of each library with its covers, the favourites, and what search shows.
+    func preparePlaces(_ metrics: Metrics) {
+        guard client != nil else { return }
+        let width = Artwork.pixels(metrics.poster)
+        for library in model.visibleLibraries where library.collectionType != "livetv" {
+            add("library/" + library.id, .places) { [weak self] in
+                guard let self, let client = self.client, let account = self.model.accounts.current?.id else { return }
+                let options = self.model.preferences.libraryOptions(library.id, account: account) ?? LibraryOptions.usual(for: library)
+                let list = LibraryQuery(library: library, options: options)
+                if PageStore.shared.value(list.key(client), as: ItemsResult.self) == nil {
+                    guard let first = try? await list.fetch(client, 0, PagedItems.size), self.client === client else { return }
+                    PageStore.shared.set(first, list.key(client))
+                }
+                guard let first: ItemsResult = PageStore.shared.value(list.key(client)) else { return }
+                self.further(first.items, list.shape ?? first.items.first.map(Artwork.shape) ?? .poster, width: width, pages: false)
+            }
+        }
+        add("search", .places) { [weak self] in
+            guard let self, let client = self.client else { return }
+            await self.have(.suggestions(user: client.userID), client)
+            await self.have(.titles(user: client.userID), client)
+        }
+    }
+}

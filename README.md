@@ -32,7 +32,7 @@ Pushing a tag like `v1.2.3` on `main` releases both apps to [apps.moulik.dev](ht
 - `App/Playback` has the queue, the player and what the server is told about them.
 - `App/UI` has the pages, which the Mac, iPhone and iPad share.
 - `App/Mac` and `App/Mobile` have what only one of them needs: windows, menus and updates on the Mac, and the tab bar and touch controls on iOS.
-- `App/Support` has accounts, settings, downloads and the artwork cache.
+- `App/Support` has accounts, settings, downloads, the artwork cache and what is fetched ahead of time.
 - `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, and a way to take single pictures from a file.
 
 ## Licences

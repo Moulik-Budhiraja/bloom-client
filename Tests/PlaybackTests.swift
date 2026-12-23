@@ -77,6 +77,80 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(manager.entry?.item.id, "songb-30")
     }
 
+    /// Opening a film ahead of time is nobody's business but ours, and playing it then uses what's open.
+    func testAFilmThatIsReadyPlaysWithoutAskingAgain() async throws {
+        let server = try server()
+        start(server)
+        manager.getReady(for: item("movie-30"), opens: true)
+        let opened = await eventually { server.requests.contains { $0.path.contains("/stream") } }
+        XCTAssertTrue(opened)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(server.requests(to: "/Sessions/Playing").isEmpty)
+        XCTAssertFalse(manager.isActive)
+        XCTAssertFalse(manager.showsPlayer)
+        let before = server.requests.count
+        manager.play(item("movie-30"))
+        let plays = await eventually { self.manager.position > 0.5 }
+        XCTAssertTrue(plays)
+        XCTAssertEqual(server.requests(to: "/Items/movie-30/PlaybackInfo").count, 1)
+        XCTAssertFalse(server.requests.dropFirst(before).contains { $0.path.contains("/stream") })
+        XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing")), ["movie-30"])
+    }
+
+    func testAskingForAnotherPlaceOpensTheFilmThere() async throws {
+        let server = try server()
+        start(server)
+        manager.getReady(for: item("movie-30"), opens: true)
+        try await Task.sleep(for: .milliseconds(600))
+        manager.play(item("movie-30"), from: 12)
+        let plays = await eventually { self.manager.position > 12.3 && self.manager.position < 16 }
+        XCTAssertTrue(plays)
+    }
+
+    func testSomethingElseThanWhatIsReadyPlays() async throws {
+        let server = try server()
+        start(server)
+        manager.getReady(for: item("movie-30"), opens: true)
+        try await Task.sleep(for: .milliseconds(400))
+        manager.play(item("movieb-30"))
+        let plays = await eventually { self.manager.openedID == "movieb-30" && self.manager.position > 0.5 }
+        XCTAssertTrue(plays)
+        manager.stop()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing")), ["movieb-30"])
+        XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing/Stopped")), ["movieb-30"])
+    }
+
+    func testABrokenFileThatWasReadyIsStillHandled() async throws {
+        let server = try server()
+        start(server)
+        manager.getReady(for: item("broken-30"), opens: true)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertNil(manager.error)
+        manager.play(item("broken-30"))
+        let failed = await eventually { self.manager.error != nil }
+        XCTAssertTrue(failed)
+    }
+
+    /// The next episode is opened while the credits run, and nothing about it is reported until it plays.
+    func testTheNextEpisodeIsReadyDuringTheCredits() async throws {
+        let server = try server()
+        start(server)
+        manager.play([item("episode-1-320"), item("episode-2-320")], from: 285)
+        let shown = await eventually { self.manager.showsUpNext }
+        XCTAssertTrue(shown)
+        let opened = await eventually { server.requests.contains { $0.path.contains("episode-2-320/stream") } }
+        XCTAssertTrue(opened)
+        XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing")), ["episode-1-320"])
+        try await Task.sleep(for: .milliseconds(500))
+        manager.next()
+        let moved = await eventually { self.manager.openedID == "episode-2-320" && self.manager.position > 0.4 && self.manager.position < 10 }
+        XCTAssertTrue(moved)
+        XCTAssertEqual(server.requests(to: "/Items/episode-2-320/PlaybackInfo").count, 1)
+        XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing")), ["episode-1-320", "episode-2-320"])
+        XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing/Stopped")), ["episode-1-320"])
+    }
+
     func testAnotherVersionsLengthIsUsed() async throws {
         let server = try server(sourceTicks: 120_000_000)
         start(server)

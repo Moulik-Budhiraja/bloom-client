@@ -85,6 +85,16 @@ enum Artwork {
         shape == .wide ? wide(item, client: client, width: width) : poster(item, client: client, width: width)
     }
 
+    /// The pictures on a title's own page. What lies behind it comes in a small version, which is here in no time.
+    static func page(_ item: Item, client: JellyfinClient, showsLogo: Bool) -> [URL] {
+        [behindAtFirst(item, client: client), showsLogo ? logo(item, client: client) : nil, hasOnlyCover(item, client: client) ? poster(item, client: client, width: 900) : nil].compactMap { $0 }
+    }
+
+    /// What lies behind a title's page.
+    static func behind(_ item: Item, client: JellyfinClient) -> URL? { backdrop(item, client: client, width: 3840) ?? wide(item, client: client, width: 1920) }
+
+    static func behindAtFirst(_ item: Item, client: JellyfinClient) -> URL? { backdrop(item, client: client, width: 960) ?? wide(item, client: client, width: 960) }
+
     static func person(_ person: Person, client: JellyfinClient, width: Int) -> URL? {
         guard let id = person.id, let tag = person.primaryImageTag else { return nil }
         return client.imageURL(id, .primary, tag: tag, width: width, fill: false)
@@ -106,14 +116,18 @@ enum Artwork {
 /// A picture that appears at once when it's in memory and fades in over its blurred preview when it isn't.
 struct Picture: View {
     let url: URL?
+    /// A smaller version to look at until the whole one is in.
+    var first: URL?
     var hash: String?
     var contentMode = ContentMode.fill
     var alignment = Alignment.center
     var onFailure: (() -> Void)?
     @State private var loaded: (url: URL, image: CGImage)?
+    @State private var early: (url: URL, image: CGImage)?
 
     var body: some View {
         let image = url.flatMap { target in loaded?.url == target ? loaded?.image : ImageLoader.cached(target) }
+            ?? first.flatMap { target in early?.url == target ? early?.image : ImageLoader.cached(target) }
         Color.clear
             .overlay(alignment: alignment) {
                 ZStack {
@@ -126,12 +140,22 @@ struct Picture: View {
                 }
             }
             .task(id: url) {
-                guard let url, ImageLoader.cached(url) == nil else { return }
+                guard let url else { return }
+                if let image = ImageLoader.cached(url) { loaded = (url, image); return }
+                let asked = ContinuousClock.now
                 let image = await ImageLoader.shared.image(url)
                 guard !Task.isCancelled else { return }
                 guard let image else { onFailure?(); return }
-                withAnimation(.easeOut(duration: 0.25)) { loaded = (url, image) }
+                // One that was already on this device is there before a fade would have started.
+                if asked.duration(to: .now) < .milliseconds(90) { loaded = (url, image) } else { withAnimation(.easeOut(duration: 0.18)) { loaded = (url, image) } }
             }
+            .task(id: first) {
+                guard let first, first != url, url.map({ ImageLoader.cached($0) == nil }) ?? true, let image = await ImageLoader.shared.image(first), !Task.isCancelled else { return }
+                Stopwatch.note("small picture")
+                if loaded == nil { early = (first, image) }
+            }
+            // A long list keeps every card it ever showed, and shouldn't keep their pictures too.
+            .onDisappear { loaded = nil; early = nil }
     }
 }
 

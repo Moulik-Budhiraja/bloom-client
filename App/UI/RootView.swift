@@ -45,6 +45,7 @@ struct RootView: View {
         .tint(Theme.ink)
         .task(id: model.accounts.connection) { await model.connectionChanged() }
         .task(id: model.accounts.current?.id) { await model.accounts.refresh() }
+        .onChange(of: model.playback.isVideo) { _, isOn in model.prefetcher.rest(isOn) }
         .onChange(of: model.playback.message) { _, text in if let text { model.show(text); model.playback.message = nil } }
         // A field left focused underneath would swallow the player's keys.
         .onChange(of: isCovered) { _, covered in if covered { Platform.endEditing() } }
@@ -142,15 +143,15 @@ struct RootView: View {
             if model.playback.showsPlayer { PlayerView(controls: controls).transition(.opacity).zIndex(3) }
             #endif
         }
-        .animation(.easeOut(duration: 0.3), value: model.playback.showsPlayer)
+        .animation(.easeOut(duration: 0.15), value: model.playback.showsPlayer)
         // What was open or locked over one video has no place over the next.
         .onChange(of: model.playback.showsPlayer) { _, shows in if !shows { controls.tray = nil; controls.isLocked = false } }
         .onChange(of: model.playback.isInPictureInPicture) { _, isOn in model.playback.pictureInPictureChanged(isOn) }
         .onChange(of: model.playback.isActive && model.playback.isAudio) { _, isOn in if !isOn { model.leaveNowPlaying() } }
         .animation(.easeOut(duration: 0.3), value: model.showsFooter)
-        .animation(.easeOut(duration: 0.25), value: model.photo == nil)
-        .animation(.easeOut(duration: 0.25), value: model.book?.id)
-        .animation(.easeOut(duration: 0.25), value: model.trailer)
+        .animation(.easeOut(duration: 0.15), value: model.photo == nil)
+        .animation(.easeOut(duration: 0.15), value: model.book?.id)
+        .animation(.easeOut(duration: 0.15), value: model.trailer)
     }
 
     private var isCovered: Bool { model.playback.showsPlayer || model.photo != nil || model.book != nil || model.trailer != nil }

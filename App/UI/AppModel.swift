@@ -71,7 +71,7 @@ final class AppModel {
     /// Watched and favourite states that changed since a list was loaded.
     private(set) var userData: [String: UserData] = [:]
     /// Goes up when the server's library or someone's progress changes, so open pages reload.
-    private(set) var revision = 0
+    private(set) var revision = 0 { didSet { PageStore.shared.expire() } }
     private(set) var isOffline = false {
         // Pages show their last copy, which looks as if nothing's wrong. Without one they say so themselves.
         didSet { if isOffline, !oldValue, !libraries.isEmpty { show("Can't reach \(accounts.current?.serverName ?? "the server").") } }
@@ -98,6 +98,7 @@ final class AppModel {
     /// A trailer that lives on the web.
     var trailer: URL?
     @ObservationIgnored let themes = Themes()
+    @ObservationIgnored private(set) lazy var prefetcher = Prefetcher(self)
     /// Items chosen with ⌘-click.
     var selection: [Item] = []
 
@@ -115,7 +116,10 @@ final class AppModel {
         devices = Devices()
         playback.onLibraryChange = { [weak self] in self?.libraryChanged() }
         devices.model = self
+        ImageLoader.screen = Platform.longestSide
         network.pathUpdateHandler = { [weak self] path in
+            let isMetered = path.isExpensive || path.isConstrained
+            Task { @MainActor in self?.prefetcher.isMetered = isMetered }
             guard path.status == .satisfied else { return }
             Task { @MainActor in self?.networkChanged() }
         }
@@ -179,6 +183,9 @@ final class AppModel {
             return
         }
         openAccount = accounts.current?.id
+        PageStore.shared.clear()
+        PageStore.shared.user = client?.userID ?? ""
+        prefetcher.reset()
         devices.disconnect()
         Downloads.shared.account = accounts.current?.id
         isOffline = false
@@ -245,6 +252,7 @@ final class AppModel {
 
     func open(_ route: Route) {
         guard page.route != route else { return }
+        Stopwatch.begin("open")
         // Before the page goes, or the keyboard comes back along with it.
         if !Platform.isMac { Platform.endEditing() }
         barMenu = nil
@@ -262,7 +270,7 @@ final class AppModel {
     }
 
     /// How pages change places: they slide on a phone and fade everywhere else.
-    private var turning: Animation { usesTabs ? .spring(response: 0.36, dampingFraction: 1) : .easeOut(duration: 0.28) }
+    private var turning: Animation { usesTabs ? .spring(response: 0.3, dampingFraction: 1) : .easeOut(duration: 0.15) }
 
     /// The page has already been swiped away by hand.
     func finishSwipe() {
@@ -331,11 +339,12 @@ final class AppModel {
 
     /// Goes straight to one of the places in the bar.
     func jump(to route: Route) {
+        Stopwatch.begin("jump")
         barMenu = nil
         selection = []
         hasBrightArt = false
         if usesTabs { return jumpInTabs(to: route) }
-        withAnimation(.easeOut(duration: 0.25)) {
+        withAnimation(.easeOut(duration: 0.12)) {
             barGlass = 0
             stack = route == .home ? [Page(route: .home)] : [stack.first { $0.route == .home } ?? Page(route: .home), Page(route: route)]
         }
@@ -671,6 +680,7 @@ final class AppModel {
     private func handle(_ message: ServerSocket.Message) {
         switch message.type {
         case "UserDataChanged":
+            PageStore.shared.expire()
             for data in (try? JSONDecoder.jellyfin.decode(ChangedData.self, from: message.data))?.userDataList ?? [] {
                 if let id = data.itemId { userData[id.replacingOccurrences(of: "-", with: "")] = data }
             }

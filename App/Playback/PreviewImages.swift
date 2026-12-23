@@ -91,7 +91,7 @@ final class PreviewImages {
 
     private func load(_ key: Int, _ url: URL) async -> CGImage? {
         if let image = cache.object(forKey: key as NSNumber) { return image }
-        guard let image = await ImageLoader.shared.image(url, headers: ["Authorization": client.authorization]) else { return nil }
+        guard let image = await ImageLoader.shared.image(url, headers: ["Authorization": client.authorization], isSheet: true) else { return nil }
         cache.setObject(image, forKey: key as NSNumber)
         return image
     }

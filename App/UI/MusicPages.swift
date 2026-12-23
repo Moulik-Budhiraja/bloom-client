@@ -61,8 +61,13 @@ struct AlbumPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     let initial: Item
-    @State private var data = Loaded<CollectionPage.Contents>()
+    @State private var data: Loaded<CollectionPage.Contents>
     @State private var isEditing = false
+
+    init(initial: Item) {
+        self.initial = initial
+        _data = State(initialValue: Loaded(PageRequest.album(initial, user: PageStore.shared.user).key))
+    }
 
     private var item: Item { data.value?.item ?? initial }
     private var songs: [Item] { data.value?.items ?? [] }
@@ -104,11 +109,7 @@ struct AlbumPage: View {
         }
         .task(id: model.revision) {
             guard let client = model.client else { return }
-            await data.load("album/" + client.userID + initial.id) {
-                async let item = client.item(initial.id)
-                async let songs = QueueBuilder(client: client).contents(of: initial)
-                return try await CollectionPage.Contents(item: item, items: songs)
-            }
+            await data.load(.album(initial, user: client.userID), from: client)
         }
     }
 
@@ -161,7 +162,12 @@ struct ArtistPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     let initial: Item
-    @State private var data = Loaded<Music>()
+    @State private var data: Loaded<Music>
+
+    init(initial: Item) {
+        self.initial = initial
+        _data = State(initialValue: Loaded(PageRequest.artist(initial, user: PageStore.shared.user).key))
+    }
 
     struct Music: Codable, Equatable, Sendable { var item: Item; var albums: [Item]; var songs: [Item]; var similar: [Item] }
 
@@ -201,13 +207,7 @@ struct ArtistPage: View {
         }
         .task(id: model.revision) {
             guard let client = model.client else { return }
-            await data.load("artist/" + client.userID + initial.id) {
-                async let item = client.item(initial.id)
-                async let albums = client.items(["albumArtistIds": initial.id, "recursive": "true", "includeItemTypes": "MusicAlbum", "sortBy": "PremiereDate,ProductionYear,SortName", "sortOrder": "Descending"]).items
-                async let songs = client.items(["artistIds": initial.id, "recursive": "true", "includeItemTypes": "Audio", "sortBy": "PlayCount,SortName", "sortOrder": "Descending,Ascending", "limit": "5"]).items
-                async let similar = try? client.similar(to: initial)
-                return try await Music(item: item, albums: albums, songs: songs, similar: similar ?? [])
-            }
+            await data.load(.artist(initial, user: client.userID), from: client)
         }
     }
 }

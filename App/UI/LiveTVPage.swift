@@ -34,7 +34,7 @@ struct LiveTVPage: View {
 private struct OnNow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
-    @State private var rows = Loaded<[HomeData.Shelf]>()
+    @State private var rows = Loaded<[HomeData.Shelf]>("live/" + PageStore.shared.user)
 
     var body: some View {
         VStack(alignment: .leading, spacing: metrics.rowSpacing) {

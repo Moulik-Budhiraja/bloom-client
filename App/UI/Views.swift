@@ -105,7 +105,7 @@ struct Card: View {
                 .scaleEffect(hovering ? 1.036 : 1)
                 .animation(.spring(response: 0.36, dampingFraction: 0.82), value: hovering)
             }
-            .buttonStyle(PlainPress(scale: 0.985))
+            .buttonStyle(PlainPress(scale: 0.985) { if plays { model.prefetcher.press(item) } })
             .accessibilityLabel(title ?? item.title)
             .accessibilityHint(plays ? "Plays" : "Opens")
 
@@ -125,7 +125,9 @@ struct Card: View {
             .accessibilityHidden(true) }
         }
         .frame(width: width)
-        .onHover { hovering = $0 }
+        .onHover { hovering = $0; model.prefetcher.point(at: item, $0) }
+        .onAppear { model.prefetcher.shown(item) }
+        .onDisappear { model.prefetcher.hidden(item) }
         .contextMenu { ItemMenu(items: menuItems, canSelect: true, extra: extra) }
         #if os(macOS)
         .draggable(item.title)

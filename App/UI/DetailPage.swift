@@ -9,6 +9,14 @@ struct DetailData: Codable, Equatable, Sendable {
     var extras: [Item] = []
     var collections: [Item] = []
     var trailer: Item?
+    /// The episodes of the season it opens with.
+    var episodes: [String: [Item]]?
+
+    /// The season to carry on with.
+    var openingSeason: Item? {
+        let wanted = item.type == "Episode" ? item.seasonId : upNext?.seasonId
+        return seasons.first { $0.id == wanted } ?? seasons.first { $0.indexNumber != 0 } ?? seasons.first
+    }
 }
 
 /// How far a title's page has scrolled into the details, from 0 to 1. It's an object so that only what follows it is drawn again as it moves.
@@ -65,10 +73,10 @@ struct Backdrop: View {
     private struct Seen: Equatable { let url: URL; let frame: CGSize; let isFullScreen: Bool }
 
     var body: some View {
-        if let client = model.client, let url = Artwork.backdrop(item, client: client, width: 3840) ?? Artwork.wide(item, client: client, width: 1920), url != missing {
+        if let client = model.client, let url = Artwork.behind(item, client: client), url != missing {
             Group {
-                if metrics.isTall { tall(url) } else {
-                    Blurring(amount: amount) { Picture(url: url, hash: Artwork.hash(item, .wide)) }
+                if metrics.isTall { tall(url, client) } else {
+                    Blurring(amount: amount) { Picture(url: url, first: Artwork.behindAtFirst(item, client: client), hash: Artwork.hash(item, .wide)) }
                         .overlay {
                             Rectangle().fill(Material.regular).materialActiveAppearance(.active)
                                 .mask {
@@ -80,6 +88,7 @@ struct Backdrop: View {
             .clipped()
             .task(id: Seen(url: url, frame: frame, isFullScreen: model.isFullScreen)) {
                 guard let image = await ImageLoader.shared.image(url) else { if !Task.isCancelled { missing = url }; return }
+                Stopwatch.note("backdrop")
                 let parts = spots.map { Self.part(at: $0, filling: frame, with: CGSize(width: image.width, height: image.height)) }
                 // On the Mac the arrow turns black. On iOS a soft shade goes under everything, which can come sooner.
                 let limit = Platform.isMac ? 0.5 : 0.4
@@ -94,11 +103,11 @@ struct Backdrop: View {
     }
 
     /// On an upright screen the art keeps to the top, where more of it fits, and carries on below as frost.
-    private func tall(_ url: URL) -> some View {
-        Picture(url: url, hash: Artwork.hash(item, .wide))
+    private func tall(_ url: URL, _ client: JellyfinClient) -> some View {
+        Picture(url: url, first: Artwork.behindAtFirst(item, client: client), hash: Artwork.hash(item, .wide))
             .overlay { Rectangle().fill(Material.regular) }
             .overlay(alignment: .top) {
-                Blurring(amount: amount) { Picture(url: url, hash: Artwork.hash(item, .wide)) }.frame(height: frame.height).clipped()
+                Blurring(amount: amount) { Picture(url: url, first: Artwork.behindAtFirst(item, client: client), hash: Artwork.hash(item, .wide)) }.frame(height: frame.height).clipped()
                     .mask { LinearGradient(gradient: .eased(.black, from: 1, to: 0), startPoint: UnitPoint(x: 0.5, y: 0.52), endPoint: .bottom) }
                     .opacity(1 - amount)
             }
@@ -143,14 +152,23 @@ extension CGImage {
 struct DetailPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
+    @Environment(\.isActivePage) private var isActive
     let initial: Item
-    @State private var data = Loaded<DetailData>()
+    @State private var data: Loaded<DetailData>
     @State private var frost = Frost()
     @State private var season: Item?
     @State private var episodes: [String: [Item]] = [:]
     @State private var showsDetails = false
     @State private var cover: CGImage?
     @State private var showsMore = false
+
+    init(initial: Item) {
+        self.initial = initial
+        let data = Loaded<DetailData>(PageRequest.detail(initial.id, user: PageStore.shared.user).key)
+        _data = State(initialValue: data)
+        _season = State(initialValue: data.value?.openingSeason)
+        _episodes = State(initialValue: data.value?.episodes ?? [:])
+    }
 
     private var item: Item { data.value?.item ?? initial }
     private var hasOnlyCover: Bool { model.client.map { Artwork.hasOnlyCover(item, client: $0) } ?? false }
@@ -172,14 +190,21 @@ struct DetailPage: View {
             .mask { ArrowRoom(frost: frost) }
         }
         .environment(\.softInk, Theme.softOnArt)
-        .task(id: model.revision) { await load() }
+        .onAppear { Stopwatch.note("page there, \(data.value == nil ? "empty" : "filled")") }
+        .task(id: model.revision) { await load(); Stopwatch.note("page up to date") }
         .task(id: season?.id) { await loadEpisodes() }
         .task(id: item.id) { await playTheme() }
         .task(id: hasOnlyCover) {
             guard hasOnlyCover, let client = model.client, let url = Artwork.poster(item, client: client, width: 900), let image = await ImageLoader.shared.image(url) else { return }
             withAnimation(.easeOut(duration: 0.25)) { cover = image }
         }
-        .onDisappear { model.themes.stop() }
+        .onDisappear { model.themes.stop(); model.prefetcher.close(playTarget) }
+        .task(id: Playable(id: playTarget.id, isActive: isActive && data.value != nil)) {
+            // Once the page itself is there.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            if isActive, data.value != nil { model.prefetcher.open(playTarget) } else { model.prefetcher.close(playTarget) }
+        }
     }
 
     // MARK: The first screen
@@ -215,6 +240,7 @@ struct DetailPage: View {
         return list
     }
 
+    private struct Playable: Equatable { let id: String; let isActive: Bool }
     private var playTarget: Item { isShow ? data.value?.upNext ?? item : item }
 
     private var playTitle: String {
@@ -376,32 +402,20 @@ struct DetailPage: View {
 
     private func load() async {
         guard let client = model.client else { return }
-        let id = initial.id
-        await data.load("detail/" + client.userID + id) {
-            let item = try await client.item(id)
-            var result = data.value ?? DetailData(item: item)
-            result.item = item
-            let show = item.type == "Series" ? item.id : item.type == "Episode" ? item.seriesId : nil
-            async let similar = item.type == "Episode" ? [] : try? client.similar(to: item)
-            async let extras = (item.specialFeatureCount ?? 0) > 0 ? try? client.extras(id) : []
-            async let trailers = (item.localTrailerCount ?? 0) > 0 ? try? client.trailers(id) : []
-            async let sets = item.type == "Movie" || item.type == "Series" ? try? client.collections(containing: id) : []
-            let missing = model.user?.configuration?.displayMissingEpisodes == true
-            async let seasons = show == nil ? [] : try? client.seasons(of: show!, missing: missing)
-            async let next = item.type == "Series" ? Self.upNext(client, series: item.id) : nil
-            result.seasons = await seasons ?? result.seasons
-            result.upNext = await next
-            result.similar = await similar ?? result.similar
-            result.extras = await extras ?? result.extras
-            result.trailer = await trailers?.first
-            result.collections = await sets ?? result.collections
-            return result
-        }
+        let request = PageRequest.detail(initial.id, user: client.userID, missing: model.user?.configuration?.displayMissingEpisodes == true)
+        await data.recall(request.key)
+        chooseSeason()
+        await data.load(request, from: client)
+        guard !Task.isCancelled else { return }
+        if season != nil, season?.id != data.value?.openingSeason?.id { await loadEpisodes(again: true) }
+        chooseSeason()
+    }
+
+    /// Opens the season to carry on with, along with the episodes that came with the page.
+    private func chooseSeason() {
         guard let value = data.value else { return }
-        let wanted = value.item.type == "Episode" ? value.item.seasonId : value.upNext?.seasonId
-        if season == nil || !value.seasons.contains(where: { $0.id == season?.id }) {
-            season = value.seasons.first { $0.id == wanted } ?? value.seasons.first { $0.indexNumber != 0 } ?? value.seasons.first
-        } else { await loadEpisodes(again: true) }
+        for (id, list) in value.episodes ?? [:] { episodes[id] = list }
+        if season == nil || !value.seasons.contains(where: { $0.id == season?.id }) { season = value.openingSeason }
     }
 
     /// The episode to carry on with: one that's half watched, then the next one, then the first.
@@ -450,7 +464,7 @@ struct TitleArt: View {
         }
         .task(id: url) {
             guard let url else { return }
-            if let image = await ImageLoader.shared.image(url) { withAnimation(.easeOut(duration: 0.25)) { logo = image } } else { failed = true }
+            if let image = await ImageLoader.shared.image(url) { Stopwatch.note("logo"); withAnimation(.easeOut(duration: 0.15)) { logo = image } } else { failed = true }
         }
     }
 
@@ -471,6 +485,7 @@ struct PersonCard: View {
     @Environment(\.softInk) private var soft
     let person: DetailPage.Credit
     @State private var hovering = false
+    private var item: Item? { person.person.id.map { Item(id: $0, name: person.person.name, type: "Person") } }
 
     var body: some View {
         Button { model.open(id: person.person.id, name: person.person.name, type: "Person") } label: {
@@ -488,7 +503,9 @@ struct PersonCard: View {
             .frame(width: metrics.person, alignment: .leading)
         }
         .buttonStyle(PlainPress(scale: 0.985))
-        .onHover { hovering = $0 }
+        .onHover { hovering = $0; if let item { model.prefetcher.point(at: item, $0) } }
+        .onAppear { if let item { model.prefetcher.shown(item) } }
+        .onDisappear { if let item { model.prefetcher.hidden(item) } }
     }
 }
 

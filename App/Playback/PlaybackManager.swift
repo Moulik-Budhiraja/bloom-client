@@ -115,6 +115,7 @@ final class PlaybackManager {
     func use(_ client: JellyfinClient?) {
         // The same account at another address keeps playing: a download needs no server, and a stream may still be buffered.
         if self.client?.token != client?.token { stop() }
+        dropReadiness()
         self.client = client
         sync.client = client
         Task { isAtHome = await client?.isOnLocalNetwork() ?? true }
@@ -201,7 +202,10 @@ final class PlaybackManager {
         if time != lastBeat { lastBeat = time; beats &+= 1 }
         let segment = findSegment(at: time), upNext = isUpNext(at: time)
         if segment != currentSegment { currentSegment = segment }
-        if upNext != showsUpNext { showsUpNext = upNext }
+        if upNext != showsUpNext {
+            showsUpNext = upNext
+            if upNext, let next = nextEntry?.item { getReady(for: next, opens: !isInPictureInPicture, afterThis: true) }
+        }
         if (time > 0) != hasStarted { hasStarted = time > 0 }
     }
 
@@ -216,6 +220,7 @@ final class PlaybackManager {
     /// Plays an item. Folders play their contents, and an episode queues the rest of its series.
     func play(_ item: Item, from position: Double? = nil, source: String? = nil, audio: Int? = nil, subtitle: Int? = nil, shuffled: Bool = false) {
         guard let client else { return }
+        Stopwatch.begin("play")
         error = nil
         if !item.isAudio, !["MusicAlbum", "MusicArtist", "MusicGenre"].contains(item.type ?? ""), item.collectionType != "music" { beginPreparing(item) }
         loadGeneration += 1
@@ -223,7 +228,9 @@ final class PlaybackManager {
         loadTask?.cancel()
         loadTask = Task {
             do {
-                var (items, start) = try await buildQueue(client, for: item, shuffled: shuffled)
+                Stopwatch.note("ready: \(readiness != nil), usable: \(readiness(for: item) != nil), player: \(String(describing: readiness?.player?.state))")
+                let known = shuffled ? nil : await readiness(for: item)?.queue?.value
+                var (items, start) = if let known { known } else { try await buildQueue(client, for: item, shuffled: shuffled) }
                 guard generation == loadGeneration, !Task.isCancelled else { return }
                 guard !items.isEmpty else { return fail("There's nothing to play here.") }
                 if shuffled { start = 0 }
@@ -295,7 +302,8 @@ final class PlaybackManager {
         isShuffled = shuffled
         var first = start
         if preferences.cinemaMode, let client, entries[start].item.type == "Movie", (position ?? entries[start].item.resumePosition) == 0 {
-            let intros = (try? await client.intros(entries[start].item.id)) ?? []
+            let known = await readiness(for: entries[start].item)?.intros?.value
+            let intros = if let known { known } else { (try? await client.intros(entries[start].item.id)) ?? [] }
             entries.insert(contentsOf: intros.map { QueueEntry(item: $0, isIntro: true) }, at: start)
             first = start
         }
@@ -364,8 +372,12 @@ final class PlaybackManager {
         } else if !isInPictureInPicture { showsPlayer = true }
 
         do {
+            // What was looked up ahead of time still holds, as long as nothing in particular is asked for.
+            let ready = sourceID == nil && audio == nil && subtitle == nil && bitrateLimit == nil && fallback == .none && changesItem ? readiness(for: target) : nil
+            let answer = await ready?.answer?.value
+            guard generation == loadGeneration else { return }
             // Lists carry partial items, so fetch the full one while asking how to play it.
-            let full = Task { try? await client.item(target.id) }
+            let full = Task { if let answer { return answer.item }; return try? await client.item(target.id) }
             var start = requested ?? target.resumePosition
             if requested == nil, start > 0 { start = max(0, start - Double(preferences.resumeRewind)) }
             if target.isChannel { start = 0 }
@@ -375,7 +387,9 @@ final class PlaybackManager {
             if let version = download?.source?.id { if wanted == nil { wanted = version } else if wanted != version { download = nil } }
             var isOffline = false
             var info: PlaybackInfo
-            if let download {
+            if let answer, download == nil {
+                info = answer.info
+            } else if let download {
                 do {
                     let (source, start) = (wanted, start)
                     info = try await within(seconds: 3) { try await self.playbackInfo(client, item: target, source: source, start: start, audio: audio, subtitle: subtitle) }
@@ -421,16 +435,30 @@ final class PlaybackManager {
             if airPlay.isActive {
                 await airPlay.load(item: item ?? target, at: start)
             } else {
-                let player = preparedPlayer(for: chosen, client: client)
+                let configuration = configuration(for: chosen, client: client)
+                // It's already open at the right place, and shows its first picture.
+                // The small window can't change players.
+                let opened = download == nil && !isInPictureInPicture ? ready?.takePlayer(configuration, source: chosen.id, at: start) : nil
+                if let opened { adopt(opened, source: chosen) }
+                let player = opened ?? preparedPlayer(for: chosen, client: client)
                 openedID = target.id
                 applySound()
                 isRecovering = false
                 openedAt = .now
-                // When a converted stream can't be opened, mpv would otherwise read its playlist as a list of files and try each in turn.
-                player.setProperty("demuxer", to: url.pathExtension == "m3u8" ? "+lavf" : "")
-                player.load(url, playAutomatically: !paused, startTime: .seconds(start))
+                Stopwatch.note(opened == nil ? "opening" : "was open")
+                if opened != nil {
+                    player.setProperty("demuxer-max-bytes", to: "\(configuration.cache.maximumBytes)")
+                    keepAwake(true)
+                    if player.state == .paused || player.state == .ready { isPreparing = false }
+                    if !paused { player.play() }
+                } else {
+                    // When a converted stream can't be opened, mpv would otherwise read its playlist as a list of files and try each in turn.
+                    player.setProperty("demuxer", to: url.pathExtension == "m3u8" ? "+lavf" : "")
+                    player.load(url, playAutomatically: !paused, startTime: .seconds(start))
+                }
                 player.setPlaybackRate(isLive ? 1 : speed)
             }
+            dropReadiness()
             startTicking()
             keepAwake(true)
             nowPlaying.itemChanged()
@@ -524,15 +552,25 @@ final class PlaybackManager {
             player.pictureInPicture.allowsAutomaticStartFromInline = source.isReadyForSmallWindow
             return player
         }
-        let previous = player
-        previous?.stop()
-        eventTask?.cancel()
-        captionTask?.cancel()
+        let player = newPlayer(configuration)
+        adopt(player, source: source)
+        return player
+    }
+
+    private func newPlayer(_ configuration: MPVPlayerConfiguration) -> MPVPlayer {
         let player = MPVPlayer(configuration: configuration)
         player.setTextSubtitleInterceptionEnabled(true)
         #if DEBUG
         player.logHandler = { NSLog("mpv: %@", String(describing: $0)) }
         #endif
+        return player
+    }
+
+    /// Makes a player the one that's on the screen and in charge.
+    private func adopt(_ player: MPVPlayer, source: MediaSource) {
+        self.player?.stop()
+        eventTask?.cancel()
+        captionTask?.cancel()
         self.player = player
         player.pictureInPicture.allowsAutomaticStartFromInline = source.isReadyForSmallWindow
         player.pictureInPicture.userInterfaceRestorationHandler = { [weak self] in
@@ -550,7 +588,103 @@ final class PlaybackManager {
         captionTask = Task { [weak self] in
             for await snapshot in player.makeTextSubtitleStream() { self?.captions = snapshot }
         }
-        return player
+    }
+
+    // MARK: Getting ready ahead of time
+
+    /// Everything that goes before the first picture of something that will probably be played next.
+    @MainActor private final class Readiness {
+        struct Answer: Sendable { var item: Item?; var info: PlaybackInfo; var start: Double }
+        let item: Item
+        let settings: Settings
+        let made = Date()
+        var queue: Task<([Item], Int)?, Never>?
+        var intros: Task<[Item]?, Never>?
+        var answer: Task<Answer?, Never>?
+        var opening: Task<Void, Never>?
+        var player: MPVPlayer?
+        /// The version that's open, and where.
+        var source: String?, start = 0.0
+        init(_ item: Item, _ settings: Settings) { self.item = item; self.settings = settings }
+
+        func takePlayer(_ configuration: MPVPlayerConfiguration, source: String?, at start: Double) -> MPVPlayer? {
+            guard let player, player.configuration == configuration, self.source == source, abs(self.start - start) < 0.5, player.state.error == nil else { return nil }
+            self.player = nil
+            return player
+        }
+
+        func drop() {
+            opening?.cancel()
+            queue?.cancel()
+            intros?.cancel()
+            answer?.cancel()
+            player?.stop()
+            player = nil
+        }
+    }
+
+    @ObservationIgnored private var readiness: Readiness?
+    /// A connection that nothing is read from is closed by the server sooner or later.
+    static let readyFor = 150.0
+
+    private func readiness(for item: Item) -> Readiness? {
+        guard let readiness, readiness.item.id == item.id, readiness.settings == preferences.settings, Date().timeIntervalSince(readiness.made) < Self.readyFor,
+              abs(readiness.item.resumePosition - item.resumePosition) < 1 || item.userData == nil else { return nil }
+        return readiness
+    }
+
+    /// Looks up everything needed to play something, and opens it paused on its first picture, so that playing it only means letting go.
+    /// Nothing is reported to the server.
+    /// - Parameter afterThis: whether it comes after what's playing now.
+    func getReady(for item: Item, opens: Bool, afterThis: Bool = false) {
+        guard let client, afterThis || !isActive && !isPreparing, !sync.isActive, !airPlay.isActive, item.isVideo, !item.isMissing, Downloads.shared.file(for: item.id) == nil else { return }
+        let ready: Readiness
+        if let known = readiness(for: item) { ready = known } else {
+            dropReadiness()
+            ready = Readiness(item, preferences.settings)
+            readiness = ready
+            ready.queue = Task { try? await buildQueue(client, for: item, shuffled: false) }
+            if preferences.cinemaMode, item.type == "Movie", item.resumePosition == 0 { ready.intros = Task { try? await client.intros(item.id) } }
+            ready.answer = Task {
+                async let full = try? await client.item(item.id)
+                var start = item.resumePosition
+                if item.userData == nil { start = await full?.resumePosition ?? 0 }
+                start = max(0, start - Double(preferences.resumeRewind))
+                guard let info = try? await playbackInfo(client, item: item, source: nil, start: start, audio: nil, subtitle: nil), info.errorCode == nil, info.mediaSources?.isEmpty == false else { return nil }
+                return await .init(item: full, info: info, start: start)
+            }
+        }
+        guard opens, ready.opening == nil else { return }
+        ready.opening = Task {
+            // A trailer goes before the film, so the film itself can wait.
+            if let intros = await ready.intros?.value, !intros.isEmpty { return }
+            guard let answer = await ready.answer?.value, !Task.isCancelled, let source = answer.info.mediaSources?.first,
+                  case let (url, method)? = try? streamURL(client, item: item, source: source, session: answer.info.playSessionId), method == .direct else { return }
+            let configuration = configuration(for: source, client: client)
+            guard configuration.videoOutput == .sampleBuffer, readiness === ready, afterThis || !isActive else { return }
+            #if os(iOS)
+            AudioSession.prepare()
+            #endif
+            let player = newPlayer(configuration)
+            // Only the first seconds, until it really plays.
+            player.setProperty("demuxer-max-bytes", to: "\(24 << 20)")
+            player.setVolume(preferences.volume)
+            player.setMuted(preferences.muted)
+            player.prepareWithoutView()
+            player.load(url, playAutomatically: false, startTime: .seconds(answer.start))
+            ready.player = player
+            Stopwatch.note("ahead: opening")
+            ready.source = source.id
+            ready.start = answer.start
+            try? await Task.sleep(for: .seconds(Self.readyFor))
+            if !Task.isCancelled, readiness === ready { dropReadiness() }
+        }
+    }
+
+    func dropReadiness() {
+        if readiness != nil { Stopwatch.note("ahead: dropped") }
+        readiness?.drop()
+        readiness = nil
     }
 
     private func configuration(for source: MediaSource, client: JellyfinClient) -> MPVPlayerConfiguration {
@@ -597,6 +731,7 @@ final class PlaybackManager {
         case let .stateChanged(state):
             switch state {
             case .playing, .paused, .ready:
+                Stopwatch.note("\(state)")
                 if isPreparing { isPreparing = false }
                 applyTracksIfReady()
                 if !reportedStart { reportStart() }
@@ -825,6 +960,7 @@ final class PlaybackManager {
 
     func stop() {
         sync.stepAway()
+        dropReadiness()
         loadGeneration += 1
         loadTask?.cancel()
         reportStop()
@@ -845,6 +981,8 @@ final class PlaybackManager {
         item = nil
         openedID = nil
         source = nil
+        // They read the file with a decoder of their own.
+        previews = nil
         isPreparing = false
         error = nil
         showsPlayer = false

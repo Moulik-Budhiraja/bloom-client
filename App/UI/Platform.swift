@@ -32,6 +32,8 @@ enum Platform {
     static func activate() { NSApp.activate() }
     /// Returns once the app is what the person is looking at. On the Mac its windows work from behind just as well.
     static func isInFront() async {}
+    /// In pixels, on the biggest screen, up to 4K.
+    static var longestSide: Int { min(3840, max(2560, NSScreen.screens.map { Int(max($0.frame.width, $0.frame.height) * $0.backingScaleFactor) }.max() ?? 3840)) }
     static func toggleFullScreen() { (NSApp.keyWindow ?? NSApp.mainWindow)?.toggleFullScreen(nil) }
     /// Whether the click that's being handled adds to a selection.
     static var isSelecting: Bool { (NSApp.currentEvent?.modifierFlags ?? []).contains(.command) }
@@ -47,6 +49,7 @@ enum Platform {
     static func endEditing() { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
     static func activate() {}
     static func isInFront() async { while UIApplication.shared.applicationState != .active { try? await Task.sleep(for: .milliseconds(200)) } }
+    static var longestSide: Int { Int(max(UIScreen.main.nativeBounds.width, UIScreen.main.nativeBounds.height)) }
     static func toggleFullScreen() {}
     static let isSelecting = false
     static func hidePointer() {}
