@@ -107,6 +107,8 @@ final class AppModel {
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
     @ObservationIgnored private var openAccount: String?
+    /// Where to go once someone is signed in.
+    @ObservationIgnored private var landing: Route?
     @ObservationIgnored private let network = NWPathMonitor()
 
     init(defaults: UserDefaults = .standard) {
@@ -199,6 +201,7 @@ final class AppModel {
         stack = [Page(route: .home)]
         parked = [:]
         tab = .home
+        if let landing { self.landing = nil; jump(to: landing) }
         guard let account = accounts.current else { return }
         if let saved: [Item] = await DiskCache.shared.read("views/" + account.id) { libraries = saved }
         await loadAccount()
@@ -225,6 +228,7 @@ final class AppModel {
             let views = try await client.views()
             guard self.client === client else { return }
             isOffline = false
+            Downloads.shared.connect(client)
             Task { await Downloads.shared.sendPlaces(to: client) }
             if views != libraries { libraries = views }
             await DiskCache.shared.write(views, "views/" + account.id)
@@ -271,6 +275,15 @@ final class AppModel {
 
     /// How pages change places: they slide on a phone and fade everywhere else.
     private var turning: Animation { usesTabs ? .spring(response: 0.3, dampingFraction: 1) : .easeOut(duration: 0.15) }
+
+    /// The app was opened from what the Lock Screen says about the downloads. Nobody may be signed in yet when it has just started.
+    func follow(_ link: URL) {
+        guard link.host() == "downloads" else { return }
+        // A video in the small window stays there. One that was left paused would cover the page.
+        playback.carriesOn = false
+        if playback.showsPlayer, !playback.isInPictureInPicture { closePlayer() }
+        if openAccount == nil { landing = .downloads } else { jump(to: .downloads) }
+    }
 
     /// The page has already been swiped away by hand.
     func finishSwipe() {
@@ -665,6 +678,7 @@ final class AppModel {
             guard let self else { return }
             // What's on the screen is from before it went away.
             if isOffline { isOffline = false; libraryChanged() }
+            Downloads.shared.connect(client)
             Task { try? await client.announce(); await Downloads.shared.sendPlaces(to: client) }
         }
         socket.onMessage = { [weak self] message in self?.handle(message) }

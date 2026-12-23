@@ -37,6 +37,8 @@ struct PageScroll<Content: View>: View {
 
 extension EnvironmentValues {
     @Entry var isActivePage = true
+    /// Whether the page has stopped moving into place.
+    @Entry var isSettledPage = true
 }
 
 extension AppModel {
@@ -52,10 +54,8 @@ extension AppModel {
 // MARK: - Cards
 
 /// A picture with its name under it. Clicking the picture does the main thing; the name always opens the item.
-struct Card: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
-    @Environment(\.softInk) private var soft
+/// This says what's on one. The Mac draws it with SwiftUI, and iOS with cells that take a phone much less work.
+struct Card {
     let item: Item
     var shape: Artwork.Shape?
     var width: CGFloat?
@@ -63,58 +63,84 @@ struct Card: View {
     var subtitle: String?
     var overview: String?
     var plays = false
-    var context: [Item] = []
+    /// What it's among, for photos and songs that lead on to the next one.
+    var context: () -> [Item] = { [] }
     var action: (() -> Void)?
     var extra: [ItemAction] = []
+    var isFromTop = false
+    /// Shows its name even where posters go without.
+    var isNamed = false
+    var hasMenu = true
+    /// The one that the page is about.
+    var isCurrent = false
+    var isRecording = false
+    var isDim = false
+
+    /// A poster says what it is by itself, and a missing one has the name in its place. Everything else needs its name.
+    @MainActor func showsName(_ model: AppModel) -> Bool { isNamed || model.preferences.showsNames || (shape ?? Artwork.shape(item)) != .poster || overview != nil }
+    @MainActor func isSelected(_ model: AppModel) -> Bool { model.selection.contains { $0.id == item.id } }
+    @MainActor func isMarkedWatched(_ model: AppModel) -> Bool { model.preferences.showsWatchedMarks && model.isPlayed(item) && !item.isAudio && item.type != "MusicAlbum" && item.type != "MusicArtist" }
+    @MainActor func url(_ model: AppModel, _ metrics: Metrics) -> URL? { model.client.flatMap { Artwork.url(item, shape ?? Artwork.shape(item), client: $0, width: Artwork.pixels(width ?? metrics.poster)) } }
+    @MainActor func menuItems(_ model: AppModel) -> [Item] { isSelected(model) && model.selection.count > 1 ? model.selection : [item] }
+
+    @MainActor func tap(picture: Bool, _ model: AppModel) {
+        if hasMenu, Platform.isSelecting || !model.selection.isEmpty { return model.toggleSelection(item) }
+        if picture, let action { return action() }
+        if picture, plays { return model.play(item) }
+        if item.isPhoto { return model.photo = PhotoShow(items: context().filter { $0.isPhoto }, item: item) }
+        if item.isAudio, case let context = context(), !context.isEmpty { return model.play(context, at: context.firstIndex { $0.id == item.id } ?? 0) }
+        if item.type == "Video", item.extraType != nil { return model.play(item) }
+        model.open(item)
+    }
+}
+
+#if os(macOS)
+struct CardView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    @Environment(\.softInk) private var soft
+    let card: Card
     @State private var hovering = false
 
+    init(_ card: Card) { self.card = card }
+
     var body: some View {
-        let shape = shape ?? Artwork.shape(item), radius = Theme.radius
-        let picture = width ?? metrics.poster
+        let item = card.item, shape = card.shape ?? Artwork.shape(item), radius = Theme.radius
         VStack(alignment: .leading, spacing: 0) {
-            Button { tap(picture: true) } label: {
+            Button { card.tap(picture: true, model) } label: {
                 ZStack {
-                    let url = model.client.flatMap { Artwork.url(item, shape, client: $0, width: Artwork.pixels(picture)) }
-                    Cover(item: item, url: url, hash: Artwork.hash(item, shape), contentMode: item.isChannel ? .fit : .fill, inset: item.isChannel ? 18 : 0)
-                    #if os(macOS)
-                    if plays { playMark }
-                    #else
-                    if plays { LinearGradient(gradient: .eased(.black, from: 0, to: 0.5), startPoint: UnitPoint(x: 0.5, y: 0.6), endPoint: .bottom) }
-                    #endif
+                    Cover(item: item, url: card.url(model, metrics), hash: Artwork.hash(item, shape), contentMode: item.isChannel ? .fit : .fill, alignment: card.isFromTop ? .top : .center, inset: item.isChannel ? 18 : 0)
+                    if card.plays { playMark }
                 }
                 .aspectRatio(shape.ratio, contentMode: .fit)
-                .overlay(alignment: .bottomLeading) {
-                    HStack(spacing: 9) {
-                        // There's no pointer to show it under, so a card that plays says so all the time.
-                        if !Platform.isMac, plays { Image(systemName: "play.fill").font(.system(size: 14)).foregroundStyle(.white).shadow(color: .black.opacity(0.5), radius: 4) }
-                        if let progress = model.progress(item), !item.isAudio { ProgressLine(value: progress) }
-                    }
-                    .padding(12)
-                }
+                .overlay(alignment: .bottomLeading) { if let progress = model.progress(item), !item.isAudio { ProgressLine(value: progress).padding(12) } }
                 .overlay(alignment: .topTrailing) { badge }
                 .overlay(alignment: .topLeading) {
-                    if !model.selection.isEmpty {
+                    if !model.selection.isEmpty, card.hasMenu {
                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle").font(.system(size: 25, weight: .medium))
                             .symbolRenderingMode(.palette).foregroundStyle(isSelected ? Theme.darkInk : Color.white, Theme.ink)
                             .background(Circle().fill(Color.black.opacity(isSelected ? 0 : 0.35))).shadow(color: .black.opacity(0.5), radius: 4)
                             .padding(10).transition(.opacity)
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: item.type == "MusicArtist" ? picture : radius, style: .continuous))
-                .overlay { if isSelected { RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Theme.ink, lineWidth: 3) } }
+                .clipShape(RoundedRectangle(cornerRadius: item.type == "MusicArtist" ? card.width ?? metrics.poster : radius, style: .continuous))
+                .overlay {
+                    if isSelected { RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Theme.ink, lineWidth: 3) }
+                    else if card.isCurrent { RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Theme.ink.opacity(0.85), lineWidth: 2) }
+                }
                 .scaleEffect(hovering ? 1.036 : 1)
                 .animation(.spring(response: 0.36, dampingFraction: 0.82), value: hovering)
             }
-            .buttonStyle(PlainPress(scale: 0.985) { if plays { model.prefetcher.press(item) } })
-            .accessibilityLabel(title ?? item.title)
-            .accessibilityHint(plays ? "Plays" : "Opens")
+            .buttonStyle(PlainPress(scale: 0.985) { if card.plays { model.prefetcher.press(item) } })
+            .accessibilityLabel(card.title ?? item.title)
+            .accessibilityHint(card.plays ? "Plays" : "Opens")
 
-            if showsName { Button { tap(picture: false) } label: {
+            if card.showsName(model) { Button { card.tap(picture: false, model) } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title ?? item.title).font(.ui(metrics.body, 600)).foregroundStyle(Theme.ink).lineLimit(1)
-                    let second = subtitle ?? item.subtitle
-                    if overview == nil { Text(second.isEmpty ? " " : second).font(.ui(metrics.body, 500)).foregroundStyle(soft).lineLimit(1) }
-                    if let overview {
+                    Text(card.title ?? item.title).font(.ui(metrics.body, 600)).foregroundStyle(Theme.ink).lineLimit(1)
+                    let second = card.subtitle ?? item.subtitle
+                    if card.overview == nil { Text(second.isEmpty ? " " : second).font(.ui(metrics.body, 500)).foregroundStyle(soft).lineLimit(1) }
+                    if let overview = card.overview {
                         Text(overview).font(.ui(metrics.body, 500)).foregroundStyle(soft).lineSpacing(2).lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading).padding(.top, 4)
                     }
                 }
@@ -124,30 +150,16 @@ struct Card: View {
             .buttonStyle(PlainPress(scale: 1))
             .accessibilityHidden(true) }
         }
-        .frame(width: width)
+        .frame(width: card.width)
+        .opacity(card.isDim ? 0.5 : 1)
         .onHover { hovering = $0; model.prefetcher.point(at: item, $0) }
         .onAppear { model.prefetcher.shown(item) }
         .onDisappear { model.prefetcher.hidden(item) }
-        .contextMenu { ItemMenu(items: menuItems, canSelect: true, extra: extra) }
-        #if os(macOS)
+        .contextMenu { if card.hasMenu { ItemMenu(items: card.menuItems(model), canSelect: true, extra: card.extra) } }
         .draggable(item.title)
-        #endif
     }
 
-    /// A poster says what it is by itself, and a missing one has the name in its place. Everything else needs its name.
-    private var showsName: Bool { model.preferences.showsNames || (shape ?? Artwork.shape(item)) != .poster || overview != nil }
-    private var isSelected: Bool { model.selection.contains { $0.id == item.id } }
-    private var menuItems: [Item] { isSelected && model.selection.count > 1 ? model.selection : [item] }
-
-    private func tap(picture: Bool) {
-        if Platform.isSelecting || !model.selection.isEmpty { return model.toggleSelection(item) }
-        if picture, let action { return action() }
-        if picture, plays { return model.play(item) }
-        if item.isPhoto { return model.photo = PhotoShow(items: context.filter { $0.isPhoto }, item: item) }
-        if item.isAudio, !context.isEmpty { return model.play(context, at: context.firstIndex { $0.id == item.id } ?? 0) }
-        if item.type == "Video", item.extraType != nil { return model.play(item) }
-        model.open(item)
-    }
+    private var isSelected: Bool { card.isSelected(model) }
 
     private var playMark: some View {
         Image(systemName: "play.fill").font(.system(size: 23, weight: .medium)).foregroundStyle(.white)
@@ -158,15 +170,18 @@ struct Card: View {
     }
 
     @ViewBuilder private var badge: some View {
-        if model.preferences.showsWatchedMarks, model.isPlayed(item), !item.isAudio, item.type != "MusicAlbum", item.type != "MusicArtist" {
+        if card.isRecording {
+            Circle().fill(Theme.recording).frame(width: 12, height: 12).padding(12).accessibilityLabel("Set to record")
+        } else if card.isMarkedWatched(model) {
             Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.darkInk)
                 .frame(width: 24, height: 24).background(Theme.ink, in: Circle()).padding(9)
                 .accessibilityLabel("Watched")
-        } else if Downloads.shared.progress(for: item.id) != nil {
+        } else if Downloads.shared.isComing(card.item.id) {
             Spinner(size: 20).padding(10)
         }
     }
 }
+#endif
 
 struct ProgressLine: View {
     let value: Double
@@ -241,14 +256,15 @@ extension AppModel {
 // MARK: - Rows
 
 /// A titled line of cards that scrolls sideways.
-struct Row<Data: RandomAccessCollection, Label: View, Cell: View>: View where Data.Element: Identifiable {
+struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: Identifiable, Data.Index == Int {
     @Environment(\.metrics) private var metrics
     let data: Data
     let cellWidth: CGFloat
     /// The item to start at, such as the next episode of a season.
     var start: Data.Element.ID?
     @ViewBuilder var label: Label
-    @ViewBuilder var cell: (Data.Element) -> Cell
+    var cell: (Data.Element) -> Card
+    #if os(macOS)
     @State private var position = ScrollPosition(edge: .leading)
     @State private var reach = Reach()
 
@@ -261,7 +277,7 @@ struct Row<Data: RandomAccessCollection, Label: View, Cell: View>: View where Da
             HStack(spacing: 2) {
                 label
                 Spacer(minLength: 20)
-                if Platform.isMac, reach.view > 0, length > reach.view + 4 {
+                if reach.view > 0, length > reach.view + 4 {
                     IconButton("chevron.left", "Back", size: 16, box: 34) { page(-1) }.opacity(reach.offset > 4 ? 1 : 0.3).disabled(reach.offset <= 4)
                     IconButton("chevron.right", "Forward", size: 16, box: 34) { page(1) }
                         .opacity(reach.offset + reach.view < length - 4 ? 1 : 0.3).disabled(reach.offset + reach.view >= length - 4)
@@ -272,7 +288,7 @@ struct Row<Data: RandomAccessCollection, Label: View, Cell: View>: View where Da
             .frame(height: 34)
 
             ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: metrics.gap) { ForEach(data) { element in cell(element).id(element.id) } }
+                LazyHStack(alignment: .top, spacing: metrics.gap) { ForEach(data) { element in CardView(cell(element)).id(element.id) } }
                     .scrollTargetLayout()
                     .padding(.vertical, 8)
             }
@@ -295,6 +311,41 @@ struct Row<Data: RandomAccessCollection, Label: View, Cell: View>: View where Da
         let target = min(max(0, card * step), length - reach.view)
         withAnimation(.spring(response: 0.5, dampingFraction: 0.95)) { position.scrollTo(x: target) }
     }
+    #else
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 0) { label; Spacer(minLength: 20) }.buttonStyle(.plain).padding(.horizontal, metrics.margin).frame(height: 34)
+            let first = data.startIndex
+            CardStrip(ids: data.map { AnyHashable($0.id) }, start: start.flatMap { id in data.firstIndex { $0.id == id } }.map { $0 - first }, width: cellWidth) { cell(data[first + $0]) }.padding(.bottom, 8)
+        }
+    }
+    #endif
+}
+
+/// Rows one under the other. The Mac makes them as they come into view. A phone would stumble over that while it scrolls, so there
+/// the ones below the first screen are made ahead, one at a time, as soon as the page is still.
+struct RowStack<Line: Identifiable, Content: View>: View {
+    @Environment(\.metrics) private var metrics
+    let lines: [Line]
+    @ViewBuilder var row: (Line) -> Content
+    init(_ lines: [Line], @ViewBuilder row: @escaping (Line) -> Content) { self.lines = lines; self.row = row }
+
+    #if os(macOS)
+    var body: some View { LazyVStack(alignment: .leading, spacing: metrics.rowSpacing) { ForEach(lines) { row($0) } } }
+    #else
+    @Environment(\.isSettledPage) private var isSettled
+    @State private var ready = 3
+    var body: some View {
+        VStack(alignment: .leading, spacing: metrics.rowSpacing) { ForEach(lines.prefix(ready)) { row($0) } }
+            .task(id: isSettled ? lines.count : 0) {
+                while isSettled, ready < lines.count {
+                    try? await Task.sleep(for: .milliseconds(40))
+                    if Task.isCancelled { return }
+                    ready += 1
+                }
+            }
+    }
+    #endif
 }
 
 struct RowTitle: View {
@@ -346,15 +397,71 @@ struct EmptyMessage: View {
     }
 }
 
-/// A grid of cards that fills the page.
-struct CardGrid<Content: View>: View {
+/// A grid of cards that fills the page. It's for short lists on iOS, where a long one goes in a `GridPage`.
+struct CardGrid: View {
+    var width: CGFloat
+    let ids: [AnyHashable]
+    let cell: (Int) -> Card
+    #if os(macOS)
+    @Environment(\.metrics) private var metrics
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: width), spacing: metrics.gap, alignment: .top)], alignment: .leading, spacing: metrics.gridSpacing) {
+            ForEach(Array(ids.enumerated()), id: \.element) { index, _ in CardView(cell(index)) }
+        }
+    }
+    #else
+    var body: some View { CardBlock(ids: ids, minimum: width, cell: cell) }
+    #endif
+}
+
+/// A page with a long grid of cards under whatever comes first on it.
+struct GridPage<Header: View>: View {
     @Environment(\.metrics) private var metrics
     var width: CGFloat
-    @ViewBuilder var content: Content
-    private var gap: CGFloat { metrics.isCompact ? 12 : metrics.gap }
+    let shape: Artwork.Shape
+    let count: Int
+    /// Which card is where. Without it, places stand for themselves.
+    var ids: [String]?
+    var goTo: GridPlace?
+    @ViewBuilder var header: Header
+    /// The card at a place, or nothing while it's on its way.
+    let cell: (Int) -> Card?
+    #if os(macOS)
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: metrics.isCompact ? width * 0.8 : width), spacing: gap, alignment: .top)], alignment: .leading, spacing: min(44, max(metrics.isCompact ? 20 : 26, metrics.width * 0.023))) { content }
+        ScrollViewReader { reader in
+            PageScroll {
+                VStack(alignment: .leading, spacing: 22) {
+                    header
+                    if count > 0 {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: width), spacing: metrics.gap, alignment: .top)], alignment: .leading, spacing: metrics.gridSpacing) {
+                            if let ids { ForEach(Array(ids.enumerated()), id: \.element) { index, _ in place(index) } }
+                            else { ForEach(0 ..< count, id: \.self) { place($0) } }
+                        }
+                    }
+                }
+                .padding(.horizontal, metrics.margin)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onChange(of: goTo?.asked) { if let goTo { withAnimation(.easeOut(duration: 0.3)) { reader.scrollTo(goTo.index, anchor: .center) } } }
+        }
     }
+
+    @ViewBuilder private func place(_ index: Int) -> some View { if let card = cell(index) { CardView(card) } else { Placeholder(shape: shape) } }
+    #else
+    var body: some View { CardPage(count: count, ids: ids, minimum: width, shape: shape, goTo: goTo, header: header, cell: cell) }
+    #endif
+}
+
+/// A place in a grid that should come into view.
+@MainActor @Observable
+final class GridPlace {
+    private(set) var asked = 0
+    @ObservationIgnored private(set) var index = 0
+    func go(to index: Int) { self.index = index; asked += 1 }
+}
+
+extension Metrics {
+    var gridSpacing: CGFloat { min(44, max(isCompact ? 20 : 26, width * 0.023)) }
 }
 
 extension Metrics {

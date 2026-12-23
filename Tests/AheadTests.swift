@@ -206,9 +206,11 @@ import XCTest
         model.prefetcher.shown(film(1))
         model.prefetcher.shown(film(2))
         model.prefetcher.hidden(film(2))
-        let done = await eventually { (10 ..< 20).allSatisfy { self.asked(server, "Items/movie-\($0)") != nil } }
+        // The page itself: its pictures are asked for on their own.
+        func page(_ number: Int) -> Int? { server.requests.firstIndex { $0.path.hasSuffix("Items/movie-\(number)") } }
+        let done = await eventually { (10 ..< 20).allSatisfy { page($0) != nil } }
         XCTAssertTrue(done)
-        let first = try XCTUnwrap(asked(server, "Items/movie-1")), other = try XCTUnwrap(asked(server, "Items/movie-12"))
+        let first = try XCTUnwrap(page(1)), other = try XCTUnwrap(page(12))
         XCTAssertLessThan(first, other)
         XCTAssertNil(asked(server, "PlaybackInfo"))
     }

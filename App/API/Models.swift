@@ -520,12 +520,6 @@ extension Item {
     var videoStream: MediaStream? { mediaSources?.first?.video ?? mediaStreams?.first { $0.type == "Video" } }
 }
 
-extension MediaSource {
-    /// Whether mpv gets ready for the small window from the start, by drawing the subtitles into the picture all along.
-    /// It can't for a file that doesn't say what its colours are, and HDR is better left alone.
-    var isReadyForSmallWindow: Bool { video.map { $0.colorTransfer != nil && !$0.isHDR } ?? false }
-}
-
 extension MediaStream {
     var isHDR: Bool { videoRange == "HDR" || ["smpte2084", "arib-std-b67"].contains(colorTransfer ?? "") }
 

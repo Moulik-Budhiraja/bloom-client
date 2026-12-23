@@ -15,7 +15,7 @@ final class PlaybackTests: XCTestCase {
             guard let id = words.first(where: { $0.contains("-") }) else { return request.path == "/GetUtcTime" ? .status(500) : .json("{}") }
             let seconds = Int(id.split(separator: "-").last ?? "") ?? 1
             let kind = id.hasPrefix("song") ? "Audio" : id.hasPrefix("episode") ? "Episode" : "Movie"
-            let item = #"{"Id":"\#(id)","Name":"\#(id)","Type":"\#(kind)","RunTimeTicks":\#(seconds * 10_000_000)}"#
+            let item = #"{"Id":"\#(id)","Name":"\#(id)","Type":"\#(kind)","RunTimeTicks":\#(seconds * 10_000_000)\#(id.contains("moved") ? #","UserData":{"PlaybackPositionTicks":200000000,"LastPlayedDate":"2026-02-02T00:00:00Z"}"# : "")}"#
             if request.path.hasSuffix("/PlaybackInfo") {
                 let converts = (request.json["EnableDirectPlay"] as? Bool) == false
                 let ticks = sourceTicks ?? Int64(seconds) * 10_000_000
@@ -75,6 +75,32 @@ final class PlaybackTests: XCTestCase {
         XCTAssertTrue(changed)
         XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing/Stopped")), ["song-30"])
         XCTAssertEqual(manager.entry?.item.id, "songb-30")
+    }
+
+    /// The page can still show what was saved the last time, while the film has been watched on another device since.
+    func testAFilmWatchedElsewhereGoesOnFromThere() async throws {
+        let server = try server()
+        start(server)
+        manager.preferences.resumeRewind = 0
+        var film = item("movie-moved-30")
+        film.userData = UserData(playbackPositionTicks: 50_000_000, lastPlayedDate: "2026-01-01T00:00:00Z")
+        manager.play(film)
+        let moved = await eventually { self.manager.position > 20.3 }
+        XCTAssertTrue(moved)
+        XCTAssertLessThan(manager.position, 25)
+        // Closed here a moment ago: the server may not have that yet, and the page does.
+        manager.stop()
+        film.userData?.playbackPositionTicks = 100_000_000
+        manager.play(film)
+        let again = await eventually { self.manager.position > 10.3 && self.manager.position < 15 }
+        XCTAssertTrue(again)
+        // A page that's newer than the server's answer is right as well.
+        manager.stop()
+        var other = item("movie-movedb-30")
+        other.userData = UserData(playbackPositionTicks: 50_000_000, lastPlayedDate: "2026-03-03T00:00:00Z")
+        manager.play(other)
+        let newer = await eventually { self.manager.position > 5.3 && self.manager.position < 9 }
+        XCTAssertTrue(newer)
     }
 
     /// Opening a film ahead of time is nobody's business but ours, and playing it then uses what's open.

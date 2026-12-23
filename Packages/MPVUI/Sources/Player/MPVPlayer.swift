@@ -243,7 +243,13 @@ public final class MPVPlayer {
             storedPictureInPicture?.invalidate()
             textSubtitleSnapshots.terminate()
             playbackEvents.terminate()
-            engine?.shutdownSynchronously()
+            // Closing waits for the decoder and the connection, which would hold up whatever is on the screen by then.
+            // The session keeps its layers until it's closed, and they're let go of on the main thread.
+            guard let engine else { return }
+            DispatchQueue.global(qos: .utility).async {
+                engine.shutdownSynchronously()
+                DispatchQueue.main.async { withExtendedLifetime(engine) {} }
+            }
         }
     }
 

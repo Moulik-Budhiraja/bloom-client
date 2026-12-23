@@ -1,3 +1,4 @@
+import Synchronization
 import XCTest
 @testable import Bloom
 
@@ -88,4 +89,98 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(saved.skipForward, 45)
         XCTAssertEqual(saved.skipBack, Settings().skipBack)
     }
+
+    /// A connection that breaks in the middle goes on by itself, from where it was.
+    func testABrokenDownloadGoesOn() async throws {
+        let body = Data((0 ..< 4_000_000).map { UInt8(truncatingIfNeeded: $0 / 7) }), wasBroken = Mutex(false)
+        let server = try FakeServer { request in
+            guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":4000000}]}"#) }
+            let isFirst = wasBroken.withLock { broken in defer { broken = true }; return !broken }
+            return .file(body, breaksAt: isFirst ? 1_500_000 : nil)
+        }
+        let downloads = Downloads(folder: folder)
+        downloads.waits = [0.5, 0.5]
+        downloads.account = "one"
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        let done = await ready(downloads, ["e1"])
+        XCTAssertTrue(done)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e1"))), body)
+        XCTAssertNotNil(server.requests(to: "/Items/e1/Download").last?.range, "only the rest should be asked for")
+    }
+
+    /// What was added without a connection starts once there is one.
+    func testDownloadsWaitForTheServer() async throws {
+        let downloads = Downloads(folder: folder), nowhere = JellyfinClient(base: URL(string: "http://127.0.0.1:9")!, token: "t", userID: "11111111", version: "12.4.0")
+        downloads.account = "one"
+        downloads.add([Item(id: "e1"), Item(id: "e2")], client: nowhere)
+        let failed = await eventually { downloads.entries.count == 2 && downloads.entries.allSatisfy { $0.failed != nil } }
+        XCTAssertTrue(failed)
+        let server = try server()
+        downloads.connect(client(server, "11111111"))
+        let done = await ready(downloads, ["e1", "e2"])
+        XCTAssertTrue(done)
+    }
+
+    /// Removing one that hasn't been looked up yet leaves everything else alone.
+    func testRemovingBeforeItStarts() async throws {
+        let server = try server(), downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        _ = await ready(downloads, ["e1"])
+        downloads.add([Item(id: "e2")], client: client(server, "11111111"))
+        downloads.remove(item: "e2")
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNotNil(downloads.file(for: "e1"))
+        XCTAssertNil(downloads.entry(for: "e2"))
+    }
+
+    func testTheWholeLineTakenTogether() async throws {
+        let server = try server(), downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        XCTAssertNil(downloads.overview)
+        downloads.add([Item(id: "e1"), Item(id: "e2")], client: client(server, "11111111"))
+        XCTAssertEqual(downloads.overview?.count, 2)
+        XCTAssertEqual(downloads.overview?.isOver, false)
+        _ = await ready(downloads, ["e1", "e2"])
+        XCTAssertEqual(downloads.overview?.done, 2)
+        XCTAssertEqual(downloads.overview?.isOver, true)
+        XCTAssertEqual(downloads.overview?.share, 1)
+        // The next one starts a new line.
+        downloads.add([Item(id: "e3")], client: client(server, "11111111"))
+        XCTAssertEqual(downloads.overview?.count, 1)
+        _ = await ready(downloads, ["e3"])
+    }
+
+    func testNamesForSeveral() {
+        func episode(_ show: String) -> Item { var item = Item(id: UUID().uuidString, type: "Episode"); item.seriesName = show; return item }
+        func movie(_ name: String) -> Item { var item = Item(id: name, type: "Movie"); item.name = name; return item }
+        XCTAssertEqual(Downloads.name([episode("Andor")]), "Andor")
+        XCTAssertEqual(Downloads.name([episode("Andor"), episode("Andor")]), "Andor")
+        XCTAssertEqual(Downloads.name([episode("Andor"), episode("Severance")]), "2 downloads")
+        XCTAssertEqual(Downloads.name([movie("Dune")]), "Dune")
+        XCTAssertEqual(Downloads.name([movie("Dune"), movie("Her")]), "2 movies")
+    }
+
+    func testPace() throws {
+        var pace = Downloads.Pace()
+        let start = Date()
+        XCTAssertNil(pace.perSecond)
+        for second in 0 ... 40 { pace.add(1000, at: start + Double(second)) }
+        XCTAssertEqual(try XCTUnwrap(pace.perSecond), 1000, accuracy: 1)
+    }
+
+    #if os(iOS)
+    /// The bar runs by itself, so it's only corrected when it's wrong.
+    func testTheLockScreenIsToldOnlyWhatItNeeds() {
+        let now = Date()
+        func overview(_ share: Double, _ left: Double?, done: Int = 0) -> Downloads.Overview { .init(title: "Dune", done: done, count: 2, failed: 0, share: share, left: left, isOver: false, isVideo: true) }
+        let first = DownloadActivity.state(overview(0.5, 100), now: now)
+        XCTAssertEqual(try XCTUnwrap(first.began).timeIntervalSince(now), -100, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(first.ends).timeIntervalSince(now), 100, accuracy: 0.01)
+        XCTAssertFalse(DownloadActivity.isWorthSending(DownloadActivity.state(overview(0.55, 90), now: now + 10), after: first, now: now + 10))
+        XCTAssertTrue(DownloadActivity.isWorthSending(DownloadActivity.state(overview(0.52, 180), now: now + 10), after: first, now: now + 10))
+        XCTAssertTrue(DownloadActivity.isWorthSending(DownloadActivity.state(overview(0.55, 90, done: 1), now: now + 10), after: first, now: now + 10))
+        XCTAssertNil(DownloadActivity.state(overview(0.1, nil), now: now).ends)
+    }
+    #endif
 }

@@ -36,8 +36,19 @@ final class MPVSampleBufferPictureInPictureController: NSObject {
 
     var allowsAutomaticStartFromInline = false {
         didSet {
-            refreshNativeCompositionPolicy()
+            platformController?.canStartPictureInPictureAutomaticallyFromInline = allowsAutomaticStartFromInline
         }
+    }
+
+    /// Whether the subtitles mpv draws are put into the picture while it's in the small window. That redraws every frame, so it's
+    /// only done there, and never for a video it can't be done for.
+    var composesSubtitles = true {
+        didSet { if composesSubtitles != oldValue { refreshNativeCompositionPolicy() } }
+    }
+
+    /// The app is about to leave the screen, and the small window may be about to open by itself.
+    var isAboutToStart = false {
+        didSet { if isAboutToStart != oldValue { refreshNativeCompositionPolicy() } }
     }
 
     private weak var player: MPVPlayer?
@@ -165,7 +176,6 @@ final class MPVSampleBufferPictureInPictureController: NSObject {
                 compositionRequest = nil
                 compositionReady = false
                 compositionFailed = false
-                platformController?.canStartPictureInPictureAutomaticallyFromInline = false
             }
             lastPlaybackState = value
             platformController?.requiresLinearPlayback = !value.isSeekable
@@ -218,15 +228,8 @@ final class MPVSampleBufferPictureInPictureController: NSObject {
             else {
                 return
             }
-            guard accepted else {
-                self.didFailToStartPictureInPicture(
-                    error: MPVPlayerError.pictureInPictureFailed(
-                        operation: .start,
-                        message: "The native subtitle output could not prepare Picture in Picture."
-                    )
-                )
-                return
-            }
+            // The video matters more than its subtitles, so it starts without them rather than not at all.
+            _ = accepted
 
             self.startPreparationTask = nil
             controller?.startPictureInPicture()
@@ -400,9 +403,8 @@ final class MPVSampleBufferPictureInPictureController: NSObject {
             return
         }
 
-        let requested = isRenderingInPictureInPicture || allowsAutomaticStartFromInline
-        platformController?.canStartPictureInPictureAutomaticallyFromInline =
-            allowsAutomaticStartFromInline && compositionReady && compositionRequest == true
+        let requested = composesSubtitles && (isRenderingInPictureInPicture || isAboutToStart)
+        platformController?.canStartPictureInPictureAutomaticallyFromInline = allowsAutomaticStartFromInline
         if compositionRequest == requested, compositionReady || compositionTask != nil || compositionFailed {
             return
         }
@@ -425,10 +427,6 @@ final class MPVSampleBufferPictureInPictureController: NSObject {
             self.compositionReady = accepted
             self.compositionFailed = !accepted
             self.compositionTask = nil
-            // Automatic PiP is enabled only after the video-only source has a
-            // composited frame. Keeping that mode armed avoids a background race.
-            self.platformController?.canStartPictureInPictureAutomaticallyFromInline =
-                self.allowsAutomaticStartFromInline && requested && accepted
             return accepted
         }
     }

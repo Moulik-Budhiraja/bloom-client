@@ -7,11 +7,16 @@ struct MobileApp: App {
     @State private var model = AppModel()
 
     var body: some Scene {
-        WindowGroup { RootView().environment(model) }
+        WindowGroup { RootView().environment(model).onOpenURL { model.follow($0) } }
     }
 }
 
 final class MobileDelegate: NSObject, UIApplicationDelegate {
+    func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        DownloadActivity.shared.start()
+        return true
+    }
+
     func application(_: UIApplication, supportedInterfaceOrientationsFor _: UIWindow?) -> UIInterfaceOrientationMask { Orientation.allowed }
 
     func application(_: UIApplication, handleEventsForBackgroundURLSession _: String, completionHandler: @escaping () -> Void) { Downloads.shared.caughtUp = completionHandler }
@@ -78,6 +83,8 @@ struct MobileSetup: ViewModifier {
                 model.show("Bloom \(new.version) is ready", answers: [.init(title: "Install") { Updates.shared.install() }, .init(title: "Later") {}])
             }
             .onChange(of: phase) { _, new in
+                model.playback.leaving(new != .active)
+                if new == .active { DownloadActivity.shared.opened(); model.playback.cameBack() }
                 if new == .background { wasAway = true; model.prefetcher.away(true); Task { await wentAway() } }
                 if new == .active, wasAway {
                     wasAway = false

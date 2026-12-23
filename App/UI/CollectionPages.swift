@@ -16,7 +16,8 @@ struct CollectionPage: View {
     struct Contents: Codable, Equatable, Sendable { var item: Item; var items: [Item] }
 
     var body: some View {
-        PageScroll {
+        let items = data.value?.items ?? []
+        GridPage(width: metrics.poster, shape: .poster, count: items.count, ids: items.map(\.id)) {
             VStack(alignment: .leading, spacing: 22) {
                 AdaptiveStack(alignment: .firstTextBaseline, spacing: metrics.isCompact ? 4 : 18) {
                     PageTitle(data.value?.item.title ?? initial.title)
@@ -33,13 +34,12 @@ struct CollectionPage: View {
                 if let overview = data.value?.item.overview, !overview.isEmpty {
                     Text(overview).font(.ui(metrics.reading * 0.85, 480)).lineSpacing(5).foregroundStyle(Theme.ink).frame(maxWidth: 900, alignment: .leading).padding(.bottom, 12)
                 }
-                if let items = data.value?.items {
-                    if items.isEmpty { EmptyMessage(text: "There's nothing in this collection yet.") }
-                    CardGrid(width: metrics.poster) { ForEach(items) { item in Card(item: item, shape: .poster, extra: model.canEditCollections ? [ItemAction(title: "Remove from this collection") { remove(item) }] : []) } }
-                }
+                if data.value?.items.isEmpty == true { EmptyMessage(text: "There's nothing in this collection yet.") }
             }
-            .padding(.horizontal, metrics.margin)
             .frame(maxWidth: .infinity, alignment: .leading)
+        } cell: { index in
+            let item = items[index]
+            return Card(item: item, shape: .poster, extra: model.canEditCollections ? [ItemAction(title: "Remove from this collection") { remove(item) }] : [])
         }
         .task(id: model.revision) {
             guard let client = model.client else { return }
@@ -139,7 +139,7 @@ struct PersonPage: View {
                 if let work = data.value {
                     if !work.movies.isEmpty { Row(data: work.movies, cellWidth: metrics.poster, label: { RowTitle("Movies") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
                     if !work.shows.isEmpty { Row(data: work.shows, cellWidth: metrics.poster, label: { RowTitle("Shows") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
-                    if !work.episodes.isEmpty { Row(data: work.episodes, cellWidth: metrics.still, label: { RowTitle("Episodes") }) { WatchCard(item: $0, width: metrics.still) } }
+                    if !work.episodes.isEmpty { Row(data: work.episodes, cellWidth: metrics.still, label: { RowTitle("Episodes") }) { .watch($0, width: metrics.still, model) } }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -196,36 +196,41 @@ struct FavoritesPage: View {
                     if shelves.isEmpty { EmptyMessage(text: "Anything you mark with a heart shows up here.").padding(.horizontal, metrics.margin) }
                     ForEach(shelves) { shelf in
                         let shape: Artwork.Shape = shelf.id == "Episode" || shelf.id == "Video,MusicVideo" ? .wide : Artwork.shape(shelf.items[0]), width = shelf.id == "People" ? metrics.person : metrics.card(shape)
-                        Row(data: shelf.items, cellWidth: width, label: { RowTitle(shelf.library.title) }) { item in
-                            if item.type == "Episode" { WatchCard(item: item, width: width) } else { Card(item: item, shape: shape, width: width, plays: item.type == "Video" || item.type == "MusicVideo", context: shelf.items) }
-                        }
+                        Row(data: shelf.items, cellWidth: width, label: { RowTitle(shelf.library.title) }) { card($0, among: shelf.items, shape, width) }
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task(id: model.revision) {
-            guard let client = model.client else { return }
-            await data.load("favorites/" + client.userID) {
-                let kinds = [("Movies", "Movie"), ("Shows", "Series"), ("Episodes", "Episode"), ("Collections", "BoxSet"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"), ("Artists", "Artists"),
-                             ("Songs", "Audio"), ("Playlists", "Playlist"), ("Books", "Book,AudioBook"), ("Photos", "Photo"), ("Channels", "Channels"), ("People", "People")]
-                return try await withThrowingTaskGroup(of: (Int, HomeData.Shelf).self) { group in
-                    for (index, kind) in kinds.enumerated() {
-                        group.addTask {
-                            let items: [Item]
-                            switch kind.1 {
-                            case "Artists": items = (try? await client.artists(parent: nil, albumArtistsOnly: false, query: ["isFavorite": "true"]).items) ?? []
-                            case "Channels": items = (try? await client.channels(favorites: true)) ?? []
-                            case "People": items = (try? await client.get("/Persons", ["userId": client.userID, "isFavorite": "true"], as: ItemsResult.self).items) ?? []
-                            default: items = try await client.items(["filters": "IsFavorite", "recursive": "true", "includeItemTypes": kind.1, "sortBy": "SortName", "limit": "200"]).items
-                            }
-                            return (index, HomeData.Shelf(library: Item(id: kind.1, name: kind.0), items: items))
+        .task(id: model.revision) { await load() }
+    }
+
+    private func card(_ item: Item, among items: [Item], _ shape: Artwork.Shape, _ width: CGFloat) -> Card {
+        if item.type == "Episode" { return .watch(item, width: width, model) }
+        return Card(item: item, shape: shape, width: width, plays: item.type == "Video" || item.type == "MusicVideo", context: { items })
+    }
+
+    private func load() async {
+        guard let client = model.client else { return }
+        await data.load("favorites/" + client.userID) {
+            let kinds = [("Movies", "Movie"), ("Shows", "Series"), ("Episodes", "Episode"), ("Collections", "BoxSet"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"), ("Artists", "Artists"),
+                         ("Songs", "Audio"), ("Playlists", "Playlist"), ("Books", "Book,AudioBook"), ("Photos", "Photo"), ("Channels", "Channels"), ("People", "People")]
+            return try await withThrowingTaskGroup(of: (Int, HomeData.Shelf).self) { group in
+                for (index, kind) in kinds.enumerated() {
+                    group.addTask {
+                        let items: [Item]
+                        switch kind.1 {
+                        case "Artists": items = (try? await client.artists(parent: nil, albumArtistsOnly: false, query: ["isFavorite": "true"]).items) ?? []
+                        case "Channels": items = (try? await client.channels(favorites: true)) ?? []
+                        case "People": items = (try? await client.get("/Persons", ["userId": client.userID, "isFavorite": "true"], as: ItemsResult.self).items) ?? []
+                        default: items = try await client.items(["filters": "IsFavorite", "recursive": "true", "includeItemTypes": kind.1, "sortBy": "SortName", "limit": "200"]).items
                         }
+                        return (index, HomeData.Shelf(library: Item(id: kind.1, name: kind.0), items: items))
                     }
-                    var found: [(Int, HomeData.Shelf)] = []
-                    for try await entry in group where !entry.1.items.isEmpty { found.append(entry) }
-                    return found.sorted { $0.0 < $1.0 }.map(\.1)
                 }
+                var found: [(Int, HomeData.Shelf)] = []
+                for try await entry in group where !entry.1.items.isEmpty { found.append(entry) }
+                return found.sorted { $0.0 < $1.0 }.map(\.1)
             }
         }
     }

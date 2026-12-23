@@ -3,12 +3,14 @@ import Network
 
 /// A tiny HTTP server that answers like Jellyfin, for tests that need one.
 final class FakeServer: @unchecked Sendable {
-    struct Request: Sendable { let method: String; let path: String; let query: [String: String]; let body: Data
+    struct Request: Sendable { let method: String; let path: String; let query: [String: String]; let body: Data; var range: String?
         var json: [String: Any] { (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:] }
     }
     enum Reply: Sendable { case json(String), data(Data), status(Int)
         /// Promises everything and goes away after so many bytes.
         case cut(Data, after: Int)
+        /// A file as Jellyfin sends it for downloading, which breaks off at some point if it's told to.
+        case file(Data, breaksAt: Int?)
     }
 
     private let listener: NWListener
@@ -50,7 +52,7 @@ final class FakeServer: @unchecked Sendable {
             guard body.count >= Int(header("content-length") ?? "") ?? 0 else { return isDone ? connection.cancel() : read(connection, all) }
             let words = lines[0].split(separator: " "), parts = URLComponents(string: String(words[1]))
             let query = Dictionary((parts?.queryItems ?? []).map { ($0.name, $0.value ?? "") }) { $1 }
-            let request = Request(method: String(words[0]), path: parts?.path ?? "", query: query, body: Data(body))
+            let request = Request(method: String(words[0]), path: parts?.path ?? "", query: query, body: Data(body), range: header("range"))
             lock.withLock { self.seen.append(request) }
             connection.send(content: response(answer(request), range: header("range")), completion: .contentProcessed { _ in connection.cancel() })
         }
@@ -67,6 +69,10 @@ final class FakeServer: @unchecked Sendable {
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             guard start < limit else { return make(503, "text/html", Data()) }
             return Data("HTTP/1.1 206 X\r\nContent-Type: application/octet-stream\r\nContent-Length: \(data.count - start)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n\r\n".utf8) + data[start ..< limit]
+        case let .file(data, limit):
+            let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
+            let head = range == nil ? "200 OK" : "206 X", part = range == nil ? "" : "Content-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n"
+            return Data("HTTP/1.1 \(head)\r\nContent-Type: video/x-matroska\r\nContent-Length: \(data.count - start)\r\nLast-Modified: Tue, 22 Dec 2026 10:00:00 GMT\r\nETag: \"one\"\r\nConnection: close\r\nAccept-Ranges: bytes\r\n\(part)\r\n".utf8) + data[start ..< (limit ?? data.count)]
         case let .data(data):
             guard let range, let start = Int(range.dropFirst(6).prefix { $0.isNumber }), start < data.count else { return make(200, "application/octet-stream", data, "Accept-Ranges: bytes\r\n") }
             return make(206, "application/octet-stream", data.dropFirst(start), "Accept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n")

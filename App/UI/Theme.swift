@@ -7,6 +7,7 @@ enum Theme {
     /// Secondary text over artwork, which needs a little more contrast.
     static let softOnArt = ink.opacity(0.78)
     static let darkInk = Color(red: 0.07, green: 0.07, blue: 0.07)
+    static let recording = Color(red: 0.86, green: 0.25, blue: 0.22)
     static let barHeight: CGFloat = 52
     static let radius: CGFloat = 7
 }
@@ -123,7 +124,7 @@ extension View {
     /// its last button, and the tap goes to what's behind. On the Mac the empty part of a row has to stay free for moving the window.
     @ViewBuilder func touchRow() -> some View {
         #if os(iOS)
-        contentShape(Rectangle())
+        contentShape(Rectangle()).accessibilityElement(children: .contain)
         #else
         self
         #endif

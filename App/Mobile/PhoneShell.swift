@@ -55,7 +55,6 @@ struct PhonePage: View {
             }
             .padding(.horizontal, metrics.margin)
             .frame(height: Theme.barHeight).touchRow().padding(.top, metrics.safe.top)
-            .accessibilityHidden(!isTop)
         }
     }
 
@@ -129,37 +128,6 @@ struct TabBar: View {
         }
         .buttonStyle(PlainPress(scale: 0.94))
         .accessibilityLabel(title).accessibilityAddTraits(isOn ? .isSelected : [])
-    }
-}
-
-/// Dragging from the left edge pulls the page away.
-struct EdgeSwipe: UIGestureRecognizerRepresentable {
-    let isEnabled: Bool
-    let move: (CGFloat) -> Void
-    let finish: (Bool) -> Void
-
-    func makeCoordinator(converter _: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
-    func makeUIGestureRecognizer(context: Context) -> UIScreenEdgePanGestureRecognizer {
-        let gesture = UIScreenEdgePanGestureRecognizer()
-        gesture.edges = .left
-        gesture.delegate = context.coordinator
-        return gesture
-    }
-
-    func updateUIGestureRecognizer(_ gesture: UIScreenEdgePanGestureRecognizer, context _: Context) { gesture.isEnabled = isEnabled || gesture.state == .changed }
-
-    func handleUIGestureRecognizerAction(_ gesture: UIScreenEdgePanGestureRecognizer, context _: Context) {
-        let x = max(0, gesture.translation(in: gesture.view).x), width = gesture.view?.bounds.width ?? 400
-        switch gesture.state {
-        case .changed: move(x)
-        case .ended: finish(x + gesture.velocity(in: gesture.view).x * 0.2 > width * 0.45)
-        case .cancelled, .failed: finish(false)
-        default: break
-        }
-    }
-
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        func gestureRecognizer(_: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool { other is UIPanGestureRecognizer }
     }
 }
 

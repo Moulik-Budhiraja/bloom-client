@@ -3,6 +3,7 @@ build/
 *.xcodeproj/
 App/Info.plist
 App/Mobile/Info.plist
+Activity/Info.plist
 xcuserdata/
 .build/
 design/

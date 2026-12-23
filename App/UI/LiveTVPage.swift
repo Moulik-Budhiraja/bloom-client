@@ -43,7 +43,7 @@ private struct OnNow: View {
                 ForEach(shelves) { shelf in
                     let isChannels = shelf.id == "channels", width = isChannels ? metrics.square : metrics.still
                     Row(data: shelf.items, cellWidth: width, label: { RowTitle(shelf.library.title) }) { item in
-                        if isChannels { Card(item: item, shape: .square, width: width, subtitle: item.currentProgram?.value.title ?? "", plays: true) } else { ProgramCard(program: item) }
+                        isChannels ? Card(item: item, shape: .square, width: width, subtitle: item.currentProgram?.value.title ?? "", plays: true) : .program(item, width: width, model)
                     }
                 }
             }
@@ -71,19 +71,13 @@ private struct OnNow: View {
     }
 }
 
-struct ProgramCard: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
-    let program: Item
-    var body: some View {
+extension Card {
+    @MainActor static func program(_ program: Item, width: CGFloat, _ model: AppModel) -> Card {
         let start = program.programStart, isOn = (start ?? .distantFuture) <= .now
         let when = start.map { isOn ? "Until \((program.programEnd ?? .now).formatted(date: .omitted, time: .shortened))" : $0.formatted(Calendar.current.isDateInToday($0) ? .dateTime.hour().minute() : .dateTime.weekday().hour().minute()) }
-        Card(item: program, shape: .wide, width: metrics.still, subtitle: [program.channelName, when].compactMap { $0 }.joined(separator: " · "), plays: isOn) {
+        return Card(item: program, shape: .wide, width: width, subtitle: [program.channelName, when].compactMap { $0 }.joined(separator: " · "), plays: isOn, action: {
             if isOn, let id = program.channelId { model.play(Item(id: id, name: program.channelName, type: "TvChannel")) } else { model.open(.detail(program)) }
-        }
-        .overlay(alignment: .topTrailing) {
-            if program.timerId != nil { Circle().fill(Color(red: 0.86, green: 0.25, blue: 0.22)).frame(width: 12, height: 12).padding(12).accessibilityLabel("Set to record") }
-        }
+        }, isRecording: program.timerId != nil)
     }
 }
 
@@ -319,8 +313,9 @@ private struct Recordings: View {
         VStack(alignment: .leading, spacing: 0) {
             if let list = items.value {
                 if list.isEmpty { EmptyMessage(text: "Nothing has been recorded yet.") }
-                CardGrid(width: metrics.still) {
-                    ForEach(list) { item in Card(item: item, shape: .wide, subtitle: [item.episodeTitle, item.status == "InProgress" ? "Recording now" : (item.programStart ?? item.added)?.formatted(.dateTime.day().month())].compactMap { $0 }.joined(separator: " · "), plays: true) }
+                CardGrid(width: metrics.still, ids: list.map(\.id)) { index in
+                    let item = list[index]
+                    return Card(item: item, shape: .wide, subtitle: [item.episodeTitle, item.status == "InProgress" ? "Recording now" : (item.programStart ?? item.added)?.formatted(.dateTime.day().month())].compactMap { $0 }.joined(separator: " · "), plays: true)
                 }
             }
         }

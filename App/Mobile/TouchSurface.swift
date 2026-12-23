@@ -67,6 +67,8 @@ struct TouchSurface: UIViewRepresentable {
         private var lastTap: (side: HorizontalEdge?, date: Date)?
         private var toggleTask: Task<Void, Never>?
         private var skipped = 0.0
+        /// Whether the controls were there before the first of two taps.
+        private var wasVisible = false
         private var heldSpeed: Double?
 
         init(_ model: AppModel, _ controls: PlayerControls) { self.model = model; self.controls = controls }
@@ -82,10 +84,14 @@ struct TouchSurface: UIViewRepresentable {
             let isAgain = lastTap.map { $0.side == side && Date().timeIntervalSince($0.date) < (skipped == 0 ? 0.3 : 0.75) } ?? false
             lastTap = (side, .now)
             toggleTask?.cancel()
-            if let side, isAgain { return skip(side) }
+            if let side, isAgain {
+                if skipped == 0, !wasVisible { controls.hide() }
+                return skip(side)
+            }
             skipped = 0
-            guard side != nil else { return toggle() }
-            // A second tap may still follow.
+            wasVisible = controls.isVisible
+            // The controls show at once. Hiding them waits, because a second tap may still follow.
+            guard side != nil, wasVisible else { return toggle() }
             toggleTask = Task {
                 try? await Task.sleep(for: .milliseconds(240))
                 if !Task.isCancelled { toggle() }

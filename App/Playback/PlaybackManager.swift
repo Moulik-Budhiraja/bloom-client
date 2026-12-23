@@ -48,8 +48,8 @@ final class PlaybackManager {
     private(set) var lyrics: Lyrics?
 
     var audioIndex: Int?
-    var subtitleIndex: Int?
-    var secondSubtitleIndex: Int?
+    var subtitleIndex: Int? { didSet { prepareSmallWindow() } }
+    var secondSubtitleIndex: Int? { didSet { prepareSmallWindow() } }
     var audioDelay = 0.0
     var subtitleDelay = 0.0
     private(set) var speed = 1.0
@@ -279,12 +279,40 @@ final class PlaybackManager {
 
     func pictureInPictureChanged(_ isOn: Bool) {
         guard isActive, isVideo else { return }
-        // The app draws plain subtitles over its own window only, so the small one needs mpv's. On iPhone and iPad mpv can fail
-        // to draw them into a picture that doesn't say what its colours are, which would end the video: that one goes without.
-        let canDraw = Platform.isMac || source?.video?.colorTransfer != nil
-        player?.setTextSubtitleInterceptionEnabled(!isOn || !canDraw)
+        // On iPhone and iPad the way back opens the player first, so a small window that's gone without it was closed with its own button.
+        if !isOn, !Platform.isMac, !showsPlayer, player?.pictureInPicture.lastError == nil { return stop() }
+        // The app draws plain subtitles over its own window only, so the small one needs mpv's.
+        player?.setTextSubtitleInterceptionEnabled(!isOn || !canDrawSubtitles)
         showsPlayer = !isOn
     }
+
+    /// On iPhone and iPad mpv can fail to draw subtitles into a picture that doesn't say what its colours are, which would end the video.
+    private var canDrawSubtitles: Bool { Platform.isMac || source?.video?.colorTransfer != nil }
+
+    /// Leaving the app carries any video on in the small window. Its subtitles are only drawn into the picture there, because doing that
+    /// for a whole film on the big screen takes more than a phone can keep up with.
+    private func prepareSmallWindow(of player: MPVPlayer? = nil) {
+        guard let small = (player ?? self.player)?.pictureInPicture else { return }
+        let composes = canDrawSubtitles && (subtitleIndex != nil || secondSubtitleIndex != nil)
+        if small.composesSubtitles != composes { small.composesSubtitles = composes }
+        if !small.allowsAutomaticStartFromInline { small.allowsAutomaticStartFromInline = true }
+    }
+
+    /// The app is leaving the screen, or is back.
+    func leaving(_ isLeaving: Bool) {
+        if isLeaving, !carriesOn { carriesOn = showsPlayer && isVideo }
+        guard let small = player?.pictureInPicture, isVideo || !isLeaving, small.isAboutToStart != isLeaving else { return }
+        small.isAboutToStart = isLeaving
+    }
+
+    /// A video that went into the small window because the app was left fills the screen again when it's back.
+    func cameBack() {
+        if carriesOn, isInPictureInPicture { showsPlayer = true; player?.pictureInPicture.stop() }
+        carriesOn = false
+    }
+
+    /// Whether the app was left in the middle of a video.
+    @ObservationIgnored var carriesOn = false
 
     private func beginPreparing(_ item: Item) {
         isPreparing = true
@@ -419,7 +447,7 @@ final class PlaybackManager {
                 item = detail
             } else if let detail = await full.value, generation == loadGeneration {
                 item = detail
-                if requested == nil, target.userData == nil, !target.isChannel { start = max(0, detail.resumePosition - Double(preferences.resumeRewind)) }
+                if requested == nil, !target.isChannel, hasMoved(target, to: detail) { start = max(0, detail.resumePosition - Double(preferences.resumeRewind)) }
             }
             guard generation == loadGeneration else { return }
 
@@ -469,6 +497,15 @@ final class PlaybackManager {
         }
     }
 
+    /// Whether the server knows of a newer place than the one in the list that was played from, because it was watched elsewhere since.
+    private func hasMoved(_ listed: Item, to current: Item) -> Bool {
+        guard let known = listed.userData else { return true }
+        // What was only just closed here may not have reached the server yet.
+        if let stopped, stopped.id == listed.id, Date().timeIntervalSince(stopped.date) < 15 { return false }
+        func date(_ data: UserData?) -> Date { data?.lastPlayedDate.flatMap(parseDate) ?? .distantPast }
+        return date(current.userData) > date(known)
+    }
+
     private func loadExtras(_ client: JellyfinClient, target: Item, generation: Int) {
         Task {
             if target.isVideo {
@@ -487,9 +524,18 @@ final class PlaybackManager {
                 let images = await PreviewImages.make(client: client, item: item, source: source, file: previewFile(client, item: target, source: source))
                 guard generation == loadGeneration else { return }
                 previews = images
-                try? await Task.sleep(for: .seconds(3))
-                if generation == loadGeneration { images?.fill() }
+                fillPreviews()
             }
+        }
+    }
+
+    /// Takes pictures along the timeline ahead of time, but only while that costs the film nothing: on a Mac once enough of it is
+    /// buffered, and on a phone or tablet while it's paused, where another decoder at work beside the film's costs it frames.
+    private func fillPreviews() {
+        let isHere = item.map { Downloads.shared.file(for: $0.id) != nil } ?? false
+        previews?.fill { [weak self] in
+            guard let self else { return false }
+            return Platform.isMac ? isHere || bufferedEnd - position > min(45, duration - position - 5) : isPaused
         }
     }
 
@@ -549,7 +595,7 @@ final class PlaybackManager {
     private func preparedPlayer(for source: MediaSource, client: JellyfinClient) -> MPVPlayer {
         let configuration = configuration(for: source, client: client)
         if let player, player.configuration == configuration {
-            player.pictureInPicture.allowsAutomaticStartFromInline = source.isReadyForSmallWindow
+            prepareSmallWindow()
             return player
         }
         let player = newPlayer(configuration)
@@ -572,7 +618,7 @@ final class PlaybackManager {
         eventTask?.cancel()
         captionTask?.cancel()
         self.player = player
-        player.pictureInPicture.allowsAutomaticStartFromInline = source.isReadyForSmallWindow
+        prepareSmallWindow(of: player)
         player.pictureInPicture.userInterfaceRestorationHandler = { [weak self] in
             // Stopping playback also closes the small window; there's nothing to come back to then.
             guard let self, isVideo else { return false }
@@ -700,6 +746,8 @@ final class PlaybackManager {
             "sub-auto": "no", "audio-file-auto": "no", "cover-art-auto": "no",
             "sub-visibility": "yes",
             "replaygain": preferences.normalization == .off ? "no" : preferences.normalization.rawValue,
+            // Decodes on a thread of its own, a few frames ahead, so that a slow frame or a busy moment isn't a missing one.
+            "vd-queue-enable": "yes", "vd-queue-max-samples": "6", "vd-queue-max-secs": "1", "vd-queue-max-bytes": "\(256 << 20)",
         ]
         // mpv's own menus and overlays are Lua, whose compiler a hardened app may not run. They'd be hidden here anyway.
         // The iPhone and iPad build has no Lua, and refuses options it doesn't know.
@@ -714,16 +762,20 @@ final class PlaybackManager {
         if !preferences.subtitleFont.isEmpty { options["sub-font"] = preferences.subtitleFont }
         return MPVPlayerConfiguration(
             additionalOptions: options, automaticallyPlays: true,
-            cache: .init(mode: .automatic, maximumBytes: 400 << 20, maximumBackBytes: 100 << 20),
+            cache: .init(mode: .automatic, maximumBytes: Self.cacheBytes, maximumBackBytes: Self.cacheBytes / 4),
             dolbyVisionPolicy: .profile7Compatibility,
             hardwareDecoding: preferences.hardwareDecoding ? .automatic : .disabled,
             hdrPolicy: preferences.hdr == .off ? .disabled : .automatic,
             logLevel: ProcessInfo.processInfo.environment["BLOOM_MPV_LOG"] == nil ? .warning : .verbose,
             networkCacheDuration: .seconds(60),
-            renderingQuality: .init(preset: .highQuality),
+            // Only matters where mpv draws the picture itself. The best scaling is more than a phone can do 24 times a second in 4K.
+            renderingQuality: .init(preset: Platform.isMac ? .highQuality : (source.video?.width ?? 0) > 2000 ? .battery : .balanced),
             videoOutput: output
         )
     }
+
+    /// How much of a video is kept in memory. The system closes an app that takes too much of a phone's.
+    private static let cacheBytes = Int64(min(400 << 20, ProcessInfo.processInfo.physicalMemory / 24))
 
     private func handle(_ event: MPVPlaybackEvent) {
         guard let player, event.generation == player.generation else { return }
@@ -748,6 +800,7 @@ final class PlaybackManager {
             if reportedStart { report() }
             keepAwake(!player.isPaused)
             nowPlaying.stateChanged()
+            if player.isPaused { fillPreviews() }
         case .seekCompleted:
             report()
             nowPlaying.stateChanged()
@@ -1372,11 +1425,15 @@ final class PlaybackManager {
         nowPlaying.stateChanged()
     }
 
+    /// What was last closed here, and when.
+    @ObservationIgnored private var stopped: (id: String, date: Date)?
+
     /// Saves the resume point. Safe to call more than once.
     func reportStop() {
         guard reportedStart, let client, let report = makeReport(full: false) else { return }
         reportedStart = false
         let transcoding = method != .direct, session = playSession, live = source?.liveStreamId, closes = source?.requiresClosing == true
+        stopped = (report.itemId, .now)
         let id = report.itemId, place = lastPosition, isFinished = duration > 0 && lastPosition > duration * 0.9
         Task {
             do { try await client.post("/Sessions/Playing/Stopped", body: report) }

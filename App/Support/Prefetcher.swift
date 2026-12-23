@@ -202,7 +202,8 @@ final class Prefetcher {
     }
 
     /// What's ready gets old after a few minutes, so a page that stays open has it renewed. After twenty minutes nobody is looking.
-    private func keepReady(_ target: Item, after delay: Double = 0) {
+    /// On a phone or tablet it waits until the page has come to rest, because opening a video takes a moment from everything else.
+    private func keepReady(_ target: Item, after delay: Double = Platform.isMac ? 0 : 0.6) {
         keepTask?.cancel()
         guard canPlayHere else { return }
         keepTask = Task {

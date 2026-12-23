@@ -54,6 +54,24 @@ public final class MPVPictureInPictureController {
         }
     }
 
+    /// Whether subtitles that mpv draws appear in the small window on iOS. Turn it off for a video whose colours aren't known.
+    public var composesSubtitles = true {
+        didSet {
+            #if os(iOS) && !targetEnvironment(macCatalyst)
+            sampleBufferController?.composesSubtitles = composesSubtitles
+            #endif
+        }
+    }
+
+    /// Set while the app is leaving the screen, so that the subtitles are in the picture by the time the small window opens.
+    public var isAboutToStart = false {
+        didSet {
+            #if os(iOS) && !targetEnvironment(macCatalyst)
+            sampleBufferController?.isAboutToStart = isAboutToStart
+            #endif
+        }
+    }
+
     @ObservationIgnored
     private weak var player: MPVPlayer?
     @ObservationIgnored
@@ -249,6 +267,7 @@ public final class MPVPictureInPictureController {
             }
         )
         controller.allowsAutomaticStartFromInline = allowsAutomaticStartFromInline && player.isUsingExternalPlayback != true
+        controller.composesSubtitles = composesSubtitles
         sampleBufferController = controller
     }
 

@@ -5,7 +5,9 @@ struct RootView: View {
     @State private var controls = PlayerControls()
     /// The last upright size of a phone, which the pages keep while a video is turned on its side over them.
     @State private var upright: Metrics?
-    @State private var swipe: CGFloat = 0
+    #if os(iOS)
+    @State private var hidesPages = false
+    #endif
 
     var body: some View {
         GeometryReader { geometry in
@@ -80,20 +82,9 @@ struct RootView: View {
         return !playback.showsPlayer || controls.isVisible || playback.error != nil || playback.asksStillWatching
     }
 
+    #if os(macOS)
     // Earlier pages stay alive underneath, so going back is instant and lands where you left.
     @ViewBuilder private func pages(_ metrics: Metrics) -> some View {
-        #if os(iOS)
-        let under = model.usesTabs && model.canGoBack ? model.stack[model.stack.count - 2].id : nil
-        ForEach(model.pages) { page in
-            let isTop = page.id == model.page.id, isUnder = page.id == under
-            Group { if model.usesTabs { PhonePage(page: page, isRoot: model.isRoot(page)) } else { PageView(page: page) } }
-                .environment(\.isActivePage, isTop && !isCovered)
-                .offset(x: isTop ? swipe : isUnder && swipe > 0 ? (swipe - metrics.width) * 0.28 : 0)
-                .opacity(isTop || isUnder ? 1 : 0).allowsHitTesting(isTop && !isCovered && swipe == 0).accessibilityElement(children: .contain).accessibilityHidden(!isTop || isCovered)
-                .transition(model.usesTabs ? .move(edge: .trailing) : .opacity)
-                .zIndex(isTop ? 1 : 0)
-        }
-        #else
         ForEach(model.stack) { page in
             let isTop = page.id == model.page.id
             PageView(page: page)
@@ -101,27 +92,26 @@ struct RootView: View {
                 .opacity(isTop ? 1 : 0).allowsHitTesting(isTop && !isCovered).accessibilityHidden(!isTop || isCovered)
                 .transition(.opacity)
         }
-        #endif
     }
+    #endif
 
     private func browsing(_ metrics: Metrics) -> some View {
         ZStack {
             #if os(iOS)
-            let upright = pageMetrics(metrics)
+            let upright = pageMetrics(metrics), covers = hidesPages && model.playback.showsPlayer
             ZStack {
-                pages(upright)
-                if model.showsFooter { PlayingBar().transition(.opacity.combined(with: .offset(y: 30))).zIndex(2) }
-                if model.usesTabs { TabBar().accessibilityElement(children: .contain).accessibilityHidden(isCovered || model.isImmersive).zIndex(3) } else if !isCovered { TopBar().zIndex(3) }
+                PagesView(model: model, controls: controls, pages: model.pages, front: model.page.id, usesTabs: model.usesTabs, metrics: upright, isCovered: isCovered, isHidden: covers)
+                if covers {} else if model.showsFooter { PlayingBar().transition(.opacity.combined(with: .offset(y: 30))).zIndex(2) }
+                if covers {} else if model.usesTabs { TabBar().accessibilityElement(children: .contain).accessibilityHidden(isCovered || model.isImmersive).zIndex(3) } else if !isCovered { TopBar().zIndex(3) }
             }
             .environment(\.metrics, upright)
             .frame(width: upright.width, height: upright.height)
             .clipped()
-            .gesture(EdgeSwipe(isEnabled: model.canGoBack && !isCovered) { swipe = $0 } finish: { leaves in
-                withAnimation(.spring(response: 0.3, dampingFraction: 1)) { swipe = leaves ? upright.width : 0 } completion: {
-                    if leaves { model.finishSwipe() }
-                    swipe = 0
-                }
-            })
+            // Once a video fills the screen, nothing under it is drawn.
+            .task(id: model.playback.showsPlayer) {
+                if model.playback.showsPlayer { try? await Task.sleep(for: .milliseconds(300)) }
+                if !Task.isCancelled { hidesPages = model.playback.showsPlayer }
+            }
             // The upright pages mustn't push a player that lies on its side out of place.
             .frame(width: metrics.width, height: metrics.height, alignment: .top)
             #else

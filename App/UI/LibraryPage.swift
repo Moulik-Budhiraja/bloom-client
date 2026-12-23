@@ -154,7 +154,7 @@ struct LibraryPage: View {
     @State private var showsFilters = false
     @State private var isReady = false
     @State private var tab = MusicTab.albums
-    @State private var position = ScrollPosition(edge: .top)
+    @State private var place = GridPlace()
     @State private var letters: [(letter: String, index: Int)] = []
 
     private var query: LibraryQuery { LibraryQuery(library: library, options: options, fixed: fixed, isOwn: key == nil, tab: tab) }
@@ -167,25 +167,21 @@ struct LibraryPage: View {
     private var loadKey: Key { Key(id: library.id, options: "\(options.query.sorted { $0.key < $1.key })", tab: tab.rawValue, revision: model.revision, ready: isReady) }
 
     var body: some View {
-        ScrollViewReader { reader in
-            PageScroll {
-                VStack(alignment: .leading, spacing: 22) {
-                    header
-                    if showsFilters { FilterPanel(options: $options, filters: filters, kind: kind).transition(.opacity.combined(with: .offset(y: -10))) }
-                    content
+        Group {
+            if isMusic, tab == .songs {
+                PageScroll {
+                    VStack(alignment: .leading, spacing: 22) { top; songs }.padding(.horizontal, metrics.margin).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, metrics.margin)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .overlay(alignment: .trailing) {
-                if letters.count > 4, showsLetters {
-                    LetterPicker(letters: letters) { index in
-                        list.need(index)
-                        withAnimation(.easeOut(duration: 0.3)) { reader.scrollTo(index, anchor: .center) }
-                    }
-                    .padding(.trailing, metrics.isCompact ? 0 : max(4, (metrics.margin - 26) / 2 - 2))
-                    .padding(.top, metrics.bar).padding(.bottom, metrics.isCompact ? model.footerHeight : 0)
+            } else { grid }
+        }
+        .overlay(alignment: .trailing) {
+            if letters.count > 4, showsLetters {
+                LetterPicker(letters: letters) { index in
+                    list.need(index)
+                    place.go(to: index)
                 }
+                .padding(.trailing, metrics.isCompact ? 0 : max(4, (metrics.margin - 26) / 2 - 2))
+                .padding(.top, metrics.bar).padding(.bottom, metrics.isCompact ? model.footerHeight : 0)
             }
         }
         .task(id: library.id) {
@@ -247,34 +243,38 @@ struct LibraryPage: View {
 
     // MARK: Content
 
-    @ViewBuilder private var content: some View {
-        if let count = list.count {
-            if count == 0 {
+    /// Everything over the list itself.
+    private var top: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            header
+            if showsFilters { FilterPanel(options: $options, filters: filters, kind: kind).transition(.opacity.combined(with: .offset(y: -10))) }
+            if list.count == 0 {
                 EmptyMessage(text: options.filterCount > 0 ? "Nothing matches those filters." : "There's nothing here yet.",
                              button: options.filterCount > 0 ? "Clear filters" : nil) { options.clearFilters() }.padding(.top, 20)
-            } else if isMusic, tab == .songs {
-                LazyVStack(spacing: 0) {
-                    ForEach(0 ..< count, id: \.self) { index in
-                        SongRow(item: list.items[index], number: nil, showsArt: true) { playSong(index) }.onAppear { list.need(index) }
-                    }
-                }
-            } else {
-                let shape = shape
-                CardGrid(width: metrics.card(shape)) {
-                    ForEach(0 ..< count, id: \.self) { index in
-                        Group {
-                            if let item = list.items[index] {
-                                Card(item: item, shape: shape, plays: item.type == "MusicVideo" || item.type == "Video", context: item.isPhoto || item.isAudio ? list.loaded : [])
-                            } else { Placeholder(shape: shape) }
-                        }
-                        .onAppear { list.need(index) }
-                    }
-                }
+            } else if list.count == nil, let failure = list.failure {
+                EmptyMessage(text: failure, button: "Try again") { model.libraryChanged() }.padding(.top, 20)
             }
-        } else if let failure = list.failure {
-            EmptyMessage(text: failure, button: "Try again") { model.libraryChanged() }.padding(.top, 20)
-        } else {
-            CardGrid(width: metrics.card(shape)) { ForEach(0 ..< 24, id: \.self) { _ in Placeholder(shape: shape) } }.accessibilityHidden(true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var songs: some View {
+        LazyVStack(spacing: 0) {
+            ForEach(0 ..< (list.count ?? 0), id: \.self) { index in
+                SongRow(item: list.items[index], number: nil, showsArt: true) { playSong(index) }.onAppear { list.need(index) }
+            }
+        }
+    }
+
+    private var grid: some View {
+        let shape = shape, items = list.items
+        // Empty places until it's known how many there are.
+        return GridPage(width: metrics.card(shape), shape: shape, count: list.count ?? (list.failure == nil ? 24 : 0), goTo: place) { top } cell: { index in
+            guard let item = items[index] else {
+                Task { list.need(index) }
+                return nil
+            }
+            return Card(item: item, shape: shape, plays: item.type == "MusicVideo" || item.type == "Video", context: { item.isPhoto || item.isAudio ? list.loaded : [] })
         }
     }
 
@@ -485,14 +485,14 @@ struct SearchPage: View {
                 .padding(.top, model.usesTabs ? -62 : 0)
                 if text.trimmingCharacters(in: .whitespaces).isEmpty {
                     if let suggestions = suggestions.value, !suggestions.isEmpty {
-                        CardGrid(width: metrics.poster) { ForEach(suggestions) { Card(item: $0, shape: .poster) } }.padding(.horizontal, metrics.margin)
+                        CardGrid(width: metrics.poster, ids: suggestions.map(\.id)) { Card(item: suggestions[$0], shape: .poster) }.padding(.horizontal, metrics.margin)
                     }
                 } else {
                     ForEach(results, id: \.title) { group in
                         let shape: Artwork.Shape = group.title == "Episodes" || group.title == "Videos" || group.title == "On TV" ? .wide : ["Albums", "Artists", "Songs", "Playlists", "Channels"].contains(group.title) ? .square : .poster
                         let width = group.title == "People" ? metrics.person : metrics.card(shape)
                         Row(data: group.items, cellWidth: width, label: { RowTitle(group.title) }) { item in
-                            if item.isProgram { ProgramCard(program: item) } else { Card(item: item, shape: shape, width: width, plays: item.type == "Episode" || item.isChannel, context: item.isAudio ? [item] : []) }
+                            item.isProgram ? .program(item, width: width, model) : Card(item: item, shape: shape, width: width, plays: item.type == "Episode" || item.isChannel, context: { item.isAudio ? [item] : [] })
                         }
                     }
                     if results.isEmpty, searched == text { EmptyMessage(text: "Nothing found for “\(text)”.").padding(.horizontal, metrics.margin) }

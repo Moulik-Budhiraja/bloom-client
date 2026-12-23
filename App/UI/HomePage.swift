@@ -24,9 +24,9 @@ struct HomePage: View {
 
     var body: some View {
         PageScroll {
-            LazyVStack(alignment: .leading, spacing: metrics.rowSpacing) {
+            VStack(alignment: .leading, spacing: metrics.rowSpacing) {
                 if let data = home.value, !data.isEmpty {
-                    ForEach(model.preferences.homeSections) { section($0, data) }
+                    RowStack(lines(data)) { row($0, data) }
                 } else if let failure = home.failure {
                     EmptyMessage(text: failure, button: "Try again") { model.libraryChanged() }.padding(.horizontal, metrics.margin)
                     if !Downloads.shared.entries.isEmpty {
@@ -50,38 +50,39 @@ struct HomePage: View {
         }
     }
 
-    @ViewBuilder private func section(_ section: HomeSection, _ data: HomeData) -> some View {
-        switch section {
-        case .continueWatching:
-            if !data.resume.isEmpty {
-                Row(data: data.resume, cellWidth: metrics.wide, label: { RowTitle("Continue watching") }) { item in
-                    WatchCard(item: item, width: metrics.wide)
-                }
+    private enum Line: Identifiable {
+        case resume, next, recording, onNow, listen
+        case latest(HomeData.Shelf)
+        var id: String { if case let .latest(shelf) = self { "latest/" + shelf.id } else { "\(self)" } }
+    }
+
+    private func lines(_ data: HomeData) -> [Line] {
+        model.preferences.homeSections.flatMap { section -> [Line] in
+            switch section {
+            case .continueWatching: (data.resume.isEmpty ? [] : [.resume]) + (data.next.isEmpty ? [] : [.next])
+            case .latest: data.latest.map { .latest($0) }
+            case .recordings: data.recording.isEmpty ? [] : [.recording]
+            case .liveTV: data.onNow.isEmpty ? [] : [.onNow]
+            case .resumeAudio: data.listen.isEmpty ? [] : [.listen]
             }
-            if !data.next.isEmpty {
-                Row(data: data.next, cellWidth: metrics.still, label: { RowTitle("Next up") }) { item in WatchCard(item: item, width: metrics.still) }
+        }
+    }
+
+    @ViewBuilder private func row(_ line: Line, _ data: HomeData) -> some View {
+        switch line {
+        case .resume: Row(data: data.resume, cellWidth: metrics.wide, label: { RowTitle("Continue watching") }) { .watch($0, width: metrics.wide, model) }
+        case .next: Row(data: data.next, cellWidth: metrics.still, label: { RowTitle("Next up") }) { .watch($0, width: metrics.still, model) }
+        case let .latest(shelf):
+            let shape = Artwork.shape(shelf.items[0]), width = metrics.card(shape)
+            Row(data: shelf.items, cellWidth: width, label: {
+                Button { model.jump(to: AppModel.place(shelf.library)) } label: { RowTitle("Recently added in \(shelf.library.title)") }.buttonStyle(PlainPress(scale: 1))
+            }) { item in Card(item: item, shape: shape, width: width, subtitle: Self.latestLine(item)) }
+        case .recording: Row(data: data.recording, cellWidth: metrics.still, label: { RowTitle("Recording now") }) { Card(item: $0, shape: .wide, width: metrics.still, plays: true) }
+        case .onNow:
+            Row(data: data.onNow, cellWidth: metrics.still, label: { RowTitle("On now") }) { item in
+                Card(item: item, shape: .wide, width: metrics.still, subtitle: item.channelName, plays: true, action: { if let id = item.channelId { model.play(Item(id: id, name: item.channelName, type: "TvChannel")) } })
             }
-        case .latest:
-            ForEach(data.latest) { shelf in
-                let shape = Artwork.shape(shelf.items[0]), width = metrics.card(shape)
-                Row(data: shelf.items, cellWidth: width, label: {
-                    Button { model.jump(to: AppModel.place(shelf.library)) } label: { RowTitle("Recently added in \(shelf.library.title)") }.buttonStyle(PlainPress(scale: 1))
-                }) { item in Card(item: item, shape: shape, width: width, subtitle: Self.latestLine(item)) }
-            }
-        case .recordings:
-            if !data.recording.isEmpty {
-                Row(data: data.recording, cellWidth: metrics.still, label: { RowTitle("Recording now") }) { item in Card(item: item, shape: .wide, width: metrics.still, plays: true) }
-            }
-        case .liveTV:
-            if !data.onNow.isEmpty {
-                Row(data: data.onNow, cellWidth: metrics.still, label: { RowTitle("On now") }) { item in
-                    Card(item: item, shape: .wide, width: metrics.still, subtitle: item.channelName, plays: true) { if let id = item.channelId { model.play(Item(id: id, name: item.channelName, type: "TvChannel")) } }
-                }
-            }
-        case .resumeAudio:
-            if !data.listen.isEmpty {
-                Row(data: data.listen, cellWidth: metrics.square, label: { RowTitle("Continue listening") }) { item in Card(item: item, shape: .square, width: metrics.square, plays: true) }
-            }
+        case .listen: Row(data: data.listen, cellWidth: metrics.square, label: { RowTitle("Continue listening") }) { Card(item: $0, shape: .square, width: metrics.square, plays: true) }
         }
     }
 
@@ -155,18 +156,13 @@ struct HomePage: View {
     }
 }
 
-/// A film or episode to carry on with. The picture plays it and the name opens it.
-struct WatchCard: View {
-    @Environment(AppModel.self) private var model
-    let item: Item
-    let width: CGFloat
-
-    var body: some View {
-        let isEpisode = item.type == "Episode"
-        Card(item: item, shape: .wide, width: width, title: isEpisode ? item.seriesName ?? item.title : item.title, subtitle: line, plays: true)
+extension Card {
+    /// A film or episode to carry on with. The picture plays it and the name opens it.
+    @MainActor static func watch(_ item: Item, width: CGFloat, _ model: AppModel) -> Card {
+        Card(item: item, shape: .wide, width: width, title: item.type == "Episode" ? item.seriesName ?? item.title : item.title, subtitle: line(item, model), plays: true)
     }
 
-    private var line: String {
+    @MainActor private static func line(_ item: Item, _ model: AppModel) -> String {
         var parts: [String] = []
         if item.type == "Episode" { parts += [item.episodeCode, item.name].compactMap { $0 } }
         if let data = model.data(item), let ticks = data.playbackPositionTicks, ticks > 0, item.runtime > 0 {

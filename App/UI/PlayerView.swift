@@ -173,7 +173,8 @@ struct PlayerView: View {
     private var hud: some View {
         ZStack {
             #if os(iOS)
-            transport.opacity(controls.tray == nil && !controls.isScrubbing ? 1 : 0).allowsHitTesting(controls.tray == nil)
+            // A question or a message takes their place in the middle.
+            if playback.error == nil, !playback.asksStillWatching { transport.opacity(controls.tray == nil && !controls.isScrubbing ? 1 : 0).allowsHitTesting(controls.tray == nil) }
             #endif
             edges
         }
@@ -441,6 +442,18 @@ struct CaptionText: View {
             .shadow(color: .black.opacity(settings.subtitleOutline ? 0.8 : 0), radius: 6, y: 2)
             .padding(.horizontal, settings.subtitleBackground > 0 ? size * 0.4 : 0).padding(.vertical, settings.subtitleBackground > 0 ? size * 0.12 : 0)
             .background(Color.black.opacity(settings.subtitleBackground / 100), in: RoundedRectangle(cornerRadius: size * 0.16, style: .continuous))
+            .drawnOnce()
+    }
+}
+
+private extension View {
+    /// Draws the text with its shadows into one picture, rather than blurring the shadows again under every frame of the video.
+    @ViewBuilder func drawnOnce() -> some View {
+        #if os(iOS)
+        padding(14).drawingGroup().padding(-14)
+        #else
+        self
+        #endif
     }
 }
 

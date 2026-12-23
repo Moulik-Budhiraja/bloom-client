@@ -22,7 +22,22 @@ struct DetailData: Codable, Equatable, Sendable {
 /// How far a title's page has scrolled into the details, from 0 to 1. It's an object so that only what follows it is drawn again as it moves.
 @MainActor @Observable
 final class Frost {
-    var amount = 0.0
+    var amount = 0.0 {
+        didSet {
+            #if os(iOS)
+            followers.removeAll { !$0(amount) }
+            #endif
+            if isClear != (amount < 0.5) { isClear = amount < 0.5 }
+        }
+    }
+    /// Whether the art is still clear enough at the top to decide the colour of what lies on it.
+    private(set) var isClear = true
+
+    #if os(iOS)
+    /// Views that keep up by themselves, for as long as they say they're there.
+    @ObservationIgnored private var followers: [(Double) -> Bool] = []
+    func follow(_ change: @escaping (Double) -> Bool) { followers.append(change) }
+    #endif
 
     /// Everything is frosted once the page has moved by a bit more than half its height. It starts and ends gently.
     static func amount(scrolled: CGFloat, height: CGFloat) -> Double {
@@ -41,9 +56,13 @@ struct Backdrop: View {
     let frost: Frost
     /// Covers all of the art from the start.
     var isCovered = false
+    private var isClear: Bool { !isCovered && frost.isClear }
+    #if os(iOS)
+    @Environment(\.isSettledPage) private var isSettled
+    let art: ArtModel
+    #else
     private var amount: Double { isCovered ? 1 : frost.amount }
-    /// Whether the glass is still thin enough at the top for the art to decide the colour of the arrow.
-    private var isClear: Bool { amount < 0.5 }
+    #endif
     @State private var isBright = false
     /// Art the server named but couldn't give, so the page is as dark as one that has none.
     @State private var missing: URL?
@@ -74,20 +93,11 @@ struct Backdrop: View {
 
     var body: some View {
         if let client = model.client, let url = Artwork.behind(item, client: client), url != missing {
-            Group {
-                if metrics.isTall { tall(url, client) } else {
-                    Blurring(amount: amount) { Picture(url: url, first: Artwork.behindAtFirst(item, client: client), hash: Artwork.hash(item, .wide)) }
-                        .overlay {
-                            Rectangle().fill(Material.regular).materialActiveAppearance(.active)
-                                .mask {
-                                    LinearGradient(stops: [.init(color: .black.opacity(amount), location: 0.3 * (1 - amount)), .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom)
-                                }
-                        }
-                }
-            }
+            picture(url, client)
             .clipped()
             .task(id: Seen(url: url, frame: frame, isFullScreen: model.isFullScreen)) {
-                guard let image = await ImageLoader.shared.image(url) else { if !Task.isCancelled { missing = url }; return }
+                // A small one says just as well how bright it is, and is here sooner.
+                guard let image = await ImageLoader.shared.image(Platform.isMac ? url : Artwork.behindAtFirst(item, client: client) ?? url) else { if !Task.isCancelled { missing = url }; return }
                 Stopwatch.note("backdrop")
                 let parts = spots.map { Self.part(at: $0, filling: frame, with: CGSize(width: image.width, height: image.height)) }
                 // On the Mac the arrow turns black. On iOS a soft shade goes under everything, which can come sooner.
@@ -102,17 +112,27 @@ struct Backdrop: View {
         }
     }
 
-    /// On an upright screen the art keeps to the top, where more of it fits, and carries on below as frost.
-    private func tall(_ url: URL, _ client: JellyfinClient) -> some View {
-        Picture(url: url, first: Artwork.behindAtFirst(item, client: client), hash: Artwork.hash(item, .wide))
-            .overlay { Rectangle().fill(Material.regular) }
-            .overlay(alignment: .top) {
-                Blurring(amount: amount) { Picture(url: url, first: Artwork.behindAtFirst(item, client: client), hash: Artwork.hash(item, .wide)) }.frame(height: frame.height).clipped()
-                    .mask { LinearGradient(gradient: .eased(.black, from: 1, to: 0), startPoint: UnitPoint(x: 0.5, y: 0.52), endPoint: .bottom) }
-                    .opacity(1 - amount)
+    #if os(macOS)
+    private func picture(_ url: URL, _ client: JellyfinClient) -> some View {
+        Blurring(amount: amount) { Picture(url: url, first: Artwork.behindAtFirst(item, client: client), hash: Artwork.hash(item, .wide)) }
+            .overlay {
+                Rectangle().fill(Material.regular).materialActiveAppearance(.active)
+                    .mask {
+                        LinearGradient(stops: [.init(color: .black.opacity(amount), location: 0.3 * (1 - amount)), .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom)
+                    }
             }
     }
+    #else
+    /// On an upright screen the art keeps to the top, where more of it fits, and carries on below as frost.
+    private func picture(_ url: URL, _ client: JellyfinClient) -> some View {
+        let _ = art.show(url, first: Artwork.behindAtFirst(item, client: client), hash: Artwork.hash(item, .wide),
+                         drawing: ArtDrawing(screen: CGSize(width: metrics.width, height: metrics.height), art: frame, isTall: metrics.isTall), isCovered: isCovered, isSettled: isSettled) { missing = $0 }
+        return ArtView(model: art, frost: frost, isCovered: isCovered)
+    }
+    #endif
 }
+
+#if os(macOS)
 
 /// A picture that loses its focus little by little. Only fading glass in over it would show the sharp picture through the glass.
 private struct Blurring<Content: View>: View {
@@ -132,6 +152,17 @@ private struct ArrowRoom: View {
             LinearGradient(colors: [.black.opacity(shows), .black], startPoint: .top, endPoint: .bottom).frame(height: 56)
             Color.black
         }
+    }
+}
+#endif
+
+private extension View {
+    @ViewBuilder func fadesUnderArrow(_ frost: Frost) -> some View {
+        #if os(macOS)
+        mask { ArrowRoom(frost: frost) }
+        #else
+        self
+        #endif
     }
 }
 
@@ -156,6 +187,14 @@ struct DetailPage: View {
     let initial: Item
     @State private var data: Loaded<DetailData>
     @State private var frost = Frost()
+    #if os(iOS)
+    @State private var art = ArtModel()
+    @Environment(\.isSettledPage) private var isSettled
+    /// How much of what's under the first screen is there. It's made once the page has arrived, one part after the other.
+    @State private var parts = 0
+    #else
+    private let parts = 9
+    #endif
     @State private var season: Item?
     @State private var episodes: [String: [Item]] = [:]
     @State private var showsDetails = false
@@ -178,18 +217,35 @@ struct DetailPage: View {
 
     var body: some View {
         ZStack {
+            #if os(iOS)
+            Backdrop(item: item, frost: frost, isCovered: hasOnlyCover, art: art)
+            #else
             Backdrop(item: item, frost: frost, isCovered: hasOnlyCover)
+            #endif
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 0) {
                     front.padding(.top, hasNothing ? metrics.bar + 40 : 0).frame(height: hasNothing ? nil : metrics.height)
-                    rest.padding(.bottom, 60 + model.pageFooterHeight)
+                    if parts > 0 { rest.padding(.bottom, 60 + model.pageFooterHeight) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .onScrollGeometryChange(for: Double.self) { Frost.amount(scrolled: $0.contentOffset.y + $0.contentInsets.top, height: metrics.height) } action: { _, new in frost.amount = new }
-            .mask { ArrowRoom(frost: frost) }
+            .fadesUnderArrow(frost)
+            #if os(iOS)
+            // The same art again, over what scrolls up behind the back arrow.
+            if !hasNothing { ArtView(model: art, frost: frost, isCovered: hasOnlyCover, strip: metrics.safe.top + 96).frame(height: metrics.safe.top + 96).frame(maxHeight: .infinity, alignment: .top).allowsHitTesting(false) }
+            #endif
         }
         .environment(\.softInk, Theme.softOnArt)
+        #if os(iOS)
+        .task(id: isSettled) {
+            while isSettled, parts < 4 {
+                try? await Task.sleep(for: .milliseconds(30))
+                if Task.isCancelled { return }
+                parts += 1
+            }
+        }
+        #endif
         .onAppear { Stopwatch.note("page there, \(data.value == nil ? "empty" : "filled")") }
         .task(id: model.revision) { await load(); Stopwatch.note("page up to date") }
         .task(id: season?.id) { await loadEpisodes() }
@@ -324,21 +380,21 @@ struct DetailPage: View {
             .frame(maxWidth: metrics.reading * 43, alignment: .leading)
             .padding(.horizontal, metrics.margin).padding(.top, metrics.height * 0.03)
 
-            if !(data.value?.seasons.isEmpty ?? true) || item.type == "Episode" { episodesSection }
+            if parts > 1, !(data.value?.seasons.isEmpty ?? true) || item.type == "Episode" { episodesSection }
 
             let people = Self.oneTileEach(item.people ?? [])
-            if !people.isEmpty {
-                Row(data: people, cellWidth: metrics.person, label: { RowTitle("Cast and crew") }) { person in PersonCard(person: person) }
+            if parts > 2, !people.isEmpty {
+                Row(data: people, cellWidth: metrics.person, label: { RowTitle("Cast and crew") }) { .person($0, width: metrics.person) }
             }
-            if let extras = data.value?.extras, !extras.isEmpty {
+            if parts > 2, let extras = data.value?.extras, !extras.isEmpty {
                 Row(data: extras, cellWidth: metrics.still, label: { RowTitle("Extras") }) { extra in
                     Card(item: extra, shape: .wide, width: metrics.still, subtitle: extra.runtime > 0 ? Format.runtime(extra.runtime) : "", plays: true)
                 }
             }
-            if let sets = data.value?.collections, !sets.isEmpty {
+            if parts > 3, let sets = data.value?.collections, !sets.isEmpty {
                 Row(data: sets, cellWidth: metrics.poster, label: { RowTitle("Collections") }) { Card(item: $0, shape: .poster, width: metrics.poster) }
             }
-            if let similar = data.value?.similar, !similar.isEmpty {
+            if parts > 3, let similar = data.value?.similar, !similar.isEmpty {
                 let shape = Artwork.shape(similar[0])
                 Row(data: similar, cellWidth: metrics.card(shape), label: { RowTitle("More like this") }) { Card(item: $0, shape: shape, width: metrics.card(shape)) }
             }
@@ -378,7 +434,7 @@ struct DetailPage: View {
                 }
             }
             .padding(.leading, -11)
-        }) { episode in EpisodeCard(episode: episode, isCurrent: episode.id == item.id) }
+        }) { .episode($0, width: metrics.still, isCurrent: $0.id == item.id) }
         .frame(minHeight: metrics.still * 9 / 16 + 150, alignment: .top)
         .id(season?.id)
         .transition(.opacity)
@@ -479,49 +535,16 @@ struct TitleArt: View {
     }
 }
 
-struct PersonCard: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
-    @Environment(\.softInk) private var soft
-    let person: DetailPage.Credit
-    @State private var hovering = false
-    private var item: Item? { person.person.id.map { Item(id: $0, name: person.person.name, type: "Person") } }
-
-    var body: some View {
-        Button { model.open(id: person.person.id, name: person.person.name, type: "Person") } label: {
-            VStack(alignment: .leading, spacing: 0) {
-                ZStack {
-                    Cover(item: Item(id: person.id, type: "Person"), url: model.client.flatMap { client in Artwork.person(person.person, client: client, width: Artwork.pixels(metrics.person)) }, alignment: .top)
-                }
-                .aspectRatio(2 / 3, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
-                .scaleEffect(hovering ? 1.036 : 1)
-                .animation(.spring(response: 0.36, dampingFraction: 0.82), value: hovering)
-                Text(person.person.name ?? "").font(.ui(metrics.body, 600)).foregroundStyle(Theme.ink).lineLimit(1).padding(.top, 12)
-                Text(person.roles.isEmpty ? " " : person.roles.joined(separator: ", ")).font(.ui(metrics.body)).foregroundStyle(soft).lineLimit(1).padding(.top, 2)
-            }
-            .frame(width: metrics.person, alignment: .leading)
-        }
-        .buttonStyle(PlainPress(scale: 0.985))
-        .onHover { hovering = $0; if let item { model.prefetcher.point(at: item, $0) } }
-        .onAppear { if let item { model.prefetcher.shown(item) } }
-        .onDisappear { if let item { model.prefetcher.hidden(item) } }
+extension Card {
+    @MainActor static func person(_ credit: DetailPage.Credit, width: CGFloat) -> Card {
+        var item = Item(id: credit.person.id ?? credit.id, name: credit.person.name, type: "Person")
+        if credit.person.id != nil, let tag = credit.person.primaryImageTag { item.imageTags = ["Primary": tag] }
+        return Card(item: item, shape: .poster, width: width, subtitle: credit.roles.joined(separator: ", "), action: credit.person.id == nil ? {} : nil, isFromTop: true, isNamed: true, hasMenu: false)
     }
-}
 
-struct EpisodeCard: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
-    let episode: Item
-    var isCurrent = false
-
-    var body: some View {
-        let number = episode.indexNumber.map { "\($0). " } ?? ""
-        Card(item: episode, shape: .wide, width: metrics.still, title: number + episode.title, overview: episode.isMissing ? "Not on the server" : episode.overview ?? "", plays: !episode.isMissing)
-            .opacity(episode.isMissing ? 0.5 : 1)
-            .overlay(alignment: .top) {
-                if isCurrent { RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).strokeBorder(Theme.ink.opacity(0.85), lineWidth: 2).frame(height: metrics.still * 9 / 16).allowsHitTesting(false) }
-            }
+    @MainActor static func episode(_ episode: Item, width: CGFloat, isCurrent: Bool) -> Card {
+        Card(item: episode, shape: .wide, width: width, title: (episode.indexNumber.map { "\($0). " } ?? "") + episode.title, overview: episode.isMissing ? "Not on the server" : episode.overview ?? "",
+             plays: !episode.isMissing, isCurrent: isCurrent, isDim: episode.isMissing)
     }
 }
 

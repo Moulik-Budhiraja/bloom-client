@@ -61,6 +61,7 @@ targets:
     dependencies:
       - { package: MPVUI, product: MPVUI }
       - { sdk: libarchive.tbd }
+      - { target: BloomActivity }
     info:
       path: App/Mobile/Info.plist
       properties:
@@ -75,6 +76,9 @@ targets:
         NSAppTransportSecurity: { NSAllowsArbitraryLoads: true }
         UIAppFonts: [Fonts/InstrumentSans.ttf]
         UIBackgroundModes: [audio]
+        NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        CADisableMinimumFrameDurationOnPhone: true
         UILaunchScreen: { UIColorName: Launch }
         UIUserInterfaceStyle: Dark
         UIDesignRequiresCompatibility: true
@@ -93,6 +97,33 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
       configs:
         Debug: { PRODUCT_BUNDLE_IDENTIFIER: dev.moulik.Bloom.debug, SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG }
+  # What downloads look like on the Lock Screen and in the Dynamic Island.
+  BloomActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Activity
+      - App/Mobile/DownloadStatus.swift
+      - { path: App/Fonts, type: folder }
+    dependencies:
+      - { sdk: WidgetKit.framework }
+      - { sdk: SwiftUI.framework }
+    info:
+      path: Activity/Info.plist
+      properties:
+        CFBundleDisplayName: Bloom
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UIAppFonts: [Fonts/InstrumentSans.ttf]
+        NSExtension: { NSExtensionPointIdentifier: com.apple.widgetkit-extension }
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moulik.Bloom.Activity
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+      configs:
+        Debug: { PRODUCT_BUNDLE_IDENTIFIER: dev.moulik.Bloom.debug.Activity }
   BloomTests:
     type: bundle.unit-test
     platform: macOS

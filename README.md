@@ -10,7 +10,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Audio and subtitle tracks, a second subtitle track, timing for both, subtitle search and subtitle files
 - Chapters, pictures along the timeline for every file, skip intro and credits, the next episode, a sleep timer and speeds from 0.25x to 4x
 - Picture in picture, AirPlay, SyncPlay, and remote control in both directions
-- Downloads that play without a connection
+- Downloads that play without a connection, and carry on while the iPhone app is closed
 - Several servers and accounts, Quick Connect, and a passcode for an account
 - On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x
 

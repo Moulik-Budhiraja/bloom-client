@@ -46,6 +46,8 @@ final class PreviewImages {
         // Dolby Vision's own colours can't be turned into a small picture this way.
         if let file, file.duration > 30, source.video != nil, source.video?.dvProfile != 5 {
             let shelf = FrameShelf(file: file)
+            // Opening the file again while it has just started playing is a lot to ask of a phone, so that waits until a picture is wanted.
+            if !Platform.isMac { return PreviewImages(client: client, itemID: item.id, aspect: aspect, kind: .grabbed(shelf)) }
             if let aspect = await shelf.open() { return PreviewImages(client: client, itemID: item.id, aspect: aspect, kind: .grabbed(shelf)) }
         }
         if let chapters = item.chapters, chapters.contains(where: { $0.imageTag != nil }) {
@@ -57,8 +59,8 @@ final class PreviewImages {
     /// The closest picture that's here already, to show until the right one is.
     func nearest(to time: Double) -> CGImage? { if case let .grabbed(shelf) = kind { shelf.nearest(to: time) } else { nil } }
 
-    /// Gets pictures ready before anyone asks for them.
-    func fill() { if case let .grabbed(shelf) = kind { shelf.fill() } }
+    /// Gets pictures ready before anyone asks for them, for as long as there's room for it.
+    func fill(while hasRoom: @escaping @MainActor () -> Bool) { if case let .grabbed(shelf) = kind { shelf.fill(while: hasRoom) } }
 
     /// What a chapter looks like.
     func image(ofChapterAt start: Double) async -> CGImage? {
@@ -130,6 +132,7 @@ final class FrameShelf {
     private var frames: [Int: Data] = [:]
     private let decoded = NSCache<NSNumber, CGImage>()
     private var isBusy = false
+    private var hasRoom: @MainActor () -> Bool = { false }
     private var waiting: [CheckedContinuation<Void, Never>] = []
     private var fillTask: Task<Void, Never>?
     private var restTask: Task<Void, Never>?
@@ -173,10 +176,13 @@ final class FrameShelf {
     }
 
     /// Takes pictures all along the video, far apart at first and then in between, so that there's always one close by.
-    func fill() {
+    func fill(while hasRoom: @escaping @MainActor () -> Bool) {
+        self.hasRoom = hasRoom
         guard isNear, fillTask == nil else { return }
         fillTask = Task { [weak self] in
             for share in Self.spread(48) {
+                // A phone goes on with it at the next pause, a Mac as soon as enough is buffered again.
+                while let self, !Task.isCancelled, !self.hasRoom() { try? await Task.sleep(for: .seconds(1)) }
                 guard !Task.isCancelled, let self else { return }
                 if waiting.isEmpty, !isBusy { _ = await image(at: share * duration) }
                 try? await Task.sleep(for: .milliseconds(120))
