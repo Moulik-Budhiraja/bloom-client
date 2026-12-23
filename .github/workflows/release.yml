@@ -10,8 +10,3 @@ jobs:
     secrets: inherit
     with:
       build-secrets: UPDATE_FEED UPDATE_KEY
-  ios:
-    uses: Moulik-Budhiraja/app-hosting/.github/workflows/release-ios.yml@main
-    secrets: inherit
-    with:
-      build-secrets: UPDATE_FEED_IOS
