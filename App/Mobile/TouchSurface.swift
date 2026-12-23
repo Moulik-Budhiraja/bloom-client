@@ -2,7 +2,7 @@ import MediaPlayer
 import SwiftUI
 
 /// Everything a finger can do to the picture:
-/// a tap shows the controls, two taps on a side skip and more taps add to it, holding plays at double speed, pinching fills or fits the screen,
+/// a tap shows the controls, two taps on a side skip and more taps add to it, holding plays faster, pinching fills or fits the screen,
 /// sliding across looks through the video, and sliding up and down changes the brightness on the left and the volume on the right.
 struct TouchSurface: UIViewRepresentable {
     let model: AppModel
@@ -105,11 +105,11 @@ struct TouchSurface: UIViewRepresentable {
             switch gesture.state {
             case .began:
                 if controls.isLocked { controls.isLocked = false; UIImpactFeedbackGenerator(style: .medium).impactOccurred(); return controls.wake() }
-                guard !isAsking, controls.tray == nil, !playback.isPaused, !playback.isLive, playback.speed < 2 else { return }
+                guard !isAsking, controls.tray == nil, !playback.isPaused, !playback.isLive, playback.speed < model.preferences.holdSpeed else { return }
                 heldSpeed = playback.speed
-                playback.setSpeed(2)
+                playback.setSpeed(model.preferences.holdSpeed)
                 controls.hide()
-                controls.flash("2×")
+                controls.flash("\(model.preferences.holdSpeed.formatted())×")
             case .ended, .cancelled, .failed:
                 if let heldSpeed { playback.setSpeed(heldSpeed) }
                 heldSpeed = nil
@@ -133,6 +133,7 @@ struct TouchSurface: UIViewRepresentable {
                 // The edges belong to the system.
                 guard controls.tray == nil, start.y > 30, start.y < size.height - 30 else { return slide = nil }
                 if abs(velocity.x) > abs(velocity.y) { slide = playback.isLive ? nil : .time(playback.position); if slide != nil { controls.isScrubbing = true } }
+                else if !model.preferences.slidesLevels { slide = nil }
                 else if start.x < size.width / 2 { slide = .brightness(view.window?.screen.brightness ?? 0.5) }
                 else { slide = .volume(slider?.value ?? 0.5) }
             case .changed:

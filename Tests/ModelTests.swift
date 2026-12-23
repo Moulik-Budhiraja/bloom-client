@@ -78,14 +78,26 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(HomePage.withoutVersions([untouched, started, older]).map(\.id), ["b", "c"])
     }
 
-    @MainActor func testPeopleAreListedOnceWithDirectorsFirst() throws {
+    @MainActor func testPeopleAreListedOnceWithDirectorsLast() throws {
         let people = try JSONDecoder.jellyfin.decode([Person].self, from: Data("""
         [{"Id":"1","Name":"Bradley Cooper","Role":"Jack","Type":"Actor"},{"Id":"2","Name":"Lady Gaga","Role":"Ally","Type":"Actor"},
          {"Id":"1","Name":"Bradley Cooper","Type":"Director"},{"Id":"1","Name":"Bradley Cooper","Type":"Writer"}]
         """.utf8))
         let credits = DetailPage.oneTileEach(people)
         XCTAssertEqual(credits.map(\.person.id), ["1", "2"])
-        XCTAssertEqual(credits[0].roles, ["Director", "Jack", "Writer"])
+        XCTAssertEqual(credits[0].roles, ["Jack", "Writer", "Director"])
+
+        let crew = try JSONDecoder.jellyfin.decode([Person].self, from: Data(#"[{"Id":"3","Name":"Brad Bird","Type":"Director"},{"Id":"1","Name":"Sam Rockwell","Role":"Ray","Type":"Actor"},{"Id":"4","Name":"Matthew Robbins","Type":"Writer"}]"#.utf8))
+        XCTAssertEqual(DetailPage.oneTileEach(crew).map(\.person.id), ["1", "4", "3"])
+    }
+
+    @MainActor func testTheBackdropBlursGraduallyWithScrolling() {
+        let steps = stride(from: CGFloat(0), through: 900, by: 90).map { Frost.amount(scrolled: $0, height: 900) }
+        XCTAssertEqual(steps.first, 0)
+        XCTAssertEqual(steps.last, 1)
+        XCTAssertEqual(steps, steps.sorted())
+        XCTAssertGreaterThan(Set(steps).count, 6)
+        XCTAssertEqual(Frost.amount(scrolled: -40, height: 900), 0)
     }
 }
 
@@ -270,5 +282,42 @@ final class ServerTests: XCTestCase {
         preferences.setLibraryOptions(options, "movies", account: "one/me")
         XCTAssertEqual(preferences.libraryOptions("movies", account: "one/me"), options)
         XCTAssertNil(preferences.libraryOptions("movies", account: "two/me"))
+    }
+}
+
+@MainActor
+final class SettingsTests: XCTestCase {
+    /// Settings saved by an older version keep what was chosen, and get the usual values for everything new.
+    func testOlderSettingsStillLoad() throws {
+        let old = try JSONDecoder().decode(Settings.self, from: Data(#"{"subtitleSize":75,"subtitlePosition":12,"skipBack":15,"homeSections":["latest","continueWatching"]}"#.utf8))
+        XCTAssertEqual(old.subtitleSize, 75)
+        XCTAssertEqual(old.subtitlePosition, 12)
+        XCTAssertEqual(old.skipBack, 15)
+        XCTAssertEqual(old.homeSections, [.latest, .continueWatching])
+        XCTAssertEqual(old.cardSize, 100)
+        XCTAssertTrue(old.showsNames)
+    }
+
+    func testEverythingChosenIsKept() throws {
+        var settings = Settings()
+        settings.cardSize = 130; settings.textSize = 90; settings.showsNames = false; settings.showsWatchedMarks = false; settings.showsLogos = false
+        settings.controlsSeconds = 6; settings.slidesLevels = false; settings.holdSpeed = 3; settings.subtitleOpacity = 70; settings.subtitleSize = 40
+        XCTAssertEqual(try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(settings)), settings)
+    }
+
+    func testSubtitlesGetSmallerAndStop() {
+        var settings = Settings()
+        for _ in 0 ..< 20 { settings.resizeSubtitles(by: -10) }
+        XCTAssertEqual(settings.subtitleSize, 30)
+        for _ in 0 ..< 60 { settings.resizeSubtitles(by: 10) }
+        XCTAssertEqual(settings.subtitleSize, 300)
+    }
+
+    func testRowsMove() {
+        var settings = Settings()
+        settings.homeSections = [.continueWatching, .latest, .liveTV]
+        settings.move(.liveTV, by: -1)
+        settings.move(.continueWatching, by: -1)
+        XCTAssertEqual(settings.homeSections, [.continueWatching, .liveTV, .latest])
     }
 }

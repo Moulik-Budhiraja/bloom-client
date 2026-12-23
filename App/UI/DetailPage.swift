@@ -11,14 +11,31 @@ struct DetailData: Codable, Equatable, Sendable {
     var trailer: Item?
 }
 
+/// How far a title's page has scrolled into the details, from 0 to 1. It's an object so that only what follows it is drawn again as it moves.
+@MainActor @Observable
+final class Frost {
+    var amount = 0.0
+
+    /// Everything is frosted once the page has moved by a bit more than half its height. It starts and ends gently.
+    static func amount(scrolled: CGFloat, height: CGFloat) -> Double {
+        let way = min(1, max(0, Double(scrolled / max(1, height * 0.6))))
+        return (way * way * (3 - 2 * way) * 100).rounded() / 100
+    }
+}
+
 /// Full-window art that stays still while the page scrolls over it. Swiftfin's Apple TV app treats its backdrops the same way:
-/// one sheet of system glass, fading in from a third of the way down, that covers everything once the header has scrolled past.
+/// one sheet of system glass, fading in from a third of the way down. Here it closes over the rest as the details come up.
 struct Backdrop: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     @Environment(\.isActivePage) private var isActive
     let item: Item
-    let isFrosted: Bool
+    let frost: Frost
+    /// Covers all of the art from the start.
+    var isCovered = false
+    private var amount: Double { isCovered ? 1 : frost.amount }
+    /// Whether the glass is still thin enough at the top for the art to decide the colour of the arrow.
+    private var isClear: Bool { amount < 0.5 }
     @State private var isBright = false
     /// Art the server named but couldn't give, so the page is as dark as one that has none.
     @State private var missing: URL?
@@ -51,13 +68,12 @@ struct Backdrop: View {
         if let client = model.client, let url = Artwork.backdrop(item, client: client, width: 3840) ?? Artwork.wide(item, client: client, width: 1920), url != missing {
             Group {
                 if metrics.isTall { tall(url) } else {
-                    Picture(url: url, hash: Artwork.hash(item, .wide))
+                    Blurring(amount: amount) { Picture(url: url, hash: Artwork.hash(item, .wide)) }
                         .overlay {
                             Rectangle().fill(Material.regular).materialActiveAppearance(.active)
                                 .mask {
-                                    LinearGradient(stops: [.init(color: .black.opacity(isFrosted ? 1 : 0), location: isFrosted ? 0 : 0.3), .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom)
+                                    LinearGradient(stops: [.init(color: .black.opacity(amount), location: 0.3 * (1 - amount)), .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom)
                                 }
-                                .animation(.linear(duration: 0.2), value: isFrosted)
                         }
                 }
             }
@@ -68,10 +84,10 @@ struct Backdrop: View {
                 // On the Mac the arrow turns black. On iOS a soft shade goes under everything, which can come sooner.
                 let limit = Platform.isMac ? 0.5 : 0.4
                 isBright = await Task.detached { parts.contains { image.brightness(in: $0) > limit } }.value
-                if isActive { model.hasBrightArt = isBright && !isFrosted }
+                if isActive { model.hasBrightArt = isBright && isClear }
             }
-            .onChange(of: isFrosted) { _, frosted in if isActive { model.hasBrightArt = isBright && !frosted } }
-            .onChange(of: isActive) { _, active in if active { model.hasBrightArt = isBright && !isFrosted } }
+            .onChange(of: isClear) { _, clear in if isActive { model.hasBrightArt = isBright && clear } }
+            .onChange(of: isActive) { _, active in if active { model.hasBrightArt = isBright && isClear } }
         } else {
             Theme.background
         }
@@ -82,10 +98,31 @@ struct Backdrop: View {
         Picture(url: url, hash: Artwork.hash(item, .wide))
             .overlay { Rectangle().fill(Material.regular) }
             .overlay(alignment: .top) {
-                Picture(url: url, hash: Artwork.hash(item, .wide)).frame(height: frame.height).clipped()
+                Blurring(amount: amount) { Picture(url: url, hash: Artwork.hash(item, .wide)) }.frame(height: frame.height).clipped()
                     .mask { LinearGradient(gradient: .eased(.black, from: 1, to: 0), startPoint: UnitPoint(x: 0.5, y: 0.52), endPoint: .bottom) }
-                    .opacity(isFrosted ? 0 : 1).animation(.linear(duration: 0.2), value: isFrosted)
+                    .opacity(1 - amount)
             }
+    }
+}
+
+/// A picture that loses its focus little by little. Only fading glass in over it would show the sharp picture through the glass.
+private struct Blurring<Content: View>: View {
+    let amount: Double
+    @ViewBuilder let content: Content
+    var body: some View { content.blur(radius: 26 * amount, opaque: true) }
+}
+
+/// Fades out what scrolls up before it reaches the back arrow. At the top of the page there's nothing to fade.
+private struct ArrowRoom: View {
+    @Environment(\.metrics) private var metrics
+    let frost: Frost
+    var body: some View {
+        let shows = 1 - min(1, frost.amount * 8)
+        VStack(spacing: 0) {
+            Color.black.opacity(shows).frame(height: metrics.safe.top + 40)
+            LinearGradient(colors: [.black.opacity(shows), .black], startPoint: .top, endPoint: .bottom).frame(height: 56)
+            Color.black
+        }
     }
 }
 
@@ -108,7 +145,7 @@ struct DetailPage: View {
     @Environment(\.metrics) private var metrics
     let initial: Item
     @State private var data = Loaded<DetailData>()
-    @State private var isFrosted = false
+    @State private var frost = Frost()
     @State private var season: Item?
     @State private var episodes: [String: [Item]] = [:]
     @State private var showsDetails = false
@@ -123,7 +160,7 @@ struct DetailPage: View {
 
     var body: some View {
         ZStack {
-            Backdrop(item: item, isFrosted: isFrosted || hasOnlyCover)
+            Backdrop(item: item, frost: frost, isCovered: hasOnlyCover)
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 0) {
                     front.padding(.top, hasNothing ? metrics.bar + 40 : 0).frame(height: hasNothing ? nil : metrics.height)
@@ -131,15 +168,8 @@ struct DetailPage: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.contentInsets.top > metrics.height * 0.08 } action: { _, new in isFrosted = new }
-            .mask {
-                // Things that scroll up fade out before they reach the back arrow.
-                VStack(spacing: 0) {
-                    Color.black.opacity(isFrosted ? 0 : 1).frame(height: metrics.safe.top + 40)
-                    LinearGradient(colors: [.black.opacity(isFrosted ? 0 : 1), .black], startPoint: .top, endPoint: .bottom).frame(height: 56)
-                    Color.black
-                }
-            }
+            .onScrollGeometryChange(for: Double.self) { Frost.amount(scrolled: $0.contentOffset.y + $0.contentInsets.top, height: metrics.height) } action: { _, new in frost.amount = new }
+            .mask { ArrowRoom(frost: frost) }
         }
         .environment(\.softInk, Theme.softOnArt)
         .task(id: model.revision) { await load() }
@@ -290,10 +320,10 @@ struct DetailPage: View {
         }
     }
 
-    /// Lists each person once, with everything they did. Directors come first.
+    /// Lists each person once, with everything they did. Directors come last, after the cast and the rest of the crew.
     static func oneTileEach(_ people: [Person]) -> [Credit] {
         var order: [String] = [], credits: [String: Credit] = [:]
-        for person in people.filter({ $0.type == "Director" }) + people.filter({ $0.type != "Director" }) {
+        for person in people.filter({ $0.type != "Director" }) + people.filter({ $0.type == "Director" }) {
             guard let name = person.name else { continue }
             let key = person.id ?? name
             let role = person.role.flatMap { $0.isEmpty ? nil : $0 } ?? (person.type == "Actor" ? "" : person.type == "GuestStar" ? "Guest" : person.type ?? "")
@@ -405,7 +435,7 @@ struct TitleArt: View {
     @State private var failed = false
 
     var body: some View {
-        let url = model.client.flatMap { Artwork.logo(item, client: $0) }
+        let url = model.preferences.showsLogos ? model.client.flatMap { Artwork.logo(item, client: $0) } : nil
         VStack(alignment: .leading, spacing: 14) {
             if let image = logo ?? url.flatMap(ImageLoader.cached) {
                 Image(decorative: image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: .fit)

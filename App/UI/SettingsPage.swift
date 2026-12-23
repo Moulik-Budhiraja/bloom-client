@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 struct SettingsPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
-    private enum Tab: String, CaseIterable { case playback = "Playback", sound = "Sound", subtitles = "Subtitles", home = "Home", account = "Account" }
+    private enum Tab: String, CaseIterable { case playback = "Playback", sound = "Sound", subtitles = "Subtitles", look = "Look", home = "Home", account = "Account" }
     @State private var tab = Tab.playback
     @State private var testing = false
     @State private var measured: Double?
@@ -23,6 +23,7 @@ struct SettingsPage: View {
                 case .playback: playback
                 case .sound: sound
                 case .subtitles: subtitles
+                case .look: look
                 case .home: home
                 case .account: AccountSettings()
                 }
@@ -60,7 +61,11 @@ struct SettingsPage: View {
             toggle("Remember the speed", \.rememberSpeed)
             #if os(macOS)
             toggle("Start in full screen", \.openFullScreen)
+            #else
+            choice("Hold the picture to play at", [("Off", 0.0), ("1.5×", 1.5), ("2×", 2), ("3×", 3)], \.holdSpeed)
+            toggle("Slide for brightness and volume", \.slidesLevels)
             #endif
+            choice("Hide the controls after", [("2 s", 2.0), ("3 s", 3), ("4 s", 4), ("6 s", 6), ("10 s", 10)], \.controlsSeconds)
             toggle("Trailers before movies", \.cinemaMode)
         }
         SettingsBlock("Skipping") {
@@ -144,13 +149,14 @@ struct SettingsPage: View {
             UserToggle(title: "Remember what you pick", path: \.rememberSubtitleSelections)
         }
         SettingsBlock("Look") {
-            choice("Size", [("Small", 75.0), ("Medium", 100), ("Large", 130), ("Huge", 170)], \.subtitleSize)
+            SettingsLine("Size") { PercentStepper(name: "Size", path: \.subtitleSize, range: Settings.subtitleSizes, by: 10) }
+            SettingsLine("Height") { PercentStepper(name: "Height", path: \.subtitlePosition, range: Settings.subtitleHeights, by: 4, less: "lower", more: "higher") }
             choice("Font", [("Bloom", ""), ("Helvetica", "Helvetica Neue"), ("Avenir", "Avenir Next"), ("Georgia", "Georgia"), ("Verdana", "Verdana"), ("Courier", "Courier New")], \.subtitleFont)
             choice("Color", [("White", "#FFFFFF"), ("Cream", "#F2E7C9"), ("Yellow", "#FFE34D"), ("Gray", "#C8C8C8")], \.subtitleColor)
             toggle("Bold", \.subtitleBold)
             toggle("Outline", \.subtitleOutline)
-            choice("Background", [("None", 0.0), ("Light", 35), ("Dark", 65), ("Solid", 100)], \.subtitleBackground)
-            choice("Height", [("Bottom", 0.0), ("Raised", 12), ("Higher", 28)], \.subtitlePosition)
+            SettingsLine("Text strength") { PercentStepper(name: "Text strength", path: \.subtitleOpacity, range: 30 ... 100, by: 10, less: "weaker", more: "stronger") }
+            SettingsLine("Background") { PercentStepper(name: "Background", path: \.subtitleBackground, range: 0 ... 100, by: 10, less: "lighter", more: "darker") }
         }
         SettingsBlock("Advanced") {
             toggle("Restyle designed subtitles", \.subtitleOverrideStyled)
@@ -158,15 +164,36 @@ struct SettingsPage: View {
         }
     }
 
+    // MARK: Look
+
+    @ViewBuilder private var look: some View {
+        SettingsBlock("Sizes") {
+            SettingsLine("Posters") { PercentStepper(name: "Posters", path: \.cardSize, range: 60 ... 180, by: 10) }
+            SettingsLine("Text") { PercentStepper(name: "Text", path: \.textSize, range: 80 ... 140, by: 5) }
+        }
+        SettingsBlock("Posters") {
+            toggle("Names underneath", \.showsNames)
+            toggle("Mark what's watched", \.showsWatchedMarks)
+        }
+        SettingsBlock("Title pages") {
+            choice("Titles", [("Logo", true), ("Text", false)], \.showsLogos)
+        }
+    }
+
     // MARK: Home
 
     @ViewBuilder private var home: some View {
         SettingsBlock("Rows") {
-            ForEach(HomeSection.allCases) { section in
+            let shown = preferences.homeSections
+            ForEach(shown + HomeSection.allCases.filter { !shown.contains($0) }) { section in
                 SettingsLine(section.title) {
-                    let isOn = preferences.homeSections.contains(section)
-                    TextOption(title: "On", isOn: isOn) { if !isOn { preferences.homeSections = HomeSection.allCases.filter { preferences.homeSections.contains($0) || $0 == section } } }
-                    TextOption(title: "Off", isOn: !isOn) { preferences.homeSections.removeAll { $0 == section } }
+                    let place = shown.firstIndex(of: section)
+                    TextOption(title: "On", isOn: place != nil) { if place == nil { preferences.homeSections.append(section) } }
+                    TextOption(title: "Off", isOn: place == nil) { preferences.homeSections.removeAll { $0 == section } }
+                    if let place {
+                        IconButton("arrow.up", "Move up", size: 16, box: 42) { withAnimation(.easeOut(duration: 0.2)) { preferences.settings.move(section, by: -1) } }.opacity(place > 0 ? 1 : 0.3).disabled(place == 0)
+                        IconButton("arrow.down", "Move down", size: 16, box: 42) { withAnimation(.easeOut(duration: 0.2)) { preferences.settings.move(section, by: 1) } }.opacity(place < shown.count - 1 ? 1 : 0.3).disabled(place == shown.count - 1)
+                    }
                 }
             }
         }

@@ -453,10 +453,24 @@ final class PlaybackManager {
                 let found = try? await client.lyrics(target.id)
                 if generation == loadGeneration { lyrics = found }
             } else if let item, let source {
-                let images = await PreviewImages.make(client: client, item: item, source: source)
-                if generation == loadGeneration { previews = images }
+                // The film itself comes first: nothing else is read until it's playing.
+                for _ in 0 ..< 100 where !hasStarted && generation == loadGeneration { try? await Task.sleep(for: .milliseconds(100)) }
+                guard generation == loadGeneration else { return }
+                let images = await PreviewImages.make(client: client, item: item, source: source, file: previewFile(client, item: target, source: source))
+                guard generation == loadGeneration else { return }
+                previews = images
+                try? await Task.sleep(for: .seconds(3))
+                if generation == loadGeneration { images?.fill() }
             }
         }
+    }
+
+    /// Where the original file can be read, whatever is being played.
+    private func previewFile(_ client: JellyfinClient, item: Item, source: MediaSource) -> PreviewImages.File? {
+        guard !item.isChannel, source.isInfiniteStream != true, duration > 0 else { return nil }
+        if let file = Downloads.shared.file(for: item.id), Downloads.shared.entry(for: item.id)?.source?.id == source.id { return .init(url: file, headers: nil, duration: duration, isNear: true) }
+        let url = client.url("/Videos/\(item.id)/stream\(source.fileExtension)", ["static": "true", "mediaSourceId": source.id, "tag": source.eTag, "deviceId": client.deviceID])
+        return .init(url: url, headers: "Authorization: MediaBrowser Token=\"\(client.token ?? "")\"", duration: duration, isNear: isAtHome)
     }
 
     func playbackInfo(_ client: JellyfinClient, item: Item, source: String?, start: Double, audio: Int?, subtitle: Int?,
@@ -480,8 +494,7 @@ final class PlaybackManager {
 
     private func streamURL(_ client: JellyfinClient, item: Item, source: MediaSource, session: String?) throws -> (URL, PlayMethod) {
         if source.supportsDirectPlay == true, fallback != .transcode {
-            let container = source.container?.split(separator: ",").first.map { "." + $0 } ?? ""
-            let url = client.url("/\(item.isAudio ? "Audio" : "Videos")/\(item.id)/stream\(container)", [
+            let url = client.url("/\(item.isAudio ? "Audio" : "Videos")/\(item.id)/stream\(source.fileExtension)", [
                 "static": "true", "mediaSourceId": source.id, "tag": source.eTag, "playSessionId": session,
                 "liveStreamId": source.liveStreamId, "deviceId": client.deviceID,
             ])

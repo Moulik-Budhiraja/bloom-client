@@ -18,6 +18,7 @@ struct TrayView: View {
         switch controls.tray {
         case .tracks: tracks
         case .timing: timing
+        case .look: look
         case .findSubtitles: FindSubtitles(controls: controls)
         case .more: more
         case .browse: BrowseTray()
@@ -77,6 +78,7 @@ struct TrayView: View {
                 }
             }
             HStack(spacing: 28) {
+                turn("Look") { controls.tray = .look }
                 turn("Timing") { controls.tray = .timing }
                 if model.user?.policy?.enableSubtitleManagement == true || model.user?.policy?.isAdministrator == true { turn("Find subtitles") { controls.tray = .findSubtitles } }
                 turn("Open a subtitle file") { openFile() }
@@ -122,13 +124,24 @@ struct TrayView: View {
     }
 
     private func stepper(_ value: Double, step: Double, name: String, set: @escaping (Double) -> Void) -> some View {
-        HStack(spacing: 2) {
-            IconButton("minus", "\(name) earlier", size: 17, box: 42) { set(value - step) }
-            Text(value == 0 ? "0 s" : "\(value > 0 ? "+" : "−")\(abs(value).formatted(.number.precision(.fractionLength(step < 0.1 ? 2 : 1)))) s").font(.ui(metrics.menu, 620)).monospacedDigit().foregroundStyle(Theme.ink).frame(width: 92)
-            IconButton("plus", "\(name) later", size: 17, box: 42) { set(value + step) }
-            // Always there, so that the plus doesn't move from under the pointer after its first click.
-            TextOption(title: "Reset") { set(0) }.opacity(value == 0 ? 0 : 1).disabled(value == 0).accessibilityHidden(value == 0)
+        StepperLine(name: name, text: value == 0 ? "0 s" : "\(value > 0 ? "+" : "−")\(abs(value).formatted(.number.precision(.fractionLength(step < 0.1 ? 2 : 1)))) s",
+                    less: "earlier", more: "later", isUsual: value == 0) { set(value + $0 * step) } reset: { set(0) }
+    }
+
+    /// How subtitles look, with a line of them to go by while nobody's talking.
+    private var look: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            CaptionText(text: "This is how they look", settings: model.preferences.settings, height: min(metrics.height, metrics.width * 0.75)).lineLimit(1).fixedSize()
+                // It takes no width of its own, so the buttons stay put while it grows.
+                .frame(width: 0, alignment: Platform.isMac ? .trailing : .leading).frame(maxWidth: .infinity, alignment: Platform.isMac ? .trailing : .leading).padding(.bottom, 8)
+            lines {
+                line("Size") { PercentStepper(name: "Size", path: \.subtitleSize, range: Settings.subtitleSizes, by: 10) }
+                line("Height") { PercentStepper(name: "Height", path: \.subtitlePosition, range: Settings.subtitleHeights, by: 4, less: "lower", more: "higher") }
+                line("Background") { PercentStepper(name: "Background", path: \.subtitleBackground, range: 0 ... 100, by: 10, less: "lighter", more: "darker") }
+            }
+            turn("Tracks", back: true) { controls.tray = .tracks }
         }
+        .fixedSize()
     }
 
     // MARK: Everything else
@@ -387,7 +400,8 @@ private struct TrayCard: View {
             .frame(width: width, alignment: .leading)
         }
         .buttonStyle(PlainPress()).onHover { hovering = $0 }
-        .task { if url == nil, let time { still = await model.playback.previews?.image(at: time + 1) } }
+        // The previews can take a moment longer than the list.
+        .task(id: model.playback.previews == nil) { if url == nil, let time { still = await model.playback.previews?.image(ofChapterAt: time) } }
     }
 }
 

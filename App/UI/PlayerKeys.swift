@@ -39,6 +39,8 @@ final class PlayerKeys {
             case "p": playback.goPrevious()
             case "s": if playback.currentSegment != nil { playback.skipSegment() }
             case "c": toggleSubtitles()
+            case "-", "_": resizeSubtitles(-10)
+            case "=", "+": resizeSubtitles(10)
             case "i": controls.showsStats.toggle()
             case "a": let all = VideoFit.allCases; playback.fit = all[(all.firstIndex(of: playback.fit)! + 1) % all.count]; playback.applyFit(); controls.flash(playback.fit.title)
             case ".", ">": if shift { speed(0.25) } else { playback.stepFrame(forward: true) }
@@ -57,6 +59,8 @@ final class PlayerKeys {
         model.playback.skip(seconds)
         controls.flash("\(seconds > 0 ? "+" : "−")\(Int(abs(seconds))) s")
     }
+
+    private func resizeSubtitles(_ change: Double) { model.preferences.settings.resizeSubtitles(by: change); controls.flash("Subtitles \(Int(model.preferences.subtitleSize))%") }
 
     private func speed(_ change: Double) { model.playback.setSpeed(model.playback.speed + change); controls.flash("\(model.playback.speed.formatted())×") }
 

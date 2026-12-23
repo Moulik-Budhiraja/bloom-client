@@ -17,6 +17,9 @@ struct Metrics: Equatable {
     var height: CGFloat = 900
     /// What the camera, the clock and the home indicator take from the screen. Nothing on a Mac, whose window we fill.
     var safe = EdgeInsets()
+    /// What people chose in the settings, where 1 is the usual size.
+    var cards: CGFloat = 1
+    var text: CGFloat = 1
 
     /// A phone, or an iPad app squeezed to a phone's width.
     var isCompact: Bool {
@@ -34,10 +37,10 @@ struct Metrics: Equatable {
     var bar: CGFloat { Theme.barHeight + safe.top }
     var margin: CGFloat { isCompact ? 20 : max(scaled(32, 0.036, 88), safe.leading, safe.trailing) }
     var gap: CGFloat { isCompact ? 14 : scaled(16, 0.015, 30) }
-    var poster: CGFloat { isCompact ? 124 : scaled(148, 0.126, 270) }
-    var square: CGFloat { isCompact ? 160 : scaled(148, 0.126, 270) }
-    var wide: CGFloat { isCompact ? min(320, (width * 0.73).rounded()) : scaled(300, 0.28, 560) }
-    var still: CGFloat { isCompact ? 216 : scaled(236, 0.204, 420) }
+    var poster: CGFloat { ((isCompact ? 124 : scaled(148, 0.126, 270)) * cards).rounded() }
+    var square: CGFloat { ((isCompact ? 160 : scaled(148, 0.126, 270)) * cards).rounded() }
+    var wide: CGFloat { min(width - 2 * margin, (isCompact ? min(320, width * 0.73) : scaled(300, 0.28, 560)) * cards).rounded() }
+    var still: CGFloat { min(width - 2 * margin, (isCompact ? 216 : scaled(236, 0.204, 420)) * cards).rounded() }
     var person: CGFloat { isCompact ? 112 : (poster * 0.8).rounded() }
     var rowSpacing: CGFloat { scaled(30, 0.031, 58) }
     #if os(macOS)
@@ -45,12 +48,12 @@ struct Metrics: Equatable {
     #else
     private var smallest: CGFloat { 16 }
     #endif
-    var body: CGFloat { min(19, max(smallest, width * 0.0108)) }
-    var heading: CGFloat { min(29, max(smallest + 5, width * 0.016)) }
-    var title: CGFloat { min(48, max(30, width * 0.026)) }
-    var nav: CGFloat { min(20, max(smallest + 1, width * 0.0102)) }
-    var menu: CGFloat { min(22, max(17, width * 0.0112)) }
-    var reading: CGFloat { isCompact ? 18 : min(31, max(20, width * 0.0165)) }
+    var body: CGFloat { text * min(19, max(smallest, width * 0.0108)) }
+    var heading: CGFloat { text * min(29, max(smallest + 5, width * 0.016)) }
+    var title: CGFloat { text * min(48, max(30, width * 0.026)) }
+    var nav: CGFloat { text * min(20, max(smallest + 1, width * 0.0102)) }
+    var menu: CGFloat { text * min(22, max(17, width * 0.0112)) }
+    var reading: CGFloat { text * (isCompact ? 18 : min(31, max(20, width * 0.0165))) }
 }
 
 extension EnvironmentValues {
@@ -253,6 +256,47 @@ struct TextOption: View {
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.15), value: hovering)
         .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+}
+
+/// A number between a minus and a plus. Reset is always there, so that the plus doesn't move from under the pointer after its first click.
+struct StepperLine: View {
+    @Environment(\.metrics) private var metrics
+    let name: String
+    let text: String
+    var less = "smaller", more = "larger"
+    var canLess = true, canMore = true
+    let isUsual: Bool
+    let step: (Double) -> Void
+    let reset: () -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            IconButton("minus", "\(name) \(less)", size: 17, box: 42) { step(-1) }.opacity(canLess ? 1 : 0.3).disabled(!canLess)
+            Text(text).font(.ui(metrics.menu, 620)).monospacedDigit().foregroundStyle(Theme.ink).frame(width: 92 * metrics.text).accessibilityLabel("\(name) \(text)")
+            IconButton("plus", "\(name) \(more)", size: 17, box: 42) { step(1) }.opacity(canMore ? 1 : 0.3).disabled(!canMore)
+            TextOption(title: "Reset", action: reset).opacity(isUsual ? 0 : 1).disabled(isUsual).accessibilityHidden(isUsual)
+        }
+        .buttonRepeatBehavior(.enabled)
+    }
+}
+
+/// Steps through the percentages of a setting.
+struct PercentStepper: View {
+    @Environment(AppModel.self) private var model
+    let name: String
+    let path: WritableKeyPath<Settings, Double>
+    let range: ClosedRange<Double>
+    let by: Double
+    var less = "smaller", more = "larger"
+
+    var body: some View {
+        let value = model.preferences.settings[keyPath: path], usual = Settings()[keyPath: path]
+        StepperLine(name: name, text: "\(Int(value.rounded()))%", less: less, more: more, canLess: value > range.lowerBound, canMore: value < range.upperBound, isUsual: value == usual) { direction in
+            // Lands on whole steps, wherever an older choice left it.
+            let next = direction > 0 ? (floor(value / by) + 1) * by : (ceil(value / by) - 1) * by
+            model.preferences.settings[keyPath: path] = min(range.upperBound, max(range.lowerBound, next))
+        } reset: { model.preferences.settings[keyPath: path] = usual }
     }
 }
 

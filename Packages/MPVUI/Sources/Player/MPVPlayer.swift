@@ -1011,6 +1011,10 @@ extension MPVPlayer {
         playbackEvents.update(makePlaybackSnapshot(), features: videoFeatureCapabilities)
     }
 
+    /// Starts reading and decoding what's loaded before there's a view to show it in, so that the first picture is ready by the time there is one.
+    /// Only the sample-buffer output can do this, because its layer belongs to the player. The others wait for a view.
+    public func prepareWithoutView() { attachSampleBufferOutput() }
+
     func attachSampleBufferOutput() {
         guard videoOutput == .sampleBuffer, !hasAttachedSampleBufferOutput else { return }
 

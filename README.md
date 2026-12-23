@@ -8,7 +8,7 @@ It needs macOS 15 on an Apple silicon Mac, or iOS 18. It works with Jellyfin 10.
 
 - Movies, shows, collections, playlists, music, audiobooks, books, comics, photos, live TV and recordings
 - Audio and subtitle tracks, a second subtitle track, timing for both, subtitle search and subtitle files
-- Chapters, preview images, skip intro and credits, the next episode, a sleep timer and speeds from 0.25x to 4x
+- Chapters, pictures along the timeline for every file, skip intro and credits, the next episode, a sleep timer and speeds from 0.25x to 4x
 - Picture in picture, AirPlay, SyncPlay, and remote control in both directions
 - Downloads that play without a connection
 - Several servers and accounts, Quick Connect, and a passcode for an account
@@ -33,7 +33,7 @@ Pushing a tag like `v1.2.3` on `main` releases both apps to [apps.moulik.dev](ht
 - `App/UI` has the pages, which the Mac, iPhone and iPad share.
 - `App/Mac` and `App/Mobile` have what only one of them needs: windows, menus and updates on the Mac, and the tab bar and touch controls on iOS.
 - `App/Support` has accounts, settings, downloads and the artwork cache.
-- `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement.
+- `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, and a way to take single pictures from a file.
 
 ## Licences
 

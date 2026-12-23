@@ -3,7 +3,10 @@ import MPVUI
 import SwiftUI
 
 /// What's open above the timeline.
-enum Tray: Equatable { case tracks, timing, findSubtitles, more, browse }
+enum Tray: Equatable { case tracks, timing, look, findSubtitles, more, browse
+    /// Whether the subtitles button opened it.
+    var isAboutTracks: Bool { [.tracks, .timing, .look, .findSubtitles].contains(self) }
+}
 
 @MainActor @Observable
 final class PlayerControls {
@@ -11,6 +14,8 @@ final class PlayerControls {
     var tray: Tray? { didSet { if tray != nil { wake() } } }
     var showsStats = false
     var isScrubbing = false { didSet { wake() } }
+    /// Whether a place on the timeline is being looked at, which its picture and time need the room for.
+    var isPeeking = false
     var trayHeight: CGFloat = 0
     /// Time that keyboard skips have added up to, shown briefly in place of the controls.
     private(set) var skipText: String?
@@ -23,13 +28,15 @@ final class PlayerControls {
     @ObservationIgnored private var hideTask: Task<Void, Never>?
     @ObservationIgnored private var skipTask: Task<Void, Never>?
     @ObservationIgnored var isPointerOnControls = false
+    /// How long the controls stay by themselves.
+    @ObservationIgnored var stay = 3.0
 
     func wake() {
         guard !isLocked else { return }
         if !isVisible { withAnimation(.easeOut(duration: 0.2)) { isVisible = true } }
         hideTask?.cancel()
         hideTask = Task {
-            try? await Task.sleep(for: .seconds(Platform.isMac ? 2.8 : 3.6))
+            try? await Task.sleep(for: .seconds(stay))
             guard !Task.isCancelled else { return }
             guard tray == nil, !isScrubbing, !isPointerOnControls else { return wake() }
             hide()
@@ -93,6 +100,7 @@ struct PlayerView: View {
             if playback.showsPlayer || !playback.isInPictureInPicture { hud.opacity(controls.isVisible ? 1 : 0).allowsHitTesting(controls.isVisible).accessibilityHidden(!controls.isVisible) }
         }
         .environment(\.softInk, Theme.softOnArt)
+        .onChange(of: model.preferences.controlsSeconds, initial: true) { _, new in controls.stay = new }
         .onAppear { controls.isLocked = false; controls.slideTime = nil; controls.wake() }
         .onChange(of: playback.entry?.id) { _, _ in controls.tray = nil; controls.wake() }
         .onChange(of: playback.isPaused) { _, paused in if paused { controls.wake() } }
@@ -128,8 +136,9 @@ struct PlayerView: View {
             snapshot: playback.captions, videoSize: size.map { CGSize(width: $0.width, height: $0.height) }, automaticPlacement: .container,
             insets: EdgeInsets(top: controls.isVisible ? 90 : metrics.height * 0.055, leading: metrics.margin, bottom: max(base, lift), trailing: metrics.margin)
         ) { region in CaptionText(text: region.text, settings: preferences, height: scale, isSecond: region.role == .secondary) }
-            .opacity(isShort && lift > metrics.height * 0.64 ? 0 : 1)
+            .opacity(controls.isPeeking || (isShort && lift > metrics.height * 0.64) ? 0 : 1)
             .animation(.easeOut(duration: 0.3), value: lift)
+            .animation(.easeOut(duration: 0.12), value: controls.isPeeking)
     }
 
     /// Plain shade behind the controls. The video itself is never blurred.
@@ -208,18 +217,16 @@ struct PlayerView: View {
     #if os(iOS)
     /// The big buttons in the middle of the picture, where thumbs reach from either side.
     private var transport: some View {
-        let size: CGFloat = min(metrics.width, metrics.height) < 500 ? 32 : 42, box = size * 2.1
-        let back = model.preferences.skipBack, forward = model.preferences.skipForward
-        // Room is kept for both, so that play stays in the middle.
-        let steps = playback.hasPrevious || playback.hasNext
-        return HStack(spacing: metrics.width < 500 ? 2 : size * 0.7) {
-            if steps { IconButton("backward.end.fill", "Previous", size: size * 0.72, box: box * 0.86) { playback.goPrevious(); controls.wake() }.opacity(playback.hasPrevious ? 1 : 0).disabled(!playback.hasPrevious).accessibilityHidden(!playback.hasPrevious) }
-            if !playback.isLive { IconButton(Self.symbol("gobackward", back), "Back \(back) seconds", size: size, box: box) { playback.skip(-Double(back)); controls.wake() } }
-            IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: size * 1.45, box: box * 1.2) { playback.togglePlay(); controls.wake() }
+        // The sizes and the spacing are Swiftfin's, a bit larger on an iPad.
+        let scale: CGFloat = min(metrics.width, metrics.height) < 500 ? 1 : 1.3
+        return HStack(spacing: 0) {
+            if !playback.isLive { SkipButton(seconds: model.preferences.skipBack, isForward: false, scale: scale) { playback.skip(-Double(model.preferences.skipBack)); controls.wake() } }
+            IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36 * scale, box: 92 * scale, weight: .bold) { playback.togglePlay(); controls.wake() }
+                .frame(minWidth: 50, maxWidth: 150 * scale)
                 .opacity(playback.isBuffering ? 0 : 1)
-            if !playback.isLive { IconButton(Self.symbol("goforward", forward), "Forward \(forward) seconds", size: size, box: box) { playback.skip(Double(forward)); controls.wake() } }
-            if steps { IconButton("forward.end.fill", "Next", size: size * 0.72, box: box * 0.86) { playback.next() }.opacity(playback.hasNext ? 1 : 0).disabled(!playback.hasNext).accessibilityHidden(!playback.hasNext) }
+            if !playback.isLive { SkipButton(seconds: model.preferences.skipForward, isForward: true, scale: scale) { playback.skip(Double(model.preferences.skipForward)); controls.wake() } }
         }
+        .padding(.horizontal, 50)
         .touchRow()
     }
     #endif
@@ -257,21 +264,21 @@ struct PlayerView: View {
         let box = min(60, max(46, metrics.width * 0.029)), size = min(30, max(Platform.isMac ? 21 : 23, metrics.width * 0.0142))
         return HStack(spacing: 4) {
             #if os(macOS)
-            let back = model.preferences.skipBack, forward = model.preferences.skipForward
             IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: size * 1.25, box: box + 6) { playback.togglePlay() }
             if playback.hasPrevious { IconButton("backward.end.fill", "Previous", size: size * 0.86, box: box) { playback.goPrevious() } }
-            if !playback.isLive {
-                IconButton(Self.symbol("gobackward", back), "Back \(back) seconds", size: size, box: box) { playback.skip(-Double(back)) }
-                IconButton(Self.symbol("goforward", forward), "Forward \(forward) seconds", size: size, box: box) { playback.skip(Double(forward)) }
-            }
             if playback.hasNext { IconButton("forward.end.fill", "Next", size: size * 0.86, box: box) { playback.next() } }
             VolumeControl(volume: playback.volume, isMuted: playback.isMuted, iconSize: size * 0.9, box: box, showsSlider: metrics.width > 1000, set: playback.setVolume, mute: { playback.setMuted(!playback.isMuted) })
             #endif
             PlayerClock(controls: controls).padding(.leading, Platform.isMac ? 12 : 9)
             Spacer()
+            #if os(iOS)
+            // An upright phone only has room for the next one. The one before is in the list of episodes.
+            if playback.hasPrevious, metrics.width >= 500 { IconButton("backward.end.fill", "Previous", size: size * 0.82, box: box) { playback.goPrevious(); controls.wake() } }
+            if playback.hasNext { IconButton("forward.end.fill", "Next", size: size * 0.82, box: box) { playback.next() } }
+            #endif
             IconButton("rectangle.stack", playback.isLive ? "Channels" : "Episodes and chapters", size: size * 0.9, box: box, isOn: controls.tray == .browse) { controls.toggle(.browse) }
-            IconButton("captions.bubble", "Audio and subtitles", size: size * 0.92, box: box, isOn: [.tracks, .timing, .findSubtitles].contains(controls.tray)) {
-                controls.toggle([.timing, .findSubtitles].contains(controls.tray) ? controls.tray! : .tracks)
+            IconButton("captions.bubble", "Audio and subtitles", size: size * 0.92, box: box, isOn: controls.tray?.isAboutTracks == true) {
+                controls.toggle(controls.tray?.isAboutTracks == true ? controls.tray! : .tracks)
             }
             IconButton("ellipsis", "More", size: size, box: box, isOn: controls.tray == .more) { controls.toggle(.more) }
             #if os(macOS)
@@ -379,6 +386,39 @@ struct PlayerView: View {
     }
 }
 
+#if os(iOS)
+/// Skips some seconds. The arrow turns around the number with every tap, the way it does in Swiftfin.
+private struct SkipButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reducesMotion
+    let seconds: Int
+    let isForward: Bool
+    let scale: CGFloat
+    let action: () -> Void
+    @State private var turns = 0.0
+
+    var body: some View {
+        let name = PlayerView.symbol(isForward ? "goforward" : "gobackward", seconds), hasNumber = name.contains(".")
+        let arrow = Image(systemName: name), center = UnitPoint(x: 0.5, y: 0.545)
+        Button {
+            action()
+            guard !reducesMotion else { return }
+            withAnimation(.interpolatingSpring(mass: 2, stiffness: 270, damping: 36)) { turns += isForward ? 1 : -1 }
+        } label: {
+            Group {
+                if hasNumber {
+                    arrow.foregroundStyle(.clear, Theme.ink).rotationEffect(.degrees(turns * 360), anchor: center)
+                        .overlay { arrow.foregroundStyle(Theme.ink, .clear) }
+                } else { arrow.foregroundStyle(Theme.ink).rotationEffect(.degrees(turns * 360), anchor: center) }
+            }
+            .symbolRenderingMode(.palette).font(.system(size: 28 * scale)).artShadow(0.5)
+            .frame(width: 64 * scale, height: 64 * scale).contentShape(Rectangle())
+        }
+        .buttonStyle(PlainPress(scale: 0.93))
+        .accessibilityLabel("\(isForward ? "Forward" : "Back") \(seconds) seconds")
+    }
+}
+#endif
+
 extension AppModel {
     func closePlayer() { withAnimation(.easeOut(duration: 0.25)) { playback.stop() } }
 }
@@ -393,7 +433,7 @@ struct CaptionText: View {
         let size = max(18, height * 0.044) * settings.subtitleSize / 100 * (isSecond ? 0.8 : 1)
         let font: Font = settings.subtitleFont.isEmpty ? .ui(size, settings.subtitleBold ? 700 : 560) : .custom(settings.subtitleFont, size: size).weight(settings.subtitleBold ? .bold : .medium)
         Text(text).font(font).lineSpacing(size * 0.06)
-            .foregroundStyle(Color(hex: settings.subtitleColor))
+            .foregroundStyle(Color(hex: settings.subtitleColor).opacity(settings.subtitleOpacity / 100))
             .shadow(color: .black.opacity(settings.subtitleOutline ? 1 : 0), radius: 1)
             .shadow(color: .black.opacity(settings.subtitleOutline ? 0.95 : 0), radius: 1.5)
             .shadow(color: .black.opacity(settings.subtitleOutline ? 0.8 : 0), radius: 6, y: 2)
@@ -514,13 +554,17 @@ struct Timeline: View {
             }
         }
         .frame(height: 34)
-        .task(id: hoverSlot) { await loadPreview() }
+        .onChange(of: pointer != nil && controls.isVisible) { _, new in controls.isPeeking = new }
+        .onDisappear { controls.isPeeking = false }
+        .task(id: Wanted(second: hoverSlot, isReady: playback.previews != nil)) { await loadPreview() }
         .accessibilityElement().accessibilityLabel("Position").accessibilityValue(Format.clock(position))
         .accessibilityAdjustableAction { playback.skip($0 == .increment ? 10 : -10) }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { lineWidth = $0 }
     }
 
     @State private var lineWidth: CGFloat = 1
+    /// The previews can turn up while the pointer is already waiting for one.
+    private struct Wanted: Equatable { let second: Int?; let isReady: Bool }
     private var pointer: CGFloat? {
         if let known = dragX ?? hover { return known }
         guard let time = controls.slideTime else { return nil }
@@ -531,6 +575,7 @@ struct Timeline: View {
 
     private func loadPreview() async {
         guard let time = hoverTime, let previews = model.playback.previews else { return preview = nil }
+        if let near = previews.nearest(to: time) { preview = near }
         if let image = await previews.image(at: time), !Task.isCancelled { preview = image }
     }
 

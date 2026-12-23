@@ -1,3 +1,5 @@
+import AVFoundation
+import CoreImage
 import XCTest
 @testable import Bloom
 
@@ -159,5 +161,76 @@ final class PlaybackTests: XCTestCase {
         """#.utf8)))
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertEqual(manager.entry?.item.id, "song-30")
+    }
+}
+
+/// Takes pictures out of a video made here, which is red, green, blue and white for ten seconds each.
+@MainActor
+final class PreviewTests: XCTestCase {
+    private static let colors: [(CGFloat, CGFloat, CGFloat)] = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]
+
+    private func film() async throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appending(path: "film-\(UUID().uuidString).mp4")
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 640, AVVideoHeightKey: 360, AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: 10]])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 640, kCVPixelBufferHeightKey as String: 360])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0 ..< 400 {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
+            var made: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &made)
+            let buffer = try XCTUnwrap(made), color = Self.colors[frame / 100]
+            CIContext().render(CIImage(color: CIColor(red: color.0, green: color.1, blue: color.2)).cropped(to: CGRect(x: 0, y: 0, width: 640, height: 360)), to: buffer)
+            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 10))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        return url
+    }
+
+    private func color(_ image: CGImage) -> [Int] {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return pixel.prefix(3).map { $0 > 128 ? 1 : 0 }
+    }
+
+    func testPicturesComeFromTheRightPlaces() async throws {
+        let url = try await film()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let shelf = FrameShelf(file: .init(url: url, headers: nil, duration: 40, isNear: true))
+        let aspect = await shelf.open()
+        XCTAssertEqual(try XCTUnwrap(aspect), 16 / 9, accuracy: 0.01)
+        XCTAssertNil(shelf.nearest(to: 5))
+        for (time, expected) in [(35.0, [1, 1, 1]), (5, [1, 0, 0]), (25, [0, 0, 1]), (15, [0, 1, 0]), (39.9, [1, 1, 1])] {
+            let image = await shelf.image(at: time)
+            XCTAssertEqual(color(try XCTUnwrap(image, "at \(time)")), expected, "at \(time)")
+        }
+        XCTAssertNotNil(shelf.nearest(to: 5.5))
+    }
+
+    /// Moving along the line asks for many places and gives up on most of them. The last one has to come through.
+    func testOnlyTheLastPlaceIsWaitedFor() async throws {
+        let url = try await film()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let shelf = FrameShelf(file: .init(url: url, headers: nil, duration: 40, isNear: true))
+        var asked: [Task<CGImage?, Never>] = []
+        for time in stride(from: 1.0, through: 33, by: 2) { asked.last?.cancel(); asked.append(Task { await shelf.image(at: time) }) }
+        let last = await asked.last!.value
+        XCTAssertEqual(color(try XCTUnwrap(last)), [1, 1, 1])
+    }
+
+    func testAFileThatCannotBeReadHasNoPictures() async throws {
+        let server = try FakeServer { _ in .status(404) }
+        let shelf = FrameShelf(file: .init(url: server.url.appending(path: "Videos/x/stream.mkv"), headers: "Authorization: x", duration: 40, isNear: true))
+        let aspect = await shelf.open()
+        XCTAssertNil(aspect)
+    }
+
+    func testPicturesAreSpreadOut() {
+        XCTAssertEqual(FrameShelf.spread(7), [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875])
+        XCTAssertEqual(Set(FrameShelf.spread(48)).count, 48)
     }
 }

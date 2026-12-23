@@ -162,7 +162,6 @@ struct ArtistPage: View {
     @Environment(\.metrics) private var metrics
     let initial: Item
     @State private var data = Loaded<Music>()
-    @State private var isFrosted = false
 
     struct Music: Codable, Equatable, Sendable { var item: Item; var albums: [Item]; var songs: [Item]; var similar: [Item] }
 

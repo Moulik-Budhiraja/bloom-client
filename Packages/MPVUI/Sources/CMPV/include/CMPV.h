@@ -5,6 +5,7 @@
 
 #if defined(__APPLE__)
 #include <Libmpv/client.h>
+#include <Libmpv/render.h>
 #include <Libmpv/stream_cb.h>
 #else
 #include <mpv/client.h>

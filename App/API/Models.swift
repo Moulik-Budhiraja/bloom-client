@@ -199,6 +199,8 @@ struct MediaSource: Codable, Hashable, Sendable, Identifiable {
     var mediaStreams: [MediaStream]?
     var eTag: String?
 
+    /// For the end of a stream's address, which tells the player what's in it.
+    var fileExtension: String { container?.split(separator: ",").first.map { "." + $0 } ?? "" }
     var video: MediaStream? { mediaStreams?.first { $0.type == "Video" && $0.codec != "mjpeg" && $0.codec != "png" } }
     var audio: [MediaStream] { (mediaStreams ?? []).filter { $0.type == "Audio" } }
     var subtitles: [MediaStream] { (mediaStreams ?? []).filter { $0.type == "Subtitle" } }
@@ -218,6 +220,7 @@ struct MediaStream: Codable, Hashable, Sendable {
     var index: Int?
     var type: String?
     var codec: String?
+    var dvProfile: Int?
     var profile: String?
     var language: String?
     var title: String?

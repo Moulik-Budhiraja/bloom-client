@@ -9,7 +9,7 @@ struct RootView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let metrics = Self.metrics(geometry)
+            let metrics = Self.metrics(geometry, model.preferences.settings)
             ZStack {
                 Theme.background
                 if let locked = model.accounts.locked { PasscodePage(account: locked) }
@@ -54,12 +54,13 @@ struct RootView: View {
         #endif
     }
 
-    private static func metrics(_ geometry: GeometryProxy) -> Metrics {
+    private static func metrics(_ geometry: GeometryProxy, _ settings: Settings) -> Metrics {
+        let cards = settings.cardSize / 100, text = settings.textSize / 100
         #if os(macOS)
-        Metrics(width: geometry.size.width, height: geometry.size.height)
+        return Metrics(width: geometry.size.width, height: geometry.size.height, cards: cards, text: text)
         #else
         let safe = geometry.safeAreaInsets
-        return Metrics(width: geometry.size.width + safe.leading + safe.trailing, height: geometry.size.height + safe.top + safe.bottom, safe: safe)
+        return Metrics(width: geometry.size.width + safe.leading + safe.trailing, height: geometry.size.height + safe.top + safe.bottom, safe: safe, cards: cards, text: text)
         #endif
     }
 
@@ -68,7 +69,7 @@ struct RootView: View {
 
     private func pageMetrics(_ now: Metrics) -> Metrics {
         guard Platform.isPhone, now.width > now.height else { return now }
-        return upright ?? Metrics(width: now.height, height: now.width, safe: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0))
+        return upright ?? Metrics(width: now.height, height: now.width, safe: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0), cards: now.cards, text: now.text)
     }
     #endif
 

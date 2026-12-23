@@ -109,7 +109,7 @@ struct Card: View {
             .accessibilityLabel(title ?? item.title)
             .accessibilityHint(plays ? "Plays" : "Opens")
 
-            Button { tap(picture: false) } label: {
+            if showsName { Button { tap(picture: false) } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title ?? item.title).font(.ui(metrics.body, 600)).foregroundStyle(Theme.ink).lineLimit(1)
                     let second = subtitle ?? item.subtitle
@@ -122,7 +122,7 @@ struct Card: View {
                 .padding(.top, 12)
             }
             .buttonStyle(PlainPress(scale: 1))
-            .accessibilityHidden(true)
+            .accessibilityHidden(true) }
         }
         .frame(width: width)
         .onHover { hovering = $0 }
@@ -132,6 +132,8 @@ struct Card: View {
         #endif
     }
 
+    /// A poster says what it is by itself, and a missing one has the name in its place. Everything else needs its name.
+    private var showsName: Bool { model.preferences.showsNames || (shape ?? Artwork.shape(item)) != .poster || overview != nil }
     private var isSelected: Bool { model.selection.contains { $0.id == item.id } }
     private var menuItems: [Item] { isSelected && model.selection.count > 1 ? model.selection : [item] }
 
@@ -154,7 +156,7 @@ struct Card: View {
     }
 
     @ViewBuilder private var badge: some View {
-        if model.isPlayed(item), !item.isAudio, item.type != "MusicAlbum", item.type != "MusicArtist" {
+        if model.preferences.showsWatchedMarks, model.isPlayed(item), !item.isAudio, item.type != "MusicAlbum", item.type != "MusicArtist" {
             Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.darkInk)
                 .frame(width: 24, height: 24).background(Theme.ink, in: Circle()).padding(9)
                 .accessibilityLabel("Watched")

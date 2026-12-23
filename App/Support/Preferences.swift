@@ -35,6 +35,14 @@ struct Settings: Codable, Equatable {
     var showBackdropMusic = false
     var backdropMusicVolume = 40.0
 
+    // Look
+    /// Percentages of the usual size.
+    var cardSize = 100.0
+    var textSize = 100.0
+    var showsNames = true
+    var showsWatchedMarks = true
+    var showsLogos = true
+
     // Home
     var homeSections: [HomeSection] = [.continueWatching, .recordings, .latest, .resumeAudio, .liveTV]
     var nextUpDays = 365
@@ -59,6 +67,12 @@ struct Settings: Codable, Equatable {
     var skipForward = 30
     var resumeRewind = 0
     var speed = 1.0
+    /// How long the player's controls stay after the last touch or movement.
+    var controlsSeconds = Platform.isMac ? 3.0 : 4.0
+    /// Sliding up and down on the picture for brightness and volume.
+    var slidesLevels = true
+    /// How fast the video plays while a finger is held on it. 0 for not at all.
+    var holdSpeed = 2.0
     var rememberSpeed = false
     var showsRemainingTime = false
     var segmentActions: [String: SegmentAction] = [
@@ -77,6 +91,7 @@ struct Settings: Codable, Equatable {
     var subtitleSize = 100.0
     var subtitleBold = false
     var subtitleColor = "#FFFFFF"
+    var subtitleOpacity = 100.0
     var subtitleOutline = true
     var subtitleBackground = 0.0
     var subtitlePosition = 0.0
@@ -94,6 +109,8 @@ struct Settings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         func read<T: Decodable>(_ key: CodingKeys, _ value: inout T) { if let v = try? c.decode(T.self, forKey: key) { value = v } }
         read(.showBackdropMusic, &showBackdropMusic); read(.backdropMusicVolume, &backdropMusicVolume)
+        read(.cardSize, &cardSize); read(.textSize, &textSize); read(.showsNames, &showsNames); read(.showsWatchedMarks, &showsWatchedMarks); read(.showsLogos, &showsLogos)
+        read(.controlsSeconds, &controlsSeconds); read(.slidesLevels, &slidesLevels); read(.holdSpeed, &holdSpeed); read(.subtitleOpacity, &subtitleOpacity)
         read(.homeSections, &homeSections); read(.nextUpDays, &nextUpDays); read(.nextUpRewatching, &nextUpRewatching); read(.hiddenLibraries, &hiddenLibraries); read(.lastLibrary, &lastLibrary)
         read(.homeBitrate, &homeBitrate); read(.awayBitrate, &awayBitrate); read(.musicBitrate, &musicBitrate); read(.maxHeight, &maxHeight)
         read(.hdr, &hdr); read(.renderer, &renderer); read(.hardwareDecoding, &hardwareDecoding)
@@ -107,6 +124,17 @@ struct Settings: Codable, Equatable {
         read(.subtitleFont, &subtitleFont); read(.subtitleSize, &subtitleSize); read(.subtitleBold, &subtitleBold); read(.subtitleColor, &subtitleColor)
         read(.subtitleOutline, &subtitleOutline); read(.subtitleBackground, &subtitleBackground); read(.subtitlePosition, &subtitlePosition)
         read(.subtitleOverrideStyled, &subtitleOverrideStyled); read(.burnInSubtitles, &burnInSubtitles); read(.externalPlayer, &externalPlayer)
+    }
+
+    /// The sizes that can be stepped through, in the settings and in the player.
+    static let subtitleSizes = 30.0 ... 300.0, subtitleHeights = 0.0 ... 60.0
+
+    mutating func resizeSubtitles(by change: Double) { subtitleSize = min(Self.subtitleSizes.upperBound, max(Self.subtitleSizes.lowerBound, subtitleSize + change)) }
+
+    /// Moves a row of the home page past the next one that's shown.
+    mutating func move(_ section: HomeSection, by step: Int) {
+        guard let from = homeSections.firstIndex(of: section), homeSections.indices.contains(from + step) else { return }
+        homeSections.swapAt(from, from + step)
     }
 }
 
