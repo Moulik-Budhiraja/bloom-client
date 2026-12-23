@@ -24,6 +24,8 @@ It needs macOS 15 on an Apple silicon Mac, or iOS 18. It works with Jellyfin 10.
 
 `build.sh` signs the debug build with the identity in `SIGN_IDENTITY`, and the app it makes has its own settings and accounts. `test.sh` runs the unit tests, including playback against a small server that runs inside them. `build-ios.sh` does the same for the iPhone and iPad app in the simulator. To put that app on a device, open `Bloom.xcodeproj`, pick your team for the `BloomMobile` target and run the `Bloom iOS` scheme. `release.sh` leaves an unsigned release build of the Mac app in `build`.
 
+Pushing a tag like `v1.2.3` on `main` releases both apps to [apps.moulik.dev](https://apps.moulik.dev). `release.yml` signs them and `apps.json` describes the builds, using `release.sh` for the Mac and `release-ios.sh` for iOS. The tag's message is the release notes. Installed copies on the Mac, iPhone and iPad then offer the new version.
+
 ## Code
 
 - `App/API` talks to the server.

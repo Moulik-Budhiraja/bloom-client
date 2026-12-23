@@ -68,6 +68,8 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
+        # Only release builds have one.
+        BloomUpdateFeed: $(UPDATE_FEED)
         LSApplicationCategoryType: public.app-category.entertainment
         NSLocalNetworkUsageDescription: Bloom finds and connects to Jellyfin servers on your network.
         NSAppTransportSecurity: { NSAllowsArbitraryLoads: true }
@@ -86,6 +88,7 @@ targets:
         PRODUCT_NAME: Bloom
         PRODUCT_BUNDLE_IDENTIFIER: dev.moulik.Bloom
         TARGETED_DEVICE_FAMILY: "1,2"
+        UPDATE_FEED: ""
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: NO
       configs:

@@ -313,7 +313,15 @@ private struct AccountSettings: View {
                 #endif
             }
             SettingsLine("Saved artwork") { TextOption(title: "Clear") { ImageLoader.clear(); Task { await DiskCache.shared.clear(); model.show("Cleared") } } }
+            #if os(iOS)
+            if let new = Updates.shared.ready {
+                SettingsLine("Bloom") { TextOption(title: "Install \(new.version)", isOn: true) { Updates.shared.install() } }
+            } else {
+                line("Bloom", Device.version)
+            }
+            #else
             line("Bloom", Device.version)
+            #endif
         }
     }
 

@@ -68,6 +68,10 @@ struct MobileSetup: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onChange(of: turns) { _, turns in Orientation.turn(free: turns, sideways: model.playback.showsPlayer || model.trailer != nil) }
+            .task(id: phase) {
+                guard phase == .active, let new = await Updates.shared.check(), !turns, model.notice == nil else { return }
+                model.show("Bloom \(new.version) is ready", answers: [.init(title: "Install") { Updates.shared.install() }, .init(title: "Later") {}])
+            }
             .onChange(of: phase) { _, new in
                 if new == .background { wasAway = true; Task { await wentAway() } }
                 if new == .active, wasAway {
