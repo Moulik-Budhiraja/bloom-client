@@ -113,7 +113,7 @@ extension View {
     /// Places the bar of a page that fills the window: beside the window's buttons on a Mac, below the clock on a phone.
     func barInsets(_ metrics: Metrics, isFullScreen: Bool) -> some View {
         #if os(macOS)
-        padding(.leading, isFullScreen ? 24 : 84).padding(.trailing, 24).frame(height: Theme.barHeight)
+        padding(.leading, isFullScreen ? 24 : 84).padding(.trailing, 24).frame(height: Theme.barHeight).background(WindowHandle())
         #else
         padding(.leading, metrics.margin - 12).padding(.trailing, metrics.margin - 10).frame(height: Theme.barHeight).touchRow().padding(.top, metrics.safe.top)
         #endif

@@ -222,7 +222,7 @@ struct TopBar: View {
                 } else { Spacer() }
             }
             .padding(.leading, model.isFullScreen ? metrics.margin - 12 : 84).padding(.trailing, metrics.margin - 4)
-            .frame(height: Theme.barHeight).touchRow().padding(.top, metrics.safe.top)
+            .frame(height: Theme.barHeight).background(WindowHandle()).touchRow().padding(.top, metrics.safe.top)
         }
         .frame(maxHeight: .infinity, alignment: .top)
     }

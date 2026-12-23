@@ -50,6 +50,7 @@ struct SignInPage: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .scrollBounceBehavior(.basedOnSize)
+            WindowHandle().frame(height: Theme.barHeight)
             if server != nil || model.accounts.canReturn {
                 IconButton("chevron.left", "Back", size: 20) { goBack() }.barInsets(metrics, isFullScreen: model.isFullScreen)
             }
@@ -303,6 +304,7 @@ struct PasscodePage: View {
                 TextOption(title: "Use another account") { model.accounts.showSignIn() }
             }
             .padding(.bottom, keyboard)
+            WindowHandle().frame(height: Theme.barHeight).frame(maxHeight: .infinity, alignment: .top)
         }
         .focusesOnArrival($focused)
     }
