@@ -117,4 +117,81 @@ import XCTest
         XCTAssertEqual(SearchPage.matches("ame", in: titles).first?.items.map(\.id), ["2"])
         XCTAssertTrue(SearchPage.matches("zz", in: titles).isEmpty)
     }
+
+    // MARK: What's pointed at
+
+    private var model: AppModel!
+    /// A new one each time, because pages are kept on the disk for each user.
+    private let user = UUID().uuidString
+
+    private func signedIn() throws -> FakeServer {
+        let server = try FakeServer { request in
+            let words = request.path.split(separator: "/").map(String.init)
+            guard let id = words.first(where: { $0.hasPrefix("movie-") }) else { return .json(#"{"Items":[]}"#) }
+            if request.path.hasSuffix("/PlaybackInfo") { return .json(#"{"MediaSources":[{"Id":"\#(id)","Container":"wav","RunTimeTicks":300000000,"SupportsDirectPlay":true,"MediaStreams":[]}],"PlaySessionId":"s"}"#) }
+            if request.path.contains("/stream") { return .data(silence(seconds: 30)) }
+            return request.path.hasSuffix(id) ? .json(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie"}"#) : .json(#"{"Items":[]}"#)
+        }
+        let defaults = UserDefaults(suiteName: "tests.ahead")!
+        defaults.removePersistentDomain(forName: "tests.ahead")
+        model = AppModel(defaults: defaults)
+        model.preferences.muted = true
+        let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"\#(user)","Name":"Test"}}"#.utf8))
+        model.accounts.add(result, info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"ahead","Version":"12.4.0"}"#.utf8)), url: server.url, others: [])
+        model.playback.use(model.client)
+        PageStore.shared.clear()
+        return server
+    }
+
+    private func signOut() {
+        model.playback.stop()
+        model.accounts.signOut(model.accounts.current!)
+        model = nil
+    }
+
+    private func film(_ number: Int) -> Item { Item(id: "movie-\(number)", name: "movie-\(number)", type: "Movie") }
+    private func asked(_ server: FakeServer, _ part: String) -> Int? { server.requests.firstIndex { $0.path.contains(part) } }
+
+    func testAFilmUnderThePointerIsOpenedAndLetGo() async throws {
+        let server = try signedIn()
+        defer { signOut() }
+        model.prefetcher.point(at: film(1), true)
+        let opened = await eventually(within: 5) { self.asked(server, "movie-1/stream") != nil }
+        XCTAssertTrue(opened)
+        XCTAssertTrue(PageStore.shared.has(PageRequest.detail("movie-1", user: user).key))
+        XCTAssertNil(asked(server, "Sessions/Playing"))
+        // Seconds after the pointer has gone it's closed, and playing it asks the server again.
+        model.prefetcher.point(at: film(1), false)
+        try await Task.sleep(for: .seconds(4.4))
+        model.playback.play(film(1))
+        let plays = await eventually { self.model.playback.position > 0.3 }
+        XCTAssertTrue(plays)
+        XCTAssertEqual(server.requests.filter { $0.path.hasSuffix("PlaybackInfo") }.count, 2)
+    }
+
+    func testPassingOverAFilmFetchesNothing() async throws {
+        let server = try signedIn()
+        defer { signOut() }
+        for number in 1 ... 5 {
+            model.prefetcher.point(at: film(number), true)
+            try await Task.sleep(for: .milliseconds(10))
+            model.prefetcher.point(at: film(number), false)
+        }
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertNil(asked(server, "movie-"))
+    }
+
+    func testWhatsOnTheScreenIsLookedUpBeforeTheRest() async throws {
+        let server = try signedIn()
+        defer { signOut() }
+        model.prefetcher.further((10 ..< 20).map(film), .poster, width: 400, pages: true)
+        model.prefetcher.shown(film(1))
+        model.prefetcher.shown(film(2))
+        model.prefetcher.hidden(film(2))
+        let done = await eventually { (10 ..< 20).allSatisfy { self.asked(server, "Items/movie-\($0)") != nil } }
+        XCTAssertTrue(done)
+        let first = try XCTUnwrap(asked(server, "Items/movie-1")), other = try XCTUnwrap(asked(server, "Items/movie-12"))
+        XCTAssertLessThan(first, other)
+        XCTAssertNil(asked(server, "PlaybackInfo"))
+    }
 }
