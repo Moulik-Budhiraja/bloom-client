@@ -205,7 +205,7 @@ struct WindowSetup: NSViewRepresentable {
             if model.trailer != nil { model.trailer = nil; return true }
             if model.photo != nil { model.photo = nil; return true }
             if model.book != nil { model.book = nil; return true }
-            if model.barMenu != nil || model.canGoBack || !model.selection.isEmpty { model.back(); return true }
+            if model.barMenu != nil || model.sizes != nil || model.canGoBack || !model.selection.isEmpty { model.back(); return true }
             return false
         }
 

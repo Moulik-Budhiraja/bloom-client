@@ -81,13 +81,14 @@ struct MobileSetup: ViewModifier {
         content
             .onChange(of: turns) { _, turns in Orientation.turn(free: turns, sideways: model.playback.showsPlayer || model.trailer != nil) }
             .task(id: phase) {
+                if phase == .active { ConvertingOutside.shared.returned() }
                 guard phase == .active, let new = await Updates.shared.check(), !turns, model.notice == nil else { return }
                 model.show("Bloom \(new.version) is ready", answers: [.init(title: "Install") { Updates.shared.install() }, .init(title: "Later") {}])
             }
             .onChange(of: phase) { _, new in
                 model.playback.leaving(new != .active)
                 if new == .active { DownloadActivity.shared.opened(); model.playback.cameBack() }
-                if new == .background { wasAway = true; model.prefetcher.away(true); Task { await wentAway() } }
+                if new == .background { wasAway = true; ConvertingOutside.shared.left(); model.prefetcher.away(true); Task { await wentAway() } }
                 if new == .active, wasAway {
                     wasAway = false
                     model.prefetcher.away(false)

@@ -42,6 +42,8 @@ final class PlaybackManager {
     /// True while the player still holds the frame and clock of what was on before.
     /// Playing a download with no server to ask.
     @ObservationIgnored private var isOffline = false
+    /// It's a smaller copy that was made here, whose subtitles are files beside it.
+    @ObservationIgnored private var isConverted = false
     var showsStaleFrame: Bool { !airPlay.isActive && openedID != item?.id }
     private(set) var segments: [Segment] = []
     private(set) var previews: PreviewImages?
@@ -439,7 +441,7 @@ final class PlaybackManager {
             }
             guard generation == loadGeneration else { return }
             if let code = info.errorCode { throw JellyfinError.server(0, Self.describe(code)) }
-            guard let chosen = info.mediaSources?.first(where: { $0.id == wanted }) ?? info.mediaSources?.first else {
+            guard let chosen = download.flatMap({ $0.size == nil ? nil : $0.kept }) ?? info.mediaSources?.first(where: { $0.id == wanted }) ?? info.mediaSources?.first else {
                 throw JellyfinError.server(0, "This item has no playable file.")
             }
             let (url, method) = if download != nil, let file = Downloads.shared.file(for: target.id) { (file, PlayMethod.direct) }
@@ -454,6 +456,7 @@ final class PlaybackManager {
 
             source = chosen
             self.isOffline = isOffline
+            isConverted = download?.size != nil
             self.method = method
             playSession = info.playSessionId
             chooseTracks(in: chosen, audio: audio, subtitle: subtitle)
@@ -1326,7 +1329,8 @@ final class PlaybackManager {
 
     func subtitleURL(_ stream: MediaStream, source: MediaSource) -> URL? {
         guard let client, let id = entry?.item.id, let index = stream.index else { return nil }
-        if isOffline { return Downloads.shared.subtitle(index, for: id) }
+        if isOffline || isConverted, let file = Downloads.shared.subtitle(index, for: id) { return file }
+        if isOffline { return nil }
         if let path = stream.deliveryUrl, !path.isEmpty { return client.resolve(path) }
         return client.url("/Videos/\(id)/\(source.id ?? id)/Subtitles/\(index)/0/Stream.\(stream.fileFormat)", ["ApiKey": client.token])
     }
@@ -1353,7 +1357,8 @@ final class PlaybackManager {
         guard let client, let id = entry?.item.id, let old = source else { return false }
         let known = Set(old.subtitles.compactMap(\.path))
         guard let fresh = try? await client.item(id), let updated = fresh.mediaSources?.first(where: { $0.id == old.id }) else { return false }
-        source?.mediaStreams = updated.mediaStreams
+        // A smaller copy has its own picture and sound. Only what was added beside the original is new to it.
+        source?.mediaStreams = isConverted ? (old.mediaStreams ?? []) + updated.subtitles.filter { $0.isExternal == true && !known.contains($0.path ?? "") } : updated.mediaStreams
         guard selectNewSubtitle, let added = updated.subtitles.first(where: { $0.isExternal == true && !known.contains($0.path ?? "") }) else { return false }
         selectSubtitle(added.index)
         return true

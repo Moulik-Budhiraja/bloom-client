@@ -28,9 +28,17 @@ final class Downloads {
         var isInterrupted: Bool?
         /// When the line it's in was started. What's added while others are on their way joins them.
         var batch: Date?
+        /// The size it's made smaller to while it comes in. None is the original.
+        var size: DownloadSize?
         var id: String { (account ?? "") + "|" + item.id }
         /// The version of the title that was downloaded.
         var source: MediaSource? { item.mediaSources?.first { $0.id == item.id } ?? item.mediaSources?.first }
+        var conversion: Conversion? { size.flatMap { size in source.flatMap { Conversion(size, of: $0) } } }
+        /// What the player finds in the file. A converted one isn't what the server has anymore.
+        var kept: MediaSource? {
+            guard let source, let conversion else { return source }
+            return conversion.result(of: source, bytes: bytes, subtitles: subtitles ?? [:])
+        }
     }
 
     struct Place: Codable, Hashable, Sendable {
@@ -67,6 +75,14 @@ final class Downloads {
     /// Told when the system has nothing more to say about what it did meanwhile.
     @ObservationIgnored var caughtUp: (() -> Void)?
     @ObservationIgnored private var isSendingPlaces = false
+    @ObservationIgnored private var gathering: Task<Void, Never>?
+    /// Only one is made smaller at a time, because each takes all that the encoder can do.
+    @ObservationIgnored private var converting: (id: String, converter: Converter)?
+    /// Why nothing is converted now, such as a film that's playing.
+    private(set) var pauses = Set<Pause>()
+    enum Pause { case playing, away }
+    /// The app isn't on the screen, and what it converts goes on anyway.
+    @ObservationIgnored var isAway = false
     /// Whether it's known what the system is still doing.
     @ObservationIgnored private var isPickedUp: Bool
     @ObservationIgnored let folder: URL
@@ -91,7 +107,8 @@ final class Downloads {
         values.isExcludedFromBackup = true
         try? place.setResourceValues(values)
         #endif
-        if runsInBackground { pickUp() }
+        // The system can wake the app without anyone looking at it.
+        if runsInBackground { pauses = [.away]; pickUp() }
     }
 
     private var configuration: URLSessionConfiguration {
@@ -104,8 +121,8 @@ final class Downloads {
 
     /// Finds the downloads the system kept going while the app wasn't running.
     private func pickUp() {
-        let unfinished = all.filter { !$0.isComplete && $0.failed == nil }.map(\.id)
-        for id in unfinished { running[id] = 0 }
+        for entry in all where !entry.isComplete && entry.failed == nil { running[entry.id] = 0 }
+        let unfinished = all.filter { !$0.isComplete && $0.failed == nil && $0.size == nil }.map(\.id)
         session.getAllTasks { found in
             let found = found.compactMap { task in (task as? URLSessionDownloadTask).flatMap { task in task.taskDescription.map { ($0, task) } } }
             Task { @MainActor in
@@ -122,6 +139,8 @@ final class Downloads {
         }
     }
 
+    /// What the system would make room for.
+    var free: Int64? { (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage }
     var totalBytes: Int64 { entries.filter(\.isComplete).reduce(0) { $0 + $1.bytes } }
 
     func entry(for item: String) -> Entry? { entries.first { $0.item.id == item } }
@@ -153,21 +172,23 @@ final class Downloads {
         return others.sorted { ($0.parentIndexNumber ?? 0, $0.indexNumber ?? 0) < ($1.parentIndexNumber ?? 0, $1.indexNumber ?? 0) }
     }
 
-    func add(_ items: [Item], client: JellyfinClient) {
+    func add(_ items: [Item], size: DownloadSize? = nil, client: JellyfinClient) {
         self.client = client
+        // One that failed in another size has nothing to go on from.
+        for item in items { if let old = entry(for: item.id), old.failed != nil, old.size != size { remove(old) } }
         let batch = isBusy ? current : Date()
         for item in items where entry(for: item.id) == nil || entry(for: item.id)?.failed != nil {
             // One that broke off goes on from where it was. Its file is still the same as long as the server says so.
-            var entry = entry(for: item.id) ?? Entry(item: item, fileName: "", account: account)
+            var entry = entry(for: item.id) ?? Entry(item: item, fileName: "", account: account, size: size)
             entry.failed = nil
             entry.isInterrupted = nil
             entry.batch = batch
-            if entry.fileName.isEmpty || !FileManager.default.fileExists(atPath: rest(of: entry).path) { entry.fileName = "" }
+            if entry.size == nil, entry.fileName.isEmpty || !FileManager.default.fileExists(atPath: rest(of: entry).path) { entry.fileName = "" }
             all.removeAll { $0.id == entry.id }
             all.append(entry)
             running[entry.id] = running[entry.id] ?? 0
             attempts[entry.id] = nil
-            if !entry.fileName.isEmpty { waiting.append(entry.id) }
+            if !entry.fileName.isEmpty, entry.size == nil { waiting.append(entry.id) }
         }
         save()
         startNext()
@@ -178,11 +199,11 @@ final class Downloads {
     func connect(_ client: JellyfinClient) {
         self.client = client
         guard isPickedUp else { return }
-        for entry in entries where !entry.isComplete && (entry.failed == nil || entry.isInterrupted == true) && tasks[entry.id] == nil && !waiting.contains(entry.id) && retries[entry.id] == nil {
+        for entry in entries where !entry.isComplete && (entry.failed == nil || entry.isInterrupted == true) && tasks[entry.id] == nil && converting?.id != entry.id && !waiting.contains(entry.id) && retries[entry.id] == nil {
             change(entry.id) { $0.failed = nil; $0.isInterrupted = nil }
             attempts[entry.id] = nil
             running[entry.id] = running[entry.id] ?? 0
-            if !entry.fileName.isEmpty { waiting.append(entry.id) }
+            if !entry.fileName.isEmpty, entry.size == nil { waiting.append(entry.id) }
         }
         startNext()
         prepare()
@@ -213,10 +234,27 @@ final class Downloads {
             defer { UIApplication.shared.endBackgroundTask(time) }
             #endif
             while self.client === client, let entry = entries.first(where: { $0.fileName.isEmpty && $0.failed == nil && !$0.isComplete }) { await lookUp(entry, client) }
-            while self.client === client, let entry = entries.first(where: { $0.lacksExtras == true && $0.failed == nil }) { await fetchExtras(entry, client) }
             preparing = nil
+            gather(client)
             // Something else can have been added, or someone else signed in, in the last moment.
             if entries.contains(where: { $0.failed == nil && !$0.isComplete && $0.fileName.isEmpty }) { prepare() }
+        }
+    }
+
+    /// Gets what belongs beside them, one after the other.
+    private func gather(_ client: JellyfinClient) {
+        guard gathering == nil else { return }
+        gathering = Task {
+            #if os(iOS)
+            let time = UIApplication.shared.beginBackgroundTask(withName: "Downloads")
+            defer { UIApplication.shared.endBackgroundTask(time) }
+            #endif
+            var tried = Set<String>()
+            while self.client === client, let entry = entries.first(where: { $0.lacksExtras == true && $0.failed == nil && !$0.fileName.isEmpty && !tried.contains($0.id) }) {
+                tried.insert(entry.id)
+                await fetchExtras(entry, client)
+            }
+            gathering = nil
         }
     }
 
@@ -235,12 +273,17 @@ final class Downloads {
         let container = new.source?.container?.split(separator: ",").first.map(String.init)
         let ext = full.path.map { ($0 as NSString).pathExtension }.flatMap { $0.isEmpty ? nil : $0 } ?? container ?? "mkv"
         new.fileName = client.userID.prefix(8) + "-" + full.id + "." + ext
+        new.size = entry.size
+        if let conversion = new.conversion {
+            new.bytes = conversion.bytes(for: full.runtime)
+            new.fileName = client.userID.prefix(8) + "-" + full.id + "-\(conversion.size.rawValue).ts"
+        } else { new.size = nil }
         new.lacksExtras = true
         change(entry.id) { $0 = new }
-        if let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage, free > 0, free < new.bytes {
+        if let free, free > 0, free < new.bytes {
             return end(entry.id, "There isn't enough space for its \(Format.bytes(new.bytes)).")
         }
-        waiting.append(entry.id)
+        if new.size == nil { waiting.append(entry.id) }
         save()
         startNext()
     }
@@ -248,26 +291,99 @@ final class Downloads {
     /// Subtitles and the picture. The video doesn't wait for them, because the system carries on with that by itself.
     private func fetchExtras(_ entry: Entry, _ client: JellyfinClient) async {
         let name = (entry.fileName as NSString).deletingPathExtension
-        var subtitles: [Int: String] = [:], picture: String?
-        for stream in entry.source?.subtitles ?? [] where stream.isExternal == true {
-            guard let index = stream.index, let source = entry.source?.id else { continue }
-            let format = stream.fileFormat
-            guard let data = try? await client.data("GET", "/Videos/\(entry.item.id)/\(source)/Subtitles/\(index)/0/Stream.\(format)") else { continue }
-            let file = "\(name).\(index).\(format)"
-            try? data.write(to: folder.appending(path: file), options: .atomic)
-            subtitles[index] = file
-        }
+        var picture: String?
         if let url = entry.item.isAudio || entry.item.isBook ? Artwork.poster(entry.item, client: client, width: 480) : Artwork.wide(entry.item, client: client, width: 800),
            let data = await ImageLoader.shared.data(url) {
             picture = name + ".picture"
             try? data.write(to: folder.appending(path: name + ".picture"), options: .atomic)
         }
-        change(entry.id) {
-            $0.lacksExtras = nil
-            if !subtitles.isEmpty { $0.subtitles = subtitles }
-            $0.picture = picture
+        if let picture { change(entry.id) { $0.picture = picture }; save() }
+        for stream in Self.subtitles(of: entry) {
+            guard let index = stream.index, let source = entry.source?.id, entry.subtitles?[index] == nil else { continue }
+            let format = stream.fileFormat
+            // The server reads the whole film to take them out of it.
+            var request = client.request("GET", "/Videos/\(entry.item.id)/\(source)/Subtitles/\(index)/0/Stream.\(format)")
+            request.timeoutInterval = 1800
+            guard let (data, response) = try? await URLSession.shared.data(for: request) else {
+                // It asks again once the server is back.
+                if all.contains(where: { $0.id == entry.id }) { continue } else { return }
+            }
+            guard (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty, all.contains(where: { $0.id == entry.id }) else { continue }
+            let file = "\(name).\(index).\(format)"
+            try? data.write(to: folder.appending(path: file), options: .atomic)
+            change(entry.id) { $0.subtitles = ($0.subtitles ?? [:]).merging([index: file]) { $1 } }
+            save()
         }
+        change(entry.id) { $0.lacksExtras = nil }
         save()
+    }
+
+    /// The ones that don't come with the video. Taking one out of a film keeps the server busy for a while, so then it's only those
+    /// someone here is likely to read.
+    static func subtitles(of entry: Entry, languages: [String] = Locale.preferredLanguages) -> [MediaStream] {
+        guard let source = entry.source else { return [] }
+        let beside = source.subtitles.filter { $0.isExternal == true }
+        guard let conversion = entry.conversion else { return beside }
+        let known = Set((languages.map { Locale(identifier: $0) } + [conversion.audio?.language].compactMap { $0 }.map { Locale(identifier: $0) }).compactMap { $0.language.languageCode?.identifier(.alpha3) })
+        func isKnown(_ stream: MediaStream) -> Bool { stream.language.flatMap { Locale(identifier: $0).language.languageCode?.identifier(.alpha3) }.map(known.contains) ?? true }
+        let inside = source.subtitles.filter { $0.isExternal != true && $0.isTextSubtitleStream != false }
+        let wanted = inside.filter { $0.index == source.defaultSubtitleStreamIndex } + inside.filter { $0.isForced == true || $0.isDefault == true } + inside.filter(isKnown)
+        var seen = Set<Int>()
+        return beside + wanted.filter { $0.index.map { seen.insert($0).inserted } ?? false }.prefix(6)
+    }
+
+    // MARK: Making them smaller
+
+    func pause(_ reason: Pause, _ isOn: Bool) {
+        guard isOn != pauses.contains(reason) else { return }
+        if isOn { pauses.insert(reason); converting?.converter.stop() } else { pauses.remove(reason); startNext() }
+    }
+
+    /// Whether something is being made smaller, or would be if nothing were in the way.
+    var convertsNow: Bool { nextToConvert != nil || converting != nil }
+    /// The one it's at.
+    var converts: Entry? { converting.flatMap { now in all.first { $0.id == now.id } } ?? nextToConvert }
+    private var nextToConvert: Entry? { entries.first { $0.size != nil && !$0.isComplete && $0.failed == nil && !$0.fileName.isEmpty && retries[$0.id] == nil } }
+
+    private func convertNext() {
+        guard converting == nil, pauses.isEmpty, let client, let entry = nextToConvert, let source = entry.source, let conversion = entry.conversion else { return }
+        let url = client.url("/Videos/\(entry.item.id)/stream\(source.fileExtension)", ["static": "true", "mediaSourceId": source.id, "tag": source.eTag, "deviceId": client.deviceID])
+        let seconds = source.runTimeTicks.map { Double($0) / ticksPerSecond } ?? entry.item.runtime, bytes = entry.bytes
+        let job = Converter.Job(url: url, headers: "Authorization: MediaBrowser Token=\"\(client.token ?? "")\"", conversion: conversion, track: conversion.track(in: source),
+                                file: folder.appending(path: entry.fileName), seconds: seconds)
+        let converter = Converter()
+        converting = (entry.id, converter)
+        Task {
+            var start: Double?
+            let end = await converter.run(job) { [weak self] place in
+                guard let self, converting?.converter === converter, seconds > 0 else { return }
+                let tried = attempts[entry.id]
+                received(entry.id, Int64(min(0.999, place / seconds) * Double(bytes)), of: 0)
+                // What was already there says nothing about whether it works now.
+                if start == nil || place < start! + 2 { start = start ?? place; attempts[entry.id] = tried }
+            }
+            converting = nil
+            // It can have been removed, which leaves the file to the converter until it lets go.
+            guard let now = all.first(where: { $0.id == entry.id }), now.size == entry.size else {
+                if !all.contains(where: { $0.fileName == entry.fileName }) { try? FileManager.default.removeItem(at: job.file) }
+                return startNext()
+            }
+            switch end {
+            case .finished: converted(entry.id, job.file)
+            case .stopped: startNext()
+            case let .brokeOff(reason): brokeOff(entry.id, reason, rest: nil)
+            case let .failed(reason): if isAway { brokeOff(entry.id, reason, rest: nil) } else { self.end(entry.id, reason) }
+            }
+        }
+    }
+
+    private func converted(_ id: String, _ file: URL) {
+        running[id] = nil
+        received[id] = nil
+        let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? nil
+        change(id) { $0.isComplete = true; $0.failed = nil; $0.bytes = size ?? $0.bytes }
+        save()
+        startNext()
     }
 
     /// What there is of a download that broke off, for the system to go on from.
@@ -288,15 +404,17 @@ final class Downloads {
             tasks[id] = task
             task.resume()
         }
+        convertNext()
         changed()
     }
 
-    func retry(_ entry: Entry, client: JellyfinClient) { add([entry.item], client: client) }
+    func retry(_ entry: Entry, client: JellyfinClient) { add([entry.item], size: entry.size, client: client) }
 
     func remove(item: String) { if let entry = entry(for: item) { remove(entry) } }
 
     func remove(_ entry: Entry) {
         tasks.removeValue(forKey: entry.id)?.cancel()
+        if converting?.id == entry.id { converting?.converter.stop() }
         waiting.removeAll { $0 == entry.id }
         retries.removeValue(forKey: entry.id)?.cancel()
         received[entry.id] = nil
@@ -372,6 +490,8 @@ final class Downloads {
         guard let entry = all.first(where: { $0.id == id }), !entry.isComplete else { return startNext() }
         if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
         let tried = attempts[id] ?? 0
+        // The system can keep the encoder from an app that isn't on the screen. It goes on once the app is back.
+        if entry.size != nil, tried > 0, isAway { attempts[id] = nil; pause(.away, true); return startNext() }
         guard tried < waits.count else { return end(id, reason, isInterrupted: true) }
         attempts[id] = tried + 1
         retries[id] = Task {
@@ -381,10 +501,10 @@ final class Downloads {
             #else
             let isAway = false
             #endif
-            if !isAway { try? await Task.sleep(for: .seconds(waits[tried])) }
+            if !isAway || entry.size != nil { try? await Task.sleep(for: .seconds(waits[tried])) }
             guard !Task.isCancelled else { return }
             retries[id] = nil
-            waiting.append(id)
+            if entry.size == nil { waiting.append(id) }
             startNext()
         }
     }
@@ -409,6 +529,8 @@ final class Downloads {
         var left: Double?
         var isOver: Bool
         var isVideo: Bool
+        /// Everything that's left is made smaller on this device, and whether that waits for now.
+        var onlyConverts = false, isPaused = false
     }
 
     /// Whoever they belong to: the app may have been woken before anyone is signed in.
@@ -425,12 +547,14 @@ final class Downloads {
             done += entry.isComplete ? size : size * (running[entry.id] ?? 0)
         }
         let finished = line.filter(\.isComplete).count, isOver = finished == line.count
+        let onlyConverts = !isOver && line.allSatisfy { $0.isComplete || $0.size != nil }, isPaused = onlyConverts && !pauses.isEmpty
         return Overview(title: Self.name(all.map(\.item)), done: finished, count: all.count, failed: all.count - line.count, share: total > 0 ? done / total : 0,
-                        left: isOver || sizes.isEmpty ? nil : pace.perSecond.map { (total - done) / $0 }, isOver: isOver, isVideo: all.allSatisfy { $0.item.isVideo })
+                        left: isOver || isPaused || sizes.isEmpty ? nil : pace.perSecond.map { (total - done) / $0 }, isOver: isOver, isVideo: all.allSatisfy { $0.item.isVideo },
+                        onlyConverts: onlyConverts, isPaused: isPaused)
     }
 
     /// What several titles are called together: the show or album they're all from, or how many there are.
-    static func name(_ items: [Item]) -> String {
+    nonisolated static func name(_ items: [Item]) -> String {
         guard items.count > 1 else { return items.first.map { $0.type == "Episode" ? $0.seriesName ?? $0.title : $0.title } ?? "" }
         if let show = items[0].seriesName, items.allSatisfy({ $0.seriesName == show }) { return show }
         if let album = items[0].album, items.allSatisfy({ $0.album == album }) { return album }

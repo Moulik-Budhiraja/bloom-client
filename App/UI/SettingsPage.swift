@@ -410,7 +410,7 @@ private struct DownloadRow: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(item.title).font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(1)
                         Text(status(progress)).font(.ui(metrics.body)).monospacedDigit().foregroundStyle(Theme.soft).lineLimit(1)
-                        if let progress { ProgressLine(value: progress).frame(maxWidth: 320).padding(.top, 5) }
+                        if let progress { ProgressLine(value: progress).frame(maxWidth: 320).padding(.top, 5).accessibilityHidden(true) }
                     }
                     Spacer(minLength: 0)
                 }
@@ -433,7 +433,10 @@ private struct DownloadRow: View {
 
     private func status(_ progress: Double?) -> String {
         if let failed = entry.failed { return failed }
-        if let progress { return progress == 0 ? "Waiting" : "\(Int(progress * 100))% of \(Format.bytes(entry.bytes))" }
-        return [entry.item.subtitle, Format.bytes(entry.bytes)].filter { !$0.isEmpty }.joined(separator: " · ")
+        if let progress {
+            let waits = entry.size != nil && Downloads.shared.pauses.contains(.playing)
+            return waits ? "Goes on after the video" : progress == 0 ? "Waiting" : "\(Int(progress * 100))% of \(entry.size == nil ? Format.bytes(entry.bytes) : "about " + Format.aboutBytes(entry.bytes))"
+        }
+        return [entry.item.subtitle, entry.size == nil ? "" : entry.conversion?.name ?? "", Format.bytes(entry.bytes)].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }

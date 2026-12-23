@@ -80,6 +80,8 @@ final class AppModel {
 
     var barMenu: BarMenu?
     var notice: Notice?
+    /// Set while someone picks how big a download may be.
+    var sizes: SizeChoice?
     /// 0 when the page is at the top, 1 when content is passing under the bar.
     var barGlass = 0.0
     /// True when the art behind the back arrow is too bright for a light arrow.
@@ -256,6 +258,7 @@ final class AppModel {
 
     func open(_ route: Route) {
         guard page.route != route else { return }
+        sizes = nil
         Stopwatch.begin("open")
         // Before the page goes, or the keyboard comes back along with it.
         if !Platform.isMac { Platform.endEditing() }
@@ -266,6 +269,7 @@ final class AppModel {
     }
 
     func back() {
+        if sizes != nil { return closeSizes() }
         if barMenu != nil { return closeBarMenu() }
         if !selection.isEmpty { return selection = [] }
         guard canGoBack else { return }
@@ -606,8 +610,42 @@ final class AppModel {
             var all: [Item] = []
             for item in items { all += await contents(item) }
             guard !all.isEmpty else { return show("There's nothing to download.") }
-            Downloads.shared.add(all, client: client)
-            show(all.count == 1 ? "Downloading \(all[0].title)" : "Downloading \(all.count) items")
+            all = await withSizes(all, client)
+            guard self.client === client else { return }
+            guard let choice = SizeChoice(all, free: Downloads.shared.free) else { return start(all, size: nil) }
+            dismissNotice()
+            withAnimation(.easeOut(duration: 0.25)) { sizes = choice }
+        }
+    }
+
+    func choose(_ option: SizeChoice.Option, of choice: SizeChoice) {
+        guard option.fits else { return }
+        closeSizes()
+        start(choice.items, size: option.size)
+    }
+
+    func closeSizes() { withAnimation(.easeOut(duration: 0.2)) { sizes = nil } }
+
+    private func start(_ items: [Item], size: DownloadSize?) {
+        guard let client else { return }
+        Downloads.shared.add(items, size: size, client: client)
+        show(items.count == 1 ? "Downloading \(items[0].title)" : "Downloading \(items.count) items")
+    }
+
+    /// Lists don't say how big their files are, so that's asked for here.
+    private func withSizes(_ items: [Item], _ client: JellyfinClient) async -> [Item] {
+        let unknown = items.filter { $0.isVideo && $0.mediaSources == nil }.map(\.id)
+        guard !unknown.isEmpty else { return items }
+        var known: [String: Item] = [:]
+        for start in stride(from: 0, to: unknown.count, by: 100) {
+            let ids = unknown[start ..< min(start + 100, unknown.count)].joined(separator: ",")
+            for item in (try? await client.items(["ids": ids, "fields": "MediaSources,MediaStreams", "enableTotalRecordCount": "false"]).items) ?? [] { known[item.id] = item }
+        }
+        return items.map { item in
+            guard let sources = known[item.id]?.mediaSources else { return item }
+            var item = item
+            item.mediaSources = sources
+            return item
         }
     }
 

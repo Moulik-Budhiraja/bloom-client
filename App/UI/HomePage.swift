@@ -191,5 +191,9 @@ enum Format {
     }
 
     static func bytes(_ count: Int64) -> String { count.formatted(.byteCount(style: .file)) }
+    /// An estimate, without decimals nobody can count on.
+    static func aboutBytes(_ count: Int64) -> String {
+        count >= 999_500_000 ? "\((Double(count) / 1e9).formatted(.number.precision(.fractionLength(count < 9_950_000_000 ? 1 : 0)))) GB" : "\(max(1, Int((Double(count) / 1e6).rounded()))) MB"
+    }
     static func bitrate(_ bits: Int) -> String { bits >= 1_000_000 ? "\((Double(bits) / 1_000_000).formatted(.number.precision(.fractionLength(0 ... 1)))) Mbps" : "\(bits / 1000) kbps" }
 }

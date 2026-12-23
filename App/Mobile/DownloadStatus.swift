@@ -12,12 +12,15 @@ struct DownloadStatus: ActivityAttributes {
         var began: Date?, ends: Date?
         var isOver: Bool
         var isVideo: Bool
+        /// Nothing happens until the app is open again.
+        var isPaused: Bool?
 
         var detail: String {
             if isOver {
                 if failed > 0 { return done > 0 ? "\(done) downloaded, \(failed) failed" : "Couldn't be downloaded" }
                 return isVideo ? "Ready to watch" : "Downloaded"
             }
+            if isPaused == true { return "Open Bloom to continue" }
             return count > 1 ? "\(done) of \(count) downloaded" : "Downloading"
         }
     }

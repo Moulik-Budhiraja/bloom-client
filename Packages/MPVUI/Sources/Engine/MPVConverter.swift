@@ -1,0 +1,80 @@
+import CMPV
+import Foundation
+import Synchronization
+
+/// Writes a video again in another size or format with mpv's own encoder, without playing it.
+///
+/// What comes out goes to a file descriptor, so it can be a pipe. It's used once, and keeps to a thread of its own.
+public final class MPVConverter: @unchecked Sendable {
+
+    public enum End: Equatable, Sendable {
+        case finished, stopped
+        case failed(String)
+    }
+
+    private let url: URL
+    private let options: [String: String]
+    private let isStopped = Atomic(false)
+
+    /// - Parameters:
+    ///   - headers: Sent along with every request, one "Name: value".
+    ///   - options: mpv's options for the encoder, such as `ovc` and `oac`.
+    ///   - output: Where to write. It stays open.
+    public init(url: URL, headers: String? = nil, options: [String: String], output: Int32) {
+        self.url = url
+        var all = [
+            "config": "no", "terminal": "no", "ytdl": "no", "load-scripts": "no", "osd-level": "0", "keep-open": "no", "idle": "once",
+            "sid": "no", "sub-auto": "no", "audio-file-auto": "no", "cover-art-auto": "no", "ocopy-metadata": "no",
+            "hwdec": "videotoolbox-copy", "tls-verify": "yes", "network-timeout": "30",
+            "cache": "yes", "demuxer-max-bytes": "64MiB", "demuxer-max-back-bytes": "0", "demuxer-readahead-secs": "20",
+            "o": "pipe:\(output)",
+        ]
+        for script in ["console", "stats-overlay", "select", "positioning", "commands", "auto-profiles", "context-menu"] { all["load-" + script] = "no" }
+        if let headers { all["http-header-fields"] = headers }
+        all.merge(options) { _, new in new }
+        self.options = all
+    }
+
+    /// Returns once everything is written, or it has been stopped.
+    public func run() async -> End {
+        await withCheckedContinuation { continuation in
+            let thread = Thread { continuation.resume(returning: self.work()) }
+            thread.name = "mpvui.converter"
+            thread.qualityOfService = .utility
+            thread.start()
+        }
+    }
+
+    public func stop() { isStopped.store(true, ordering: .relaxed) }
+
+    private func work() -> End {
+        guard let handle = mpv_create() else { return .failed("The converter couldn't be started.") }
+        // This also writes out what the encoder still holds.
+        defer { mpv_terminate_destroy(handle) }
+        // Builds without scripts don't know the options about them.
+        for (name, value) in options { mpv_set_option_string(handle, name, value) }
+        mpv_request_log_messages(handle, "error")
+        guard mpv_initialize(handle) >= 0 else { return .failed("The converter couldn't be started.") }
+        let words: [UnsafeMutablePointer<CChar>?] = ["loadfile", url.isFileURL ? url.path : url.absoluteString].map { (word: String) in strdup(word) }
+        defer { words.forEach { free($0) } }
+        var arguments: [UnsafePointer<CChar>?] = words.map { UnsafePointer($0) } + [nil]
+        guard mpv_command(handle, &arguments) >= 0 else { return .failed("The video couldn't be opened.") }
+
+        var problem: String?, end: End?
+        while true {
+            guard let event = mpv_wait_event(handle, 0.25)?.pointee else { continue }
+            if isStopped.load(ordering: .relaxed) { return .stopped }
+            switch event.event_id {
+            case MPV_EVENT_LOG_MESSAGE:
+                // The first one says what went wrong. The others follow from it.
+                if problem == nil, let text = event.data?.assumingMemoryBound(to: mpv_event_log_message.self).pointee.text { problem = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines) }
+            case MPV_EVENT_END_FILE:
+                guard let file = event.data?.assumingMemoryBound(to: mpv_event_end_file.self).pointee else { continue }
+                end = file.reason == MPV_END_FILE_REASON_EOF ? .finished : .failed(problem ?? String(cString: mpv_error_string(file.error)))
+            // This comes once the encoder has written out everything.
+            case MPV_EVENT_SHUTDOWN: return end ?? .failed(problem ?? "The converter stopped.")
+            default: break
+            }
+        }
+    }
+}

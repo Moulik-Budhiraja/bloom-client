@@ -11,6 +11,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Chapters, pictures along the timeline for every file, skip intro and credits, the next episode, a sleep timer and speeds from 0.25x to 4x
 - Picture in picture, AirPlay, SyncPlay, and remote control in both directions
 - Downloads that play without a connection, and carry on while the iPhone app is closed
+- Smaller downloads from 480p to 4K, with an estimate of the space each one takes. The device makes them itself, so the server needs no transcoding, and HDR stays HDR.
 - Several servers and accounts, Quick Connect, and a passcode for an account
 - On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x
 
@@ -46,6 +47,7 @@ I tested it on Samsung's Tizen 10 emulator.
 - `App/Playback` has the queue, the player and what the server is told about them.
 - `App/UI` has the pages, which the Mac, iPhone and iPad share.
 - `App/Mac` and `App/Mobile` have what only one of them needs: windows, menus and updates on the Mac, and the tab bar and touch controls on iOS.
+- `App/Convert` makes smaller copies of videos while they download.
 - `App/Support` has accounts, settings, downloads, the artwork cache and what is fetched ahead of time.
 - `TV/src` is the TV app, and `TV/install` signs it and puts it on a TV.
 - `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, and a way to take single pictures from a file.

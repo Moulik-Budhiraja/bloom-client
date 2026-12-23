@@ -19,6 +19,7 @@ struct RootView: View {
                 else {
                     browsing(metrics).id(model.accounts.current?.id)
                 }
+                SizesPanel()
                 NoticeLine()
             }
             .environment(\.metrics, metrics)
@@ -47,7 +48,7 @@ struct RootView: View {
         .tint(Theme.ink)
         .task(id: model.accounts.connection) { await model.connectionChanged() }
         .task(id: model.accounts.current?.id) { await model.accounts.refresh() }
-        .onChange(of: model.playback.isVideo) { _, isOn in model.prefetcher.rest(isOn) }
+        .onChange(of: model.playback.isVideo) { _, isOn in model.prefetcher.rest(isOn); if !Platform.isMac { Downloads.shared.pause(.playing, isOn) } }
         .onChange(of: model.playback.message) { _, text in if let text { model.show(text); model.playback.message = nil } }
         // A field left focused underneath would swallow the player's keys.
         .onChange(of: isCovered) { _, covered in if covered { Platform.endEditing() } }

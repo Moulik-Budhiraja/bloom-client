@@ -76,6 +76,7 @@ targets:
         NSAppTransportSecurity: { NSAllowsArbitraryLoads: true }
         UIAppFonts: [Fonts/InstrumentSans.ttf]
         UIBackgroundModes: [audio]
+        BGTaskSchedulerPermittedIdentifiers: [$(PRODUCT_BUNDLE_IDENTIFIER).convert]
         NSSupportsLiveActivities: true
         NSSupportsLiveActivitiesFrequentUpdates: true
         CADisableMinimumFrameDurationOnPhone: true
