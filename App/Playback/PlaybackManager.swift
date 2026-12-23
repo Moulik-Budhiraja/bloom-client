@@ -709,7 +709,8 @@ final class PlaybackManager {
             let configuration = configuration(for: source, client: client)
             guard configuration.videoOutput == .sampleBuffer, readiness === ready, afterThis || !isActive else { return }
             #if os(iOS)
-            AudioSession.prepare()
+            await AudioSession.prepare()
+            guard !Task.isCancelled, readiness === ready, afterThis || !isActive else { return }
             #endif
             let player = newPlayer(configuration)
             // Only the first seconds, until it really plays.

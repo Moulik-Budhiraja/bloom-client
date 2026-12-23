@@ -156,7 +156,7 @@ import XCTest
         let server = try signedIn()
         defer { signOut() }
         model.prefetcher.point(at: film(1), true)
-        let opened = await eventually(within: 5) { self.asked(server, "movie-1/stream") != nil }
+        let opened = await eventually(within: 20) { self.asked(server, "movie-1/stream") != nil }
         XCTAssertTrue(opened)
         XCTAssertTrue(PageStore.shared.has(PageRequest.detail("movie-1", user: user).key))
         XCTAssertNil(asked(server, "Sessions/Playing"))

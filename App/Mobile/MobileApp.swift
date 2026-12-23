@@ -44,8 +44,10 @@ enum AudioSession {
     private static var isActive = false
 
     /// Says what kind of sound is coming without interrupting whatever else plays now.
-    static func prepare() {
-        if !isActive { try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback) }
+    /// The first time, the system takes a while to answer, which nothing on the screen should wait for.
+    static func prepare() async {
+        guard !isActive else { return }
+        await Task.detached { try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback) }.value
     }
 
     static func set(active: Bool, video: Bool) {
