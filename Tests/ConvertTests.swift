@@ -368,11 +368,12 @@ final class ConvertTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertTrue(server.requests.allSatisfy { !$0.path.contains("/stream") })
         downloads.pause(.playing, false)
-        let isGoing = await eventually(within: 30) { (downloads.progress(for: "film") ?? 0) > 0 }
+        // Four seconds on a quiet machine. The simulator encodes in software, so a busy one takes far longer.
+        let isGoing = await eventually(within: 180) { (downloads.progress(for: "film") ?? 0) > 0 }
         XCTAssertTrue(isGoing)
         downloads.remove(item: "film")
         XCTAssertTrue(downloads.entries.isEmpty)
-        let isGone = await eventually { ((try? FileManager.default.contentsOfDirectory(atPath: downloads.folder.path)) ?? ["?"]).allSatisfy { !$0.hasSuffix(".ts") } && !downloads.convertsNow }
+        let isGone = await eventually(within: 60) { ((try? FileManager.default.contentsOfDirectory(atPath: downloads.folder.path)) ?? ["?"]).allSatisfy { !$0.hasSuffix(".ts") } && !downloads.convertsNow }
         XCTAssertTrue(isGone)
     }
 
