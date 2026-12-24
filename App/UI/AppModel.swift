@@ -57,7 +57,7 @@ final class AppModel {
     var libraries: [Item] = []
     private(set) var stack: [Page] = [Page(route: .home)]
     /// A phone has a bar of places at the bottom, each with pages of its own. `stack` is the one in front and the others wait here.
-    private(set) var usesTabs = false
+    private(set) var usesTabs = Platform.isPhone
     private(set) var tab = Tab.home
     private var parked: [Tab: [Page]] = [:]
     /// Every page that's kept alive, in an order that doesn't change as places are switched.
@@ -115,11 +115,14 @@ final class AppModel {
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
     @ObservationIgnored private var openAccount: String?
+    /// The account whose home page was read while the app started.
+    @ObservationIgnored private var startedWith: String?
     /// Where to go once someone is signed in.
     @ObservationIgnored private var landing: Route?
     @ObservationIgnored private let network = NWPathMonitor()
 
     init(defaults: UserDefaults = .standard) {
+        Stopwatch.launch("app starts")
         preferences = Preferences(defaults: defaults)
         accounts = Accounts(defaults: defaults)
         playback = PlaybackManager(preferences: preferences)
@@ -131,11 +134,21 @@ final class AppModel {
         ImageLoader.screen = Platform.longestSide
         network.pathUpdateHandler = { [weak self] path in
             let isMetered = path.isExpensive || path.isConstrained
-            Task { @MainActor in self?.prefetcher.isMetered = isMetered }
+            Task { @MainActor in self?.prefetcher.isMetered = isMetered; self?.playback.isMetered = isMetered }
             guard path.status == .satisfied else { return }
             Task { @MainActor in self?.networkChanged() }
         }
         network.start(queue: .main)
+        #if os(iOS)
+        if let account = accounts.current?.id {
+            HeadStart.begin(account: account) { [weak self] saved in
+                guard let self, openAccount == nil, accounts.current?.id == account else { return }
+                libraries = saved
+                startedWith = account
+            }
+        }
+        #endif
+        Stopwatch.launch("model made")
     }
 
     /// Back from the background, where the connection was cut and time passed.
@@ -157,6 +170,7 @@ final class AppModel {
             await refreshAddress()
             guard !Task.isCancelled else { return }
             playback.use(client)
+            prefetcher.again()
             if isOffline { libraryChanged() }
         }
     }
@@ -203,8 +217,17 @@ final class AppModel {
             return
         }
         openAccount = accounts.current?.id
-        PageStore.shared.clear()
         PageStore.shared.user = client?.userID ?? ""
+        let hasStarted = startedWith != nil && startedWith == openAccount
+        startedWith = nil
+        if hasStarted {
+            // The home page is there already, with everything it needs.
+            Downloads.shared.account = openAccount
+            prefetcher.again()
+            if let landing { self.landing = nil; jump(to: landing) }
+            return await loadAccount()
+        }
+        PageStore.shared.clear()
         prefetcher.reset()
         devices.disconnect()
         Downloads.shared.account = accounts.current?.id

@@ -517,6 +517,9 @@ struct Timeline: View {
     @State private var hover: CGFloat?
     @State private var dragX: CGFloat?
     @State private var dragged: Double?
+    /// How far the finger had gone when it last moved.
+    @State private var pull = Pull()
+    private struct Pull { var start: CGPoint?, distance: CGFloat = 0, hasMoved = false }
     @State private var preview: CGImage?
     @State private var held = HeldTime()
 
@@ -549,15 +552,27 @@ struct Timeline: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in
                     guard !playback.isLive else { return }
+                    #if os(iOS)
+                    // Only how far a finger moves counts. Where it lands doesn't, so touching the line never jumps.
+                    // A new touch is told by its start, because the system can end one without a word.
+                    if pull.start != value.startLocation { pull = Pull(start: value.startLocation) }
+                    let from = dragged ?? shown, time = Self.time(from: from, moved: value.translation.width - pull.distance, width: width, duration: duration)
+                    pull.distance = value.translation.width
+                    if time != from { pull.hasMoved = true }
+                    #else
                     let time = min(1, max(0, value.location.x / width)) * duration
+                    pull.hasMoved = true
+                    #endif
                     dragged = time
-                    dragX = value.location.x
+                    dragX = Platform.isMac ? value.location.x : duration > 0 ? width * time / duration : 0
                     controls.isScrubbing = true
-                    if playback.previews == nil { playback.seek(to: time, exact: false) }
+                    if pull.hasMoved, playback.previews == nil { playback.seek(to: time, exact: false) }
                 }
                 .onEnded { value in
-                    let target = dragged
-                    if let target { playback.seek(to: target) }
+                    // A finger that didn't move has nothing to go to.
+                    let target = pull.hasMoved ? dragged : nil
+                    pull = Pull()
+                    if let target { playback.seek(to: target) } else { dragged = nil }
                     // Stay where it was let go until the video gets there, rather than jumping back first.
                     Task {
                         for _ in 0 ..< 20 where abs(playback.position - (target ?? 0)) > 1 && dragged == target { try? await Task.sleep(for: .milliseconds(100)) }
@@ -582,6 +597,12 @@ struct Timeline: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { lineWidth = $0 }
     }
 
+    /// The place that's reached from another by moving along the line. Past either end nothing adds up, so turning back works at once.
+    static func time(from: Double, moved: CGFloat, width: CGFloat, duration: Double) -> Double {
+        guard width > 0 else { return from }
+        return min(duration, max(0, from + moved / width * duration))
+    }
+
     @State private var lineWidth: CGFloat = 1
     /// The previews can turn up while the pointer is already waiting for one.
     private struct Wanted: Equatable { let second: Int?; let isReady: Bool }
@@ -595,8 +616,9 @@ struct Timeline: View {
 
     private func loadPreview() async {
         guard let time = hoverTime, let previews = model.playback.previews else { return preview = nil }
+        let asked = ContinuousClock.now
         if let near = previews.nearest(to: time) { preview = near }
-        if let image = await previews.image(at: time), !Task.isCancelled { preview = image }
+        if let image = await previews.image(at: time), !Task.isCancelled { preview = image; Stopwatch.note("preview of \(Int(time)) took \(Int(asked.duration(to: .now) / .milliseconds(1))) ms") }
     }
 
     private func peek(at x: CGFloat, width: CGFloat, duration: Double) -> some View {

@@ -105,6 +105,8 @@ final class PlaybackManager {
     @ObservationIgnored private var activity: NSObjectProtocol?
     @ObservationIgnored private var userTracks: UserTracks?
     @ObservationIgnored private var isAtHome = true
+    /// On a mobile connection, or one that's meant to be used sparingly.
+    @ObservationIgnored var isMetered = false
     @ObservationIgnored private(set) lazy var nowPlaying = NowPlayingCenter(self)
 
     /// What to try next when a file won't play.
@@ -217,7 +219,7 @@ final class PlaybackManager {
             if upNext, let next = nextEntry?.item { getReady(for: next, opens: !isInPictureInPicture, afterThis: true) }
         }
         // The clock stands at the right place well before there's anything to see.
-        if !hasStarted, isVideo && !airPlay.isActive ? hasPicture : time > 0 { hasStarted = true }
+        if !hasStarted, isVideo && !airPlay.isActive ? hasPicture : time > 0 { hasStarted = true; Stopwatch.note("first picture") }
     }
 
     /// The picture for what's playing: the one saved with a download when the server can't be reached.
@@ -239,7 +241,7 @@ final class PlaybackManager {
         loadTask?.cancel()
         loadTask = Task {
             do {
-                Stopwatch.note("ready: \(readiness != nil), usable: \(readiness(for: item) != nil), player: \(String(describing: readiness?.player?.state))")
+                Stopwatch.note("known: \(readiness(for: item) != nil), player: \(String(describing: readiness(for: item)?.player?.state))")
                 let known = shuffled ? nil : await readiness(for: item)?.queue?.value
                 var (items, start) = if let known { known } else { try await buildQueue(client, for: item, shuffled: shuffled) }
                 guard generation == loadGeneration, !Task.isCancelled else { return }
@@ -416,7 +418,7 @@ final class PlaybackManager {
             let answer = await ready?.answer?.value
             guard generation == loadGeneration else { return }
             // Lists carry partial items, so fetch the full one while asking how to play it.
-            let full = Task { if let answer { return answer.item }; return try? await client.item(target.id) }
+            let full = answer == nil ? Task { try? await client.item(target.id) } : ready?.full ?? Task { nil }
             var start = requested ?? target.resumePosition
             if requested == nil, start > 0 { start = max(0, start - Double(preferences.resumeRewind)) }
             if target.isChannel { start = 0 }
@@ -456,9 +458,13 @@ final class PlaybackManager {
                 else { try streamURL(client, item: target, source: chosen, session: info.playSessionId) }
             if isOffline, let detail = download?.item {
                 item = detail
-            } else if let detail = await full.value, generation == loadGeneration {
+            } else if let detail = await Self.value(of: full, within: 0.25) {
+                guard generation == loadGeneration else { return }
                 item = detail
                 if requested == nil, !target.isChannel, hasMoved(target, to: detail) { start = max(0, detail.resumePosition - Double(preferences.resumeRewind)) }
+            } else {
+                // A server that takes its time over the details doesn't hold up the film.
+                addDetails(from: full, to: target, generation: generation, moves: requested == nil && !target.isChannel)
             }
             guard generation == loadGeneration else { return }
 
@@ -489,6 +495,9 @@ final class PlaybackManager {
                 if opened != nil {
                     player.setProperty("demuxer-max-bytes", to: "\(configuration.cache.maximumBytes)")
                     keepAwake(true)
+                    #if os(iOS)
+                    player.setProperty("ao", to: Self.speaker)
+                    #endif
                     if player.state == .paused || player.state == .ready { isPreparing = false }
                     if !paused { player.play() }
                 } else {
@@ -498,11 +507,13 @@ final class PlaybackManager {
                 }
                 player.setPlaybackRate(isLive ? 1 : speed)
             }
+            // This one's details may still be on their way, and are wanted.
+            ready?.full = nil
             dropReadiness()
             startTicking()
             keepAwake(true)
             nowPlaying.itemChanged()
-            loadExtras(client, target: target, generation: generation)
+            loadExtras(client, target: target, full: full, generation: generation)
         } catch is CancellationError {
         } catch {
             if generation == loadGeneration { fail(error.localizedDescription) }
@@ -518,7 +529,28 @@ final class PlaybackManager {
         return date(current.userData) > date(known)
     }
 
-    private func loadExtras(_ client: JellyfinClient, target: Item, generation: Int) {
+    /// What a task comes up with, or nothing when that takes too long. The task itself carries on.
+    static func value<Value: Sendable>(of task: Task<Value?, Never>, within seconds: Double) async -> Value? {
+        await withCheckedContinuation { continuation in
+            var isAnswered = false
+            func answer(_ value: Value?) { if !isAnswered { isAnswered = true; continuation.resume(returning: value) } }
+            Task { @MainActor in answer(await task.value) }
+            Task { @MainActor in try? await Task.sleep(for: .seconds(seconds)); answer(nil) }
+        }
+    }
+
+    /// Chapters and the rest, once they're in. A place that turns out to be old by then is put right.
+    private func addDetails(from full: Task<Item?, Never>, to target: Item, generation: Int, moves: Bool) {
+        let asked = Date()
+        Task {
+            guard let detail = await full.value, generation == loadGeneration else { return }
+            item = detail
+            nowPlaying.itemChanged()
+            if moves, Date().timeIntervalSince(asked) < 5, hasMoved(target, to: detail) { applySeek(max(0, detail.resumePosition - Double(preferences.resumeRewind))) }
+        }
+    }
+
+    private func loadExtras(_ client: JellyfinClient, target: Item, full: Task<Item?, Never>, generation: Int) {
         Task {
             if target.isVideo {
                 let found = await client.segments(target.id)
@@ -529,10 +561,11 @@ final class PlaybackManager {
             if target.isAudio {
                 let found = try? await client.lyrics(target.id)
                 if generation == loadGeneration { lyrics = found }
-            } else if let item, let source {
+            } else {
                 // The film itself comes first: nothing else is read until it's playing.
                 for _ in 0 ..< 100 where !hasStarted && generation == loadGeneration { try? await Task.sleep(for: .milliseconds(100)) }
-                guard generation == loadGeneration else { return }
+                _ = await full.value
+                guard generation == loadGeneration, let item, let source else { return }
                 let images = await PreviewImages.make(client: client, item: item, source: source, file: previewFile(client, item: target, source: source))
                 guard generation == loadGeneration else { return }
                 previews = images
@@ -541,22 +574,23 @@ final class PlaybackManager {
         }
     }
 
-    /// Takes pictures along the timeline ahead of time, but only while that costs the film nothing: on a Mac once enough of it is
-    /// buffered, and on a phone or tablet while it's paused, where another decoder at work beside the film's costs it frames.
+    /// Gets pictures along the timeline ahead of time, but only while that costs the film nothing: once enough of it is buffered.
     private func fillPreviews() {
         let isHere = item.map { Downloads.shared.file(for: $0.id) != nil } ?? false
-        previews?.fill { [weak self] in
+        previews?.fill(around: position) { [weak self] in
             guard let self else { return false }
-            return Platform.isMac ? isHere || bufferedEnd - position > min(45, duration - position - 5) : isPaused
+            // A phone that's hot or short of power has enough to do.
+            if !Platform.isMac, !isPaused, ProcessInfo.processInfo.isLowPowerModeEnabled || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue { return false }
+            return isHere || bufferedEnd - position > min(Platform.isMac ? 45 : 20, duration - position - 5)
         }
     }
 
     /// Where the original file can be read, whatever is being played.
     private func previewFile(_ client: JellyfinClient, item: Item, source: MediaSource) -> PreviewImages.File? {
         guard !item.isChannel, source.isInfiniteStream != true, duration > 0 else { return nil }
-        if let file = Downloads.shared.file(for: item.id), Downloads.shared.entry(for: item.id)?.source?.id == source.id { return .init(url: file, headers: nil, duration: duration, isNear: true) }
+        if let file = Downloads.shared.file(for: item.id), Downloads.shared.entry(for: item.id)?.source?.id == source.id { return .init(url: file, headers: nil, duration: duration, mayFetch: true) }
         let url = client.url("/Videos/\(item.id)/stream\(source.fileExtension)", ["static": "true", "mediaSourceId": source.id, "tag": source.eTag, "deviceId": client.deviceID])
-        return .init(url: url, headers: "Authorization: MediaBrowser Token=\"\(client.token ?? "")\"", duration: duration, isNear: isAtHome)
+        return .init(url: url, headers: "Authorization: MediaBrowser Token=\"\(client.token ?? "")\"", duration: duration, mayFetch: !isMetered)
     }
 
     func playbackInfo(_ client: JellyfinClient, item: Item, source: String?, start: Double, audio: Int?, subtitle: Int?,
@@ -652,12 +686,14 @@ final class PlaybackManager {
 
     /// Everything that goes before the first picture of something that will probably be played next.
     @MainActor private final class Readiness {
-        struct Answer: Sendable { var item: Item?; var info: PlaybackInfo; var start: Double }
+        struct Answer: Sendable { var info: PlaybackInfo; var start: Double }
         let item: Item
         let settings: Settings
         let made = Date()
         var queue: Task<([Item], Int)?, Never>?
         var intros: Task<[Item]?, Never>?
+        /// The item with its chapters and streams, which some servers take a second over.
+        var full: Task<Item?, Never>?
         var answer: Task<Answer?, Never>?
         var opening: Task<Void, Never>?
         var player: MPVPlayer?
@@ -671,25 +707,42 @@ final class PlaybackManager {
             return player
         }
 
-        func drop() {
+        /// Lets go of the video. What was looked up stays.
+        func close() {
             opening?.cancel()
-            queue?.cancel()
-            intros?.cancel()
-            answer?.cancel()
+            opening = nil
             player?.stop()
             player = nil
         }
+
+        func drop() {
+            close()
+            queue?.cancel()
+            intros?.cancel()
+            full?.cancel()
+            answer?.cancel()
+        }
     }
 
-    @ObservationIgnored private var readiness: Readiness?
+    /// What's been looked up, the newest last. At most one of them has its video open, because that takes memory.
+    @ObservationIgnored private var ahead: [Readiness] = []
     /// A connection that nothing is read from is closed by the server sooner or later.
     static let readyFor = 150.0
+    /// What was looked up holds for longer, and a list says when someone's place has changed.
+    private static let knownFor = 900.0
+    private static let mostKnown = 8
+    /// How the player reaches the speaker on iPhone and iPad.
+    private static let speaker = "avfoundation,"
 
-    private func readiness(for item: Item) -> Readiness? {
-        guard let readiness, readiness.item.id == item.id, readiness.settings == preferences.settings, Date().timeIntervalSince(readiness.made) < Self.readyFor,
-              abs(readiness.item.resumePosition - item.resumePosition) < 1 || item.userData == nil else { return nil }
-        return readiness
+    private func isUsable(_ ready: Readiness, for item: Item) -> Bool {
+        ready.item.id == item.id && ready.settings == preferences.settings && Date().timeIntervalSince(ready.made) < Self.knownFor
+            && (abs(ready.item.resumePosition - item.resumePosition) < 1 || item.userData == nil)
     }
+
+    private func readiness(for item: Item) -> Readiness? { ahead.last { isUsable($0, for: item) } }
+
+    /// Whether a title's video is open, and whether anything is known about it.
+    func isReady(for item: Item) -> (known: Bool, open: Bool) { readiness(for: item).map { (true, $0.player != nil) } ?? (false, false) }
 
     /// Looks up everything needed to play something, and opens it paused on its first picture, so that playing it only means letting go.
     /// Nothing is reported to the server.
@@ -698,33 +751,43 @@ final class PlaybackManager {
         guard let client, afterThis || !isActive && !isPreparing, !sync.isActive, !airPlay.isActive, item.isVideo, !item.isMissing, Downloads.shared.file(for: item.id) == nil else { return }
         let ready: Readiness
         if let known = readiness(for: item) { ready = known } else {
-            dropReadiness()
+            forget { $0.item.id == item.id || Date().timeIntervalSince($0.made) >= Self.knownFor }
+            if ahead.count >= Self.mostKnown, let oldest = ahead.first(where: { $0.opening == nil }) { forget { $0 === oldest } }
             ready = Readiness(item, preferences.settings)
-            readiness = ready
+            ahead.append(ready)
             ready.queue = Task { try? await buildQueue(client, for: item, shuffled: false) }
             if preferences.cinemaMode, item.type == "Movie", item.resumePosition == 0 { ready.intros = Task { try? await client.intros(item.id) } }
+            let full = Task { try? await client.item(item.id) }
+            ready.full = full
             ready.answer = Task {
-                async let full = try? await client.item(item.id)
                 var start = item.resumePosition
-                if item.userData == nil { start = await full?.resumePosition ?? 0 }
+                if item.userData == nil { start = await full.value?.resumePosition ?? 0 }
                 start = max(0, start - Double(preferences.resumeRewind))
                 guard let info = try? await playbackInfo(client, item: item, source: nil, start: start, audio: nil, subtitle: nil), info.errorCode == nil, info.mediaSources?.isEmpty == false else { return nil }
-                return await .init(item: full, info: info, start: start)
+                return .init(info: info, start: start)
             }
+            // An answer that never came is asked for again the next time.
+            Task { if await ready.answer?.value == nil { forget { $0 === ready } } }
         }
         guard opens, ready.opening == nil else { return }
+        for other in ahead where other !== ready { other.close() }
         ready.opening = Task {
             // A trailer goes before the film, so the film itself can wait.
             if let intros = await ready.intros?.value, !intros.isEmpty { return }
             guard let answer = await ready.answer?.value, !Task.isCancelled, let source = answer.info.mediaSources?.first,
                   case let (url, method)? = try? streamURL(client, item: item, source: source, session: answer.info.playSessionId), method == .direct else { return }
             let configuration = configuration(for: source, client: client)
-            guard configuration.videoOutput == .sampleBuffer, readiness === ready, afterThis || !isActive else { return }
+            @MainActor func isWanted() -> Bool { if Task.isCancelled || !ahead.contains(where: { $0 === ready }) { false } else { afterThis || !isActive } }
+            guard configuration.videoOutput == .sampleBuffer, isWanted() else { return }
             #if os(iOS)
             await AudioSession.prepare()
-            guard !Task.isCancelled, readiness === ready, afterThis || !isActive else { return }
+            guard isWanted() else { return }
             #endif
             let player = newPlayer(configuration)
+            #if os(iOS)
+            // Reaching for the speaker would stop the music that another app is playing, so that waits until this really plays.
+            player.setProperty("ao", to: "null")
+            #endif
             // Only the first seconds, until it really plays.
             player.setProperty("demuxer-max-bytes", to: "\(24 << 20)")
             player.setVolume(preferences.volume)
@@ -736,14 +799,18 @@ final class PlaybackManager {
             ready.source = source.id
             ready.start = answer.start
             try? await Task.sleep(for: .seconds(Self.readyFor))
-            if !Task.isCancelled, readiness === ready { dropReadiness() }
+            if !Task.isCancelled { ready.close() }
         }
     }
 
-    func dropReadiness() {
-        if readiness != nil { Stopwatch.note("ahead: dropped") }
-        readiness?.drop()
-        readiness = nil
+    /// Lets go of whatever is open, and keeps what was looked up.
+    func closeReadiness() { for ready in ahead { ready.close() } }
+
+    func dropReadiness() { forget { _ in true } }
+
+    private func forget(_ isOld: (Readiness) -> Bool) {
+        for ready in ahead where isOld(ready) { ready.drop() }
+        ahead.removeAll(where: isOld)
     }
 
     private func configuration(for source: MediaSource, client: JellyfinClient) -> MPVPlayerConfiguration {

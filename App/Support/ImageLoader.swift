@@ -91,6 +91,12 @@ actor ImageLoader {
         } onCancel: { Task { await self.giveUp(url, id) } }
     }
 
+    /// Decodes a picture that's on this device already, on the thread that asks.
+    nonisolated static func warm(_ url: URL) {
+        guard cached(url) == nil, let data = shared.session.configuration.urlCache?.cachedResponse(for: URLRequest(url: url))?.data, let image = decode(data, maxPixels: screen) else { return }
+        keep(image, url)
+    }
+
     /// Brings pictures onto this device without decoding them, in the order given.
     func fetch(_ urls: [URL], _ urgency: Urgency) {
         for url in urls where !fetched.contains(url) && Self.cached(url) == nil {
@@ -149,7 +155,8 @@ actor ImageLoader {
         start()
     }
 
-    func data(_ url: URL) async -> Data? { await Self.data(url, headers: [:], session: session) }
+    /// The file itself, straight away and without a place in the line.
+    func data(_ url: URL, headers: [String: String] = [:]) async -> Data? { await Self.data(url, headers: headers, session: session) }
 
     nonisolated private static func data(_ url: URL, headers: [String: String], session: URLSession) async -> Data? {
         if !MissingArtwork.isMissing(url) {

@@ -174,6 +174,10 @@ final class ServerTests: XCTestCase {
 
     @MainActor func testFoldersInALibraryHaveAWayBack() {
         let model = AppModel(defaults: UserDefaults(suiteName: "tests.folders")!)
+        // With the bar at the top, which a phone doesn't have.
+        #if os(iOS)
+        model.useTabs(false)
+        #endif
         let books = Item(id: "books", name: "Books", type: "CollectionFolder")
         model.libraries = [books]
         XCTAssertFalse(model.showsBack)

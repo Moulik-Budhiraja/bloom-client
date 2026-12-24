@@ -19,6 +19,10 @@ final class Prefetcher {
     private var leaveTask: Task<Void, Never>?
     /// What Play would start on the page that's open.
     private var opened: Item?
+    /// What the home page would most likely play while it's in front, and what else it offers.
+    private var offered: Item?
+    private var others: [Item] = []
+    private var likely: Item? { opened ?? offered }
     private var keepTask: Task<Void, Never>?
     /// On a mobile connection only what's on the screen is looked up, and nothing big is fetched.
     var isMetered = false
@@ -43,7 +47,7 @@ final class Prefetcher {
         guard isResting != on else { return }
         isResting = on
         Task { await ImageLoader.shared.rest(on) }
-        if !on { start() }
+        if !on { start(); again() }
     }
 
     // MARK: The line
@@ -144,7 +148,7 @@ final class Prefetcher {
         guard isOver else {
             if pointed?.id == item.id { pointed?.task.cancel(); pointed = nil }
             // Back to what the page's own button plays, or to nothing.
-            if let opened { keepReady(opened, after: 1) } else { dropSoon() }
+            settle(after: 1)
             return
         }
         guard !isResting, pointed?.id != item.id else { return }
@@ -184,7 +188,7 @@ final class Prefetcher {
         leaveTask?.cancel()
         keepTask?.cancel()
         model?.playback.getReady(for: target, opens: true)
-        if let opened { keepReady(opened, after: 5) } else { dropSoon() }
+        settle(after: 5)
     }
 
     /// A title's page is open, where playing it is the most likely thing to happen.
@@ -197,9 +201,23 @@ final class Prefetcher {
     func close(_ target: Item) {
         guard opened?.id == target.id else { return }
         opened = nil
-        keepTask?.cancel()
-        dropSoon()
+        settle(after: 1)
     }
+
+    /// The home page came to the front with these to carry on with, the likeliest first, or went away.
+    func offer(_ items: [Item]) {
+        offered = items.first
+        others = Array(items.dropFirst())
+        if opened == nil { settle() }
+    }
+
+    /// Goes back to what's most likely to be played, or to nothing.
+    private func settle(after delay: Double = Platform.isMac ? 0 : 0.6) {
+        if let likely { leaveTask?.cancel(); keepReady(likely, after: delay) } else { keepTask?.cancel(); dropSoon() }
+    }
+
+    /// The connection changed, or a video ended, and what was ready may be gone.
+    func again() { if likely != nil, !isAway, !isResting { settle() } }
 
     /// What's ready gets old after a few minutes, so a page that stays open has it renewed. After twenty minutes nobody is looking.
     /// On a phone or tablet it waits until the page has come to rest, because opening a video takes a moment from everything else.
@@ -210,7 +228,13 @@ final class Prefetcher {
             try? await Task.sleep(for: .seconds(delay))
             for _ in 0 ..< 8 {
                 guard !Task.isCancelled, !isResting, !isAway else { return }
-                model?.playback.getReady(for: target, opens: !isSaving)
+                // On the home page nobody has shown any interest yet, so that can wait for a charged battery.
+                model?.playback.getReady(for: target, opens: opened == nil ? !isSaving : !isMetered)
+                if opened == nil {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { return }
+                    for other in others { model?.playback.getReady(for: other, opens: false) }
+                }
                 try? await Task.sleep(for: .seconds(PlaybackManager.readyFor + 1))
             }
         }
@@ -221,7 +245,7 @@ final class Prefetcher {
     func away(_ on: Bool) {
         guard isAway != on else { return }
         isAway = on
-        if on { keepTask?.cancel(); model?.playback.dropReadiness() } else if let opened { keepReady(opened) }
+        if on { keepTask?.cancel(); model?.playback.dropReadiness() } else { again() }
     }
 
     /// A film that's open but not playing takes memory, so it's let go once it's no longer likely to be played.
@@ -229,7 +253,7 @@ final class Prefetcher {
         leaveTask?.cancel()
         leaveTask = Task {
             try? await Task.sleep(for: .seconds(4))
-            if !Task.isCancelled, opened == nil { model?.playback.dropReadiness() }
+            if !Task.isCancelled, likely == nil, !isResting { model?.playback.closeReadiness() }
         }
     }
 

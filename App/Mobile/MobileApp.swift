@@ -13,7 +13,9 @@ struct MobileApp: App {
 
 final class MobileDelegate: NSObject, UIApplicationDelegate {
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        Stopwatch.launch("did finish launching")
         DownloadActivity.shared.start()
+        HeadStart.land()
         return true
     }
 
