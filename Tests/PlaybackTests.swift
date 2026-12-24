@@ -26,7 +26,7 @@ final class PlaybackTests: XCTestCase {
                 return id.contains("cut") ? .cut(silence(seconds: 120), after: 16000 * seconds) : .data(silence(seconds: seconds))
             }
             if request.path.contains("/master.m3u8") { return .status(500) }
-            if words.count <= 4, words.contains("Items") { return .json(item) }
+            if words.count <= 4, words.contains("Items") { return id.contains("late") ? .late(item, seconds: 1.5) : .json(item) }
             return .status(404)
         }
     }
@@ -158,6 +158,27 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(late, 1)
         let known = await PlaybackManager.value(of: slow, within: 0.2)
         XCTAssertEqual(known, 1)
+    }
+
+    /// The server's newer place arrives after the film has started. It counts, unless someone has moved the film meanwhile.
+    func testAPlaceThatArrivesLateOnlyCountsWhileNobodyMoved() async throws {
+        let server = try server()
+        start(server)
+        manager.play(item("movie-latemoved-30"))
+        let plays = await eventually { self.manager.position > 0.1 }
+        XCTAssertLessThan(manager.position, 5)
+        XCTAssertTrue(plays)
+        let corrected = await eventually { self.manager.position > 10 }
+        XCTAssertTrue(corrected)
+        manager.stop()
+        try await Task.sleep(for: .milliseconds(200))
+        manager.play(item("movie-latemovedb-30"))
+        let playsAgain = await eventually { self.manager.openedID == "movie-latemovedb-30" && self.manager.position > 0.1 && self.manager.position < 5 }
+        XCTAssertTrue(playsAgain)
+        manager.seek(to: 3)
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertGreaterThan(manager.position, 3)
+        XCTAssertLessThan(manager.position, 8)
     }
 
     #if os(iOS)

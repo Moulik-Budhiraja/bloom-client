@@ -7,6 +7,8 @@ final class FakeServer: @unchecked Sendable {
         var json: [String: Any] { (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:] }
     }
     enum Reply: Sendable { case json(String), data(Data), status(Int)
+        /// JSON from a server that takes its time.
+        case late(String, seconds: Double)
         /// Promises everything and goes away after so many bytes.
         case cut(Data, after: Int)
         /// A file as Jellyfin sends it for downloading, which breaks off at some point if it's told to.
@@ -57,7 +59,9 @@ final class FakeServer: @unchecked Sendable {
             let request = Request(method: String(words[0]), path: parts?.path ?? "", query: query, body: Data(body), range: header("range"), authorization: header("authorization"))
             lock.withLock { self.seen.append(request) }
             let reply = answer(request)
-            connection.send(content: response(reply, range: header("range")), completion: .contentProcessed { _ in if case .stuck = reply { return }; connection.cancel() })
+            var wait = 0.0
+            if case let .late(_, seconds) = reply { wait = seconds }
+            queue.asyncAfter(deadline: .now() + wait) { connection.send(content: self.response(reply, range: header("range")), completion: .contentProcessed { _ in if case .stuck = reply { return }; connection.cancel() }) }
         }
     }
 
@@ -66,7 +70,7 @@ final class FakeServer: @unchecked Sendable {
             Data("HTTP/1.1 \(status) X\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\(extra)\r\n".utf8) + body
         }
         switch reply {
-        case let .json(text): return make(200, "application/json", Data(text.utf8))
+        case let .json(text), let .late(text, _): return make(200, "application/json", Data(text.utf8))
         case let .status(code): return make(code, "text/html", Data())
         case let .cut(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
