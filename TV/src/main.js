@@ -1,5 +1,7 @@
 // Starts Bloom, and turns the remote's buttons into what pages understand.
 import { app, close, start, top, useAccount } from './app.js'
+import { waitWhile } from './art.js'
+import { hold } from './motion.js'
 import { read } from './store.js'
 import { isTV } from './engines.js'
 import { drop, play } from './player.js'
@@ -14,6 +16,7 @@ const KEYS = {
 let held = null, times = 0, okTimer = 0, okWaits = false
 
 function press(key, count) {
+  app.pressedAt = Date.now()
   if (app.player) return app.player.key(key, count)
   const page = top()
   if (!page) return
@@ -35,6 +38,7 @@ document.addEventListener('keydown', (event) => {
   if (key === 'done') { const line = top() && top().line; document.activeElement.blur(); if (isTyping && line && line.done) line.done(); return }
   if (isTyping && event.keyCode === 65385) { document.activeElement.blur(); return }
   if (held === key) times++; else { held = key; times = 0 }
+  hold(times > 0)
   const line = !app.player && top() && top().line
   if (key === 'ok' && line && line.hold) {
     if (times === 0) { okWaits = true; clearTimeout(okTimer); okTimer = setTimeout(() => { if (okWaits) { okWaits = false; press('hold', 0) } }, 550) }
@@ -45,15 +49,17 @@ document.addEventListener('keydown', (event) => {
 document.addEventListener('keyup', (event) => {
   held = null
   times = 0
+  hold(false)
   if (KEYS[event.keyCode] === 'ok' && okWaits) { okWaits = false; clearTimeout(okTimer); press('ok', 0) }
 })
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { if (app.player) app.player.sleep(); else drop() } else if (app.player) app.player.wake(); else if (top() && top().shown) top().shown(false)
+  if (document.hidden) { if (app.player) app.player.sleep(); else drop(true) } else if (app.player) app.player.wake(); else if (top() && top().shown) top().shown(false)
 })
 
 if (isTV()) document.documentElement.classList.add('tizen')
 try { window.tizen.tvinputdevice.registerKeyBatch(['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaStop', 'MediaFastForward', 'MediaRewind', 'MediaTrackNext', 'MediaTrackPrevious', 'ChannelUp', 'ChannelDown']) } catch (e) { /* Not a TV. */ }
 
+waitWhile(() => app.player || document.hidden || Date.now() - app.pressedAt < 1500)
 const account = read('account')
 if (account && account.token) { useAccount(account); start(new HomePage()) } else start(new SignInPage())
 // For the web inspector.

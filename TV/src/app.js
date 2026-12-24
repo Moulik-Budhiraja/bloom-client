@@ -1,29 +1,38 @@
 // The pages on screen, one over the other, and what they share.
 import { Client } from './api.js'
 import * as art from './art.js'
+import { arrive, depart } from './motion.js'
 import { h, Message } from './ui.js'
 import { forgetPages, read, remove, write } from './store.js'
 
-export const app = { client: null, account: null, libraries: [], pages: [], player: null, home: null }
+export const app = { client: null, account: null, libraries: [], pages: [], player: null, home: null, pressedAt: 0 }
 
 const root = document.getElementById('pages')
 
+const FADE = 260
 export const top = () => app.pages[app.pages.length - 1]
 
 export function open(page) {
   const under = top()
-  if (under) { if (under.hidden) under.hidden(); under.el.classList.add('away') }
+  if (under && under.hidden) under.hidden()
   app.pages.push(page)
   root.appendChild(page.el)
+  arrive(page.el, FADE)
   if (page.shown) page.shown(true)
   if (page.at < 0) page.focusFirst()
+  tidy()
   return page
 }
 
-function take(page) {
+/** The page right under the one on top stays drawn, so that going back is instant. Those further down aren't. */
+function tidy() { app.pages.forEach((page, i) => page.el.classList.toggle('away', i < app.pages.length - 2)) }
+
+/** `isUnder` is for one that another page fades in over. It stays until that one is there. */
+function take(page, isUnder) {
   if (page.hidden) page.hidden()
   if (page.closed) page.closed()
-  page.el.remove()
+  for (const line of page.lines) if (line.release) line.release()
+  if (isUnder && page.el.animate) setTimeout(() => page.el.remove(), FADE); else depart(page.el)
 }
 
 export function close() {
@@ -33,18 +42,20 @@ export function close() {
   page.el.classList.remove('away')
   if (page.shown) page.shown(false)
   if (page.at < 0) page.focusFirst()
+  // Drawing the one below that can wait until this one is there.
+  setTimeout(tidy, 400)
   return true
 }
 
 /** Starts over with one page. */
 export function start(page) {
-  while (app.pages.length) take(app.pages.pop())
+  while (app.pages.length) take(app.pages.pop(), true)
   open(page)
 }
 
 /** Swaps the page on top for another, as when going from one place in the bar to the next. */
 export function swap(page) {
-  take(app.pages.pop())
+  take(app.pages.pop(), true)
   open(page)
 }
 
@@ -73,13 +84,27 @@ export async function signOut() {
 // Copies of what pages show, so that they fill at once and then catch up
 
 const fresh = new Map()
-/** Gives `show` the copy there is, and then what the server says if it's different. Keeps small things over launches. */
+/** What's being fetched. A page that opens while its data is on the way waits for that. */
+const coming = new Map()
+function fetchOnce(name, fetcher, early) {
+  let job = coming.get(name)
+  if (job) { if (job.part) early(job.part) } else {
+    const mine = job = { early: [] }
+    coming.set(name, job)
+    job.done = fetcher((part) => { mine.part = part; mine.early.forEach((tell) => tell(part)) })
+    const over = () => { if (coming.get(name) === mine) coming.delete(name) }
+    job.done.then(over, over)
+  }
+  job.early.push(early)
+  return job.done
+}
+/** Gives `show` the copy there is, and then what the server says if it's different. Keeps small things over launches. `fetcher` can hand over a part that's here early. */
 export async function load(key, fetcher, show, { keeps = false, freshFor = 0 } = {}) {
   const user = app.account.user, name = `page ${key} ${user}`, copy = keeps ? read(name) : (fresh.get(name) || {}).value
   if (copy) show(copy, true)
   const known = fresh.get(name)
   if (copy && known && Date.now() - known.at < freshFor) return copy
-  const value = await fetcher()
+  const value = await fetchOnce(name, fetcher, (part) => { if (!copy && app.account && app.account.user === user) show(part, false) })
   if (!app.account || app.account.user !== user) return value
   fresh.set(name, { at: Date.now(), value })
   if (fresh.size > 80) fresh.delete(fresh.keys().next().value)
@@ -93,7 +118,7 @@ export function prepare(key, fetcher, options) {
   return load(key, fetcher, () => {}, Object.assign({ freshFor: 60000 }, options)).catch(() => {})
 }
 /** Something was watched or marked, so what was fetched before is old. */
-export function changed() { fresh.forEach((entry) => { entry.at = 0 }) }
+export function changed() { if (app.client) app.client.forget(); coming.clear(); fresh.forEach((entry) => { entry.at = 0 }) }
 
 /** Says what went wrong in the middle of the screen. */
 export function trouble(text, list) { return new Message(text, list) }

@@ -2,8 +2,8 @@
 import { read, write } from './store.js'
 
 export const TICKS = 10000000
-const ROW = 'PrimaryImageAspectRatio,Overview,ChildCount'
-const GRID = 'PrimaryImageAspectRatio,SortName,ChildCount'
+const ROW = 'PrimaryImageAspectRatio'
+const GRID = 'PrimaryImageAspectRatio'
 const IMAGES = 'Primary,Backdrop,Thumb,Logo'
 
 const deviceId = read('device') || Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => (n + 256).toString(16).slice(1)).join('')
@@ -48,6 +48,7 @@ export class Client {
     // 10.9 moved what belongs to a user from /Users/{id}/… to paths of its own.
     this.isModern = isAtLeast(this.version, '10.9')
     this.deviceId = this.user ? `${deviceId}-${this.user.slice(0, 8)}` : deviceId
+    this.asked = new Map()
   }
 
   get authorization() {
@@ -99,7 +100,18 @@ export class Client {
     return this.get(this.isModern ? '/Items/Latest' : `/Users/${this.user}/Items/Latest`, { parentId, limit: 20, fields: ROW, enableImageTypes: IMAGES, userId: this.isModern ? this.user : null })
   }
   items(query) { return this.get('/Items', Object.assign({ userId: this.user, enableImageTypes: IMAGES, fields: GRID }, query)) }
-  item(id) { return this.isModern ? this.get(`/Items/${id}`, { userId: this.user }) : this.get(`/Users/${this.user}/Items/${id}`) }
+  /** A title's page and its player both ask for this at about the same time, so they share one answer. */
+  item(id) {
+    const known = this.asked.get(id)
+    if (known && Date.now() - known.at < 4000) return known.answer
+    const answer = this.isModern ? this.get(`/Items/${id}`, { userId: this.user }) : this.get(`/Users/${this.user}/Items/${id}`)
+    if (this.asked.size > 20) this.asked.clear()
+    this.asked.set(id, { answer, at: Date.now() })
+    answer.catch(() => this.asked.delete(id))
+    return answer
+  }
+  /** Something about a title has changed, such as how far it was watched. */
+  forget() { this.asked.clear() }
   async seasons(id) { return (await this.get(`/Shows/${id}/Seasons`, { userId: this.user, fields: GRID, isMissing: false })).Items }
   async episodes(id, seasonId) { return (await this.get(`/Shows/${id}/Episodes`, { userId: this.user, seasonId, fields: 'Overview,PrimaryImageAspectRatio', isMissing: false })).Items }
   async similar(id) { return (await this.get(`/Items/${id}/Similar`, { userId: this.user, limit: 16, fields: GRID })).Items }
@@ -114,8 +126,8 @@ export class Client {
 
   // Marks
 
-  setPlayed(id, on) { return this.isModern ? this.send(on ? 'POST' : 'DELETE', `/UserPlayedItems/${id}`, { userId: this.user }) : this.send(on ? 'POST' : 'DELETE', `/Users/${this.user}/PlayedItems/${id}`) }
-  setFavorite(id, on) { return this.isModern ? this.send(on ? 'POST' : 'DELETE', `/UserFavoriteItems/${id}`, { userId: this.user }) : this.send(on ? 'POST' : 'DELETE', `/Users/${this.user}/FavoriteItems/${id}`) }
+  setPlayed(id, on) { this.forget(); return this.isModern ? this.send(on ? 'POST' : 'DELETE', `/UserPlayedItems/${id}`, { userId: this.user }) : this.send(on ? 'POST' : 'DELETE', `/Users/${this.user}/PlayedItems/${id}`) }
+  setFavorite(id, on) { this.forget(); return this.isModern ? this.send(on ? 'POST' : 'DELETE', `/UserFavoriteItems/${id}`, { userId: this.user }) : this.send(on ? 'POST' : 'DELETE', `/Users/${this.user}/FavoriteItems/${id}`) }
 
   // Playing
 
@@ -133,8 +145,11 @@ export class Client {
     return list.filter(([s]) => s && s.Valid && s.IntroEnd > s.IntroStart).map(([s, type]) => ({ type, start: s.IntroStart, end: s.IntroEnd }))
   }
 
+  /** The server makes each size when it's first asked for, which takes it much longer than sending it. Without a width it's the original. */
   image(id, kind, tag, width, index) {
-    return this.url(`/Items/${id}/Images/${kind}${index == null ? '' : `/${index}`}`, { tag, quality: kind === 'Logo' ? 100 : 90, maxWidth: width })
+    // JPEG is the quickest for it to make. Logos and a channel's sign can be see-through.
+    const format = kind === 'Logo' ? 'Webp' : kind === 'Sign' ? null : 'Jpg'
+    return this.url(`/Items/${id}/Images/${kind === 'Sign' ? 'Primary' : kind}${index == null ? '' : `/${index}`}`, width ? { tag, quality: kind === 'Logo' ? 100 : 90, maxWidth: width, format } : { tag })
   }
 }
 Client.device = 'Samsung TV'

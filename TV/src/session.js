@@ -122,6 +122,7 @@ export function report(session, kind, { time, isPaused }) {
   }
   const sent = client.post({ start: '/Sessions/Playing', progress: '/Sessions/Playing/Progress', stop: '/Sessions/Playing/Stopped' }[kind], body).catch(() => {})
   if (kind !== 'stop') return sent
+  client.forget()
   return sent.then(() => {
     if (!session.isDirect) client.send('DELETE', '/Videos/ActiveEncodings', { deviceId: client.deviceId, playSessionId: session.id }).catch(() => {})
     if (session.source.RequiresClosing && session.source.LiveStreamId) client.send('POST', '/LiveStreams/Close', { liveStreamId: session.source.LiveStreamId }).catch(() => {})

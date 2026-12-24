@@ -34,7 +34,7 @@ const run = (...args) => execFileSync(sdb, args, { encoding: 'utf8', timeout: 30
 const target = emulator ? address : `${address}:26101`
 if (!emulator) {
   const answer = run('connect', target)
-  if (!/connected to/.test(answer)) stop(`The TV refused the connection. Is this Mac's address the one entered in Developer mode?\n${answer.trim()}`)
+  if (!/connected to|already connected/.test(answer)) stop(`The TV refused the connection. Is this Mac's address the one entered in Developer mode?\n${answer.trim()}`)
 }
 const tv = (...args) => run('-s', target, ...args)
 

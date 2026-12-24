@@ -1,4 +1,5 @@
 // The player: the video, what's drawn over it, and what the remote does while it's on.
+import { arrive, depart, move } from './motion.js'
 import { app, changed, close as closePage, open as openPage, serverName, top, trouble } from './app.js'
 import * as art from './art.js'
 import { TICKS } from './api.js'
@@ -26,34 +27,51 @@ function answerFor(item) {
   return answer
 }
 
-/** Gets ready to play something. With `opens` the video is opened too, which one title at a time can have. */
-export function ready(item, opens) {
+/** Gets ready to play something. With `opens` the video is opened too, which one title at a time can have. `isQuiet` leaves out HDR, for which some TVs change the whole picture. */
+export function ready(item, opens, isQuiet) {
   if (!item || !app.client || app.player || item.Type === 'TvChannel') return
   const key = keyOf(item), start = startOf(item), answer = answerFor(item).catch(() => null)
   if (!opens || (warm && warm.key === key && warm.start === start)) return
   drop()
   const mine = warm = { key, start, engine: null, session: null }
-  answer.then((session) => {
+  answer.then(async (session) => {
     // Something the server has to change would keep it busy for nothing.
-    if (warm !== mine || !session || !session.isDirect) return
+    if (warm !== mine || !session || !session.isDirect || (isQuiet && !/^SDR$/.test((session.video || {}).VideoRangeType))) return
+    // Opening holds up the TV for a fifth of a second, which shows while something moves. A page and its picture take most of one to come in.
+    await still(900)
+    if (warm !== mine) return
     mine.session = session
     mine.engine = makeEngine({ ready() {}, playing() {}, waiting() {}, ended() {}, failed() { if (warm === mine) drop() } })
     mine.engine.open(session.url, { start, is4K: session.is4K })
   })
 }
-/** Lets go of what was opened ahead. */
-export function drop() {
+/** Waits until no button has been pressed for a while. */
+export async function still(ms) { for (let left; (left = app.pressedAt + ms - Date.now()) > 0;) await new Promise((resolve) => setTimeout(resolve, left)) }
+
+let leaving = null
+/** Lets go of what was opened ahead. That holds up the TV for a quarter of a second, so it waits until nothing moves. */
+export function drop(isAtOnce) {
   const old = warm
   warm = null
-  if (old && old.engine) old.engine.close()
+  if (old && old.engine) {
+    leave()
+    const { engine } = old
+    leaving = engine
+    engine.on = { ready() {}, playing() {}, waiting() {}, ended() {}, failed() {} }
+    if (!isAtOnce) still(700).then(() => { if (leaving === engine) leave() })
+  }
+  if (isAtOnce) leave()
 }
-const makeEngine = (on) => (isTV() ? new PlaneEngine(on) : new ElementEngine(on))
+function leave() { const engine = leaving; leaving = null; if (engine) engine.close() }
+// There's only one player in a TV, so what's left of the last film goes first.
+const makeEngine = (on) => { leave(); return isTV() ? new PlaneEngine(on) : new ElementEngine(on) }
 
 /** `options` can have `from` in seconds, and `queue`, the parts that follow. */
 export function play(item, options = {}) {
   if (!item || !app.client) return
-  if (app.player) app.player.leave()
-  app.player = new Player(item, options)
+  const last = app.player
+  if (last) last.leave(true)
+  app.player = new Player(item, options, !!last)
 }
 
 const SIZES = [38, 48, 60, 74], SIZE_NAMES = ['Small', 'Medium', 'Large', 'Extra large']
@@ -61,8 +79,8 @@ const SKIPS = { Intro: 'Skip intro', Recap: 'Skip recap', Commercial: 'Skip ad',
 const RATES = [[0, 'Original'], [40, '40 Mbps'], [20, '20 Mbps'], [10, '10 Mbps'], [5, '5 Mbps'], [2, '2 Mbps']]
 
 export class Player {
-  constructor(item, options) {
-    Object.assign(this, { item, full: item, queue: options.queue || [], segments: [], passed: [], before: null, after: null, focus: null, delay: 0, isLive: item.Type === 'TvChannel' })
+  constructor(item, options, isNext) {
+    Object.assign(this, { isNext, item, full: item, queue: options.queue || [], segments: [], passed: [], before: null, after: null, focus: null, delay: 0, isLive: item.Type === 'TvChannel' })
     this.build()
     this.start(options)
     this.timer = setInterval(() => this.tick(), 200)
@@ -77,7 +95,7 @@ export class Player {
     this.state = h('span', 'icon state')
     this.done = h('i')
     this.knob = h('em')
-    this.bar = h('div', 'bar2', this.done, this.knob)
+    this.bar = h('div', 'bar2', h('div', 'fill', this.done), this.knob)
     this.rest = h('div', 'left')
     this.ends = h('div', 'ends')
     this.peek = h('div', 'peek')
@@ -90,7 +108,11 @@ export class Player {
     this.el.id = 'player'
     this.subtitles = new Subtitles(this.subs, this.pgs)
     document.body.appendChild(this.el)
-    document.documentElement.classList.add('plays')
+    arrive(this.el, 200)
+    // The page stays under it until it's there. After another film there's none to see.
+    this.entered = this.isNext || !this.el.animate ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, 200))
+    if (this.isNext || !this.el.animate) document.documentElement.classList.add('plays')
+    else this.entered.then(() => { if (!this.isGone) document.documentElement.classList.add('plays') })
     this.drawName()
     this.drawState()
     this.drawTime()
@@ -166,7 +188,7 @@ export class Player {
     this.isOpening = false
     this.setWaiting(false)
     this.isPaused = false
-    this.cover.classList.add('gone')
+    this.entered.then(() => this.cover.classList.add('gone'))
     keepAwake(true)
     this.drawState()
     this.drawTime()
@@ -276,7 +298,12 @@ export class Player {
   }
   showPrompt(kind, segment) {
     this.asked = kind
-    put(this.prompt)
+    // The one that was there fades out while the next one comes.
+    const last = this.prompt
+    this.prompt = h('div', 'prompt')
+    this.el.insertBefore(this.prompt, last)
+    depart(last)
+    arrive(this.prompt)
     this.promptButtons = null
     this.el.classList.toggle('asks', kind === 'next')
     if (!kind) { if (this.focus === 'prompt') { this.focus = null; if (this.isShown) this.setFocus('time') } return }
@@ -368,16 +395,19 @@ export class Player {
   }
 
   /** Stops, and goes back to the page behind. */
-  leave() {
+  leave(isReplaced) {
     if (this.isGone) return
     const { item } = this, length = this.length
     const told = this.close()
     this.isGone = true
     clearInterval(this.timer); clearTimeout(this.aimTimer); clearTimeout(this.tellTimer); clearTimeout(this.peekTimer)
     keepAwake(false)
-    this.el.remove()
+    depart(this.el)
     if (app.player === this) app.player = null
-    document.documentElement.classList.toggle('plays', !!app.player)
+    if (!isReplaced && document.documentElement.classList.contains('plays')) {
+      document.documentElement.classList.remove('plays')
+      arrive(document.getElementById('pages'), 260)
+    }
     // The page shows the new place at once. The server says so too when it has heard.
     if (length && !this.isLive) {
       const share = this.time / length
@@ -454,6 +484,7 @@ export class Player {
     else buttons.at = Math.max(0, buttons.list.findIndex((x) => x.isOn && x.isOn()))
     buttons.refresh()
     this.hud.replaceChild(buttons.el, this.options.el)
+    if (!isQuiet) arrive(buttons.el, 200)
     this.options = buttons
     if (hadFocus && buttons.isReady) buttons.focus()
     else if (hadFocus) this.setFocus('time')
@@ -478,8 +509,8 @@ export class Player {
     this.el.classList.toggle('endless', !length)
     if (!length) { this.ends.textContent = ''; this.rest.textContent = this.isLive ? 'Live' : ''; return }
     const share = Math.max(0, Math.min(1, now / length)), rest = Math.max(0, length - now)
-    this.done.style.width = `${share * 100}%`
-    this.knob.style.left = `${share * 100}%`
+    move(this.done, (share - 1) * 1514, 0)
+    move(this.knob, share * 1514, 0)
     this.rest.textContent = `-${text.clock(rest)}`
     this.ends.textContent = `Ends at ${new Date(Date.now() + rest * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
   }
@@ -488,7 +519,9 @@ export class Player {
     clearTimeout(this.peekTimer)
     const list = this.chapters, chapter = list.length > 1 ? list.filter((x) => x.start <= at).pop() : null, x = 158 + 1514 * at / this.length
     put(this.peek, this.preview(at), text.clock(at), chapter && chapter.name && !/^chapter \d+$/i.test(chapter.name) ? h('span', '', chapter.name) : null)
-    this.peek.style.left = `${Math.max(290, Math.min(1630, x))}px`
+    // It glides along, but doesn't come in from where it was last.
+    this.peek.classList.toggle('still', !this.peek.classList.contains('on'))
+    move(this.peek, Math.max(290, Math.min(1630, x)), 0)
     this.peek.classList.add('on')
   }
   preview(at) {

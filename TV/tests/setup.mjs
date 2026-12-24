@@ -3,8 +3,30 @@ const kept = new Map()
 globalThis.window = globalThis
 globalThis.VERSION = 'test'
 globalThis.localStorage = { getItem: (k) => (kept.has(k) ? kept.get(k) : null), setItem: (k, v) => kept.set(k, String(v)), removeItem: (k) => kept.delete(k) }
-const element = () => ({ style: {}, classList: { add() {}, remove() {}, toggle() {} }, appendChild: (x) => x, insertBefore: (x) => x })
-globalThis.document = { getElementById: element, createElement: element, createTextNode: () => ({}), documentElement: element(), body: element(), addEventListener() {} }
+class FakeElement {
+  constructor(name = 'div') { this.tagName = name.toUpperCase(); this.style = {}; this.children = []; this.parentNode = null; this.className = ''; this.offsetTop = 0; this.offsetLeft = 0; this.offsetWidth = 100; this.offsetHeight = 100 }
+  get classList() {
+    const list = () => this.className.split(' ').filter(Boolean), set = (l) => { this.className = l.join(' ') }
+    const can = { add: (...n) => set([...new Set(list().concat(n))]), remove: (...n) => set(list().filter((x) => !n.includes(x))), contains: (n) => list().includes(n), toggle: (n, on = !can.contains(n)) => (on ? can.add(n) : can.remove(n)) }
+    return can
+  }
+  get firstChild() { return this.children[0] || null }
+  get isConnected() { return !!this.parentNode }
+  set textContent(words) { this.children.forEach((x) => { x.parentNode = null }); this.children = []; this.words = words }
+  appendChild(el) { return this.insertBefore(el, null) }
+  insertBefore(el, before) { if (el.remove) el.remove(); const at = before ? this.children.indexOf(before) : -1; this.children.splice(at < 0 ? this.children.length : at, 0, el); el.parentNode = this; return el }
+  remove() { if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 100 } }
+  getContext() { return new Proxy({}, { get: (x, k) => (k === 'createLinearGradient' ? () => ({ addColorStop() {} }) : () => {}), set: () => true }) }
+  setAttribute() {}
+}
+const element = (name) => new FakeElement(name)
+globalThis.document = { getElementById: element, createElement: element, createTextNode: () => element(), documentElement: element(), body: element(), addEventListener() {} }
+globalThis.requestAnimationFrame = (work) => setTimeout(work, 1)
+/** Pictures that arrive when a test says so. */
+export const pictures = []
+globalThis.Image = function () { return element('img') }
+Object.defineProperty(FakeElement.prototype, 'src', { set(url) { this.url = url; if (url) pictures.push(this) }, get() { return this.url } })
 
 export class FakePlane {
   constructor() { this.state = 'NONE'; this.calls = []; this.at = 0; this.tracks = [] }

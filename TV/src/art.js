@@ -11,6 +11,7 @@ export function useClient(next) {
   client = next
   found = next ? read(`art ${next.base}`) || {} : {}
   waiting = []
+  later.length = 0
 }
 
 const LOOKED_UP = ['Movie', 'Series', 'Season', 'Episode', 'BoxSet']
@@ -24,7 +25,7 @@ export function hasNoPicture(item) {
 }
 
 function primary(item, width) {
-  if (item.ImageTags && item.ImageTags.Primary) return client.image(item.Id, 'Primary', item.ImageTags.Primary, width)
+  if (item.ImageTags && item.ImageTags.Primary) return client.image(item.Id, item.Type === 'TvChannel' ? 'Sign' : 'Primary', item.ImageTags.Primary, width)
   if (item.ParentPrimaryImageItemId && item.ParentPrimaryImageTag) return client.image(item.ParentPrimaryImageItemId, 'Primary', item.ParentPrimaryImageTag, width)
   return null
 }
@@ -131,26 +132,82 @@ function pump() {
   }
 }
 
-// Fetching pictures ahead of time
+// Loading pictures. The server may have to make them first, and it takes far longer over many at once.
+// So a few load at a time: what's on the pages first, then what may be needed next, then the rest of the libraries.
 
-const ahead = []
-const seen = new Set()
-let fetching = 0
+const TOGETHER = 10
+const wanted = [], ahead = [], later = []
+const seen = new Set(), loaded = new Set()
+let loading = 0, fetching = 0, making = false, isBusy = () => false
+
+/** Loads a picture into `image`. What it returns gives up on it, for a card that has left the screen. */
+export function load(image, url, done, failed) {
+  const job = { image, url }
+  const end = (then) => () => { if (job.isOver) return; job.isOver = true; if (job.isRunning) loading--; then(); next() }
+  image.onload = end(() => { remember(url); done() })
+  image.onerror = end(failed)
+  // One that was here before comes from the TV itself.
+  if (loaded.has(url)) { image.src = url; if (image.complete && image.naturalWidth) image.onload(); return () => {} }
+  wanted.push(job)
+  next()
+  return () => {
+    if (job.isOver) return
+    job.isOver = true
+    if (job.isRunning) { loading--; image.src = '' } else wanted.splice(wanted.indexOf(job), 1)
+    next()
+  }
+}
+function remember(url) { if (loaded.size > 3000) loaded.clear(); loaded.add(url) }
+
+function next() {
+  while (loading < TOGETHER && wanted.length) {
+    const job = wanted.shift()
+    job.isRunning = true
+    loading++
+    job.image.src = job.url
+  }
+  fetchNext()
+}
 
 export function prefetch(url) {
   if (!url) return
   if (url.then) { url.then(prefetch); return }
   if (seen.has(url)) return
-  if (seen.size > 600) seen.clear()
+  if (seen.size > 3000) seen.clear()
   seen.add(url)
   ahead.push(url)
+  // What was wanted long ago hardly matters anymore.
+  if (ahead.length > 80) seen.delete(ahead.shift())
   fetchNext()
 }
 
 function fetchNext() {
-  if (fetching >= 3 || !ahead.length) return
+  if (loading || fetching >= 3) return
+  if (!ahead.length) return makeNext()
+  const image = new Image(), url = ahead.pop()
   fetching++
-  const image = new Image()
-  image.onload = image.onerror = () => { fetching--; fetchNext() }
-  image.src = ahead.pop()
+  image.onload = () => { fetching--; remember(url); fetchNext() }
+  image.onerror = () => { fetching--; fetchNext() }
+  image.src = url
+}
+
+/** Has the server make pictures before anyone asks for them, one at a time and only while nothing else happens. It keeps them, so this is done once. */
+export function make(urls, done) {
+  urls.forEach((url) => { if (typeof url === 'string' && url.startsWith(client.base)) later.push({ url, client }) })
+  if (done) later.push({ done, client })
+  makeNext()
+}
+/** `busy` says whether the TV has something better to do. */
+export function waitWhile(busy) { isBusy = busy }
+
+function makeNext() {
+  if (making || !later.length) return
+  making = true
+  const again = (wait) => setTimeout(() => { making = false; makeNext() }, wait)
+  if (loading || fetching || ahead.length || isBusy()) return again(1000)
+  const job = later.shift()
+  if (job.client !== client) return again(0)
+  if (job.done) { job.done(); return again(0) }
+  // Only the head, so that the TV doesn't have to take in what it doesn't show yet.
+  fetch(job.url, { method: 'HEAD' }).then(() => again(0), () => again(5000))
 }

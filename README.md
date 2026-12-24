@@ -39,7 +39,7 @@ These need Node. `install-tv.sh` signs the app and puts it on the TV at that add
 
 On the remote, left and right move through a film, down goes to the subtitles and other options, and Back goes one step back. Hold OK on something in Continue watching to open its page, or on an episode to mark it as watched. Channel up and down change the channel in live TV.
 
-I tested it on Samsung's Tizen 10 emulator.
+I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 
 ## Code
 

@@ -1,5 +1,6 @@
 // Pages made of lines, one of which has focus. Up and down go between lines, left and right along them.
-import { find } from './art.js'
+import { find, load } from './art.js'
+import { arrive, decoded, move } from './motion.js'
 
 export function h(name, className, ...children) {
   const el = document.createElement(name)
@@ -35,25 +36,24 @@ export function icon(name) {
   return el
 }
 
-/** A picture that fades in, over the title's name while there's none. `wanted` is what `art.js` gives. */
-export function picture(wanted, width, name) {
+/** A picture that fades in, over the title's name while there's none. `wanted` is what `art.js` gives. Off the screen, which `isSeen` tells, it's just there: the TV has enough to do. */
+export function picture(wanted, width, name, isSeen) {
   const el = h('div', 'picture')
   const none = () => { if (name) el.appendChild(h('b', '', name)) }
   const show = (url) => {
     if (!url) return none()
     const image = h('img')
-    image.onload = () => image.classList.add('on')
-    image.onerror = () => { image.remove(); none() }
-    image.src = url
-    if (image.complete && image.naturalWidth) image.classList.add('on', 'now')
+    el.cancel = load(image, url, () => { if (isSeen && !isSeen()) image.classList.add('on', 'now'); else decoded(image, () => image.classList.add('on')) }, () => { image.remove(); none() })
     el.insertBefore(image, el.firstChild)
   }
   const url = find(wanted, width)
-  if (url && url.then) url.then(show); else show(url)
+  if (url && url.then) url.then((found) => { if (!el.isGone) show(found) }); else show(url)
   return el
 }
+/** Takes a card away, and stops waiting for its picture. */
+function discard(card) { giveUp(card); card.remove() }
+function giveUp(card) { const pic = card.firstChild; pic.isGone = true; if (pic.cancel) pic.cancel() }
 
-export const move = (el, x, y) => { el.style.webkitTransform = el.style.transform = `translate3d(${x}px,${y}px,0)` }
 const near = (list, x) => list.reduce((best, el, i) => (Math.abs(middle(el) - x) < Math.abs(middle(list[best]) - x) ? i : best), 0)
 const middle = (el) => { const box = el.getBoundingClientRect(); return box.left + box.width / 2 }
 
@@ -119,18 +119,50 @@ export function cardSize(shape, size) {
   return { width, height: Math.round(width * height), gap, columns: shape === 'wide' || shape === 'still' ? 3 : n }
 }
 
-function makeCard(line, i) {
+/** `old` is the card this title had before. Its picture stays on the screen when it's the same one. */
+function makeCard(line, i, old) {
   const item = line.items[i], { width, height } = line.size
   const el = h('div', `card ${line.shape}`)
   el.style.width = `${width}px`
   if (!item) { const blank = h('div', 'picture'); blank.style.height = `${height}px`; return add(el, [blank]) }
-  const view = line.draw(item), pic = picture(view.picture, width * 1.05, view.title)
+  const view = line.draw(item), keeps = old && old.view && JSON.stringify([old.view.picture, old.view.title]) === JSON.stringify([view.picture, view.title])
+  const pic = keeps ? old.firstChild : picture(view.picture, width * 1.05, view.title, () => line.sees(line.items.findIndex((x) => x && x.Id === item.Id)))
+  if (keeps) Array.from(pic.children).forEach((x) => { if (/^(progress|seen)$/.test(x.className)) x.remove() })
+  el.view = view
   pic.style.height = `${height}px`
   if (view.progress > 0 && view.progress < 1) { const bar = h('i'); bar.style.width = `${view.progress * 100}%`; pic.appendChild(h('div', 'progress', bar)) }
   if (view.isPlayed) pic.appendChild(h('div', 'seen', icon('check')))
   return add(el, [pic, h('div', 'words', h('p', 'name', view.title), h('p', 'line', view.line || ' '), view.text ? h('p', 'text', view.text) : null)])
 }
+/** The cards there are, by title, while a line gets new items. Those that show the same as before stay as they are. */
+function keepCards(line) {
+  const old = new Map()
+  line.cards.forEach((el, i) => { const item = line.items[i]; if (item && el.view && !old.has(item.Id)) old.set(item.Id, el); else discard(el) })
+  line.cards.clear()
+  return old
+}
+/** The card for a place: the one it had, or a new one that fades in when others were there before. */
+function cardAt(line, i, old) {
+  const item = line.items[i], had = old && item && old.get(item.Id)
+  if (had) {
+    old.delete(item.Id)
+    if (JSON.stringify(had.view) === JSON.stringify(line.draw(item))) return had
+    const el = makeCard(line, i, had)
+    if (had.firstChild) discard(had); else had.remove()
+    return el
+  }
+  const el = makeCard(line, i)
+  return old ? arrive(el) : el
+}
 const captionHeight = (hasText) => (hasText ? 200 : 86)
+
+/** Draws the cards around the one with focus. While that one is there already the rest waits for the next frame, so that focus moves at once. */
+function renderAround(line) {
+  if (!line.cards.has(line.at)) return line.render()
+  if (line.isWaiting) return
+  line.isWaiting = true
+  requestAnimationFrame(() => { line.isWaiting = false; if (line.el.parentNode) line.render() })
+}
 
 /** A row of cards under a heading. Only the ones near the screen exist. */
 export class Row {
@@ -147,25 +179,30 @@ export class Row {
   set(items) {
     const id = this.items && this.items[this.at] && this.items[this.at].Id
     if (this.items && JSON.stringify(items) === JSON.stringify(this.items)) return
+    const old = this.items && keepCards(this)
     this.items = items
     const again = items.findIndex((x) => x.Id === id)
     this.at = again >= 0 ? again : Math.min(this.at, Math.max(0, items.length - 1))
-    put(this.track)
-    this.cards.clear()
-    if (this.hasFocus) { if (items.length) this.focus() } else { this.place(); this.render() }
+    this.place()
+    this.render(old)
+    if (old) old.forEach(discard)
+    if (this.hasFocus && items.length) this.focus()
   }
+  /** Stops waiting for pictures. */
+  release() { this.cards.forEach(giveUp) }
   get isReady() { return this.items.length > 0 }
+  sees(i) { const x = i * this.step - this.shift; return x > -this.step && x < 1920 }
   /** Puts an item at the start of what's seen. */
   startAt(i) { if (i > 0) { this.at = i; this.shift = this.step * i; this.place(true); this.render() } }
-  render() {
+  render(old) {
     const from = Math.floor(this.shift / this.step) - 2, to = from + Math.ceil(1920 / this.step) + 5
-    this.cards.forEach((el, i) => { if (i < from || i > to) { el.remove(); this.cards.delete(i) } })
+    this.cards.forEach((el, i) => { if (i < from || i > to) { discard(el); this.cards.delete(i) } })
     for (let i = Math.max(0, from); i <= Math.min(to, this.items.length - 1); i++) {
       if (this.cards.has(i)) continue
-      const el = makeCard(this, i)
+      const el = cardAt(this, i, old)
       el.style.left = `${i * this.step}px`
       this.cards.set(i, el)
-      this.track.appendChild(el)
+      if (el.parentNode !== this.track) this.track.appendChild(el)
     }
   }
   place(isAtOnce) {
@@ -184,7 +221,7 @@ export class Row {
     this.blur()
     this.hasFocus = true
     this.place()
-    this.render()
+    renderAround(this)
     this.cards.get(this.at).classList.add('f')
     if (this.focused) this.focused(this.items[this.at], this.items[this.at + 1])
   }
@@ -209,37 +246,45 @@ export class Grid {
     this.el = h('div', 'grid')
     this.top = 0
   }
+  release() { this.cards.forEach(giveUp) }
   get isReady() { return this.count > 0 }
+  sees(i) { return Math.abs(Math.floor(i / this.columns) - Math.floor(this.at / this.columns)) < 2 }
   get columns() { return this.size.columns }
   get pitch() { return this.size.height + captionHeight() + 51 }
   /** `items` can have holes, which `need` fills. */
   set(items, count) {
+    const old = keepCards(this)
     this.items = items
     this.count = count
     this.at = Math.min(this.at, Math.max(0, count - 1))
     this.el.style.height = `${Math.ceil(count / this.columns) * this.pitch}px`
-    put(this.el)
-    this.cards.clear()
-    this.render()
+    this.render(old)
+    old.forEach(discard)
     if (this.hasFocus && count) this.focus()
   }
   /** Draws again what a page of items brought. */
   fill(from, to) {
-    this.cards.forEach((el, i) => { if (i >= from && i < to) { el.remove(); this.cards.delete(i) } })
-    this.render()
+    const old = new Map()
+    this.cards.forEach((el, i) => {
+      if (i < from || i >= to) return
+      if (el.view && this.items[i]) old.set(this.items[i].Id, el); else discard(el)
+      this.cards.delete(i)
+    })
+    this.render(old)
+    old.forEach(discard)
     if (this.hasFocus) this.cards.get(this.at).classList.add('f')
   }
-  render() {
+  render(old) {
     const row = Math.floor(this.at / this.columns), from = Math.max(0, (row - 2) * this.columns), to = Math.min(this.count, (row + 4) * this.columns)
-    this.cards.forEach((el, i) => { if (i < from || i >= to) { el.remove(); this.cards.delete(i) } })
+    this.cards.forEach((el, i) => { if (i < from || i >= to) { discard(el); this.cards.delete(i) } })
     for (let i = from; i < to; i++) {
       if (this.cards.has(i)) continue
       if (!this.items[i] && this.need) this.need(i)
-      const el = makeCard(this, i)
+      const el = cardAt(this, i, old)
       el.style.left = `${(i % this.columns) * (this.size.width + this.size.gap)}px`
       el.style.top = `${Math.floor(i / this.columns) * this.pitch}px`
       this.cards.set(i, el)
-      this.el.appendChild(el)
+      if (el.parentNode !== this.el) this.el.appendChild(el)
     }
   }
   /** Where the focused row starts and ends, for the page to scroll to. */
@@ -250,7 +295,7 @@ export class Grid {
     }
     this.blur()
     this.hasFocus = true
-    this.render()
+    renderAround(this)
     this.cards.get(this.at).classList.add('f')
     const item = this.items[this.at]
     if (item && this.focused) this.focused(item, this.items[this.at + 1])
@@ -291,6 +336,7 @@ export class Page {
     const at = this.lines.indexOf(line)
     if (at < 0) return
     this.lines.splice(at, 1)
+    if (line.release) line.release()
     line.el.remove()
     if (this.at === at) { this.at = -1; this.focusFirst() } else if (this.at > at) this.at--
   }
@@ -319,8 +365,9 @@ export class Page {
   }
   scrollTo(y) {
     if (y === this.y) return
+    const isFar = Math.abs(y - this.y) > 700
     this.y = y
-    move(this.scroll, 0, -y)
+    move(this.scroll, 0, -y, isFar)
     if (this.scrolled) this.scrolled(y)
   }
   key(key) {
