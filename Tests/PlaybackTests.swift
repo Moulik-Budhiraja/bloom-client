@@ -123,6 +123,61 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing")), ["movie-30"])
     }
 
+    /// Going back and forth between titles closes their files, and what the server said about them still holds.
+    func testOneFilmIsOpenAndTheOthersStayKnown() async throws {
+        let server = try server()
+        start(server)
+        manager.getReady(for: item("movie-30"), opens: true)
+        let first = await eventually { self.manager.isReady(for: self.item("movie-30")).open }
+        XCTAssertTrue(first)
+        manager.getReady(for: item("movieb-30"), opens: true)
+        let second = await eventually { self.manager.isReady(for: self.item("movieb-30")).open }
+        XCTAssertTrue(second)
+        XCTAssertTrue(manager.isReady(for: item("movie-30")) == (known: true, open: false))
+        manager.getReady(for: item("movie-30"), opens: true)
+        let again = await eventually { self.manager.isReady(for: self.item("movie-30")).open }
+        XCTAssertTrue(again)
+        XCTAssertEqual(server.requests(to: "/Items/movie-30/PlaybackInfo").count, 1)
+        manager.closeReadiness()
+        XCTAssertTrue(manager.isReady(for: item("movie-30")) == (known: true, open: false))
+        // Watched further on another device, so the old answer is no good.
+        var moved = item("movie-30")
+        moved.userData = UserData(playbackPositionTicks: 90_000_000)
+        XCTAssertFalse(manager.isReady(for: moved).known)
+        manager.dropReadiness()
+        XCTAssertFalse(manager.isReady(for: item("movie-30")).known)
+    }
+
+    /// Some servers take a second to say everything about a film, which is no reason for it not to play.
+    func testDetailsThatTakeLongDoNotHoldUpTheFilm() async throws {
+        let slow = Task { () -> Int? in try? await Task.sleep(for: .seconds(2)); return 1 }, began = Date()
+        let nothing = await PlaybackManager.value(of: slow, within: 0.2)
+        XCTAssertNil(nothing)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 1.5)
+        let late = await slow.value
+        XCTAssertEqual(late, 1)
+        let known = await PlaybackManager.value(of: slow, within: 0.2)
+        XCTAssertEqual(known, 1)
+    }
+
+    #if os(iOS)
+    /// A film that was opened quietly has to be heard once it plays.
+    func testAFilmThatWasReadyPlaysThroughTheSpeaker() async throws {
+        let server = try server()
+        start(server)
+        manager.getReady(for: item("movie-30"), opens: true)
+        let opened = await eventually { self.manager.isReady(for: self.item("movie-30")).open }
+        XCTAssertTrue(opened)
+        try await Task.sleep(for: .milliseconds(500))
+        manager.play(item("movie-30"))
+        let plays = await eventually { self.manager.position > 0.5 }
+        XCTAssertTrue(plays)
+        manager.player?.setDiagnosticsEnabled(true)
+        let isHeard = await eventually { ["avfoundation", "audiounit"].contains(self.manager.player?.playbackDiagnostics.audio.output) }
+        XCTAssertTrue(isHeard)
+    }
+    #endif
+
     func testAskingForAnotherPlaceOpensTheFilmThere() async throws {
         let server = try server()
         start(server)
@@ -290,6 +345,84 @@ final class PreviewTests: XCTestCase {
         return url
     }
 
+    /// Two sheets of four pictures, ten seconds each: red, green, blue and white, then the other way round.
+    private final class Sheets: @unchecked Sendable {
+        let lock = NSLock()
+        var asked: [Int] = []
+        var isBroken = false
+    }
+
+    private func shelf(_ sheets: Sheets, count: Int = 8) -> TileShelf {
+        TileShelf(Trickplay(width: 320, height: 180, tileWidth: 2, tileHeight: 2, thumbnailCount: count, interval: 10000)) { sheet in
+            let isBroken = sheets.lock.withLock { sheets.asked.append(sheet); return sheets.isBroken }
+            if isBroken { return nil }
+            let context = CGContext(data: nil, width: 640, height: 360, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            for place in 0 ..< 4 {
+                let color = [(1.0, 0.0, 0.0), (0, 1, 0), (0, 0, 1), (1, 1, 1)][sheet % 2 == 0 ? place : 3 - place]
+                context.setFillColor(red: color.0, green: color.1, blue: color.2, alpha: 1)
+                context.fill(CGRect(x: place % 2 * 320, y: place < 2 ? 180 : 0, width: 320, height: 180))
+            }
+            let data = NSMutableData(), file = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil)!
+            CGImageDestinationAddImage(file, context.makeImage()!, nil)
+            CGImageDestinationFinalize(file)
+            return data as Data
+        }
+    }
+
+    func testTheServersPicturesAreThereBeforeAnyoneAsks() async throws {
+        let sheets = Sheets(), shelf = shelf(sheets, count: 14)
+        XCTAssertNil(shelf.nearest(to: 5))
+        shelf.fill(around: 125)
+        let isFull = await eventually { shelf.nearest(to: 5) != nil }
+        XCTAssertTrue(isFull)
+        // The sheet around the place that's playing comes first.
+        XCTAssertEqual(sheets.asked, [3, 2, 1, 0])
+        let places = [(5.0, [1, 0, 0]), (15, [0, 1, 0]), (25, [0, 0, 1]), (39.9, [1, 1, 1]), (45, [1, 1, 1]), (75, [1, 0, 0])]
+        for (time, expected) in places {
+            let small = try XCTUnwrap(shelf.nearest(to: time))
+            XCTAssertEqual(small.width, 80)
+            XCTAssertEqual(color(small), expected, "at \(time)")
+        }
+        for (time, expected) in places {
+            let whole = await shelf.image(at: time)
+            XCTAssertEqual(try XCTUnwrap(whole).width, 320)
+            XCTAssertEqual(color(try XCTUnwrap(whole)), expected, "at \(time)")
+            // The good one is there at once from now on.
+            XCTAssertEqual(shelf.nearest(to: time)?.width, 320)
+        }
+        XCTAssertEqual(sheets.asked.count, 4)
+    }
+
+    func testASheetIsAskedForOnce() async throws {
+        let sheets = Sheets(), shelf = shelf(sheets)
+        let asked = (0 ..< 4).map { place in Task { await shelf.image(at: Double(place) * 10 + 5) } }
+        for task in asked { let image = await task.value; XCTAssertNotNil(image) }
+        XCTAssertEqual(sheets.asked, [0])
+    }
+
+    func testASheetThatDidNotComeIsNotAskedForAgainAtOnce() async throws {
+        let sheets = Sheets(), shelf = shelf(sheets)
+        sheets.isBroken = true
+        for _ in 0 ..< 5 { let image = await shelf.image(at: 5); XCTAssertNil(image) }
+        XCTAssertEqual(sheets.asked, [0])
+        sheets.isBroken = false
+        try await Task.sleep(for: .seconds(3.1))
+        let image = await shelf.image(at: 5)
+        XCTAssertNotNil(image)
+    }
+
+    func testMovingAlongTheLineCountsFromWhereItIs() {
+        func time(_ from: Double, _ moved: CGFloat) -> Double { Timeline.time(from: from, moved: moved, width: 500, duration: 1000) }
+        XCTAssertEqual(time(300, 0), 300)
+        XCTAssertEqual(time(300, 50), 400)
+        XCTAssertEqual(time(300, -50), 200)
+        XCTAssertEqual(time(950, 100), 1000)
+        XCTAssertEqual(time(50, -100), 0)
+        // Turning back after going past the end works at once.
+        XCTAssertEqual(time(time(950, 100), -50), 900)
+        XCTAssertEqual(Timeline.time(from: 300, moved: 50, width: 0, duration: 1000), 300)
+    }
+
     private func color(_ image: CGImage) -> [Int] {
         var pixel = [UInt8](repeating: 0, count: 4)
         let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
@@ -300,7 +433,7 @@ final class PreviewTests: XCTestCase {
     func testPicturesComeFromTheRightPlaces() async throws {
         let url = try await film()
         defer { try? FileManager.default.removeItem(at: url) }
-        let shelf = FrameShelf(file: .init(url: url, headers: nil, duration: 40, isNear: true))
+        let shelf = FrameShelf(file: .init(url: url, headers: nil, duration: 40, mayFetch: true))
         let aspect = await shelf.open()
         XCTAssertEqual(try XCTUnwrap(aspect), 16 / 9, accuracy: 0.01)
         XCTAssertNil(shelf.nearest(to: 5))
@@ -315,7 +448,7 @@ final class PreviewTests: XCTestCase {
     func testOnlyTheLastPlaceIsWaitedFor() async throws {
         let url = try await film()
         defer { try? FileManager.default.removeItem(at: url) }
-        let shelf = FrameShelf(file: .init(url: url, headers: nil, duration: 40, isNear: true))
+        let shelf = FrameShelf(file: .init(url: url, headers: nil, duration: 40, mayFetch: true))
         var asked: [Task<CGImage?, Never>] = []
         for time in stride(from: 1.0, through: 33, by: 2) { asked.last?.cancel(); asked.append(Task { await shelf.image(at: time) }) }
         let last = await asked.last!.value
@@ -324,7 +457,7 @@ final class PreviewTests: XCTestCase {
 
     func testAFileThatCannotBeReadHasNoPictures() async throws {
         let server = try FakeServer { _ in .status(404) }
-        let shelf = FrameShelf(file: .init(url: server.url.appending(path: "Videos/x/stream.mkv"), headers: "Authorization: x", duration: 40, isNear: true))
+        let shelf = FrameShelf(file: .init(url: server.url.appending(path: "Videos/x/stream.mkv"), headers: "Authorization: x", duration: 40, mayFetch: true))
         let aspect = await shelf.open()
         XCTAssertNil(aspect)
     }

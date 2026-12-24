@@ -171,13 +171,76 @@ import XCTest
         XCTAssertTrue(opened)
         XCTAssertTrue(PageStore.shared.has(PageRequest.detail("movie-1", user: user).key))
         XCTAssertNil(asked(server, "Sessions/Playing"))
-        // Seconds after the pointer has gone it's closed, and playing it asks the server again.
+        // Seconds after the pointer has gone it's closed. What the server said about it is kept.
         model.prefetcher.point(at: film(1), false)
         try await Task.sleep(for: .seconds(4.4))
         model.playback.play(film(1))
         let plays = await eventually { self.model.playback.position > 0.3 }
         XCTAssertTrue(plays)
-        XCTAssertEqual(server.requests.filter { $0.path.hasSuffix("PlaybackInfo") }.count, 2)
+        XCTAssertEqual(server.requests.filter { $0.path.contains("movie-1/stream") }.count, 2)
+        XCTAssertEqual(server.requests.filter { $0.path.hasSuffix("PlaybackInfo") }.count, 1)
+    }
+
+    /// The home page keeps what someone was watching open, until another title is more likely, and goes back to it after that.
+    func testWhatTheHomePageOffersIsReady() async throws {
+        let server = try signedIn()
+        defer { signOut() }
+        model.prefetcher.offer([film(1), film(2), film(3)])
+        func isOpen(_ number: Int) -> Bool { model.playback.isReady(for: film(number)).open }
+        let opened = await eventually { isOpen(1) && self.model.playback.isReady(for: self.film(3)).known }
+        XCTAssertTrue(opened)
+        XCTAssertFalse(isOpen(2))
+        XCTAssertNil(asked(server, "movie-2/stream"))
+        XCTAssertNil(asked(server, "Sessions/Playing"))
+        model.prefetcher.open(film(4))
+        let other = await eventually { isOpen(4) }
+        XCTAssertTrue(other)
+        XCTAssertFalse(isOpen(1))
+        model.prefetcher.close(film(4))
+        let back = await eventually { isOpen(1) }
+        XCTAssertTrue(back)
+        model.prefetcher.offer([])
+        let closed = await eventually { !isOpen(1) }
+        XCTAssertTrue(closed)
+        XCTAssertTrue(model.playback.isReady(for: film(1)).known)
+    }
+
+    func testOnAMobileConnectionNothingIsOpenedFromTheHomePage() async throws {
+        let server = try signedIn()
+        defer { signOut() }
+        // The app's own look at the network comes first.
+        try await Task.sleep(for: .milliseconds(300))
+        model.prefetcher.isMetered = true
+        model.prefetcher.offer([film(1)])
+        let known = await eventually { self.asked(server, "movie-1/PlaybackInfo") != nil }
+        XCTAssertTrue(known)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertNil(asked(server, "movie-1/stream"))
+    }
+
+    func testTheHomePageOffersFilmsAndEpisodesOnly() {
+        var data = HomeData()
+        data.resume = (1 ... 5).map(film)
+        data.next = [Item(id: "e", name: "e", type: "Episode"), Item(id: "b", name: "b", type: "Book")]
+        XCTAssertEqual(HomePage.likely(data).map(\.id), ["movie-1", "movie-2", "movie-3", "e"])
+    }
+
+    func testTheHomePageIsReadWhileTheAppStarts() async {
+        let account = UUID().uuidString
+        var home = HomeData()
+        home.resume = [film(1)]
+        await DiskCache.shared.write(home, "home/" + account)
+        await DiskCache.shared.write([Item(id: "films", name: "Films", type: "CollectionFolder")], "views/" + account)
+        var libraries: [Item] = []
+        HeadStart.begin(account: account) { libraries = $0 }
+        HeadStart.land(within: 5)
+        XCTAssertEqual(libraries.map(\.id), ["films"])
+        XCTAssertEqual(Loaded<HomeData>("home/" + account).value, home)
+        // Nobody has been here before, so the page fills the usual way.
+        libraries = []
+        HeadStart.begin(account: UUID().uuidString) { libraries = $0 }
+        HeadStart.land(within: 5)
+        XCTAssertTrue(libraries.isEmpty)
     }
 
     /// The network is looked at again a second after the app starts, which on a slow machine is just when a film is opened ahead.

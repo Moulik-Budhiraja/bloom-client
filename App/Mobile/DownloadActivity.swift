@@ -16,21 +16,31 @@ final class DownloadActivity {
     private var sent = Date.distantPast
     private var later: Task<Void, Never>?
 
+    /// Whether it's known what was left from before, and whether the app came to the front until then.
+    private var isReady = false, wasOpened = false
+
     func start() {
-        // One can be left from before the app was closed.
-        activity = Activity<DownloadStatus>.activities.first { $0.activityState == .active || $0.activityState == .stale }
-        for old in Activity<DownloadStatus>.activities where old.id != activity?.id { Task { await old.end(nil, dismissalPolicy: .immediate) } }
-        shown = activity?.content.state
         downloads.onChange = { [weak self] in self?.update(); ConvertingOutside.shared.update() }
+        Task {
+            // One can be left from before the app was closed. The system takes a while to say, which the first window shouldn't wait for.
+            let all = await Task.detached { Activity<DownloadStatus>.activities }.value
+            activity = all.first { $0.activityState == .active || $0.activityState == .stale }
+            for old in all where old.id != activity?.id { Task { await old.end(nil, dismissalPolicy: .immediate) } }
+            shown = activity?.content.state
+            isReady = true
+            if wasOpened { opened() } else { update() }
+        }
     }
 
     /// Someone looks at the app itself now, where finished downloads are listed.
     func opened() {
+        guard isReady else { return wasOpened = true }
         if downloads.overview?.isOver != false { for old in Activity<DownloadStatus>.activities { Task { await old.end(nil, dismissalPolicy: .immediate) } }; activity = nil; shown = nil }
         update()
     }
 
     func update() {
+        guard isReady else { return }
         // The system shows how converting goes by itself when it has allowed that outside the app.
         guard let overview = downloads.overview, !(overview.onlyConverts && ConvertingOutside.shared.isAllowed) else { return end(nil) }
         let state = Self.state(overview)

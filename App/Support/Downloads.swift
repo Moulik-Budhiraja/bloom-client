@@ -108,10 +108,12 @@ final class Downloads {
         }
         #if os(iOS)
         // They can be fetched again, so they don't belong in a backup.
-        var place = self.folder
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? place.setResourceValues(values)
+        let place = self.folder
+        Task.detached {
+            var place = place, values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? place.setResourceValues(values)
+        }
         #endif
         // The system can wake the app without anyone looking at it.
         if runsInBackground { pauses = [.away]; pickUp() }

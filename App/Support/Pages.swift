@@ -9,9 +9,18 @@ enum Stopwatch {
     nonisolated(unsafe) private static var began = ContinuousClock.now
     static func begin(_ what: String) { if isOn { began = .now; NSLog("time: %@", what) } }
     static func note(_ what: String) { if isOn { NSLog("time: %d ms %@", Int(began.duration(to: .now) / .milliseconds(1)), what) } }
+    /// Counts from when the system started the app, before any of its own code ran.
+    static func launch(_ what: String) {
+        guard isOn else { return }
+        var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride, path = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&path, 4, &info, &size, nil, 0) == 0 else { return }
+        let start = info.kp_proc.p_starttime
+        NSLog("time: launch %d ms %@", Int((Date().timeIntervalSince1970 - Double(start.tv_sec) - Double(start.tv_usec) / 1e6) * 1000), what)
+    }
     #else
     static func begin(_: String) {}
     static func note(_: String) {}
+    static func launch(_: String) {}
     #endif
 }
 
@@ -21,6 +30,8 @@ final class PageStore {
     static let shared = PageStore()
     /// Whose pages these are. Pages look for theirs before they know the account.
     var user = ""
+    /// The account the home page belongs to.
+    var account = ""
     private struct Entry { var value: Any; var date: Date; var used: Int }
     private var entries: [String: Entry] = [:]
     private var uses = 0

@@ -14,7 +14,8 @@ struct HomeData: Codable, Equatable, Sendable {
 struct HomePage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
-    @State private var home = Loaded<HomeData>()
+    @Environment(\.isActivePage) private var isActive
+    @State private var home = Loaded<HomeData>("home/" + PageStore.shared.account)
 
     private struct Key: Hashable { var account: String?; var revision: Int; var libraries: [String]; var sections: [HomeSection]; var days: Int; var rewatch: Bool }
     private var key: Key {
@@ -26,7 +27,7 @@ struct HomePage: View {
         PageScroll {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
                 if let data = home.value.map(shown), !data.isEmpty {
-                    RowStack(lines(data)) { row($0, data) }
+                    RowStack(lines(data)) { row($0, data) }.onAppear { Stopwatch.launch("home has its rows") }
                 } else if let failure = home.failure {
                     EmptyMessage(text: failure, button: "Try again") { model.libraryChanged() }.padding(.horizontal, metrics.margin)
                     if !Downloads.shared.entries.isEmpty {
@@ -38,8 +39,13 @@ struct HomePage: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onAppear { Stopwatch.launch("home there, \(home.value == nil ? "empty" : "filled")") }
+        .onChange(of: isActive ? home.value.map { Self.likely(shown($0)) } ?? [] : [], initial: true) { _, items in model.prefetcher.offer(items) }
+        .onDisappear { model.prefetcher.offer([]) }
         .task(id: key) {
             await load()
+            noteCovers()
+            Stopwatch.launch("home up to date")
             prefetch()
             // Programs change by themselves, and titles arrive from other places.
             while !Task.isCancelled {
@@ -48,6 +54,25 @@ struct HomePage: View {
                 if !Task.isCancelled, !model.playback.showsPlayer { await load() }
             }
         }
+    }
+
+    /// What someone who opens the app is most likely to carry on with.
+    nonisolated static func likely(_ data: HomeData) -> [Item] { Array((data.resume.prefix(3) + data.next.prefix(3)).filter(\.isVideo)) }
+
+    /// Remembers which covers are on the first screen, for the next start.
+    private func noteCovers() {
+        guard !Platform.isMac, let account = model.accounts.current?.id, let data = home.value.map(shown) else { return }
+        let cards = lines(data).prefix(3).flatMap { line -> [Card] in
+            switch line {
+            case .resume: data.resume.prefix(3).map { .watch($0, width: metrics.wide, model) }
+            case .next: data.next.prefix(4).map { .watch($0, width: metrics.still, model) }
+            case let .latest(shelf):
+                shelf.items.prefix(5).map { let shape = Artwork.shape(shelf.items[0]); return Card(item: $0, shape: shape, width: metrics.card(shape)) }
+            default: []
+            }
+        }
+        let covers = cards.compactMap { $0.url(model, metrics) }
+        Task { await DiskCache.shared.write(covers, HeadStart.coversKey(account)) }
     }
 
     /// Without what was taken out of it.

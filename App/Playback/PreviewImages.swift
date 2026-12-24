@@ -9,11 +9,11 @@ final class PreviewImages {
     /// The file itself, for taking pictures out of it.
     struct File { let url: URL; let headers: String?; let duration: Double
         /// Whether pictures can be taken ahead of time without slowing anything down.
-        let isNear: Bool
+        let mayFetch: Bool
     }
 
     private enum Kind {
-        case tiles(Trickplay, source: String)
+        case tiles(TileShelf)
         case frames([Data], interval: Double)
         case chapters([Chapter])
         case grabbed(FrameShelf)
@@ -37,7 +37,11 @@ final class PreviewImages {
         let sourceID = source.id ?? item.id
         if let widths = item.trickplay?[sourceID] ?? item.trickplay?.first?.value,
            let best = widths.values.sorted(by: { $0.width < $1.width }).first(where: { $0.width >= 320 }) ?? widths.values.max(by: { $0.width < $1.width }) {
-            return PreviewImages(client: client, itemID: item.id, aspect: CGFloat(best.width) / CGFloat(max(1, best.height)), kind: .tiles(best, source: sourceID))
+            let shelf = TileShelf(best) { [id = item.id] sheet in
+                let url = client.url("/Videos/\(id)/Trickplay/\(best.width)/\(sheet).jpg", ["mediaSourceId": sourceID])
+                return await ImageLoader.shared.data(url, headers: ["Authorization": client.authorization])
+            }
+            return PreviewImages(client: client, itemID: item.id, aspect: CGFloat(best.width) / CGFloat(max(1, best.height)), kind: .tiles(shelf))
         }
         let aspect = CGFloat(source.video?.width ?? 16) / CGFloat(max(1, source.video?.height ?? 9))
         if !client.isModern, let (frames, interval) = await scrubFrames(client: client, itemID: item.id) {
@@ -46,7 +50,7 @@ final class PreviewImages {
         // Dolby Vision's own colours can't be turned into a small picture this way.
         if let file, file.duration > 30, source.video != nil, source.video?.dvProfile != 5 {
             let shelf = FrameShelf(file: file)
-            // Opening the file again while it has just started playing is a lot to ask of a phone, so that waits until a picture is wanted.
+            // Opening the file again while it has just started playing is a lot to ask of a phone, so that waits until enough is buffered.
             if !Platform.isMac { return PreviewImages(client: client, itemID: item.id, aspect: aspect, kind: .grabbed(shelf)) }
             if let aspect = await shelf.open() { return PreviewImages(client: client, itemID: item.id, aspect: aspect, kind: .grabbed(shelf)) }
         }
@@ -57,10 +61,22 @@ final class PreviewImages {
     }
 
     /// The closest picture that's here already, to show until the right one is.
-    func nearest(to time: Double) -> CGImage? { if case let .grabbed(shelf) = kind { shelf.nearest(to: time) } else { nil } }
+    func nearest(to time: Double) -> CGImage? {
+        switch kind {
+        case let .grabbed(shelf): shelf.nearest(to: time)
+        case let .tiles(shelf): shelf.nearest(to: time)
+        default: nil
+        }
+    }
 
-    /// Gets pictures ready before anyone asks for them, for as long as there's room for it.
-    func fill(while hasRoom: @escaping @MainActor () -> Bool) { if case let .grabbed(shelf) = kind { shelf.fill(while: hasRoom) } }
+    /// Gets pictures ready before anyone asks for them. Those that have to be taken out of the file wait until there's room for it.
+    func fill(around time: Double, while hasRoom: @escaping @MainActor () -> Bool) {
+        switch kind {
+        case let .grabbed(shelf): shelf.fill(while: hasRoom)
+        case let .tiles(shelf): shelf.fill(around: time)
+        default: break
+        }
+    }
 
     /// What a chapter looks like.
     func image(ofChapterAt start: Double) async -> CGImage? {
@@ -71,13 +87,7 @@ final class PreviewImages {
     func image(at time: Double) async -> CGImage? {
         switch kind {
         case let .grabbed(shelf): return await shelf.image(at: time)
-        case let .tiles(info, source):
-            let frame = min(max(0, Int(time * 1000) / max(1, info.interval)), max(0, info.thumbnailCount - 1))
-            let perTile = max(1, info.tileWidth * info.tileHeight)
-            let tile = frame / perTile, place = frame % perTile
-            guard let sheet = await load(tile, client.url("/Videos/\(itemID)/Trickplay/\(info.width)/\(tile).jpg", ["mediaSourceId": source])) else { return nil }
-            let width = sheet.width / info.tileWidth, height = info.height * sheet.width / (info.width * info.tileWidth)
-            return sheet.cropping(to: CGRect(x: place % info.tileWidth * width, y: place / info.tileWidth * height, width: width, height: height))
+        case let .tiles(shelf): return await shelf.image(at: time)
         case let .frames(frames, interval):
             guard !frames.isEmpty else { return nil }
             let frame = min(max(0, Int(time / interval)), frames.count - 1)
@@ -121,12 +131,112 @@ final class PreviewImages {
     }
 }
 
+/// The server's own previews: sheets of a hundred small pictures, a megabyte each. All of them are fetched once a film plays, because a
+/// finger goes through a whole film in a second. A tiny version of each stays decoded, which shows at once while the sheet itself is.
+@MainActor
+final class TileShelf {
+    private let info: Trickplay
+    private let fetch: @Sendable (Int) async -> Data?
+    private let count: Int
+    private var packed: [Int: Data] = [:]
+    private var small: [Int: CGImage] = [:]
+    /// Whole sheets take 17 MB each.
+    private let whole = NSCache<NSNumber, CGImage>()
+    private var arriving: [Int: Task<Void, Never>] = [:]
+    private var decoding: [Int: Task<CGImage?, Never>] = [:]
+    private var failed: [Int: Date] = [:]
+    private var fillTask: Task<Void, Never>?
+
+    init(_ info: Trickplay, fetch: @escaping @Sendable (Int) async -> Data?) {
+        self.info = info
+        self.fetch = fetch
+        let perSheet = max(1, info.tileWidth * info.tileHeight)
+        count = (max(1, info.thumbnailCount) + perSheet - 1) / perSheet
+        whole.countLimit = 3
+    }
+
+    deinit {
+        fillTask?.cancel()
+        for task in arriving.values { task.cancel() }
+    }
+
+    private func spot(_ time: Double) -> (sheet: Int, place: Int) {
+        let frame = min(max(0, Int(time * 1000) / max(1, info.interval)), max(0, info.thumbnailCount - 1)), perSheet = max(1, info.tileWidth * info.tileHeight)
+        return (frame / perSheet, frame % perSheet)
+    }
+
+    private func cut(_ sheet: CGImage, _ place: Int) -> CGImage? {
+        let across = max(1, info.tileWidth), width = Double(sheet.width) / Double(across), height = Double(info.height) * width / Double(max(1, info.width))
+        let x = Double(place % across) * width, y = Double(place / across) * height
+        return sheet.cropping(to: CGRect(x: x.rounded(), y: y.rounded(), width: width.rounded(.down), height: height.rounded(.down)))
+    }
+
+    /// What's here already, small if need be.
+    func nearest(to time: Double) -> CGImage? {
+        let (sheet, place) = spot(time)
+        return (whole.object(forKey: sheet as NSNumber) ?? small[sheet]).flatMap { cut($0, place) }
+    }
+
+    func image(at time: Double) async -> CGImage? {
+        let (sheet, place) = spot(time)
+        if let known = whole.object(forKey: sheet as NSNumber) { return cut(known, place) }
+        await have(sheet)
+        guard !Task.isCancelled, let data = packed[sheet] else { return nil }
+        let task = decoding[sheet] ?? Task { await Task.detached(priority: .userInitiated) { ImageLoader.decode(data, maxPixels: nil) }.value }
+        decoding[sheet] = task
+        let image = await task.value
+        decoding[sheet] = nil
+        guard let image else { return nil }
+        whole.setObject(image, forKey: sheet as NSNumber)
+        return cut(image, place)
+    }
+
+    /// Fetches every sheet, the closest to a place first.
+    func fill(around time: Double) {
+        guard fillTask == nil else { return }
+        let here = spot(time).sheet
+        fillTask = Task { [weak self, count] in
+            for sheet in (0 ..< count).sorted(by: { abs($0 - here) < abs($1 - here) }) {
+                guard !Task.isCancelled, let work = self?.arrival(of: sheet) else { continue }
+                await work.value
+            }
+        }
+    }
+
+    private func have(_ sheet: Int) async { await arrival(of: sheet)?.value }
+
+    /// Nothing when it's here, or when it couldn't be had a moment ago.
+    private func arrival(of sheet: Int) -> Task<Void, Never>? {
+        guard packed[sheet] == nil else { return nil }
+        if let known = arriving[sheet] { return known }
+        if let date = failed[sheet], Date().timeIntervalSince(date) < 3 { return nil }
+        let task = Task { [weak self, fetch] in
+            let data = await fetch(sheet)
+            let tiny = await Task.detached(priority: .userInitiated) { data.flatMap(Self.shrink) }.value
+            guard let self else { return }
+            arriving[sheet] = nil
+            guard let data, let tiny else { return failed[sheet] = .now }
+            packed[sheet] = data
+            small[sheet] = tiny
+        }
+        arriving[sheet] = task
+        return task
+    }
+
+    /// A quarter of the size, which JPEG can be read at without decoding all of it.
+    nonisolated private static func shrink(_ data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil), let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return nil }
+        let longest = max(properties[kCGImagePropertyPixelWidth] as? Int ?? 0, properties[kCGImagePropertyPixelHeight] as? Int ?? 0)
+        return longest > 0 ? ImageLoader.decode(data, maxPixels: max(1, longest / 4)) : nil
+    }
+}
+
 /// Pictures taken out of a video, kept as small files so that hundreds of them take up a few megabytes.
 @MainActor
 final class FrameShelf {
     private let grabber: MPVFrameGrabber
     private let duration: Double
-    private let isNear: Bool
+    private let mayFetch: Bool
     /// How many seconds one picture stands for.
     private let step: Double
     private var frames: [Int: Data] = [:]
@@ -140,7 +250,7 @@ final class FrameShelf {
     init(file: PreviewImages.File) {
         grabber = MPVFrameGrabber(url: file.url, headers: file.headers)
         duration = file.duration
-        isNear = file.isNear
+        mayFetch = file.mayFetch
         step = max(2, duration / 720)
         decoded.countLimit = 24
     }
@@ -178,14 +288,14 @@ final class FrameShelf {
     /// Takes pictures all along the video, far apart at first and then in between, so that there's always one close by.
     func fill(while hasRoom: @escaping @MainActor () -> Bool) {
         self.hasRoom = hasRoom
-        guard isNear, fillTask == nil else { return }
+        guard mayFetch, fillTask == nil else { return }
         fillTask = Task { [weak self] in
             for share in Self.spread(48) {
-                // A phone goes on with it at the next pause, a Mac as soon as enough is buffered again.
                 while let self, !Task.isCancelled, !self.hasRoom() { try? await Task.sleep(for: .seconds(1)) }
                 guard !Task.isCancelled, let self else { return }
                 if waiting.isEmpty, !isBusy { _ = await image(at: share * duration) }
-                try? await Task.sleep(for: .milliseconds(120))
+                // A phone's own video goes first, so there the pictures come one by one.
+                try? await Task.sleep(for: .milliseconds(Platform.isMac ? 120 : 700))
             }
         }
     }

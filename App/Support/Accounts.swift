@@ -27,6 +27,7 @@ final class Accounts {
         didSet {
             connection += 1
             MissingArtwork.use(client)
+            PageStore.shared.account = current?.id ?? ""
         }
     }
     /// Goes up whenever there's a new client, for another account or for another address of the same server.

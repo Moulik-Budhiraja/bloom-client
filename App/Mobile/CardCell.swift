@@ -282,7 +282,7 @@ final class CardCell: UICollectionViewCell {
         guard let url = face.url else { shown = nil; put(nil); return missing(face) }
         symbol?.isHidden = true
         number?.isHidden = true
-        if let image = ImageLoader.cached(url) { shown = url; return put(image) }
+        if let image = ImageLoader.cached(url) { shown = url; Stopwatch.launch("cover there at once"); return put(image) }
         shown = nil
         put(face.isFitted ? nil : face.hash.flatMap { BlurHash.image($0) })
         fetch = Task { [weak self] in
@@ -291,6 +291,7 @@ final class CardCell: UICollectionViewCell {
             guard !Task.isCancelled, let self, self.face?.url == url else { return }
             guard let image else { return self.missing(face) }
             shown = url
+            Stopwatch.launch("cover came later")
             // One that's here within a frame or two comes along with whatever it's on.
             if asked.duration(to: .now) > Picture.instant { (logo ?? picture).fadeOver() }
             CATransaction.begin()
