@@ -33,3 +33,13 @@ test('directors come after the cast', () => {
   const people = credits([{ Id: '1', Name: 'Denis', Type: 'Director' }, { Id: '2', Name: 'Zendaya', Type: 'Actor', Role: 'Chani' }, { Id: '1', Name: 'Denis', Type: 'Writer' }])
   assert.deepEqual(people.map((x) => [x.Name, x.roles.join()]), [['Zendaya', 'Chani'], ['Denis', 'Writer,Director']])
 })
+
+test('a season and an episode go by the name of their show', () => {
+  const season = { Type: 'Season', Name: 'Season 1', SeriesName: 'Agent Carter', UserData: { UnplayedItemCount: 8 } }
+  assert.equal(text.name(season), 'Agent Carter')
+  assert.equal(text.line(season, true), 'Season 1 \u00b7 8 unwatched')
+  assert.equal(text.line(season), 'Season 1')
+  assert.equal(text.name({ Type: 'Episode', Name: 'Valediction', SeriesName: 'Agent Carter' }), 'Agent Carter')
+  assert.equal(text.name({ Type: 'Season', Name: 'Season 1' }), 'Season 1')
+  assert.equal(text.name({ Type: 'Movie', Name: 'Alien' }), 'Alien')
+})

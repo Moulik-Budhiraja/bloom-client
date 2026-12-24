@@ -179,4 +179,17 @@ import XCTest
         let mixed = try await client.latest(in: Item(id: "mixed", type: "CollectionFolder"))
         XCTAssertEqual(mixed.map(\.id), ["filled", "new", "both", "old"])
     }
+
+    func testASeasonGoesByTheNameOfItsShow() {
+        var season = Item(id: "s1", name: "Season 1", type: "Season")
+        XCTAssertEqual(Card(item: season).name, "Season 1")
+        season.seriesName = "Agent Carter"
+        season.userData = UserData(unplayedItemCount: 8)
+        XCTAssertEqual(Card(item: season).name, "Agent Carter")
+        XCTAssertEqual(Card(item: season).second, "Season 1")
+        XCTAssertEqual(HomePage.latestLine(season), "Season 1 · 8 unwatched")
+        var episode = Item(id: "e1", name: "Valediction", type: "Episode")
+        episode.seriesName = "Agent Carter"; episode.parentIndexNumber = 1; episode.indexNumber = 8
+        XCTAssertEqual(HomePage.latestLine(episode), "Agent Carter · S1 E8")
+    }
 }

@@ -78,6 +78,10 @@ struct Card {
     var isRecording = false
     var isDim = false
 
+    /// "Season 1" says little by itself, so a season goes by the name of its show.
+    var name: String { title ?? (item.type == "Season" ? item.seriesName : nil) ?? item.title }
+    var second: String { subtitle ?? (item.type == "Season" && item.seriesName != nil ? item.title : item.subtitle) }
+
     /// A poster says what it is by itself, and a missing one has the name in its place. Everything else needs its name.
     @MainActor func showsName(_ model: AppModel) -> Bool { isNamed || model.preferences.showsNames || (shape ?? Artwork.shape(item)) != .poster || overview != nil }
     @MainActor func isSelected(_ model: AppModel) -> Bool { model.selection.contains { $0.id == item.id } }
@@ -135,13 +139,13 @@ struct CardView: View {
                 .animation(.spring(response: 0.36, dampingFraction: 0.82), value: hovering)
             }
             .buttonStyle(PlainPress(scale: 0.985) { if card.plays { model.prefetcher.press(item) } })
-            .accessibilityLabel(card.title ?? item.title)
+            .accessibilityLabel(card.name)
             .accessibilityHint(card.plays ? "Plays" : "Opens")
 
             if card.showsName(model) { Button { card.tap(picture: false, model) } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(card.title ?? item.title).font(.ui(metrics.body, 600)).foregroundStyle(Theme.ink).lineLimit(1)
-                    let second = card.subtitle ?? item.subtitle
+                    Text(card.name).font(.ui(metrics.body, 600)).foregroundStyle(Theme.ink).lineLimit(1)
+                    let second = card.second
                     if card.overview == nil { Text(second.isEmpty ? " " : second).font(.ui(metrics.body, 500)).foregroundStyle(soft).lineLimit(1) }
                     if let overview = card.overview {
                         Text(overview).font(.ui(metrics.body, 500)).foregroundStyle(soft).lineSpacing(2).lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading).padding(.top, 4)

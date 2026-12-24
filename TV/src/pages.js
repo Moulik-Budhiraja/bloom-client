@@ -18,9 +18,9 @@ const libraries = () => app.libraries.filter((x) => WATCHABLE.includes(x.Collect
 
 // The sizes the server makes. Large posters need more than the others.
 const posterWidth = () => (prefs.posters === 2 ? 320 : 268), wideWidth = () => (prefs.posters === 2 ? 560 : 530)
-export const posterCard = (item) => ({ picture: art.poster(item, posterWidth()), title: item.Type === 'Episode' ? item.SeriesName || item.Name : item.Name, line: text.line(item, true), progress: item.Type === 'Movie' ? text.progress(item) : 0, isPlayed: text.isPlayed(item) })
-export const wideCard = (item) => ({ picture: art.wide(item, wideWidth()), title: item.Name, line: text.line(item), progress: text.progress(item), isPlayed: text.isPlayed(item) })
-export const watchCard = (item) => ({ picture: art.wide(item, wideWidth()), title: item.Type === 'Episode' ? item.SeriesName || item.Name : item.Name, line: text.watchLine(item), progress: text.progress(item) })
+export const posterCard = (item) => ({ picture: art.poster(item, posterWidth()), title: text.name(item), line: text.line(item, true), progress: item.Type === 'Movie' ? text.progress(item) : 0, isPlayed: text.isPlayed(item) })
+export const wideCard = (item) => ({ picture: art.wide(item, wideWidth()), title: text.name(item), line: text.line(item), progress: text.progress(item), isPlayed: text.isPlayed(item) })
+export const watchCard = (item) => ({ picture: art.wide(item, wideWidth()), title: text.name(item), line: text.watchLine(item), progress: text.progress(item) })
 const channelCard = (item) => ({ picture: art.poster(item, 320), title: item.Name, line: text.line(item) })
 
 const WIDE_TYPES = ['Video', 'MusicVideo', 'Episode', 'Trailer', 'Recording', 'CollectionFolder', 'Folder', 'Playlist']

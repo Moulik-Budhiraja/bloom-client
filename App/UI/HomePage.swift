@@ -96,9 +96,10 @@ struct HomePage: View {
     }
 
     /// "9 unwatched" for shows, and the year for everything else.
-    static func latestLine(_ item: Item) -> String {
-        if item.type == "Series" || item.type == "Season", let count = item.userData?.unplayedItemCount, count > 0 { return "\(count) unwatched" }
-        if item.type == "Episode" { return [item.episodeCode, item.name].compactMap { $0 }.joined(separator: " · ") }
+    nonisolated static func latestLine(_ item: Item) -> String {
+        let unwatched = item.userData?.unplayedItemCount.flatMap { $0 > 0 ? "\($0) unwatched" : nil }
+        if item.type == "Season", item.seriesName != nil { return [item.title, unwatched].compactMap { $0 }.joined(separator: " · ") }
+        if item.type == "Series", let unwatched { return unwatched }
         if item.isBook { return item.albumArtist ?? item.people?.first?.name ?? item.yearLine ?? "" }
         return item.subtitle
     }

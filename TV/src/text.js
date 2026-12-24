@@ -32,11 +32,16 @@ export function year(item) {
   return item.Status === 'Continuing' ? `${from} to now` : to && to !== from ? `${from} to ${to}` : `${from}`
 }
 
+/** What a card is called. "Season 1" says little by itself, so a season goes by the name of its show, as an episode does. */
+export const name = (item) => ((item.Type === 'Episode' || item.Type === 'Season') && item.SeriesName) || item.Name
+
 /** The line under a title in a row or a grid. */
 export function line(item, isNew) {
   if (item.Type === 'Episode') return [code(item), item.Name].filter(Boolean).join(' · ')
   const count = item.UserData && item.UserData.UnplayedItemCount
-  if (isNew && count && (item.Type === 'Series' || item.Type === 'Season')) return `${count} unwatched`
+  const unwatched = isNew && count ? `${count} unwatched` : ''
+  if (item.Type === 'Season' && item.SeriesName) return [item.Name, unwatched].filter(Boolean).join(' · ')
+  if (unwatched && item.Type === 'Series') return unwatched
   if (item.Type === 'TvChannel') return item.CurrentProgram ? item.CurrentProgram.Name : ''
   return year(item)
 }

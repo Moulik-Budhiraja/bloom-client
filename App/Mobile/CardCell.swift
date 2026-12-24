@@ -26,8 +26,8 @@ struct CardFace: Equatable {
 
     @MainActor init(_ card: Card, _ model: AppModel, _ metrics: Metrics) {
         let item = card.item, shape = card.shape ?? Artwork.shape(item)
-        title = card.title ?? item.title
-        second = card.subtitle ?? item.subtitle
+        title = card.name
+        second = card.second
         overview = card.overview
         url = card.url(model, metrics)
         hash = Artwork.hash(item, shape)
