@@ -100,6 +100,8 @@ final class PlaybackManager {
     /// One failure arrives as several events; only the first may move on to the next fallback.
     @ObservationIgnored private var isRecovering = false
     @ObservationIgnored private var loadGeneration = 0
+    /// How often the place was changed, by anyone.
+    @ObservationIgnored private var seeks = 0
     /// Where the stream broke off before its end, so a file that really is short is only tried again once.
     @ObservationIgnored private var brokeOffAt: Double?
     @ObservationIgnored private var activity: NSObjectProtocol?
@@ -541,12 +543,13 @@ final class PlaybackManager {
 
     /// Chapters and the rest, once they're in. A place that turns out to be old by then is put right.
     private func addDetails(from full: Task<Item?, Never>, to target: Item, generation: Int, moves: Bool) {
-        let asked = Date()
+        let asked = Date(), before = seeks
         Task {
             guard let detail = await full.value, generation == loadGeneration else { return }
             item = detail
             nowPlaying.itemChanged()
-            if moves, Date().timeIntervalSince(asked) < 5, hasMoved(target, to: detail) { applySeek(max(0, detail.resumePosition - Double(preferences.resumeRewind))) }
+            // Whoever has moved the film meanwhile knows better.
+            if moves, seeks == before, Date().timeIntervalSince(asked) < 5, hasMoved(target, to: detail) { applySeek(max(0, detail.resumePosition - Double(preferences.resumeRewind))) }
         }
     }
 
@@ -968,6 +971,7 @@ final class PlaybackManager {
 
     func applySeek(_ target: Double, exact: Bool = true) {
         lastPosition = target
+        seeks += 1
         // Going back to before a segment should offer or skip it again.
         for segment in segments where segment.start > target { skipped.remove(segment.id ?? "") }
         if airPlay.isActive { airPlay.seek(to: target) } else { player?.seek(to: .seconds(target), precision: exact ? .exact : .keyframes) }
