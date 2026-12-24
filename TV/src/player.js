@@ -6,7 +6,7 @@ import { TICKS } from './api.js'
 import { prefs, setPref } from './store.js'
 import * as text from './text.js'
 import { Buttons, button, h, icon, picture, put } from './ui.js'
-import { ElementEngine, isTV, PlaneEngine } from './engines.js'
+import { ElementEngine, isStarting, isTV, PlaneEngine } from './engines.js'
 import { isPGS, isText, makeSession, neighbours, picked, report, startOf } from './session.js'
 import { Subtitles } from './subtitles.js'
 import { Behind } from './title.js'
@@ -29,7 +29,7 @@ function answerFor(item) {
 
 /** Gets ready to play something. With `opens` the video is opened too, which one title at a time can have. `isQuiet` leaves out HDR, for which some TVs change the whole picture. */
 export function ready(item, opens, isQuiet) {
-  if (!item || !app.client || app.player || item.Type === 'TvChannel') return
+  if (!item || !app.client || app.player || item.Type === 'TvChannel' || isStarting()) return
   const key = keyOf(item), start = startOf(item), answer = answerFor(item).catch(() => null)
   if (!opens || (warm && warm.key === key && warm.start === start)) return
   drop()
@@ -69,6 +69,7 @@ const makeEngine = (on) => { leave(); return isTV() ? new PlaneEngine(on) : new 
 /** `options` can have `from` in seconds, and `queue`, the parts that follow. */
 export function play(item, options = {}) {
   if (!item || !app.client) return
+  if (isStarting()) { window.onload = () => play(item, options); return }
   const last = app.player
   if (last) last.leave(true)
   app.player = new Player(item, options, !!last)

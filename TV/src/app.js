@@ -1,7 +1,7 @@
 // The pages on screen, one over the other, and what they share.
 import { Client } from './api.js'
 import * as art from './art.js'
-import { arrive, depart } from './motion.js'
+import { arrive, depart, quiet } from './motion.js'
 import { h, Message } from './ui.js'
 import { forgetPages, read, remove, write } from './store.js'
 
@@ -9,15 +9,22 @@ export const app = { client: null, account: null, libraries: [], pages: [], play
 
 const root = document.getElementById('pages')
 
-const FADE = 260
+const FADE = 180
+let opening = 0
 export const top = () => app.pages[app.pages.length - 1]
 
 export function open(page) {
   const under = top()
   if (under && under.hidden) under.hidden()
+  // The first one is just there. There's nothing for it to fade in over.
+  const ms = app.pages.length || root.firstChild ? FADE : 0
   app.pages.push(page)
-  root.appendChild(page.el)
-  arrive(page.el, FADE)
+  quiet(ms)
+  // Its first frame comes before anything is asked for.
+  art.pause('opening', true)
+  clearTimeout(opening)
+  opening = setTimeout(() => art.pause('opening', false), 50)
+  root.appendChild(arrive(page.el, ms))
   if (page.shown) page.shown(true)
   if (page.at < 0) page.focusFirst()
   tidy()
@@ -31,8 +38,8 @@ function tidy() { app.pages.forEach((page, i) => page.el.classList.toggle('away'
 function take(page, isUnder) {
   if (page.hidden) page.hidden()
   if (page.closed) page.closed()
-  for (const line of page.lines) if (line.release) line.release()
-  if (isUnder && page.el.animate) setTimeout(() => page.el.remove(), FADE); else depart(page.el)
+  page.rest()
+  depart(page.el, isUnder ? FADE : 160, isUnder)
 }
 
 export function close() {
@@ -43,7 +50,7 @@ export function close() {
   if (page.shown) page.shown(false)
   if (page.at < 0) page.focusFirst()
   // Drawing the one below that can wait until this one is there.
-  setTimeout(tidy, 400)
+  setTimeout(tidy, 300)
   return true
 }
 
@@ -104,12 +111,17 @@ export async function load(key, fetcher, show, { keeps = false, freshFor = 0 } =
   if (copy) show(copy, true)
   const known = fresh.get(name)
   if (copy && known && Date.now() - known.at < freshFor) return copy
+  // What there is gets drawn before the server is asked for more.
+  if (copy) await new Promise((resolve) => setTimeout(resolve, 40))
+  if (!app.account || app.account.user !== user) return copy
   const value = await fetchOnce(name, fetcher, (part) => { if (!copy && app.account && app.account.user === user) show(part, false) })
   if (!app.account || app.account.user !== user) return value
-  fresh.set(name, { at: Date.now(), value })
+  const words = JSON.stringify(value), isSame = !!copy && JSON.stringify(copy) === words
+  // What's shown already stays the same thing, so that a page can tell without looking.
+  fresh.set(name, { at: Date.now(), value: isSame ? copy : value })
   if (fresh.size > 80) fresh.delete(fresh.keys().next().value)
-  if (copy && JSON.stringify(copy) === JSON.stringify(value)) return value
-  if (keeps) write(name, value)
+  if (isSame) return copy
+  if (keeps) write(name, value, words)
   show(value, false)
   return value
 }

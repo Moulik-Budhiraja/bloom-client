@@ -1,7 +1,9 @@
 // A film's or show's own page: its art behind everything, and the details further down over the same art out of focus.
 import { app, changed, load, top } from './app.js'
 import * as art from './art.js'
-import { arrive, decoded } from './motion.js'
+import { trim } from './api.js'
+import { soft } from './blur.js'
+import { arrive, decoded, depart } from './motion.js'
 import { prefs } from './store.js'
 import * as text from './text.js'
 import { Buttons, h, icon, Page, put, Row } from './ui.js'
@@ -24,23 +26,14 @@ export async function titleData(item, early = () => {}) {
     upNext = list.find((x) => x.ParentIndexNumber !== 0) || list[0] || null
   }
   const season = seasons.find((x) => upNext && x.Id === upNext.SeasonId) || seasons.find((x) => x.IndexNumber !== 0) || seasons[0]
-  const show = Object.assign({}, all)
-  delete show.MediaStreams
-  delete show.MediaSources
+  const show = trim(all)
   // Without its episodes there's enough for the first screen.
   if (season) early({ item: show, seasons, upNext, season: season.Id, episodes: null, similar: [], extras: [] })
   const episodes = season ? await quiet(client.episodes(item.Id, season.Id), []) : []
-  // Only what the page needs is kept.
-  const keep = (list) => list.map((x) => pick(x, ['Id', 'Name', 'Type', 'SeriesId', 'SeriesName', 'SeasonId', 'IndexNumber', 'ParentIndexNumber', 'ProductionYear', 'EndDate', 'Status', 'Overview', 'RunTimeTicks', 'UserData', 'ImageTags', 'BackdropImageTags', 'ParentBackdropItemId', 'ParentBackdropImageTags', 'ParentThumbItemId', 'ParentThumbImageTag', 'SeriesPrimaryImageTag', 'ParentPrimaryImageItemId', 'ParentPrimaryImageTag', 'ExtraType']))
-  const data = { item: show, seasons: keep(seasons), upNext, season: season ? season.Id : null, episodes: keep(episodes), similar: [], extras: [] }
+  const data = { item: show, seasons, upNext, season: season ? season.Id : null, episodes, similar: [], extras: [] }
   early(data)
   const [similar, extras] = await others
-  return Object.assign({}, data, { similar: keep(similar), extras: keep(extras) })
-}
-function pick(from, keys) {
-  const to = {}
-  for (const key of keys) if (from[key] !== undefined) to[key] = from[key]
-  return to
+  return Object.assign({}, data, { similar, extras })
 }
 
 /** Asks the server how something would be played, so that Play has one thing less to wait for. */
@@ -52,12 +45,12 @@ export function credits(people) {
   for (const person of people.filter((x) => x.Type !== 'Director').concat(people.filter((x) => x.Type === 'Director'))) {
     if (!person.Name) continue
     const role = person.Role || (person.Type === 'Actor' ? '' : person.Type === 'GuestStar' ? 'Guest' : person.Type || ''), key = person.Id || person.Name
-    if (byId[key]) { if (role && !byId[key].roles.includes(role)) byId[key].roles.push(role) } else list.push(byId[key] = { Id: person.Id, Name: person.Name, Type: 'Person', PrimaryImageTag: person.PrimaryImageTag, roles: role ? [role] : [] })
+    if (byId[key]) { if (role && !byId[key].roles.includes(role)) byId[key].roles.push(role) } else list.push(byId[key] = { Id: person.Id, Name: person.Name, Type: 'Person', PrimaryImageTag: person.PrimaryImageTag, ImageBlurHashes: person.ImageBlurHashes, roles: role ? [role] : [] })
   }
   return list
 }
 
-/** Draws the art small and out of focus. It's stretched over the screen, so the TV never has to blur anything while it moves. */
+/** Draws a picture small and out of focus, for one that came without a blur of its own. */
 function blurred(image) {
   // The canvas has a blur of its own, which holds the TV up for a tenth of a second. Many faint copies of a tiny picture look the same.
   const w = 96, height = 54, paper = () => { const canvas = h('canvas'); canvas.width = w; canvas.height = height; return canvas }
@@ -74,13 +67,12 @@ function blurred(image) {
   }
   return from
 }
-/** The blurred art under a shade, and only from a height down when there's a `from`. */
+/** A blur under a shade, and only from a height down when there's a `from`. The TV stretches it over the screen, so it never has to blur anything while it moves. */
 function shaded(blur, from, shade) {
   const canvas = h('canvas'), w = canvas.width = 480, height = canvas.height = 270, pen = canvas.getContext('2d')
   pen.imageSmoothingQuality = 'high'
   pen.drawImage(blur, 0, 0, w, height)
-  pen.fillStyle = `rgba(13,14,15,${shade})`
-  pen.fillRect(0, 0, w, height)
+  if (shade) { pen.fillStyle = `rgba(13,14,15,${shade})`; pen.fillRect(0, 0, w, height) }
   if (from) {
     const mask = pen.createLinearGradient(0, 0, 0, height)
     for (let i = 0; i <= 10; i++) { const t = i / 10; mask.addColorStop(from + (1 - from) * t, `rgba(0,0,0,${t})`) }
@@ -91,53 +83,43 @@ function shaded(blur, from, shade) {
   return canvas
 }
 
-/** The art of titles that may be opened next, small and with its blurs, so that a page has it from its first moment. */
-const drawnAhead = new Map()
-export function drawAhead(url) {
-  if (typeof url !== 'string' || drawnAhead.has(url)) return
-  if (drawnAhead.size > 5) drawnAhead.delete(drawnAhead.keys().next().value)
-  drawnAhead.set(url, null)
-  const image = new Image()
-  // A little later, so that focus has come to rest.
-  image.onload = () => setTimeout(() => { if (drawnAhead.has(url)) drawnAhead.set(url, layers(image)) }, 200)
-  image.src = url
-}
-function layers(image) { const blur = blurred(image); return { image, low: shaded(blur, 0.3, 0.36), all: shaded(blur, 0, 0.5) } }
-
-/** What lies behind a title's page. It stays still while the page scrolls over it, and loses its focus as the details come up. */
+/** What lies behind a title's page: its art, which comes out of a blur when it's here. It stays still while the page scrolls over it, and goes back into the blur as the details come up. */
 export class Behind {
   constructor(item, isCovered) {
     this.el = h('div', 'behind')
     this.isCovered = isCovered
+    this.level = isCovered ? 1 : 0
     this.madeAt = Date.now()
     this.set(item)
   }
   set(item) {
-    const wanted = art.backdrop(item, 300), key = JSON.stringify(wanted)
+    const wanted = art.backdrop(item, 1920), key = JSON.stringify(wanted)
     if (!wanted || key === this.key) return
     this.key = key
     this.sharp = null
-    const small = art.find(wanted, 300), drawn = drawnAhead.get(small)
-    if (drawn) { drawnAhead.delete(small); this.put(drawn, false) } else Promise.resolve(small).then((url) => { if (url && key === this.key) this.small(url) })
-    if (!this.isCovered) Promise.resolve(art.find(art.backdrop(item, 1920), 1920)).then((url) => { if (url && key === this.key) this.whole(url, art.backdrop(item)) })
-  }
-  /** The small version is here in no time, and is all that the parts out of focus need. */
-  small(url) {
-    const image = new Image()
-    image.onload = () => this.put(layers(image), true)
-    image.src = url
-  }
-  put({ image, low, all }, fades) {
-    const come = fades ? arrive : (el) => el
-    this.all = all
-    all.className = 'all'
-    if (!this.isCovered) {
-      if (!this.sharp) this.el.insertBefore(come(image), this.el.firstChild)
-      this.el.appendChild(come(low))
+    const blur = soft(art.hashOf(wanted), 32), isMine = () => key === this.key
+    if (blur) this.put(blur)
+    else {
+      Promise.resolve(art.find(art.backdrop(item, 300), 300)).then((url) => {
+        if (!url || !isMine()) return
+        const image = new Image()
+        image.onload = () => { if (isMine()) this.put(blurred(image)) }
+        image.src = url
+      })
     }
-    this.el.appendChild(all)
-    if (this.isCovered) come(all)
-    this.amount(this.level || 0)
+    if (!this.isCovered) Promise.resolve(art.find(wanted, 1920)).then((url) => { if (url && isMine()) this.whole(url, art.backdrop(item)) })
+  }
+  /** The blur, and over the art its lower part under a shade for the words. */
+  put(blur) {
+    const old = Array.from(this.el.children).filter((x) => x !== this.sharp), come = old.length || Date.now() - this.madeAt > 50 ? arrive : (el) => el
+    this.blur = blur
+    this.all = null
+    if (!this.isCovered) {
+      if (!this.sharp || !this.sharp.parentNode) this.el.appendChild(come(this.base = shaded(blur)))
+      this.el.appendChild(come(shaded(blur, 0.3, 0.36)))
+    }
+    old.forEach((x) => depart(x))
+    this.amount(this.level)
   }
   whole(url, original) {
     const show = (from) => {
@@ -147,19 +129,31 @@ export class Behind {
         this.sharp = image
         // It's a lot for the TV to take in, so it waits until the page itself is there.
         setTimeout(() => decoded(image, () => {
-          this.el.insertBefore(image, this.el.children[this.el.firstChild && this.el.firstChild.tagName === 'IMG' ? 1 : 0] || null)
-          arrive(image, 450)
-        }), Math.max(0, this.madeAt + 320 - Date.now()))
+          if (this.sharp !== image) return
+          const { base } = this
+          this.el.insertBefore(image, base && base.parentNode === this.el ? base.nextSibling : this.el.firstChild)
+          arrive(image, 420)
+          if (base) setTimeout(() => base.remove(), 440)
+        }), Math.max(0, this.madeAt + 200 - Date.now()))
       }
       image.src = from
     }
     show(url)
-    // The server takes most of a second to make this size the first time. The original is right there.
-    if (original && original !== url) setTimeout(() => { if (!this.sharp && this.el.isConnected) show(original) }, 250)
+    // The first time the server has to make this size, which can take it a while. The original is right there.
+    if (original && original !== url) setTimeout(() => { if (!this.sharp && this.el.isConnected) show(original) }, 2500)
   }
+  /** The whole blur, which nobody sees yet when the page opens. */
+  finish() {
+    if (this.all || !this.blur) return
+    this.all = shaded(this.blur, 0, 0.5)
+    this.all.className = 'all'
+    this.el.appendChild(this.all)
+  }
+  /** How much of the whole blur is over the art, from 0 to 1. */
   amount(level) {
     this.level = level
-    if (this.all) this.all.style.opacity = this.isCovered ? 1 : level
+    if (level) this.finish()
+    if (this.all) this.all.style.opacity = level
   }
 }
 
@@ -193,11 +187,15 @@ export class TitlePage extends Page {
     this.stops = [0, 1080]
     this.drawFront()
   }
-  shown() {
-    load(`title ${this.item.Id}`, (early) => titleData(this.item, early), (data) => this.show(data)).catch((e) => { if (!this.data) put(this.facts, h('span', '', e.message)) })
+  shown(isNew) {
+    if (isNew) this.openedAt = Date.now()
+    load(`title ${this.item.Id}`, (early) => titleData(this.item, early), (data) => { if (app.pages.includes(this)) this.show(data) }).catch((e) => { if (!this.data) put(this.facts, h('span', '', e.message)) })
     if (this.target) ready(this.target, true)
   }
   hidden() { drop() }
+  closed() { clearTimeout(this.later) }
+  key(key) { if (key === 'down') this.showRest(); return super.key(key) }
+  reveal() { if (this.line === this.actions) this.scrollTo(0); else super.reveal() }
   scrolled(y) { const way = Math.min(1, y / 650); this.behind.amount(way * way * (3 - 2 * way)) }
   /** Back from the details goes to the top first. */
   back() { return this.y > 0 && this.focus(this.actions) }
@@ -263,22 +261,41 @@ export class TitlePage extends Page {
     this.drawFront()
     if (this.target && top() === this) ready(this.target, true)
     if (!data.episodes) return
+    this.pending = data
+    clearTimeout(this.later)
+    // What's further down waits until the page is there, or until someone goes there.
+    const left = this.openedAt + 450 - Date.now()
+    if (this.isWhole || this.place.season || left <= 0) this.showRest(); else this.later = setTimeout(() => this.showRest(), left)
+  }
+  showRest() {
+    const data = this.pending
+    if (!data) return
+    this.pending = null
+    clearTimeout(this.later)
+    this.behind.finish()
     const isFirst = !this.isWhole
     this.isWhole = true
     const { item } = data, row = (key, options) => {
       if (this[key]) return this[key].set(options.items)
-      if (options.items.length) this[key] = this.add(new Row(Object.assign({ size: prefs.posters, focused: pointedAt }, options)))
+      if (options.items.length) this[key] = this.add(new Row(Object.assign({ size: prefs.posters, focused: pointedAt, sleeps: true }, options)))
     }
     if (isFirst) {
       const tagline = item.Taglines && item.Taglines[0]
       if (tagline || item.Overview) this.add(new About(tagline, item.Overview || ''))
-      else this.scroll.appendChild(h('div', 'about'))
+      else { this.scroll.appendChild(h('div', 'about')); this.places.clear() }
     }
     if (data.seasons.length) this.showSeasons(data)
-    row('cast', { title: 'Cast and crew', items: credits(item.People || []), shape: 'person', focused: null, draw: (x) => ({ picture: x.PrimaryImageTag ? app.client.image(x.Id, 'Primary', x.PrimaryImageTag, 268) : null, title: x.Name, line: x.roles.join(', ') }), open: show })
-    row('extras', { title: 'Extras', items: data.extras, shape: 'wide', draw: (x) => ({ picture: art.wide(x, 530), title: x.Name, line: text.seconds(x) ? text.runtime(text.seconds(x)) : '' }), open: play, focused: null })
-    if (data.similar.length) row('similar', { title: 'More like this', items: data.similar, shape: shapeOf(data.similar[0]), draw: (x) => cardFor(x)(x), open: show })
-    if (isFirst && this.place.season && this.row) this.focus(this.row)
+    row('cast', { title: 'Cast and crew', items: credits(item.People || []), shape: 'person', focused: null, draw: (x) => ({ picture: art.poster(x, 268), title: x.Name, line: x.roles.join(', ') }), open: show })
+    const others = () => {
+      // The page may be gone by then, or know more.
+      if (!app.pages.includes(this) || data !== this.data) return
+      row('extras', { title: 'Extras', items: data.extras, shape: 'wide', draw: (x) => ({ picture: art.wide(x, 530), title: x.Name, line: text.seconds(x) ? text.runtime(text.seconds(x)) : '' }), open: play, focused: null })
+      if (data.similar.length) row('similar', { title: 'More like this', items: data.similar, shape: shapeOf(data.similar[0]), draw: (x) => cardFor(x)(x), open: show })
+      this.wakeNear()
+    }
+    // A few at a time, so that a button pressed in between is heard.
+    if (isFirst) setTimeout(others, 120); else others()
+    if (isFirst && this.place.season && this.row) this.focus(this.row); else this.wakeNear()
   }
   showSeasons(data) {
     const wanted = this.season || this.place.season || data.season
@@ -286,7 +303,7 @@ export class TitlePage extends Page {
     if (!this.seasons) {
       this.seasons = this.add(new Buttons([], 'seasons'))
       this.row = this.add(new Row({
-        items: [], shape: 'wide', size: 1, hasText: true, open: play, hold: (x) => this.markEpisode(x), focused: (x) => getReady(x),
+        items: [], shape: 'wide', size: 1, hasText: true, sleeps: true, open: play, hold: (x) => this.markEpisode(x), focused: (x) => getReady(x),
         draw: (x) => ({ picture: art.wide(x, 530), title: `${x.IndexNumber == null ? '' : `${x.IndexNumber}. `}${x.Name}`, line: text.place(x) ? text.left(text.seconds(x) - text.place(x)) : text.seconds(x) ? text.runtime(text.seconds(x)) : '', text: x.Overview || ' ', progress: text.progress(x), isPlayed: text.isPlayed(x) }),
       }))
     }

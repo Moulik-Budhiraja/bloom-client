@@ -5,7 +5,9 @@ const { app, changed, load, start, useAccount } = await import('../src/app.js')
 const art = await import('../src/art.js')
 const { HomePage, LibraryPage } = await import('../src/pages.js')
 const { titleData, TitlePage } = await import('../src/title.js')
-const { Row, Grid } = await import('../src/ui.js')
+const { Page, picture, Row, Grid } = await import('../src/ui.js')
+const { dots } = await import('../src/blur.js')
+const { trim } = await import('../src/api.js')
 const player = await import('../src/player.js')
 const { write } = await import('../src/store.js')
 
@@ -87,6 +89,7 @@ test('home shows what it had last time without waiting, and asks for everything 
   const page = new HomePage()
   start(page)
   assert.equal(page.rows.lib.items.length, 8)
+  await wait(50)
   assert.ok(asked.includes('GET /UserViews') && asked.includes('GET /Items/Latest'))
   await wait(60)
   assert.equal(page.rows.lib.items.length, 9)
@@ -124,6 +127,8 @@ test('a film that was opened ahead is let go once nothing moves, or before the n
   delete globalThis.webapis
 })
 
+/** Every page is open and everything that was asked for is here, so nothing is in the way of what comes next. */
+const settle = async () => { await wait(60); while (pictures.length) { const one = pictures.shift(); if (one.src && one.onload) one.onload() } }
 const card = (x) => ({ picture: `http://server/${x.Id}.jpg`, title: x.Name, line: '', isPlayed: x.UserData.Played })
 test('what shows the same after a refresh stays on the screen instead of blinking', () => {
   for (const line of [new Row({ items: movies(9), shape: 'poster', draw: card }), new Grid({ shape: 'poster', draw: card })]) {
@@ -140,7 +145,10 @@ test('what shows the same after a refresh stays on the screen instead of blinkin
     assert.equal(line.cards.get(3).firstChild.firstChild, image)
     const drawn = Array.from(line.cards.values())
     assert.equal(new Set(drawn).size, drawn.length)
-    assert.deepEqual(new Set(drawn[0].parentNode.children), new Set(drawn))
+    // Nothing that was replaced is left behind.
+    const left = [...new Set(drawn.map((x) => x.parentNode))].flatMap((x) => x.children)
+    assert.equal(left.length, drawn.length)
+    assert.ok(left.every((x) => drawn.includes(x)))
   }
 })
 
@@ -178,5 +186,84 @@ test('going from one library to the next keeps home under it', async () => {
   app.pages[1].bar.list[0].run()
   assert.deepEqual(app.pages, [home])
   home.hidden()
+  useAccount(null)
+})
+
+const DIGITS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~'
+const encode = (n, length) => Array.from({ length }, (x, i) => DIGITS[Math.floor(n / 83 ** (length - 1 - i)) % 83]).join('')
+test('a blur has the colours the server says', () => {
+  // One part is one colour all over.
+  const plain = dots(encode(0, 1) + encode(0, 1) + encode(0xc86432, 4), 4)
+  assert.equal(plain.length, 64)
+  for (let i = 0; i < 64; i += 4) assert.ok(Math.abs(plain[i] - 200) < 3 && Math.abs(plain[i + 1] - 100) < 3 && Math.abs(plain[i + 2] - 50) < 3 && plain[i + 3] === 255)
+  // Two across, the second as strong as it goes in red: bright on the left, dark on the right.
+  const wave = dots(encode(1, 1) + encode(82, 1) + encode(0x808080, 4) + encode(18 * 361 + 9 * 19 + 9, 2), 8)
+  assert.ok(wave[0] > wave[7 * 4] + 100)
+  assert.equal(wave[1], wave[7 * 4 + 1])
+  for (const broken of [undefined, '', 'abc', 'LEHV6nWB2yk8pyo0adR*.7kCMdn', 'é'.repeat(6)]) assert.equal(dots(broken, 4), null)
+})
+
+test('a picture starts as its blur, and the blur stays under it', async () => {
+  useAccount(account)
+  await settle()
+  const item = trim({ Id: 'x', Name: 'X', Type: 'Movie', MediaSources: [{}], ImageTags: { Primary: 'tag' }, ImageBlurHashes: { Primary: { tag: encode(0, 2) + encode(0xc86432, 4) }, Logo: { other: 'x' } } })
+  assert.deepEqual([item.MediaSources, item.ImageBlurHashes.Logo], [undefined, undefined])
+  const el = picture(art.poster(item, 268), 268, 'X')
+  assert.deepEqual(el.children.map((x) => x.tagName), ['CANVAS', 'IMG'])
+  // Without one there's just the picture, and the name when even that fails.
+  const other = picture(art.poster({ Id: 'y', Type: 'Movie', ImageTags: { Primary: 'z' } }, 268), 268, 'Y')
+  assert.deepEqual(other.children.map((x) => x.tagName), ['IMG'])
+  pictures.find((x) => /\/y\//.test(x.src)).onerror()
+  assert.deepEqual(other.children.map((x) => x.tagName), ['B'])
+  el.cancel()
+})
+
+test('nothing is asked for while a button is held, and what was passed isn\u2019t asked for at all', async () => {
+  await settle()
+  art.pause('held', true)
+  const cancel = Array.from({ length: 6 }, (x, i) => art.load(new Image(), `http://server/held/${i}`, () => {}, () => {}))
+  assert.equal(pictures.length, 0)
+  for (const stop of cancel.slice(0, 4)) stop()
+  art.pause('held', false)
+  assert.deepEqual(pictures.map((x) => x.src), ['http://server/held/4', 'http://server/held/5'])
+  for (const stop of cancel) stop()
+})
+
+test('rows further down are drawn when focus comes near', async () => {
+  const page = new Page(), make = () => page.add(new Row({ items: movies(9), shape: 'poster', draw: card, sleeps: true, open() {} })), rows = [make(), make(), make(), make()]
+  start(page)
+  assert.deepEqual(rows.map((x) => x.cards.size > 0), [true, true, false, false])
+  page.key('down')
+  assert.deepEqual(rows.map((x) => x.cards.size > 0), [true, true, true, false])
+  // The others come by themselves.
+  await wait(700)
+  assert.ok(rows[3].cards.size > 0)
+})
+
+test('a library\u2019s page is made once, and starts at the top each time', async () => {
+  const libraries = ['c', 'd'].map((x) => ({ Id: x, Name: x, CollectionType: 'movies' }))
+  write(`page views ${account.user}`, libraries)
+  useAccount(account)
+  answer({ '/UserViews': () => ({ Items: libraries }), '/Items?': () => ({ Items: movies(60), TotalRecordCount: 60 }) })
+  const home = new HomePage()
+  start(home)
+  home.bar.list[1].run()
+  await wait(40)
+  const first = app.pages[1]
+  for (let i = 0; i < 5; i++) first.key('down')
+  assert.equal(first.grid.at, 30)
+  first.bar.list[2].run()
+  await wait(40)
+  app.pages[1].bar.list[1].run()
+  assert.equal(app.pages[1], first)
+  assert.equal(first.grid.at, 0)
+  assert.ok(first.grid.cards.has(0))
+  assert.equal(first.line, first.grid)
+  // One that was sorted another way starts over.
+  first.pick({ sort: 1 })
+  app.pages[1].bar.list[2].run()
+  app.pages[1].bar.list[1].run()
+  assert.notEqual(app.pages[1], first)
+  start(new Page())
   useAccount(null)
 })

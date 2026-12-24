@@ -1,6 +1,7 @@
 // Pages made of lines, one of which has focus. Up and down go between lines, left and right along them.
-import { find, load } from './art.js'
-import { arrive, decoded, move } from './motion.js'
+import { find, hashOf, load } from './art.js'
+import { reuse, soft } from './blur.js'
+import { arrive, decoded, move, together } from './motion.js'
 
 export function h(name, className, ...children) {
   const el = document.createElement(name)
@@ -36,22 +37,23 @@ export function icon(name) {
   return el
 }
 
-/** A picture that fades in, over the title's name while there's none. `wanted` is what `art.js` gives. Off the screen, which `isSeen` tells, it's just there: the TV has enough to do. */
+/** A picture that comes out of its blur, or fades in over the title's name when there's none. `wanted` is what `art.js` gives. Off the screen, which `isSeen` tells, it's just there: the TV has enough to do. */
 export function picture(wanted, width, name, isSeen) {
-  const el = h('div', 'picture')
-  const none = () => { if (name) el.appendChild(h('b', '', name)) }
+  const el = h('div', 'picture'), blur = soft(hashOf(wanted))
+  if (blur) { el.appendChild(blur); el.blurs = blur }
+  const none = () => { el.isHere = true; if (blur) { el.blurs = null; reuse(blur) } if (name) el.appendChild(h('b', '', name)) }
   const show = (url) => {
     if (!url) return none()
     const image = h('img')
-    el.cancel = load(image, url, () => { if (isSeen && !isSeen()) image.classList.add('on', 'now'); else decoded(image, () => image.classList.add('on')) }, () => { image.remove(); none() })
-    el.insertBefore(image, el.firstChild)
+    el.cancel = load(image, url, () => { el.isHere = true; if (isSeen && !isSeen()) image.classList.add('on', 'now'); else decoded(image, () => together(() => image.classList.add('on'))) }, () => { image.remove(); none() })
+    if (blur) el.appendChild(image); else el.insertBefore(image, el.firstChild)
   }
   const url = find(wanted, width)
   if (url && url.then) url.then((found) => { if (!el.isGone) show(found) }); else show(url)
   return el
 }
 /** Takes a card away, and stops waiting for its picture. */
-function discard(card) { giveUp(card); card.remove() }
+function discard(card) { giveUp(card); card.remove(); const pic = card.firstChild; if (pic.blurs) { reuse(pic.blurs); pic.blurs = null } }
 function giveUp(card) { const pic = card.firstChild; pic.isGone = true; if (pic.cancel) pic.cancel() }
 
 const near = (list, x) => list.reduce((best, el, i) => (Math.abs(middle(el) - x) < Math.abs(middle(list[best]) - x) ? i : best), 0)
@@ -83,10 +85,15 @@ export class Buttons {
     this.hasFocus = true
     const button = this.list[this.at]
     button.el.classList.add('f')
-    const width = this.strip.parentNode.offsetWidth, last = this.list[this.list.length - 1].el
-    const over = Math.min(button.el.offsetLeft + button.el.offsetWidth + 60, last.offsetLeft + last.offsetWidth) - width
-    this.shift = Math.max(0, Math.min(Math.max(this.shift || 0, over), button.el.offsetLeft - 60))
-    move(this.strip, -this.shift, 0)
+    const before = this.shift || 0
+    // The first one is always in sight. Measuring makes the TV lay out the whole page, which is a lot while one opens.
+    if (this.at === 0) this.shift = 0
+    else {
+      const width = this.strip.parentNode.offsetWidth, last = this.list[this.list.length - 1].el
+      const over = Math.min(button.el.offsetLeft + button.el.offsetWidth + 60, last.offsetLeft + last.offsetWidth) - width
+      this.shift = Math.max(0, Math.min(Math.max(before, over), button.el.offsetLeft - 60))
+    }
+    if (this.shift !== before) move(this.strip, -this.shift, 0)
     if (button.focused) button.focused()
   }
   blur() { this.hasFocus = false; for (const b of this.list) b.el.classList.remove('f') }
@@ -124,9 +131,10 @@ function makeCard(line, i, old) {
   const item = line.items[i], { width, height } = line.size
   const el = h('div', `card ${line.shape}`)
   el.style.width = `${width}px`
+  el.style.height = `${height + captionHeight(line.hasText)}px`
   if (!item) { const blank = h('div', 'picture'); blank.style.height = `${height}px`; return add(el, [blank]) }
   const view = line.draw(item), keeps = old && old.view && JSON.stringify([old.view.picture, old.view.title]) === JSON.stringify([view.picture, view.title])
-  const pic = keeps ? old.firstChild : picture(view.picture, width * 1.05, view.title, () => line.sees(line.items.findIndex((x) => x && x.Id === item.Id)))
+  const pic = keeps ? old.firstChild : picture(view.picture, width, view.title, () => line.sees(line.items.findIndex((x) => x && x.Id === item.Id)))
   if (keeps) Array.from(pic.children).forEach((x) => { if (/^(progress|seen)$/.test(x.className)) x.remove() })
   el.view = view
   pic.style.height = `${height}px`
@@ -152,9 +160,9 @@ function cardAt(line, i, old) {
     return el
   }
   const el = makeCard(line, i)
-  return old ? arrive(el) : el
+  return old && old.size && line.sees(i) ? arrive(el) : el
 }
-const captionHeight = (hasText) => (hasText ? 200 : 86)
+const captionHeight = (hasText) => (hasText ? 202 : 88)
 
 /** Draws the cards around the one with focus. While that one is there already the rest waits for the next frame, so that focus moves at once. */
 function renderAround(line) {
@@ -164,13 +172,31 @@ function renderAround(line) {
   requestAnimationFrame(() => { line.isWaiting = false; if (line.el.parentNode) line.render() })
 }
 
-/** A row of cards under a heading. Only the ones near the screen exist. */
+/** The frame around the card with focus. A line has one, which goes from card to card: nothing has to be drawn again for that, as it is when each card has its own. */
+class Ring {
+  constructor({ width, height }) {
+    this.el = h('div', 'ring')
+    this.el.style.width = `${width + 18}px`
+    this.el.style.height = `${height + 18}px`
+  }
+  /** It glides, but doesn't come from where it was last when it had been gone. */
+  show(x, y) {
+    if (!this.isOn) this.el.classList.add('still')
+    move(this.el, x - 9, y - 9)
+    if (!this.isOn) { this.isOn = true; this.el.classList.add('on'); requestAnimationFrame(() => requestAnimationFrame(() => this.el.classList.remove('still'))) }
+  }
+  hide() { if (this.isOn) { this.isOn = false; this.el.classList.remove('on') } }
+}
+
+/** A row of cards under a heading. Only the ones near the screen exist, and none before the row itself is near when it `sleeps`. */
 export class Row {
   /** `draw` turns an item into `{ picture, title, line, text, progress, isPlayed }`. */
-  constructor({ title, head, items, shape, size = 1, draw, open, hold, focused, hasText }) {
-    Object.assign(this, { shape, draw, open, hold, focused, hasText, at: 0, shift: 0, cards: new Map() })
+  constructor({ title, head, items, shape, size = 1, draw, open, hold, focused, hasText, sleeps }) {
+    Object.assign(this, { shape, draw, open, hold, focused, hasText, isAsleep: !!sleeps, at: 0, shift: 0, cards: new Map() })
     this.size = cardSize(shape, size)
-    this.track = h('div', 'track')
+    this.ring = new Ring(this.size)
+    this.holder = h('div', 'cards')
+    this.track = h('div', 'track', this.holder, this.ring.el)
     this.track.style.height = `${this.size.height + captionHeight(hasText)}px`
     this.el = h('div', 'row', title ? h('h2', '', title) : null, head, this.track)
     this.set(items || [])
@@ -178,7 +204,7 @@ export class Row {
   get step() { return this.size.width + this.size.gap }
   set(items) {
     const id = this.items && this.items[this.at] && this.items[this.at].Id
-    if (this.items && JSON.stringify(items) === JSON.stringify(this.items)) return
+    if (this.items && (items === this.items || JSON.stringify(items) === JSON.stringify(this.items))) return
     const old = this.items && keepCards(this)
     this.items = items
     const again = items.findIndex((x) => x.Id === id)
@@ -188,13 +214,15 @@ export class Row {
     if (old) old.forEach(discard)
     if (this.hasFocus && items.length) this.focus()
   }
-  /** Stops waiting for pictures. */
-  release() { this.cards.forEach(giveUp) }
+  wake() { if (this.isAsleep) { this.isAsleep = false; this.render() } }
+  /** Draws nothing more, and stops waiting for pictures. */
+  release() { this.isOver = true; this.cards.forEach(giveUp) }
   get isReady() { return this.items.length > 0 }
   sees(i) { const x = i * this.step - this.shift; return x > -this.step && x < 1920 }
   /** Puts an item at the start of what's seen. */
   startAt(i) { if (i > 0) { this.at = i; this.shift = this.step * i; this.place(true); this.render() } }
   render(old) {
+    if (this.isAsleep || this.isOver) return
     const from = Math.floor(this.shift / this.step) - 2, to = from + Math.ceil(1920 / this.step) + 5
     this.cards.forEach((el, i) => { if (i < from || i > to) { discard(el); this.cards.delete(i) } })
     for (let i = Math.max(0, from); i <= Math.min(to, this.items.length - 1); i++) {
@@ -202,13 +230,15 @@ export class Row {
       const el = cardAt(this, i, old)
       el.style.left = `${i * this.step}px`
       this.cards.set(i, el)
-      if (el.parentNode !== this.track) this.track.appendChild(el)
+      if (el.parentNode !== this.holder) this.holder.appendChild(el)
     }
   }
   place(isAtOnce) {
-    const start = this.at * this.step
+    const start = this.at * this.step, before = this.placed
     if (start < this.shift) this.shift = start
     if (start + this.size.width > this.shift + WIDTH) this.shift = start + this.size.width - WIDTH
+    if (before === this.shift || (before == null && !this.shift)) return
+    this.placed = this.shift
     this.track.classList.toggle('still', !!isAtOnce)
     move(this.track, -this.shift, 0)
   }
@@ -218,14 +248,14 @@ export class Row {
       this.at = Math.max(0, Math.min(this.items.length - 1, i))
     }
     this.wasHere = true
-    this.blur()
+    this.wake()
     this.hasFocus = true
     this.place()
     renderAround(this)
-    this.cards.get(this.at).classList.add('f')
+    this.ring.show(this.at * this.step, 0)
     if (this.focused) this.focused(this.items[this.at], this.items[this.at + 1])
   }
-  blur() { this.hasFocus = false; this.cards.forEach((el) => el.classList.remove('f')) }
+  blur() { this.hasFocus = false; this.ring.hide() }
   get x() { return 90 + this.at * this.step - this.shift + this.size.width / 2 }
   key(key) {
     const item = this.items[this.at]
@@ -241,12 +271,12 @@ export class Row {
 /** Many cards in rows, fetched a page at a time and only drawn near the screen. */
 export class Grid {
   constructor({ shape, size = 1, draw, open, hold, focused, need }) {
-    Object.assign(this, { shape, draw, open, hold, focused, need, at: 0, cards: new Map(), items: [], count: 0 })
+    Object.assign(this, { shape, draw, open, hold, focused, need, at: 0, cards: new Map(), items: [], count: 0, holders: new Map() })
     this.size = cardSize(shape, size)
-    this.el = h('div', 'grid')
-    this.top = 0
+    this.ring = new Ring(this.size)
+    this.el = h('div', 'grid', this.ring.el)
   }
-  release() { this.cards.forEach(giveUp) }
+  release() { this.isOver = true; clearTimeout(this.timer); this.timer = 0; this.cards.forEach(giveUp) }
   get isReady() { return this.count > 0 }
   sees(i) { return Math.abs(Math.floor(i / this.columns) - Math.floor(this.at / this.columns)) < 2 }
   get columns() { return this.size.columns }
@@ -262,6 +292,14 @@ export class Grid {
     old.forEach(discard)
     if (this.hasFocus && count) this.focus()
   }
+  /** Goes back to the start, for a page that's shown again later. */
+  reset() {
+    this.isOver = false
+    this.at = 0
+    // Those that were given up on would stay as blurs.
+    this.cards.forEach((el, i) => { if (el.firstChild.isGone && !el.firstChild.isHere) { discard(el); this.cards.delete(i) } })
+    this.render()
+  }
   /** Draws again what a page of items brought. */
   fill(from, to) {
     const old = new Map()
@@ -272,20 +310,36 @@ export class Grid {
     })
     this.render(old)
     old.forEach(discard)
-    if (this.hasFocus) this.cards.get(this.at).classList.add('f')
+  }
+  /** Each row has a holder with a layer of its own, so that the TV draws only that when it comes. */
+  holder(row) {
+    let el = this.holders.get(row)
+    if (!el) {
+      el = h('div', 'cards')
+      el.style.top = `${row * this.pitch}px`
+      el.style.height = `${this.size.height + captionHeight()}px`
+      this.holders.set(row, el)
+      this.el.insertBefore(el, this.ring.el)
+    }
+    return el
   }
   render(old) {
-    const row = Math.floor(this.at / this.columns), from = Math.max(0, (row - 2) * this.columns), to = Math.min(this.count, (row + 4) * this.columns)
-    this.cards.forEach((el, i) => { if (i < from || i >= to) { discard(el); this.cards.delete(i) } })
-    for (let i = from; i < to; i++) {
+    if (this.isOver) return
+    const row = Math.floor(this.at / this.columns), last = Math.ceil(this.count / this.columns) - 1
+    // At first only what's on the screen. What's under it comes a row at a time, once that's there.
+    this.drawn = Math.max(this.drawn || 0, row + 1)
+    const from = Math.max(0, row - 2), to = Math.min(last, row + 3, this.drawn)
+    this.cards.forEach((el, i) => { const n = Math.floor(i / this.columns); if (n < from || n > to) { discard(el); this.cards.delete(i) } })
+    for (let i = from * this.columns; i < Math.min(this.count, (to + 1) * this.columns); i++) {
       if (this.cards.has(i)) continue
       if (!this.items[i] && this.need) this.need(i)
-      const el = cardAt(this, i, old)
+      const el = cardAt(this, i, old), holder = this.holder(Math.floor(i / this.columns))
       el.style.left = `${(i % this.columns) * (this.size.width + this.size.gap)}px`
-      el.style.top = `${Math.floor(i / this.columns) * this.pitch}px`
       this.cards.set(i, el)
-      if (el.parentNode !== this.el) this.el.appendChild(el)
+      if (el.parentNode !== holder) holder.appendChild(el)
     }
+    this.holders.forEach((el, n) => { if (n < from || n > to) { el.remove(); this.holders.delete(n) } })
+    if (to < Math.min(last, row + 3) && !this.timer) this.timer = setTimeout(() => { this.timer = 0; this.drawn++; this.render() }, 100)
   }
   /** Where the focused row starts and ends, for the page to scroll to. */
   get part() { const top = Math.floor(this.at / this.columns) * this.pitch; return { top, bottom: top + this.pitch - 30, isFirst: this.at < this.columns } }
@@ -293,14 +347,13 @@ export class Grid {
     if (x != null && !this.hasFocus && this.at < this.columns) {
       this.at = Math.max(0, Math.min(this.count - 1, this.columns - 1, Math.round((x - 90 - this.size.width / 2) / (this.size.width + this.size.gap))))
     }
-    this.blur()
     this.hasFocus = true
     renderAround(this)
-    this.cards.get(this.at).classList.add('f')
+    this.ring.show((this.at % this.columns) * (this.size.width + this.size.gap), Math.floor(this.at / this.columns) * this.pitch)
     const item = this.items[this.at]
     if (item && this.focused) this.focused(item, this.items[this.at + 1])
   }
-  blur() { this.hasFocus = false; this.cards.forEach((el) => el.classList.remove('f')) }
+  blur() { this.hasFocus = false; this.ring.hide() }
   get x() { return 90 + (this.at % this.columns) * (this.size.width + this.size.gap) + this.size.width / 2 }
   key(key) {
     const item = this.items[this.at], n = this.columns
@@ -326,8 +379,11 @@ export class Page {
     this.y = 0
     /** Places the page likes to stop at when the line with focus fits there. */
     this.stops = [0]
+    /** Where the lines are, until something about the page changes. */
+    this.places = new Map()
   }
   add(line, before) {
+    this.places.clear()
     const at = before ? this.lines.indexOf(before) : -1
     if (at >= 0) { this.lines.splice(at, 0, line); this.scroll.insertBefore(line.el, before.el); if (this.at >= at) this.at++ } else { this.lines.push(line); this.scroll.appendChild(line.el) }
     return line
@@ -335,6 +391,7 @@ export class Page {
   drop(line) {
     const at = this.lines.indexOf(line)
     if (at < 0) return
+    this.places.clear()
     this.lines.splice(at, 1)
     if (line.release) line.release()
     line.el.remove()
@@ -348,17 +405,31 @@ export class Page {
     this.at = to
     line.focus(x)
     this.reveal()
+    this.wakeNear()
     return true
+  }
+  /** Draws the rows next to the one with focus now, and the others one at a time while nothing much happens. */
+  wakeNear() {
+    this.lines.forEach((line, i) => { if (line.isAsleep && Math.abs(i - this.at) < 2) line.wake() })
+    clearTimeout(this.waking)
+    const next = () => this.lines.filter((x) => x.isAsleep).sort((a, b) => Math.abs(this.lines.indexOf(a) - this.at) - Math.abs(this.lines.indexOf(b) - this.at))[0]
+    const wake = () => { const line = next(); if (!line) return; line.wake(); this.waking = setTimeout(wake, 150) }
+    if (next()) this.waking = setTimeout(wake, 450)
   }
   /** Focus goes to `preferred`, or else the first line that has something. */
   focusFirst() {
     const line = this.preferred && this.preferred.isReady ? this.preferred : this.lines.find((l) => l.isReady && !l.isBar) || this.lines.find((l) => l.isReady)
     return !!line && this.focus(line)
   }
+  /** Nothing more is drawn or fetched for it. */
+  rest() { clearTimeout(this.waking); for (const line of this.lines) if (line.release) line.release() }
   reveal() {
     const line = this.line
-    if (!line) return
-    let top = line.el.offsetTop, bottom = top + line.el.offsetHeight
+    if (!line || !this.el.parentNode) return
+    // Asking where something is makes the TV lay out the page, so it's asked once.
+    let place = this.places.get(line)
+    if (!place) this.places.set(line, place = { top: line.el.offsetTop, height: line.el.offsetHeight })
+    let top = place.top, bottom = top + place.height
     if (line.part) { const part = line.part; bottom = top + part.bottom; if (!part.isFirst) top += part.top }
     const stop = this.stops.filter((s) => s <= top && bottom - s <= 1080).pop()
     this.scrollTo(stop == null ? Math.max(0, top - (line.part ? 60 : 96)) : stop)
@@ -373,7 +444,7 @@ export class Page {
   key(key) {
     const line = this.line
     if (!line) return false
-    if (line.key(key)) { this.reveal(); return true }
+    if (line.key(key)) { if (key === 'ok') this.places.clear(); this.reveal(); return true }
     if (key !== 'up' && key !== 'down') return false
     const x = line.x
     for (let i = this.at + (key === 'up' ? -1 : 1); i >= 0 && i < this.lines.length; i += key === 'up' ? -1 : 1) if (this.lines[i].isReady) { this.focus(this.lines[i], x); return true }

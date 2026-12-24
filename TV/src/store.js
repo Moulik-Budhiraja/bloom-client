@@ -9,9 +9,9 @@ export function read(key) {
   return value
 }
 
-export function write(key, value) {
+/** `text` is for a value that has been turned into text already. */
+export function write(key, value, text = JSON.stringify(value)) {
   memory.set(key, value)
-  const text = JSON.stringify(value)
   try { localStorage.setItem(key, text) } catch (e) {
     // Full. Copies of pages can all be fetched again.
     forgetPages()

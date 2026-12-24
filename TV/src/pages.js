@@ -7,18 +7,20 @@ import { prefs, read, setPref, write } from './store.js'
 import * as text from './text.js'
 import { Buttons, button, Grid, h, icon, Page, Row } from './ui.js'
 import { SignInPage } from './signin.js'
-import { credits, drawAhead, getReady, titleData, TitlePage } from './title.js'
-import { drop, play, ready } from './player.js'
+import { credits, getReady, titleData, TitlePage } from './title.js'
+import { drop, play, ready, still } from './player.js'
 
 const WATCHABLE = ['movies', 'tvshows', 'homevideos', 'musicvideos', 'boxsets', 'livetv', 'playlists', 'folders', undefined, null, '']
 const libraries = () => app.libraries.filter((x) => WATCHABLE.includes(x.CollectionType))
 
 // Cards
 
-export const posterCard = (item) => ({ picture: art.poster(item, 268), title: item.Type === 'Episode' ? item.SeriesName || item.Name : item.Name, line: text.line(item, true), progress: item.Type === 'Movie' ? text.progress(item) : 0, isPlayed: text.isPlayed(item) })
-export const wideCard = (item) => ({ picture: art.wide(item, 530), title: item.Name, line: text.line(item), progress: text.progress(item), isPlayed: text.isPlayed(item) })
-export const watchCard = (item) => ({ picture: art.wide(item, 530), title: item.Type === 'Episode' ? item.SeriesName || item.Name : item.Name, line: text.watchLine(item), progress: text.progress(item) })
-const channelCard = (item) => ({ picture: art.poster(item, 300), title: item.Name, line: text.line(item) })
+// The sizes the server makes. Large posters need more than the others.
+const posterWidth = () => (prefs.posters === 2 ? 320 : 268), wideWidth = () => (prefs.posters === 2 ? 560 : 530)
+export const posterCard = (item) => ({ picture: art.poster(item, posterWidth()), title: item.Type === 'Episode' ? item.SeriesName || item.Name : item.Name, line: text.line(item, true), progress: item.Type === 'Movie' ? text.progress(item) : 0, isPlayed: text.isPlayed(item) })
+export const wideCard = (item) => ({ picture: art.wide(item, wideWidth()), title: item.Name, line: text.line(item), progress: text.progress(item), isPlayed: text.isPlayed(item) })
+export const watchCard = (item) => ({ picture: art.wide(item, wideWidth()), title: item.Type === 'Episode' ? item.SeriesName || item.Name : item.Name, line: text.watchLine(item), progress: text.progress(item) })
+const channelCard = (item) => ({ picture: art.poster(item, 320), title: item.Name, line: text.line(item) })
 
 const WIDE_TYPES = ['Video', 'MusicVideo', 'Episode', 'Trailer', 'Recording', 'CollectionFolder', 'Folder', 'Playlist']
 export const shapeOf = (item) => (item.Type === 'TvChannel' ? 'square' : WIDE_TYPES.includes(item.Type) ? 'wide' : 'poster')
@@ -28,8 +30,8 @@ export const cardFor = (item) => (item.Type === 'TvChannel' ? channelCard : shap
 export function show(item) {
   switch (item.Type) {
     case 'Movie': case 'Series': case 'Video': case 'MusicVideo': return open(new TitlePage(item))
-    case 'Season': return open(new TitlePage({ Id: item.SeriesId, Name: item.SeriesName, Type: 'Series' }, { season: item.Id }))
-    case 'Episode': return item.SeriesId ? open(new TitlePage({ Id: item.SeriesId, Name: item.SeriesName, Type: 'Series' }, { season: item.SeasonId, episode: item.Id })) : play(item)
+    case 'Season': return open(new TitlePage(showOf(item), { season: item.Id }))
+    case 'Episode': return item.SeriesId ? open(new TitlePage(showOf(item), { season: item.SeasonId, episode: item.Id })) : play(item)
     case 'TvChannel': case 'Trailer': case 'Recording': return play(item)
     case 'Person': return open(new ListPage(item.Name, { personIds: item.Id, recursive: true, includeItemTypes: 'Movie,Series', sortBy: 'PremiereDate,SortName', sortOrder: 'Descending' }))
     case 'BoxSet': return open(new ListPage(item.Name, { parentId: item.Id, sortBy: 'PremiereDate,ProductionYear,SortName' }))
@@ -37,27 +39,36 @@ export function show(item) {
   }
 }
 
+/** What an episode or a season knows about its show, enough for the page to begin with. */
+function showOf(item) {
+  const show = { Id: item.SeriesId, Name: item.SeriesName, Type: 'Series', ImageTags: {}, ImageBlurHashes: item.ImageBlurHashes }
+  if (item.SeriesPrimaryImageTag) show.ImageTags.Primary = item.SeriesPrimaryImageTag
+  if (item.ParentLogoItemId === item.SeriesId && item.ParentLogoImageTag) show.ImageTags.Logo = item.ParentLogoImageTag
+  if (item.ParentBackdropItemId === item.SeriesId) show.BackdropImageTags = item.ParentBackdropImageTags
+  return show
+}
+
 /** Gets ready for a title that has focus, once it's clear that it isn't just being passed. */
 let cancelReady = () => {}
 export function pointedAt(item, next) {
   cancelReady()
   if (!item) return
+  const get = (one, isFirst) => {
+    if (!one || !['Movie', 'Series', 'Video'].includes(one.Type)) return
+    // The pictures under the first screen of the one with focus come once it's known what they are.
+    prepare(`title ${one.Id}`, (early) => titleData(one, early)).then((data) => { if (isFirst && data) prefetchDetails(data) })
+    art.prefetch(art.find(art.logo(one, 760), 500, isFirst))
+    if (isFirst) art.prefetch(art.find(art.backdrop(one, 1920), 1920))
+  }
   cancelReady = idle(() => {
-    for (const one of [item, next]) {
-      if (!one || !['Movie', 'Series', 'Video'].includes(one.Type)) continue
-      // The pictures under the first screen of the one with focus come once it's known what they are.
-      prepare(`title ${one.Id}`, (early) => titleData(one, early)).then((data) => { if (one === item && data) prefetchDetails(data) })
-      const small = art.find(art.backdrop(one, 300), 300, one === item)
-      if (one === item) drawAhead(small); else art.prefetch(small)
-      art.prefetch(art.find(art.logo(one, 760), 500, one === item))
-      if (one === item) art.prefetch(art.find(art.backdrop(one, 1920), 1920))
-    }
+    get(item, true)
     if (['Movie', 'Episode', 'Video'].includes(item.Type)) getReady(item)
-  }, 160)
+    cancelReady = idle(() => get(next), 500)
+  }, 180)
 }
 function prefetchDetails({ item, episodes, upNext }) {
   const at = Math.max(0, episodes.findIndex((x) => upNext && x.Id === upNext.Id)), people = credits(item.People || []).slice(0, 7)
-  for (const x of people.reverse()) if (x.PrimaryImageTag) art.prefetch(app.client.image(x.Id, 'Primary', x.PrimaryImageTag, 268))
+  for (const x of people.reverse()) art.prefetch(art.find(art.poster(x, 268), 268, false))
   for (const x of episodes.slice(at, at + 4).reverse()) art.prefetch(art.find(art.wide(x, 530), 530, false))
 }
 /** In the rows where OK plays right away, the video is opened too once focus stays on it. */
@@ -65,7 +76,8 @@ let cancelOpening = () => {}
 function pointedAtPlayable(item, next) {
   pointedAt(item, next)
   cancelOpening()
-  cancelOpening = idle(() => ready(item, true, true), 900)
+  // Opening and letting go of a video both hold up the TV, so not for one that's only being passed.
+  cancelOpening = idle(() => ready(item, true, true), 1800)
 }
 
 // The bar at the top
@@ -83,7 +95,7 @@ function barFor(current) {
   const me = { el: h('div', 'button me', (app.account.userName || '?').slice(0, 1).toUpperCase()), run: () => open(new SettingsPage()) }
   const bar = new Buttons([
     { el: h('div', 'button', 'Home'), run: () => { if (current !== 'home') close() }, isOn: () => current === 'home' },
-    ...libraries().map((x) => place(x.Name, x.Id, () => new LibraryPage(x))), find, me,
+    ...libraries().map((x) => place(x.Name, x.Id, () => libraryPage(x))), find, me,
   ], 'bar')
   bar.isBar = true
   bar.refresh()
@@ -98,14 +110,16 @@ export class HomePage extends Page {
     this.rows = {}
     this.bar = this.add(barFor('home'))
   }
-  shown() {
+  shown(isNew) {
     // Back from a library, the bar is at home again.
     if (this.line === this.bar) { this.bar.at = 0; this.bar.focus() }
-    this.load()
+    clearTimeout(this.soon)
+    // On the way back the page moves first, and then hears what's new.
+    if (isNew) this.load(); else this.soon = setTimeout(() => this.load(), 600)
     clearInterval(this.timer)
     this.timer = setInterval(() => this.load(), 300000)
   }
-  hidden() { clearInterval(this.timer); cancelReady(); cancelOpening(); drop() }
+  hidden() { clearInterval(this.timer); clearTimeout(this.soon); cancelReady(); cancelOpening(); drop() }
   back() { if (this.line === this.bar) return false; const first = this.lines.find((l) => l.isReady && !l.isBar); return this.line === first ? this.focus(this.bar) : this.focus(first) }
 
   async load() {
@@ -119,7 +133,7 @@ export class HomePage extends Page {
         if (names() !== before || !this.hasBar) this.newBar()
       }, { keeps: true })
       // The libraries are hardly ever different from last time, so what's in them needn't wait.
-      const get = () => load('home', homeData, (data) => this.show(data), { keeps: true })
+      const get = () => load('home', homeData, (data, isCopy) => this.show(data, isCopy), { keeps: true })
       const known = names(), home = app.libraries.length ? get() : null
       if (home) home.catch(() => {})
       await views
@@ -144,7 +158,7 @@ export class HomePage extends Page {
     this.bar = bar
     if (hadFocus || this.at < 0) this.focus(bar)
   }
-  show(data) {
+  show(data, isCopy) {
     const wanted = []
     if (data.resume.length) wanted.push(['resume', 'Continue watching', data.resume, 'wide', watchCard, play])
     if (data.next.length) wanted.push(['next', 'Next up', data.next, 'still', watchCard, play])
@@ -156,12 +170,13 @@ export class HomePage extends Page {
     wanted.forEach(([id, title, items, shape, draw, run], i) => {
       if (this.rows[id]) return this.rows[id].set(items)
       const after = wanted.slice(i + 1).map((w) => this.rows[w[0]]).find(Boolean)
-      this.rows[id] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: run, hold: show, focused: run === play ? pointedAtPlayable : (item, next) => { cancelOpening(); drop(); pointedAt(item, next) } }), after)
-      arrive(this.rows[id].el)
+      this.rows[id] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: run, hold: show, sleeps: true, focused: run === play ? pointedAtPlayable : (item, next) => { cancelOpening(); drop(); pointedAt(item, next) } }), after)
+      // A copy is there from the first moment, along with the page.
+      if (!isCopy) arrive(this.rows[id].el)
     })
     if (!wanted.length && !this.message) this.message = this.scroll.appendChild(h('h2', 'quiet', 'This server has nothing to watch yet.'))
     // The bar has focus only until there's something to watch, unless someone went there.
-    if (!this.wasUsed && wanted.length) { this.wasUsed = true; this.focus(this.rows[wanted[0][0]]) }
+    if (!this.wasUsed && wanted.length) { this.wasUsed = true; this.focus(this.rows[wanted[0][0]]) } else this.wakeNear()
   }
   /** The first screen of each library, and the pictures further along the rows. */
   prepareOthers() {
@@ -170,8 +185,7 @@ export class HomePage extends Page {
     idle(() => {
       if (!app.client) return
       for (const row of Object.keys(this.rows).map((id) => this.rows[id])) for (const item of row.items.slice(4, 12)) art.prefetch(art.find(row.draw(item).picture, row.size.width, false))
-      for (const library of libraries()) prepareLibrary(library.Id)
-      makePictures().catch(() => {})
+      buildLibraries().catch(() => {}).then(makePictures).catch(() => {})
     }, 2500)
   }
 }
@@ -218,15 +232,26 @@ export class ListPage extends Page {
     this.scroll.style.paddingTop = this.hasBar ? '0' : '96px'
     this.scroll.appendChild(h('div', 'head', h('h1', '', this.name)))
   }
-  shown(isNew) { if (isNew || this.isOld) this.load(); else if (this.grid) this.again() }
-  hidden() { cancelReady() }
+  shown(isNew) {
+    // One that was made ahead gets ready for its title only now.
+    if (isNew && this.grid && this.line === this.grid) this.grid.focus()
+    clearTimeout(this.soon)
+    if (isNew && this.grid) this.getRest()
+    if (isNew) this.load(); else if (this.grid) this.soon = setTimeout(() => this.again(), 600)
+  }
+  hidden() {
+    cancelReady()
+    clearTimeout(this.soon)
+    if (this.stopLooking) this.stopLooking()
+    if (this.stopGetting) this.stopGetting()
+  }
   /** What was watched on the way may have changed. */
   async again() { try { await this.load() } catch (e) { /* What's there stays. */ } }
   async load() {
     const query = this.query, name = this.key_ || JSON.stringify(query)
     const fetcher = () => app.client.items(Object.assign({ startIndex: 0, limit: PAGE }, query))
     try {
-      await load(`list ${name}`, fetcher, (first) => { if (query === this.query) this.show(first) }, { keeps: !!this.key_, freshFor: 20000 })
+      await load(`list ${name}`, fetcher, (first, isCopy) => { if (query === this.query && app.pages.includes(this)) this.show(first, isCopy) }, { keeps: !!this.key_, freshFor: 20000 })
     } catch (e) {
       if (!this.grid && query === this.query) this.say(e.message)
     }
@@ -235,7 +260,9 @@ export class ListPage extends Page {
     if (this.note) this.note.remove()
     this.note = this.scroll.appendChild(arrive(h('h2', 'quiet', words)))
   }
-  show(first) {
+  show(first, isCopy) {
+    if (first === this.shownList) return
+    this.shownList = first
     if (this.note) { this.note.remove(); this.note = null }
     const count = Math.max(first.TotalRecordCount || 0, first.Items.length)
     if (this.grid && count && this.shown_ === this.query && this.grid.shape === (this.shape || shapeOf(first.Items[0]))) return this.renew(first.Items, count)
@@ -245,7 +272,7 @@ export class ListPage extends Page {
     if (!count) return this.say('Nothing here')
     const query = this.query, shape = this.shape || shapeOf(first.Items[0])
     const grid = new Grid({
-      shape, size: prefs.posters, draw: (item) => cardFor(item)(item), open: show, focused: (item, next) => { pointedAt(item, next); this.lookAhead() },
+      shape, size: prefs.posters, draw: (item) => cardFor(item)(item), open: show, focused: (item, next) => { if (app.pages.includes(this)) { pointedAt(item, next); this.lookAhead() } },
       need: (i) => {
         const page = Math.floor(i / PAGE), { asked } = grid
         if (asked[page]) return
@@ -259,14 +286,15 @@ export class ListPage extends Page {
     grid.at = this.keptAt || 0
     this.grid = this.add(grid)
     grid.set(first.Items.slice(), count)
-    arrive(grid.el)
+    if (!isCopy) arrive(grid.el)
     if (this.at < 0) this.focus(grid)
     this.getRest()
   }
   /** The rest of a list of a usual length, so that going down never catches up with it. */
   getRest() {
     const { grid } = this
-    if (grid.count > PAGE && grid.count <= 2000) idle(() => { for (let i = PAGE; i < grid.count; i += PAGE) grid.need(i) }, 600)
+    if (this.stopGetting) this.stopGetting()
+    if (grid.count > PAGE && grid.count <= 2000) this.stopGetting = idle(() => { for (let i = PAGE; i < grid.count; i += PAGE) grid.need(i) }, 600)
   }
   /** The same list again, with what has changed on the server. Focus stays on the title it's on. */
   renew(items, count) {
@@ -298,10 +326,34 @@ const usualQuery = (library) => {
 }
 function prepareLibrary(id) {
   const library = app.libraries.find((x) => x.Id === id)
-  if (!library || library.CollectionType === 'livetv') return
-  prepare(`list library ${id}`, () => app.client.items(Object.assign({ startIndex: 0, limit: PAGE }, usualQuery(library))), { keeps: true }).then((first) => {
+  if (!library || library.CollectionType === 'livetv') return Promise.resolve()
+  return prepare(`list library ${id}`, () => app.client.items(Object.assign({ startIndex: 0, limit: PAGE }, usualQuery(library))), { keeps: true }).then((first) => {
     if (first) for (const item of first.Items.slice(0, 28).reverse()) art.prefetch(art.find(cardFor(item)(item).picture, shapeOf(item) === 'wide' ? 530 : 268, false))
+    return first
   })
+}
+
+// Making a library's page takes the TV far longer than showing it, so each is made once, ahead of time, and used again.
+const built = new Map()
+const signOf = () => JSON.stringify([app.account.user, app.account.userName, prefs.posters, app.libraries.map((x) => x.Id + x.Name)])
+function libraryPage(library) {
+  const known = built.get(library.Id)
+  if (known && known.sign === signOf() && !known.isOther && !app.pages.includes(known)) { known.reset(); return known }
+  const page = new LibraryPage(library)
+  page.sign = signOf()
+  built.set(library.Id, page)
+  return page
+}
+async function buildLibraries() {
+  for (const library of libraries()) {
+    if (library.CollectionType === 'livetv') continue
+    const first = await prepareLibrary(library.Id)
+    await still(900)
+    if (!app.client || app.player || !first || app.pages.some((x) => x instanceof LibraryPage)) continue
+    const page = libraryPage(library)
+    page.addBar()
+    page.show(first, true)
+  }
 }
 
 /** Goes through the libraries once, so that the server has every picture in the sizes Bloom shows. After that it only does so when there are more titles. */
@@ -324,7 +376,7 @@ async function makePictures() {
   for (const { items } of all) art.make(items.map((x) => known(cardFor(x)(x).picture)))
   for (const { library, count, items } of all) {
     const urls = []
-    for (const x of items) if (['Movie', 'Series'].includes(x.Type)) urls.push(known(art.backdrop(x, 1920)), known(art.backdrop(x, 300)), known(art.logo(x, 760)))
+    for (const x of items) if (['Movie', 'Series'].includes(x.Type)) urls.push(known(art.backdrop(x, 1920)), known(art.logo(x, 760)))
     art.make(urls, () => { made[library.Id] = count; write(key, made) })
   }
 }
@@ -341,14 +393,29 @@ export class LibraryPage extends ListPage {
     super.build()
     // Added to the page before its heading, where the bar goes.
   }
+  addBar() {
+    if (this.bar) return
+    this.bar = barFor(this.key_.slice(8))
+    this.places.clear()
+    this.lines.unshift(this.bar)
+    if (this.at >= 0) this.at++
+    this.scroll.insertBefore(this.bar.el, this.scroll.firstChild)
+  }
   shown(isNew) {
-    if (!this.bar) {
-      this.bar = barFor(this.key_.slice(8))
-      this.lines.unshift(this.bar)
-      if (this.at >= 0) this.at++
-      this.scroll.insertBefore(this.bar.el, this.scroll.firstChild)
-    }
+    this.addBar()
     super.shown(isNew)
+  }
+  /** As new, to be opened once more. */
+  reset() {
+    if (this.opened) this.showChoices()
+    if (this.line) this.line.blur()
+    this.wasUsed = false
+    this.at = -1
+    this.keptAt = 0
+    this.bar.at = Math.max(0, this.bar.list.findIndex((x) => x.isOn && x.isOn()))
+    if (this.choices) this.choices.at = 0
+    this.scrollTo(0)
+    if (this.grid) { this.grid.reset(); this.focus(this.grid) }
   }
   async load() {
     if (this.library && this.library.CollectionType === 'livetv') {
@@ -397,13 +464,14 @@ export class LibraryPage extends ListPage {
     if (genre) query.genreIds = genre.Id
     this.query = query
     this.key_ = sort || keep || genre ? null : `library ${this.library.Id}`
+    this.isOther = true
     this.showChoices()
     this.keptAt = 0
     if (this.grid) this.grid.at = 0
     this.load()
   }
-  show(first) {
-    super.show(first)
+  show(first, isCopy) {
+    super.show(first, isCopy)
     // Until a button is pressed, focus belongs to the titles, however long they took.
     if (!this.wasUsed && this.grid && this.line !== this.grid) this.focus(this.grid)
   }
@@ -469,7 +537,8 @@ export class SearchPage extends Page {
     for (const name of Object.keys(this.rows)) { const row = this.rows[name]; delete this.rows[name]; if (this.line === row) this.focus(this.input); this.drop(row) }
     if (this.note) { this.note.remove(); this.note = null }
     if (!list.length && words) this.note = this.scroll.appendChild(h('h2', 'quiet', words))
-    for (const [title, items, shape, draw] of list) this.rows[title] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: show, focused: pointedAt }))
+    for (const [title, items, shape, draw] of list) this.rows[title] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: show, focused: pointedAt, sleeps: true }))
+    this.wakeNear()
     for (const [title] of list) arrive(this.rows[title].el)
   }
   back() { if (this.line === this.input || this.line === this.bar) return false; return this.focus(this.input) }

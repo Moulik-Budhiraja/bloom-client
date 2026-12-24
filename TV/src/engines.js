@@ -3,6 +3,8 @@ import { read, remove, write } from './store.js'
 
 const avplay = () => window.webapis && window.webapis.avplay
 export const isTV = () => !!avplay()
+/** The TV's own scripts come after the first screen, so for a moment there's no player yet. */
+export const isStarting = () => !!window.tizen && !avplay() && document.readyState !== 'complete'
 
 const attempt = (work, otherwise) => { try { return work() } catch (e) { return otherwise } }
 /** The version of the TV's system, such as 6.5, or 0 in a browser. */

@@ -24,19 +24,30 @@ export function hasNoPicture(item) {
     && !item.SeriesPrimaryImageTag && !item.ParentPrimaryImageTag && isEmpty(item.ParentBackdropImageTags) && !item.ParentThumbImageTag
 }
 
+const hashes = new Map()
+/** What a picture roughly looks like, by its address, if the server has said so. */
+export const hashOf = (url) => (typeof url === 'string' && hashes.get(url)) || null
+/** The address of a picture that came with an item, which may be its show's. */
+function image(item, id, kind, tag, width, index) {
+  const url = client.image(id, kind, tag, width, index), known = item.ImageBlurHashes && item.ImageBlurHashes[kind === 'Sign' ? 'Primary' : kind], hash = known && known[tag]
+  // A channel's sign can be see-through, and would have the blur around it.
+  if (hash && kind !== 'Sign') { if (hashes.size > 4000) hashes.clear(); hashes.set(url, hash) }
+  return url
+}
+
 function primary(item, width) {
-  if (item.ImageTags && item.ImageTags.Primary) return client.image(item.Id, item.Type === 'TvChannel' ? 'Sign' : 'Primary', item.ImageTags.Primary, width)
-  if (item.ParentPrimaryImageItemId && item.ParentPrimaryImageTag) return client.image(item.ParentPrimaryImageItemId, 'Primary', item.ParentPrimaryImageTag, width)
+  if (item.ImageTags && item.ImageTags.Primary) return image(item, item.Id, item.Type === 'TvChannel' ? 'Sign' : 'Primary', item.ImageTags.Primary, width)
+  if (item.ParentPrimaryImageItemId && item.ParentPrimaryImageTag) return image(item, item.ParentPrimaryImageItemId, 'Primary', item.ParentPrimaryImageTag, width)
   return null
 }
 
 /** Each of these gives an address, or what to look for: a list of [title, kind] with the best first. */
 export function poster(item, width) {
-  if (item.Type === 'Episode' && item.SeriesPrimaryImageTag) return client.image(item.SeriesId, 'Primary', item.SeriesPrimaryImageTag, width)
+  if (item.Type === 'Episode' && item.SeriesPrimaryImageTag) return image(item, item.SeriesId, 'Primary', item.SeriesPrimaryImageTag, width)
   const own = primary(item, width)
   if (own) return own
-  if (item.SeriesId && item.SeriesPrimaryImageTag) return client.image(item.SeriesId, 'Primary', item.SeriesPrimaryImageTag, width)
-  if (item.PrimaryImageTag) return client.image(item.Id, 'Primary', item.PrimaryImageTag, width)
+  if (item.SeriesId && item.SeriesPrimaryImageTag) return image(item, item.SeriesId, 'Primary', item.SeriesPrimaryImageTag, width)
+  if (item.PrimaryImageTag) return image(item, item.Id, 'Primary', item.PrimaryImageTag, width)
   if (!hasNoPicture(item)) return null
   const wanted = item.Type === 'Episode' ? [] : [[item.Id, 'Primary']]
   if (item.SeriesId) wanted.push([item.SeriesId, 'Primary'])
@@ -45,8 +56,8 @@ export function poster(item, width) {
 }
 
 export function backdrop(item, width) {
-  if (!isEmpty(item.BackdropImageTags)) return client.image(item.Id, 'Backdrop', item.BackdropImageTags[0], width, 0)
-  if (item.ParentBackdropItemId && !isEmpty(item.ParentBackdropImageTags)) return client.image(item.ParentBackdropItemId, 'Backdrop', item.ParentBackdropImageTags[0], width, 0)
+  if (!isEmpty(item.BackdropImageTags)) return image(item, item.Id, 'Backdrop', item.BackdropImageTags[0], width, 0)
+  if (item.ParentBackdropItemId && !isEmpty(item.ParentBackdropImageTags)) return image(item, item.ParentBackdropItemId, 'Backdrop', item.ParentBackdropImageTags[0], width, 0)
   return hasNoPicture(item) ? [[item.SeriesId || item.Id, 'Backdrop']] : null
 }
 
@@ -56,14 +67,14 @@ export function wide(item, width) {
   if (own && hasNoPicture(item)) return [[item.Id, 'Primary'], [item.SeriesId || item.Id, 'Backdrop']]
   const behind = backdrop(item, width)
   if (behind) return behind
-  if (item.ImageTags && item.ImageTags.Thumb) return client.image(item.Id, 'Thumb', item.ImageTags.Thumb, width)
-  if (item.ParentThumbItemId && item.ParentThumbImageTag) return client.image(item.ParentThumbItemId, 'Thumb', item.ParentThumbImageTag, width)
+  if (item.ImageTags && item.ImageTags.Thumb) return image(item, item.Id, 'Thumb', item.ImageTags.Thumb, width)
+  if (item.ParentThumbItemId && item.ParentThumbImageTag) return image(item, item.ParentThumbItemId, 'Thumb', item.ParentThumbImageTag, width)
   return primary(item, width)
 }
 
 export function logo(item, width) {
-  if (item.ImageTags && item.ImageTags.Logo) return client.image(item.Id, 'Logo', item.ImageTags.Logo, width)
-  if (item.ParentLogoItemId && item.ParentLogoImageTag) return client.image(item.ParentLogoItemId, 'Logo', item.ParentLogoImageTag, width)
+  if (item.ImageTags && item.ImageTags.Logo) return image(item, item.Id, 'Logo', item.ImageTags.Logo, width)
+  if (item.ParentLogoItemId && item.ParentLogoImageTag) return image(item, item.ParentLogoItemId, 'Logo', item.ParentLogoImageTag, width)
   return hasNoPicture(item) ? [[item.SeriesId || item.Id, 'Logo']] : null
 }
 
@@ -138,7 +149,10 @@ function pump() {
 const TOGETHER = 10
 const wanted = [], ahead = [], later = []
 const seen = new Set(), loaded = new Set()
+const pauses = new Set()
 let loading = 0, fetching = 0, making = false, isBusy = () => false
+/** Asking for a picture takes the TV a moment, so there's none of that while a page opens or a button is held. Until then there are the blurs. */
+export function pause(why, is) { if (is) pauses.add(why); else if (pauses.delete(why) && !pauses.size) next() }
 
 /** Loads a picture into `image`. What it returns gives up on it, for a card that has left the screen. */
 export function load(image, url, done, failed) {
@@ -147,7 +161,7 @@ export function load(image, url, done, failed) {
   image.onload = end(() => { remember(url); done() })
   image.onerror = end(failed)
   // One that was here before comes from the TV itself.
-  if (loaded.has(url)) { image.src = url; if (image.complete && image.naturalWidth) image.onload(); return () => {} }
+  if (!pauses.size && loaded.has(url)) { image.src = url; if (image.complete && image.naturalWidth) image.onload(); return () => {} }
   wanted.push(job)
   next()
   return () => {
@@ -160,6 +174,7 @@ export function load(image, url, done, failed) {
 function remember(url) { if (loaded.size > 3000) loaded.clear(); loaded.add(url) }
 
 function next() {
+  if (pauses.size) return
   while (loading < TOGETHER && wanted.length) {
     const job = wanted.shift()
     job.isRunning = true
@@ -182,13 +197,13 @@ export function prefetch(url) {
 }
 
 function fetchNext() {
-  if (loading || fetching >= 3) return
+  if (pauses.size || loading || fetching >= 3) return
   if (!ahead.length) return makeNext()
-  const image = new Image(), url = ahead.pop()
+  const picture = new Image(), url = ahead.pop()
   fetching++
-  image.onload = () => { fetching--; remember(url); fetchNext() }
-  image.onerror = () => { fetching--; fetchNext() }
-  image.src = url
+  picture.onload = () => { fetching--; remember(url); fetchNext() }
+  picture.onerror = () => { fetching--; fetchNext() }
+  picture.src = url
 }
 
 /** Has the server make pictures before anyone asks for them, one at a time and only while nothing else happens. It keeps them, so this is done once. */

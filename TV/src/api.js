@@ -38,6 +38,27 @@ export function addresses(text) {
   return hasPort ? [`http://${typed}`, `https://${typed}`] : [`http://${host}:8096${path}`, `https://${typed}`, `http://${typed}`]
 }
 
+// What pages use of a title. Servers send several times as much, and all of it is compared and kept.
+const KEPT = ['Id', 'Name', 'Type', 'CollectionType', 'SeriesId', 'SeriesName', 'SeasonId', 'IndexNumber', 'ParentIndexNumber', 'ProductionYear', 'EndDate', 'Status', 'Overview', 'RunTimeTicks', 'LocationType', 'ExtraType', 'OfficialRating', 'Taglines', 'Role',
+  'ImageTags', 'PrimaryImageTag', 'SeriesPrimaryImageTag', 'ParentPrimaryImageItemId', 'ParentPrimaryImageTag', 'ParentBackdropItemId', 'ParentThumbItemId', 'ParentThumbImageTag', 'ParentLogoItemId', 'ParentLogoImageTag']
+const MARKS = ['Played', 'IsFavorite', 'PlaybackPositionTicks', 'UnplayedItemCount']
+function pick(from, keys) {
+  const to = {}
+  for (const key of keys) if (from[key] != null) to[key] = from[key]
+  return to
+}
+export function trim(item) {
+  const to = pick(item, KEPT), blurs = item.ImageBlurHashes
+  if (item.UserData) to.UserData = pick(item.UserData, MARKS)
+  // Only the first of several is ever shown.
+  for (const key of ['BackdropImageTags', 'ParentBackdropImageTags']) if (item[key] && item[key].length) to[key] = item[key].slice(0, 1)
+  if (blurs && (blurs.Primary || blurs.Backdrop)) to.ImageBlurHashes = { Primary: blurs.Primary, Backdrop: blurs.Backdrop && pick(blurs.Backdrop, (to.BackdropImageTags || []).concat(to.ParentBackdropImageTags || [])) }
+  if (item.CurrentProgram) to.CurrentProgram = { Name: item.CurrentProgram.Name }
+  if (item.People) to.People = item.People.map(trim)
+  return to
+}
+const trimAll = (list) => (list || []).map(trim)
+
 export class Client {
   /** `account` has the server's address and version, and the user's id and token once there is one. */
   constructor(account) {
@@ -88,18 +109,21 @@ export class Client {
 
   // Browsing
 
-  async views() { return (await (this.isModern ? this.get('/UserViews', { userId: this.user }) : this.get(`/Users/${this.user}/Views`))).Items }
+  async views() { return trimAll((await (this.isModern ? this.get('/UserViews', { userId: this.user }) : this.get(`/Users/${this.user}/Views`))).Items) }
   async resume() {
     const query = { limit: 20, mediaTypes: 'Video', fields: ROW, enableImageTypes: IMAGES, recursive: true, userId: this.isModern ? this.user : null }
-    return (await this.get(this.isModern ? '/UserItems/Resume' : `/Users/${this.user}/Items/Resume`, query)).Items
+    return trimAll((await this.get(this.isModern ? '/UserItems/Resume' : `/Users/${this.user}/Items/Resume`, query)).Items)
   }
   async nextUp(seriesId) {
-    return (await this.get('/Shows/NextUp', { userId: this.user, seriesId, limit: seriesId ? 1 : 20, fields: ROW, enableImageTypes: IMAGES, enableResumable: this.isModern ? false : null, disableFirstEpisode: true })).Items
+    return trimAll((await this.get('/Shows/NextUp', { userId: this.user, seriesId, limit: seriesId ? 1 : 20, fields: ROW, enableImageTypes: IMAGES, enableResumable: this.isModern ? false : null, disableFirstEpisode: true })).Items)
   }
-  latest(parentId) {
-    return this.get(this.isModern ? '/Items/Latest' : `/Users/${this.user}/Items/Latest`, { parentId, limit: 20, fields: ROW, enableImageTypes: IMAGES, userId: this.isModern ? this.user : null })
+  async latest(parentId) {
+    return trimAll(await this.get(this.isModern ? '/Items/Latest' : `/Users/${this.user}/Items/Latest`, { parentId, limit: 20, fields: ROW, enableImageTypes: IMAGES, userId: this.isModern ? this.user : null }))
   }
-  items(query) { return this.get('/Items', Object.assign({ userId: this.user, enableImageTypes: IMAGES, fields: GRID }, query)) }
+  async items(query) {
+    const all = await this.get('/Items', Object.assign({ userId: this.user, enableImageTypes: IMAGES, fields: GRID }, query))
+    return { Items: trimAll(all.Items), TotalRecordCount: all.TotalRecordCount }
+  }
   /** A title's page and its player both ask for this at about the same time, so they share one answer. */
   item(id) {
     const known = this.asked.get(id)
@@ -112,16 +136,16 @@ export class Client {
   }
   /** Something about a title has changed, such as how far it was watched. */
   forget() { this.asked.clear() }
-  async seasons(id) { return (await this.get(`/Shows/${id}/Seasons`, { userId: this.user, fields: GRID, isMissing: false })).Items }
-  async episodes(id, seasonId) { return (await this.get(`/Shows/${id}/Episodes`, { userId: this.user, seasonId, fields: 'Overview,PrimaryImageAspectRatio', isMissing: false })).Items }
-  async similar(id) { return (await this.get(`/Items/${id}/Similar`, { userId: this.user, limit: 16, fields: GRID })).Items }
+  async seasons(id) { return trimAll((await this.get(`/Shows/${id}/Seasons`, { userId: this.user, fields: GRID, isMissing: false })).Items) }
+  async episodes(id, seasonId) { return trimAll((await this.get(`/Shows/${id}/Episodes`, { userId: this.user, seasonId, fields: 'Overview,PrimaryImageAspectRatio', isMissing: false })).Items) }
+  async similar(id) { return trimAll((await this.get(`/Items/${id}/Similar`, { userId: this.user, limit: 16, fields: GRID })).Items) }
   async extras(id) {
     const list = await (this.isModern ? this.get(`/Items/${id}/SpecialFeatures`, { userId: this.user }) : this.get(`/Users/${this.user}/Items/${id}/SpecialFeatures`))
-    return Array.isArray(list) ? list : list.Items || []
+    return trimAll(Array.isArray(list) ? list : list.Items)
   }
   async genres(parentId, types) { return (await this.get('/Genres', { userId: this.user, parentId, includeItemTypes: types, sortBy: 'SortName', enableTotalRecordCount: false })).Items }
-  async people(searchTerm) { return (await this.get('/Persons', { userId: this.user, searchTerm, limit: 12 })).Items }
-  async channels() { return (await this.get('/LiveTv/Channels', { userId: this.user, addCurrentProgram: true, enableFavoriteSorting: true, fields: 'PrimaryImageAspectRatio,ChannelInfo', enableUserData: true })).Items }
+  async people(searchTerm) { return trimAll((await this.get('/Persons', { userId: this.user, searchTerm, limit: 12 })).Items) }
+  async channels() { return trimAll((await this.get('/LiveTv/Channels', { userId: this.user, addCurrentProgram: true, enableFavoriteSorting: true, fields: 'PrimaryImageAspectRatio,ChannelInfo', enableUserData: true })).Items) }
   async remoteImages(id) { return (await this.get(`/Items/${id}/RemoteImages`, null, 40000)).Images || [] }
 
   // Marks
