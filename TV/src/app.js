@@ -3,6 +3,7 @@ import { Client } from './api.js'
 import * as art from './art.js'
 import { arrive, depart, quiet } from './motion.js'
 import { h, Message } from './ui.js'
+import { refresh } from './remembered.js'
 import { forgetPages, read, remove, write } from './store.js'
 
 export const app = { client: null, account: null, libraries: [], pages: [], player: null, home: null, pressedAt: 0 }
@@ -73,6 +74,7 @@ export function useAccount(account) {
   app.client = account ? new Client(account) : null
   app.libraries = account ? read(`page views ${account.user}`) || [] : []
   art.useClient(app.client)
+  if (account) refresh()
 }
 
 export function saveAccount(account) {
@@ -81,8 +83,9 @@ export function saveAccount(account) {
 }
 
 export async function signOut() {
-  const { client } = app
+  const { client, account } = app
   remove('account')
+  if (account) remove(`remembered ${account.user}`)
   forgetPages()
   useAccount(null)
   if (client) try { await client.signOut() } catch (e) { /* The server forgets the TV by itself in time. */ }

@@ -3,6 +3,7 @@ import { arrive, depart, move } from './motion.js'
 import { app, changed, close as closePage, open as openPage, serverName, top, trouble } from './app.js'
 import * as art from './art.js'
 import { TICKS } from './api.js'
+import { unhide } from './remembered.js'
 import { prefs, setPref } from './store.js'
 import * as text from './text.js'
 import { Buttons, button, h, icon, picture, put } from './ui.js'
@@ -49,7 +50,7 @@ export function ready(item, opens, isQuiet) {
 export async function still(ms) { for (let left; (left = app.pressedAt + ms - Date.now()) > 0;) await new Promise((resolve) => setTimeout(resolve, left)) }
 
 let leaving = null
-/** Lets go of what was opened ahead. That holds up the TV for a quarter of a second, so it waits until nothing moves. */
+/** Lets go of what was opened ahead. That holds up the TV for a quarter of a second, so it waits until nobody is likely to press anything. The next one to be opened takes its place anyway. */
 export function drop(isAtOnce) {
   const old = warm
   warm = null
@@ -58,7 +59,7 @@ export function drop(isAtOnce) {
     const { engine } = old
     leaving = engine
     engine.on = { ready() {}, playing() {}, waiting() {}, ended() {}, failed() {} }
-    if (!isAtOnce) still(700).then(() => { if (leaving === engine) leave() })
+    if (!isAtOnce) still(4000).then(() => { if (leaving === engine) leave() })
   }
   if (isAtOnce) leave()
 }
@@ -193,7 +194,7 @@ export class Player {
     keepAwake(true)
     this.drawState()
     this.drawTime()
-    if (!this.isReported) { this.isReported = true; this.reportedAt = Date.now(); report(this.session, 'start', { time: this.now, isPaused: false }) }
+    if (!this.isReported) { this.isReported = true; this.reportedAt = Date.now(); report(this.session, 'start', { time: this.now, isPaused: false }); unhide(this.session.item) }
     if (this.isLive && !this.wasShown) { this.wasShown = true; this.show('time') }
   }
   failed() {

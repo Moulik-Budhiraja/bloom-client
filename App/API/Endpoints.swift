@@ -115,12 +115,32 @@ extension JellyfinClient {
         return result.items
     }
 
-    func latest(in parent: String?, limit: Int = 20) async throws -> [Item] {
-        var query: Query = [
-            "parentId": parent, "limit": "\(limit)", "fields": Self.rowFields, "enableImageTypes": Self.imageTypes,
-        ]
-        if isModern { query["userId"] = userID }
-        return try await get(isModern ? "/Items/Latest" : "/Users/\(userID)/Items/Latest", query)
+    /// The newest things in a library, watched or not. The server's own list leaves out what's been watched unless someone finds the setting for it.
+    func latest(in library: Item, limit: Int = 30) async throws -> [Item] {
+        if let (type, sort) = ["movies": ("Movie", "DateCreated,SortName"), "tvshows": ("Series", "DateLastContentAdded,SortName")][library.collectionType ?? ""] {
+            return try await items([
+                "parentId": library.id, "includeItemTypes": type, "recursive": "true", "sortBy": sort, "sortOrder": "Descending",
+                "limit": "\(limit)", "fields": Self.rowFields, "collapseBoxSetItems": "false", "enableTotalRecordCount": "false",
+            ]).items
+        }
+        @Sendable func list(played: Bool) async throws -> [Item] {
+            var query: Query = [
+                "parentId": library.id, "limit": "\(limit)", "fields": Self.rowFields + ",DateCreated,DateLastMediaAdded", "enableImageTypes": Self.imageTypes, "isPlayed": "\(played)",
+            ]
+            if isModern { query["userId"] = userID }
+            return try await get(isModern ? "/Items/Latest" : "/Users/\(userID)/Items/Latest", query)
+        }
+        async let fresh = list(played: false)
+        async let played = list(played: true)
+        return try await Self.newest(fresh + played, limit: limit)
+    }
+
+    /// One list out of several, with the newest first. An album or a folder is as new as the last thing in it.
+    static func newest(_ items: [Item], limit: Int) -> [Item] {
+        func date(_ item: Item) -> String { max(item.dateCreated ?? "", item.dateLastMediaAdded ?? "") }
+        var seen = Set<String>()
+        return Array(items.filter { seen.insert($0.id).inserted }.enumerated()
+            .sorted { (date($1.element), $0.offset) < (date($0.element), $1.offset) }.prefix(limit).map(\.element))
     }
 
     func items(_ query: Query) async throws -> ItemsResult {
@@ -256,6 +276,16 @@ extension JellyfinClient {
     func setFavorite(_ favorite: Bool, _ id: String) async throws {
         let path = isModern ? "/UserFavoriteItems/\(id)" : "/Users/\(userID)/FavoriteItems/\(id)"
         try await data(favorite ? "POST" : "DELETE", path, isModern ? ["userId": userID] : [:])
+    }
+
+    /// Where to carry on from. Setting it to the start takes the item out of what's being watched and changes nothing else.
+    func setPosition(_ ticks: Int64, _ id: String) async throws {
+        if isModern {
+            struct Body: Encodable { let playbackPositionTicks: Int64 }
+            try await post("/UserItems/\(id)/UserData", ["userId": userID], body: Body(playbackPositionTicks: ticks))
+        } else {
+            try await data("DELETE", "/Users/\(userID)/PlayingItems/\(id)", ["positionTicks": "\(ticks)"])
+        }
     }
 
     func delete(_ id: String) async throws { try await data("DELETE", "/Items/\(id)") }

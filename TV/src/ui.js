@@ -100,7 +100,10 @@ export class Buttons {
   /** Marks the ones that are on. */
   refresh() { for (const b of this.list) if (b.isOn) b.el.classList.toggle('on', !!b.isOn()) }
   get x() { return middle(this.list[this.at].el) }
+  /** What holding OK does, for those that have something. */
+  get hold() { const button = this.list[this.at]; return button && button.hold }
   key(key) {
+    if (key === 'hold' && this.hold) { this.hold(); return true }
     if (key === 'ok') { this.list[this.at].run(); return true }
     const to = this.at + (key === 'left' ? -1 : key === 'right' ? 1 : 0)
     if (to === this.at) return false
@@ -214,6 +217,8 @@ export class Row {
     if (old) old.forEach(discard)
     if (this.hasFocus && items.length) this.focus()
   }
+  /** Goes back to its start, for something else to be shown in it. */
+  rewind() { if (this.at || this.shift) { this.at = 0; this.shift = 0; this.wasHere = false; this.place(true) } }
   wake() { if (this.isAsleep) { this.isAsleep = false; this.render() } }
   /** Draws nothing more, and stops waiting for pictures. */
   release() { this.isOver = true; this.cards.forEach(giveUp) }
@@ -451,6 +456,19 @@ export class Page {
     return true
   }
   // What a page can add: shown(), hidden(), back(), closed()
+}
+
+/** What can be done to a title, one under the other over the page it's on. */
+export class Menu extends Page {
+  /** `list` has a name and what it does for each. */
+  constructor(title, line, list, close) {
+    super('menu')
+    this.scroll.appendChild(h('h1', '', title))
+    this.scroll.appendChild(h('p', 'quiet', line || ' '))
+    // The page is back before anything on it changes.
+    for (const [name, run] of list.filter(Boolean)) this.add(new Buttons([button(name, () => { close(); run() })]))
+  }
+  reveal() { /* All of it is on the screen. */ }
 }
 
 /** A few words in the middle of the screen, with what can be done about it. */

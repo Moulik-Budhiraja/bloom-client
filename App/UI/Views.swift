@@ -66,6 +66,8 @@ struct Card {
     /// What it's among, for photos and songs that lead on to the next one.
     var context: () -> [Item] = { [] }
     var action: (() -> Void)?
+    /// Told when it's opened or played, before that happens.
+    var opened: (() -> Void)?
     var extra: [ItemAction] = []
     var isFromTop = false
     /// Shows its name even where posters go without.
@@ -85,6 +87,7 @@ struct Card {
 
     @MainActor func tap(picture: Bool, _ model: AppModel) {
         if hasMenu, Platform.isSelecting || !model.selection.isEmpty { return model.toggleSelection(item) }
+        opened?()
         if picture, let action { return action() }
         if picture, plays { return model.play(item) }
         if item.isPhoto { return model.photo = PhotoShow(items: context().filter { $0.isPhoto }, item: item) }
@@ -216,8 +219,7 @@ struct ItemMenu: View {
 
     var body: some View {
         if items.count == 1 {
-            ForEach(model.actions(for: items[0], plays: plays)) { entry($0) }
-            if !extra.isEmpty { Divider(); ForEach(extra) { entry($0) } }
+            ForEach(model.actions(for: items[0], plays: plays, extra: extra)) { entry($0) }
             if canSelect, model.selection.isEmpty { Divider(); Button("Select") { model.toggleSelection(items[0]) } }
         } else {
             ForEach(model.selectionActions) { entry($0) }

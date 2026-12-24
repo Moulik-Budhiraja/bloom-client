@@ -117,9 +117,17 @@ export class Client {
   async nextUp(seriesId) {
     return trimAll((await this.get('/Shows/NextUp', { userId: this.user, seriesId, limit: seriesId ? 1 : 20, fields: ROW, enableImageTypes: IMAGES, enableResumable: this.isModern ? false : null, disableFirstEpisode: true })).Items)
   }
-  async latest(parentId) {
-    return trimAll(await this.get(this.isModern ? '/Items/Latest' : `/Users/${this.user}/Items/Latest`, { parentId, limit: 20, fields: ROW, enableImageTypes: IMAGES, userId: this.isModern ? this.user : null }))
+  /** The newest things in a library, watched or not. The server's own list leaves out what's been watched unless someone finds the setting for it. */
+  async latest({ Id: parentId, CollectionType: kind }) {
+    const known = { movies: ['Movie', 'DateCreated,SortName'], tvshows: ['Series', 'DateLastContentAdded,SortName'] }[kind]
+    if (known) return (await this.items({ parentId, includeItemTypes: known[0], recursive: true, sortBy: known[1], sortOrder: 'Descending', limit: 30, fields: ROW, collapseBoxSetItems: false, enableTotalRecordCount: false })).Items
+    const list = (isPlayed) => this.get(this.isModern ? '/Items/Latest' : `/Users/${this.user}/Items/Latest`, { parentId, limit: 30, fields: `${ROW},DateCreated,DateLastMediaAdded`, enableImageTypes: IMAGES, isPlayed, userId: this.isModern ? this.user : null })
+    // An album or a folder is as new as the last thing in it.
+    const [fresh, played] = await Promise.all([list(false), list(true)]), date = (x) => [x.DateCreated || '', x.DateLastMediaAdded || ''].sort()[1]
+    const all = fresh.concat(played.filter((x) => !fresh.some((y) => y.Id === x.Id)))
+    return trimAll(all.map((item, i) => ({ item, i, date: date(item) })).sort((a, b) => (a.date === b.date ? a.i - b.i : a.date < b.date ? 1 : -1)).slice(0, 30).map((x) => x.item))
   }
+  async suggestions() { return trimAll((await this.get(this.isModern ? '/Items/Suggestions' : `/Users/${this.user}/Suggestions`, { type: 'Movie,Series', limit: 24, userId: this.isModern ? this.user : null })).Items) }
   async items(query) {
     const all = await this.get('/Items', Object.assign({ userId: this.user, enableImageTypes: IMAGES, fields: GRID }, query))
     return { Items: trimAll(all.Items), TotalRecordCount: all.TotalRecordCount }
@@ -152,6 +160,21 @@ export class Client {
 
   setPlayed(id, on) { this.forget(); return this.isModern ? this.send(on ? 'POST' : 'DELETE', `/UserPlayedItems/${id}`, { userId: this.user }) : this.send(on ? 'POST' : 'DELETE', `/Users/${this.user}/PlayedItems/${id}`) }
   setFavorite(id, on) { this.forget(); return this.isModern ? this.send(on ? 'POST' : 'DELETE', `/UserFavoriteItems/${id}`, { userId: this.user }) : this.send(on ? 'POST' : 'DELETE', `/Users/${this.user}/FavoriteItems/${id}`) }
+
+  /** Where to carry on from, in ticks. Setting it to the start takes the title out of what's being watched and changes nothing else. */
+  setPosition(id, ticks) {
+    this.forget()
+    if (this.isModern) return this.post(`/UserItems/${id}/UserData`, { PlaybackPositionTicks: ticks }, { userId: this.user })
+    return this.send('DELETE', `/Users/${this.user}/PlayingItems/${id}`, { positionTicks: ticks })
+  }
+
+  // Things kept with the account. See `remembered.js`.
+
+  async memory() {
+    const { CustomPrefs: kept } = await this.get('/DisplayPreferences/bloom', { userId: this.user, client: 'Bloom' })
+    try { return JSON.parse(kept.bloom) } catch (e) { return null }
+  }
+  saveMemory(memory) { return this.post('/DisplayPreferences/bloom', { Client: 'Bloom', CustomPrefs: { bloom: JSON.stringify(memory) } }, { userId: this.user, client: 'Bloom' }) }
 
   // Playing
 

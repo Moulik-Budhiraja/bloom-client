@@ -52,6 +52,7 @@ final class AppModel {
     let accounts: Accounts
     let playback: PlaybackManager
     let devices: Devices
+    let remembered: Remembered
 
     var libraries: [Item] = []
     private(set) var stack: [Page] = [Page(route: .home)]
@@ -70,6 +71,8 @@ final class AppModel {
     private(set) var collections: [Item] = []
     /// Watched and favourite states that changed since a list was loaded.
     private(set) var userData: [String: UserData] = [:]
+    /// What was just taken out of a row on the home page, until the server's list goes without it.
+    private(set) var withdrawn: Set<Withdrawal> = []
     /// Goes up when the server's library or someone's progress changes, so open pages reload.
     private(set) var revision = 0 { didSet { PageStore.shared.expire() } }
     private(set) var isOffline = false {
@@ -77,6 +80,9 @@ final class AppModel {
         didSet { if isOffline, !oldValue, !libraries.isEmpty { show("Can't reach \(accounts.current?.serverName ?? "the server").") } }
     }
     var user: User?
+
+    /// The library that's about to be shown with its newest first.
+    var newestFirst: String?
 
     var barMenu: BarMenu?
     var notice: Notice?
@@ -118,6 +124,8 @@ final class AppModel {
         accounts = Accounts(defaults: defaults)
         playback = PlaybackManager(preferences: preferences)
         devices = Devices()
+        remembered = Remembered(defaults: defaults)
+        playback.onStart = { [weak self] in self?.started($0) }
         playback.onLibraryChange = { [weak self] in self?.libraryChanged() }
         devices.model = self
         ImageLoader.screen = Platform.longestSide
@@ -136,6 +144,7 @@ final class AppModel {
         socket?.stop()
         socket?.start()
         networkChanged()
+        remembered.refresh()
         libraryChanged()
     }
 
@@ -181,6 +190,7 @@ final class AppModel {
         socket?.stop()
         socket = nil
         playback.use(client)
+        remembered.use(client, account: accounts.current?.id)
         if let id = accounts.current?.id, id == openAccount {
             await loadAccount()
             if !Task.isCancelled { revision += 1 }
@@ -197,6 +207,7 @@ final class AppModel {
         playlists = []
         collections = []
         userData = [:]
+        withdrawn = []
         selection = []
         user = nil
         barMenu = nil
@@ -354,6 +365,12 @@ final class AppModel {
         withAnimation(turning) { stack.removeAll { $0.route == .nowPlaying } }
     }
 
+    /// Opens a library with its newest first, where the row of what was just added goes on.
+    func jumpToNewest(_ library: Item) {
+        newestFirst = library.id
+        jump(to: Self.place(library))
+    }
+
     /// Goes straight to one of the places in the bar.
     func jump(to route: Route) {
         Stopwatch.begin("jump")
@@ -496,6 +513,85 @@ final class AppModel {
         }
     }
 
+    // MARK: Taking things out of the rows on the home page
+
+    enum HomeRow: String { case watching = "Continue watching", next = "Next up", listening = "Continue listening" }
+    struct Withdrawal: Hashable { var item: String; var row: HomeRow }
+
+    func isShown(_ item: Item, in row: HomeRow) -> Bool {
+        !withdrawn.contains(Withdrawal(item: item.id, row: row)) && !(row == .next && remembered.isHidden(item))
+    }
+
+    func withdrawing(_ item: Item, from row: HomeRow) -> [ItemAction] { [ItemAction(title: "Remove from \(row.rawValue)") { self.withdraw(item, from: row) }] }
+
+    func withdraw(_ item: Item, from row: HomeRow) {
+        // What's left of a half-watched episode would only move over to the row below.
+        let hides = row == .next || item.type == "Episode", place = Withdrawal(item: item.id, row: row), before = data(item)
+        withAnimation(Motion.arrive) {
+            // What's hidden needs nothing more, and comes back by itself when its show is watched.
+            if row != .next { withdrawn.insert(place) }
+            if hides { remembered.change { $0.hide(item) } }
+            if row != .next { setPosition(0, item) }
+        }
+        let clearing = row == .next ? nil : Task { () -> [Item] in
+            do {
+                let copies = await copies(of: item)
+                for copy in copies { try await client?.setPosition(0, copy.id) }
+                libraryChanged()
+                return copies
+            } catch {
+                restore(item, place, before, hides: hides)
+                show("The server didn't save that.")
+                return []
+            }
+        }
+        show("Removed from \(row.rawValue)", answers: [.init(title: "Undo") {
+            self.restore(item, place, before, hides: hides)
+            guard let clearing else { return }
+            Task {
+                do {
+                    for copy in await clearing.value { try await self.client?.setPosition(copy.userData?.playbackPositionTicks ?? 0, copy.id) }
+                    self.libraryChanged()
+                } catch { self.show("The server didn't save that.") }
+            }
+        }], for: 7)
+    }
+
+    private func restore(_ item: Item, _ place: Withdrawal, _ before: UserData?, hides: Bool) {
+        withAnimation(Motion.arrive) {
+            withdrawn.remove(place)
+            userData[item.id] = before
+            if hides { remembered.change { $0.unhide(item) } }
+        }
+    }
+
+    private func setPosition(_ ticks: Int64, _ item: Item) {
+        var data = data(item) ?? UserData()
+        data.playbackPositionTicks = ticks
+        data.playedPercentage = nil
+        userData[item.id] = data
+    }
+
+    /// Jellyfin 10.8 keeps a place for every file of a title, and the home page shows one of them.
+    private func copies(of item: Item) async -> [Item] {
+        var own = item
+        own.userData = data(item).flatMap { ($0.playbackPositionTicks ?? 0) > 0 ? $0 : nil } ?? item.userData
+        guard let client, !client.isModern, let all = try? await client.resume(mediaType: item.isAudio ? "Audio" : "Video", limit: 100) else { return [own] }
+        return [own] + all.filter { $0.id != item.id && HomePage.isSameTitle($0, item) }
+    }
+
+    /// The home page has a new list, so there's no need to leave out what it doesn't have.
+    func settle(_ row: HomeRow, _ items: [Item]) {
+        let left = withdrawn.filter { place in place.row != row || items.contains { $0.id == place.item } }
+        if left != withdrawn { withdrawn = left }
+    }
+
+    /// Watching something puts it, or the show it's from, back where it was.
+    private func started(_ item: Item) {
+        remembered.change { $0.unhide(item) }
+        withdrawn = withdrawn.filter { $0.item != item.id }
+    }
+
     /// Reloads open pages soon. Changes arrive in bursts, so wait for a quiet moment.
     func libraryChanged() {
         reloadTask?.cancel()
@@ -511,11 +607,12 @@ final class AppModel {
 
     // MARK: Messages
 
-    func show(_ text: String, answers: [Notice.Answer] = []) {
+    /// - Parameter seconds: how long it stays. A question waits for its answer unless it has one.
+    func show(_ text: String, answers: [Notice.Answer] = [], for seconds: Double? = nil) {
         present(Notice(text: text, answers: answers))
-        guard answers.isEmpty else { return }
+        guard let seconds = seconds ?? (answers.isEmpty ? 3.2 : nil) else { return }
         noticeTask = Task {
-            try? await Task.sleep(for: .seconds(3.2))
+            try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
             dismissNotice()
         }
@@ -538,7 +635,8 @@ final class AppModel {
     // MARK: What can be done to an item
 
     /// A card that plays when it's pressed (`plays`) has no other sure way to its page than its name.
-    func actions(for item: Item, onPage: Bool = false, plays: Bool = false) -> [ItemAction] {
+    /// - Parameter extra: what only makes sense where the item is shown. It goes above the longer list of things that are always there.
+    func actions(for item: Item, onPage: Bool = false, plays: Bool = false, extra: [ItemAction] = []) -> [ItemAction] {
         var list: [ItemAction] = []
         let isMedia = item.isVideo || item.isAudio || item.isPlayableFolder
         if !onPage, isMedia || item.isChannel || item.isBook {
@@ -570,6 +668,7 @@ final class AppModel {
                 list.append(ItemAction(title: item.isBook ? (played ? "Mark as unread" : "Mark as read") : played ? "Mark as unwatched" : "Mark as watched") { self.setPlayed(!played, item) })
             }
         }
+        list += extra
         if !onPage {
             let favorite = isFavorite(item)
             list.append(ItemAction(title: favorite ? "Remove from favorites" : "Add to favorites") { self.setFavorite(!favorite, item) })

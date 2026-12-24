@@ -81,6 +81,7 @@ final class PlaybackManager {
     let sync = SyncPlay()
     /// Called when a watched state or resume point changes, so lists can refresh.
     @ObservationIgnored var onLibraryChange: (() -> Void)?
+    @ObservationIgnored var onStart: ((Item) -> Void)?
 
     @ObservationIgnored private var originalOrder: [QueueEntry] = []
     @ObservationIgnored private var playSession: String?
@@ -1442,6 +1443,7 @@ final class PlaybackManager {
         reportedStart = true
         lastReport = .now
         send("/Sessions/Playing", makeReport(full: true))
+        if let item { onStart?(item) }
     }
 
     func report() {

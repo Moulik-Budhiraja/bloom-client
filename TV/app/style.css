@@ -8,7 +8,8 @@ html.plays,html.plays body{background:transparent}
 #plane{display:none}html.tizen #plane{display:block}
 #pages,.page{position:absolute;left:0;top:0;width:1920px;height:1080px;overflow:hidden}
 html.plays #pages .page{display:none}
-.page{background:var(--ground)}
+/* Always a layer of its own. Without that the TV draws all of a page again when it starts to fade, art and all. */
+.page{background:var(--ground);will-change:opacity}
 .page.away{display:none}
 .scroll{position:absolute;left:0;top:0;width:1920px;padding:0 90px 60px;-webkit-transition:-webkit-transform var(--move);transition:transform var(--move);will-change:transform}
 h1{font-size:56px;line-height:64px;font-weight:600;letter-spacing:-.022em}
@@ -73,6 +74,15 @@ h2{font-size:34px;line-height:42px;font-weight:600;letter-spacing:-.012em}
 .settings .buttons{height:76px;margin-bottom:16px}.settings .label{width:486px;-webkit-flex:none;flex:none;font-size:30px;line-height:38px;color:var(--ink)}
 .settings .clip{width:1280px;margin-right:0}
 .settings .button{color:rgba(236,234,230,.56);font-weight:500}.settings .button.on{color:var(--ink);font-weight:600}.settings .button.f{color:var(--dark)}
+
+.recent{margin:-14px 0 34px}.recent .button .icon{width:30px;height:30px;margin:0 14px 0 -4px}
+
+/* what can be done to a title, over the page it's on */
+.menu{background:-webkit-linear-gradient(left,rgba(13,14,15,.97) 34%,rgba(13,14,15,.7));background:linear-gradient(90deg,rgba(13,14,15,.97) 34%,rgba(13,14,15,.7))}
+.menu .scroll{height:1080px;padding-bottom:0;display:-webkit-flex;display:flex;-webkit-flex-direction:column;flex-direction:column;-webkit-justify-content:center;justify-content:center}
+.menu p{font-size:30px;line-height:42px;margin:10px 0 42px}
+.menu .buttons .clip{height:80px}.menu .buttons{margin-bottom:6px}
+.menu .button{height:80px;border-radius:40px;font-size:34px;line-height:42px;color:var(--ink)}.menu .button.f{color:var(--dark)}
 
 /* a few words in the middle */
 .middle .scroll,.message .scroll{height:1080px;padding-bottom:0;display:-webkit-flex;display:flex;-webkit-flex-direction:column;flex-direction:column;-webkit-align-items:center;align-items:center;-webkit-justify-content:center;justify-content:center;text-align:center}

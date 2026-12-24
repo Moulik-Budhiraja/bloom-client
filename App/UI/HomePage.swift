@@ -25,7 +25,7 @@ struct HomePage: View {
     var body: some View {
         PageScroll {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
-                if let data = home.value, !data.isEmpty {
+                if let data = home.value.map(shown), !data.isEmpty {
                     RowStack(lines(data)) { row($0, data) }
                 } else if let failure = home.failure {
                     EmptyMessage(text: failure, button: "Try again") { model.libraryChanged() }.padding(.horizontal, metrics.margin)
@@ -50,6 +50,15 @@ struct HomePage: View {
         }
     }
 
+    /// Without what was taken out of it.
+    private func shown(_ data: HomeData) -> HomeData {
+        var data = data
+        data.resume.removeAll { !model.isShown($0, in: .watching) }
+        data.next.removeAll { !model.isShown($0, in: .next) }
+        data.listen.removeAll { !model.isShown($0, in: .listening) }
+        return data
+    }
+
     private enum Line: Identifiable {
         case resume, next, recording, onNow, listen
         case latest(HomeData.Shelf)
@@ -70,19 +79,19 @@ struct HomePage: View {
 
     @ViewBuilder private func row(_ line: Line, _ data: HomeData) -> some View {
         switch line {
-        case .resume: Row(data: data.resume, cellWidth: metrics.wide, label: { RowTitle("Continue watching") }) { .watch($0, width: metrics.wide, model) }
-        case .next: Row(data: data.next, cellWidth: metrics.still, label: { RowTitle("Next up") }) { .watch($0, width: metrics.still, model) }
+        case .resume: Row(data: data.resume, cellWidth: metrics.wide, label: { RowTitle("Continue watching") }) { .watch($0, width: metrics.wide, model, extra: model.withdrawing($0, from: .watching)) }
+        case .next: Row(data: data.next, cellWidth: metrics.still, label: { RowTitle("Next up") }) { .watch($0, width: metrics.still, model, extra: model.withdrawing($0, from: .next)) }
         case let .latest(shelf):
             let shape = Artwork.shape(shelf.items[0]), width = metrics.card(shape)
             Row(data: shelf.items, cellWidth: width, label: {
-                Button { model.jump(to: AppModel.place(shelf.library)) } label: { RowTitle("Recently added in \(shelf.library.title)") }.buttonStyle(PlainPress(scale: 1))
+                Button { model.jumpToNewest(shelf.library) } label: { RowTitle("Recently added in \(shelf.library.title)") }.buttonStyle(PlainPress(scale: 1))
             }) { item in Card(item: item, shape: shape, width: width, subtitle: Self.latestLine(item)) }
         case .recording: Row(data: data.recording, cellWidth: metrics.still, label: { RowTitle("Recording now") }) { Card(item: $0, shape: .wide, width: metrics.still, plays: true) }
         case .onNow:
             Row(data: data.onNow, cellWidth: metrics.still, label: { RowTitle("On now") }) { item in
                 Card(item: item, shape: .wide, width: metrics.still, subtitle: item.channelName, plays: true, action: { if let id = item.channelId { model.play(Item(id: id, name: item.channelName, type: "TvChannel")) } })
             }
-        case .listen: Row(data: data.listen, cellWidth: metrics.square, label: { RowTitle("Continue listening") }) { Card(item: $0, shape: .square, width: metrics.square, plays: true) }
+        case .listen: Row(data: data.listen, cellWidth: metrics.square, label: { RowTitle("Continue listening") }) { Card(item: $0, shape: .square, width: metrics.square, plays: true, extra: model.withdrawing($0, from: .listening)) }
         }
     }
 
@@ -101,7 +110,7 @@ struct HomePage: View {
             for (place, library) in libraries.enumerated() where !["livetv", "boxsets", "playlists", "folders"].contains(library.collectionType ?? "") {
                 let index = (order[library.collectionType ?? ""] ?? 2) * 1000 + place
                 group.addTask {
-                    let items = (try? await client.latest(in: library.id)) ?? []
+                    let items = (try? await client.latest(in: library)) ?? []
                     return (index, items.isEmpty ? nil : HomeData.Shelf(library: library, items: items))
                 }
             }
@@ -113,16 +122,21 @@ struct HomePage: View {
 
     /// Jellyfin 10.8 lists a title once for each of its files that was started, and again for the title itself. The one with the progress is the one to carry on.
     nonisolated static func withoutVersions(_ items: [Item]) -> [Item] {
-        func key(_ item: Item) -> [String] { item.type == "Episode" ? [item.seriesId ?? item.seriesName ?? item.id, "\(item.parentIndexNumber ?? -1)", "\(item.indexNumber ?? -1)"] : [item.type ?? "", item.title, "\(item.productionYear ?? 0)"] }
         var best: [[String]: Item] = [:], order: [[String]] = []
         for item in items {
-            let key = item.type == "Episode" && item.indexNumber == nil ? [item.id] : key(item)
+            let key = titleKey(item)
             if let other = best[key] {
                 if (other.userData?.playbackPositionTicks ?? 0) == 0, (item.userData?.playbackPositionTicks ?? 0) > 0 { best[key] = item }
             } else { best[key] = item; order.append(key) }
         }
         return order.compactMap { best[$0] }
     }
+
+    private nonisolated static func titleKey(_ item: Item) -> [String] {
+        guard item.type == "Episode" else { return [item.type ?? "", item.title, "\(item.productionYear ?? 0)"] }
+        return item.indexNumber == nil ? [item.id] : [item.seriesId ?? item.seriesName ?? item.id, "\(item.parentIndexNumber ?? -1)", "\(item.indexNumber ?? -1)"]
+    }
+    nonisolated static func isSameTitle(_ a: Item, _ b: Item) -> Bool { titleKey(a) == titleKey(b) }
 
     /// What's further along the rows, then the other places.
     private func prefetch() {
@@ -153,13 +167,17 @@ struct HomePage: View {
             return HomeData(resume: resumed, next: try await next.filter { !seen.contains($0.id) }, listen: await listen ?? [], latest: shelves,
                             recording: await recording ?? [], onNow: await onNow ?? [])
         }
+        guard !Task.isCancelled, home.failure == nil, let data = home.value else { return }
+        model.settle(.watching, data.resume)
+        model.settle(.next, data.next)
+        model.settle(.listening, data.listen)
     }
 }
 
 extension Card {
     /// A film or episode to carry on with. The picture plays it and the name opens it.
-    @MainActor static func watch(_ item: Item, width: CGFloat, _ model: AppModel) -> Card {
-        Card(item: item, shape: .wide, width: width, title: item.type == "Episode" ? item.seriesName ?? item.title : item.title, subtitle: line(item, model), plays: true)
+    @MainActor static func watch(_ item: Item, width: CGFloat, _ model: AppModel, extra: [ItemAction] = []) -> Card {
+        Card(item: item, shape: .wide, width: width, title: item.type == "Episode" ? item.seriesName ?? item.title : item.title, subtitle: line(item, model), plays: true, extra: extra)
     }
 
     @MainActor private static func line(_ item: Item, _ model: AppModel) -> String {

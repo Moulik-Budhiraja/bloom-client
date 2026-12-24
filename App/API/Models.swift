@@ -33,6 +33,7 @@ struct Item: Codable, Identifiable, Hashable, Sendable {
     var container: String?
     var path: String?
     var dateCreated: String?
+    var dateLastMediaAdded: String?
     var locationType: String?
 
     var seriesName: String?

@@ -3,13 +3,14 @@ import assert from 'node:assert/strict'
 import { FakePlane, pictures, wait } from './setup.mjs'
 const { app, changed, load, start, useAccount } = await import('../src/app.js')
 const art = await import('../src/art.js')
-const { HomePage, LibraryPage } = await import('../src/pages.js')
+const { HomePage, LibraryPage, SearchPage } = await import('../src/pages.js')
 const { titleData, TitlePage } = await import('../src/title.js')
 const { Page, picture, Row, Grid } = await import('../src/ui.js')
 const { dots } = await import('../src/blur.js')
 const { trim } = await import('../src/api.js')
 const player = await import('../src/player.js')
-const { write } = await import('../src/store.js')
+const remembered = await import('../src/remembered.js')
+const { remove, write } = await import('../src/store.js')
 
 const account = { base: 'http://server', user: '12345678', token: 't', version: '12.1.0', userName: 'Someone' }
 const movies = (n, seen = []) => Array.from({ length: n }, (x, i) => ({ Id: `m${i}`, Name: `Movie ${i}`, Type: 'Movie', ImageTags: { Primary: 'p' }, UserData: { Played: seen.includes(i) } }))
@@ -85,12 +86,12 @@ test('home shows what it had last time without waiting, and asks for everything 
   write(`page views ${account.user}`, [library])
   write(`page home ${account.user}`, { resume: [], next: [], shelves: [{ id: 'lib', name: 'Movies', items: movies(8) }] })
   useAccount(account)
-  const asked = answer({ '/UserViews': () => ({ Items: [library] }), '/Items/Latest': () => movies(9) }, 20)
+  const asked = answer({ '/UserViews': () => ({ Items: [library] }), '/Items?': () => ({ Items: movies(9) }) }, 20)
   const page = new HomePage()
   start(page)
   assert.equal(page.rows.lib.items.length, 8)
   await wait(50)
-  assert.ok(asked.includes('GET /UserViews') && asked.includes('GET /Items/Latest'))
+  assert.ok(asked.includes('GET /UserViews') && asked.includes('GET /Items'))
   await wait(60)
   assert.equal(page.rows.lib.items.length, 9)
   assert.equal(page.line, page.rows.lib)
@@ -266,4 +267,170 @@ test('a library\u2019s page is made once, and starts at the top each time', asyn
   assert.notEqual(app.pages[1], first)
   start(new Page())
   useAccount(null)
+})
+
+// A server that keeps what it's told, for one account.
+function server({ version = '12.1.0', resume = [], next = [], refuses = false, more = {} } = {}) {
+  const kept = { memory: null, resume, next, sent: [], refuses }
+  remove(`remembered ${account.user}`)
+  for (const page of ['home', 'recent', 'suggestions']) remove(`page ${page} ${account.user}`)
+  globalThis.fetch = async (url, { method, body } = {}) => {
+    const path = url.replace(account.base, ''), reply = (value) => ({ ok: true, text: async () => (value === undefined ? '' : JSON.stringify(value)) })
+    await wait(3)
+    if (path.startsWith('/DisplayPreferences/bloom')) {
+      if (method === 'GET') return reply({ CustomPrefs: kept.memory ? { bloom: JSON.stringify(kept.memory) } : {} })
+      kept.memory = JSON.parse(JSON.parse(body).CustomPrefs.bloom)
+      return reply()
+    }
+    if (method !== 'GET') {
+      if (kept.refuses) return { ok: false, status: 500, text: async () => '' }
+      kept.sent.push([method, path, body && JSON.parse(body)])
+      const id = path.split('?')[0].split('/').find((x) => kept.resume.some((y) => y.Id === x))
+      kept.resume = kept.resume.filter((x) => x.Id !== id)
+      return reply()
+    }
+    if (/Resume\?/.test(path)) return reply({ Items: kept.resume })
+    if (path.startsWith('/Shows/NextUp')) return reply({ Items: kept.next })
+    const key = Object.keys(more).find((x) => path.startsWith(x))
+    return reply(key ? more[key](path) : { Items: [], TotalRecordCount: 0 })
+  }
+  useAccount(Object.assign({}, account, { version }))
+  app.libraries = []
+  changed()
+  return kept
+}
+const film = (id, name = id) => ({ Id: id, Name: name, Type: 'Movie', ProductionYear: 2020, RunTimeTicks: 1e10, UserData: { PlaybackPositionTicks: 5e9 } })
+const episode = (id, n) => ({ Id: id, Name: `Part ${n}`, Type: 'Episode', SeriesId: 'show', SeriesName: 'Show', ParentIndexNumber: 1, IndexNumber: n, RunTimeTicks: 1e10, UserData: { PlaybackPositionTicks: 5e9 } })
+const shownIn = (page, row) => (page.rows[row] ? page.rows[row].items.map((x) => x.Id) : [])
+const choose = (name) => { const menu = app.pages[app.pages.length - 1], line = menu.lines.find((x) => x.list[0].el.children.some((y) => y.words === name)); assert.ok(line, name); line.list[0].run() }
+
+for (const version of ['12.1.0', '10.8.10']) {
+  test(`something can leave Continue watching without being marked as watched, on ${version}`, async () => {
+    // 10.8 lists a title once for each file of it that was started.
+    const kept = server({ version, resume: version === '10.8.10' ? [film('a', 'Dune'), film('a2', 'Dune'), film('b')] : [film('a', 'Dune'), film('b')] })
+    const page = new HomePage()
+    start(page)
+    await wait(90)
+    assert.deepEqual(shownIn(page, 'resume'), ['a', 'b'])
+    page.ask(page.rows.resume.items[0], 'resume')
+    choose('Remove from Continue watching')
+    assert.equal(app.pages.length, 1)
+    assert.deepEqual(shownIn(page, 'resume'), ['b'])
+    await wait(120)
+    assert.deepEqual(shownIn(page, 'resume'), ['b'])
+    assert.deepEqual(kept.resume.map((x) => x.Id), ['b'])
+    if (version === '12.1.0') assert.deepEqual(kept.sent.map((x) => [x[0], x[1].split('?')[0], x[2]]), [['POST', '/UserItems/a/UserData', { PlaybackPositionTicks: 0 }]])
+    else assert.deepEqual(kept.sent.map((x) => x.slice(0, 2)), [['DELETE', '/Users/12345678/PlayingItems/a?positionTicks=0'], ['DELETE', '/Users/12345678/PlayingItems/a2?positionTicks=0']])
+    // Watching some of it again brings it back.
+    kept.resume = [film('a', 'Dune'), film('b')]
+    changed()
+    await page.load()
+    assert.deepEqual(shownIn(page, 'resume'), ['a', 'b'])
+    page.hidden()
+  })
+}
+
+test('what the server wouldn\u2019t take out of a row is back in it', async () => {
+  const kept = server({ resume: [episode('e1', 1), film('b')], refuses: true }), page = new HomePage()
+  start(page)
+  await wait(90)
+  page.ask(page.rows.resume.items[0], 'resume')
+  choose('Remove from Continue watching')
+  assert.deepEqual(shownIn(page, 'resume'), ['b'])
+  await wait(40)
+  assert.deepEqual(shownIn(page, 'resume'), ['e1', 'b'])
+  assert.equal(remembered.isHidden(episode('e1', 1)), false)
+  assert.deepEqual(kept.memory.hidden, [])
+  page.hidden()
+})
+
+test('an episode taken out doesn\u2019t move to Next up, and is back once its show is watched', async () => {
+  const kept = server({ resume: [episode('e1', 1)], next: [episode('x9', 9)] }), page = new HomePage()
+  start(page)
+  await wait(90)
+  page.ask(page.rows.resume.items[0], 'resume')
+  kept.next = [episode('e1', 1), episode('x9', 9)]
+  choose('Remove from Continue watching')
+  await wait(120)
+  assert.deepEqual(shownIn(page, 'resume'), [])
+  assert.deepEqual(shownIn(page, 'next'), ['x9'])
+  page.ask(page.rows.next.items[0], 'next')
+  choose('Remove from Next up')
+  assert.deepEqual(shownIn(page, 'next'), [])
+  await wait(40)
+  assert.deepEqual(kept.memory.hidden.map((x) => x.item), ['x9', 'e1'])
+  // Nothing about the episode itself changes.
+  assert.equal(kept.sent.length, 1)
+  remembered.unhide(episode('e2', 2))
+  await wait(40)
+  assert.deepEqual(kept.memory.hidden, [])
+  changed()
+  await page.load()
+  assert.deepEqual(shownIn(page, 'next'), ['e1', 'x9'])
+  page.hidden()
+})
+
+test('recent searches go on top of what another device left, newest first and once each', async () => {
+  const kept = server()
+  await remembered.refresh()
+  kept.memory = { recent: [{ words: 'from the phone' }], hidden: [{ item: 'h', show: 's' }] }
+  remembered.searched('dune')
+  remembered.searched('Alien')
+  remembered.searched('Dune')
+  await wait(40)
+  assert.deepEqual(kept.memory.recent.map((x) => x.words), ['Dune', 'Alien', 'from the phone'])
+  assert.deepEqual(kept.memory.hidden, [{ item: 'h', show: 's' }])
+  // What was opened stands in for the words that led to it.
+  remembered.opened(film('a', 'Dune: Part Two'), 'dune')
+  await wait(40)
+  assert.deepEqual(remembered.memory().recent.map(remembered.idOf), ['a', 'words/alien', 'words/from the phone'])
+  for (let i = 0; i < 20; i++) remembered.searched(`words ${i}`)
+  await wait(60)
+  assert.equal(kept.memory.recent.length, 12)
+  remembered.forget('words/words 19')
+  assert.equal(remembered.memory().recent[0].words, 'words 18')
+  remembered.forgetAll()
+  await wait(60)
+  assert.deepEqual(kept.memory.recent, [])
+  assert.equal(kept.memory.hidden.length, 1)
+})
+
+test('search opens on what was looked for before, and only brings the keyboard when there\u2019s nothing', async () => {
+  const kept = server({ more: { '/Items/Suggestions': () => ({ Items: movies(3) }), '/Items?': (path) => ({ Items: /ids=/.test(path) ? [film('a', 'Dune')] : [] }) } })
+  let typed = 0
+  const opened = () => { const page = new SearchPage(); page.input.el.focus = () => { typed++ }; page.input.el.blur = () => {}; start(page); return page }
+  opened()
+  assert.equal(typed, 1)
+  await wait(60)
+  kept.memory = { recent: [{ words: 'alien' }, { item: 'a', type: 'Movie', name: 'Dune' }, { item: 'song', type: 'Audio', name: 'A song' }], hidden: [] }
+  await remembered.refresh()
+  const page = opened()
+  assert.equal(typed, 1)
+  assert.deepEqual(shownIn(page, 'Recent'), ['a'])
+  assert.equal(page.wordLine.list.length, 1)
+  await wait(120)
+  assert.equal(page.rows.Recent.items[0].ProductionYear, 2020)
+  assert.deepEqual(shownIn(page, 'Suggested'), ['m0', 'm1', 'm2'])
+  page.key('ok')
+  assert.equal(typed, 2)
+  page.ask(page.rows.Recent.items[0])
+  choose('Remove from Recent')
+  assert.deepEqual(shownIn(page, 'Recent'), [])
+  await wait(40)
+  assert.deepEqual(kept.memory.recent.map(remembered.idOf), ['words/alien', 'song'])
+  page.focus(page.wordLine)
+  page.key('hold')
+  choose('Remove from Recent')
+  assert.equal(page.wordLine, null)
+  assert.equal(page.line, page.input)
+})
+
+test('what\u2019s been watched is still in recently added', async () => {
+  const asked = []
+  server({ more: { '/Items?': (path) => { asked.push(path); return { Items: movies(3, [0]) } }, '/Items/Latest': (path) => [/isPlayed=true/.test(path) ? Object.assign(film('new'), { DateCreated: '2026-02-01' }) : Object.assign(film('old'), { DateCreated: '2026-01-01' })] } })
+  assert.deepEqual((await app.client.latest({ Id: 'l', CollectionType: 'movies' })).map((x) => x.Id), ['m0', 'm1', 'm2'])
+  assert.ok(!/isPlayed|IsUnplayed/.test(asked[0]) && /sortBy=DateCreated/.test(asked[0]))
+  await app.client.latest({ Id: 'l', CollectionType: 'tvshows' })
+  assert.match(asked[1], /sortBy=DateLastContentAdded/)
+  assert.deepEqual((await app.client.latest({ Id: 'l', CollectionType: 'homevideos' })).map((x) => x.Id), ['new', 'old'])
 })

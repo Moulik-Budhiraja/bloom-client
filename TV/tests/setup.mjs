@@ -21,7 +21,7 @@ class FakeElement {
   setAttribute() {}
 }
 const element = (name) => new FakeElement(name)
-globalThis.document = { getElementById: element, createElement: element, createTextNode: () => element(), documentElement: element(), body: element(), addEventListener() {} }
+globalThis.document = { getElementById: element, createElement: element, createTextNode: (words) => Object.assign(element(), { words }), documentElement: element(), body: element(), addEventListener() {} }
 globalThis.requestAnimationFrame = (work) => setTimeout(work, 1)
 /** Pictures that arrive when a test says so. */
 export const pictures = []

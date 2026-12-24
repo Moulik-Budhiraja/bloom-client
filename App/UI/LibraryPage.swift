@@ -127,6 +127,8 @@ struct LibraryQuery: Sendable {
         if isOwn { query["parentId"] = library.id }
         // A song's sort name starts with its track number.
         if isMusic, tab == .songs { query["sortBy"] = options.sort.rawValue.replacingOccurrences(of: "SortName", with: "Name") }
+        // A show is as new as its newest episode, as it is on the home page.
+        if kind == "tvshows", options.sort == .added { query["sortBy"] = "DateLastContentAdded,SortName" }
         if isFolderView {
             // A folder's own order, with folders before the files next to them.
             query["sortBy"] = "IsFolder," + options.sort.rawValue
@@ -158,6 +160,8 @@ struct LibraryPage: View {
     @State private var options = LibraryOptions()
     @State private var filters: Filters?
     @State private var showsFilters = false
+    /// The order it was opened in from the home page. It only becomes the library's own once something is changed.
+    @State private var passing: LibraryOptions?
     @State private var isReady = false
     @State private var tab = MusicTab.albums
     @State private var place = GridPlace()
@@ -192,12 +196,21 @@ struct LibraryPage: View {
         }
         .task(id: library.id) {
             options = model.preferences.libraryOptions(key ?? library.id, account: account) ?? .usual(for: library)
+            showNewest()
             isReady = true
             await loadFilters()
         }
+        .onChange(of: model.newestFirst) { if isReady { showNewest() } }
         .task(id: loadKey) { await load() }
-        .onChange(of: options) { _, new in if isReady { model.preferences.setLibraryOptions(new, key ?? library.id, account: account) } }
+        .onChange(of: options) { _, new in if isReady, new != passing { model.preferences.setLibraryOptions(new, key ?? library.id, account: account) } }
         .onChange(of: tab) { _, _ in Task { await loadFilters() } }
+    }
+
+    private func showNewest() {
+        guard key == nil, model.newestFirst == library.id else { return }
+        model.newestFirst = nil
+        passing = LibraryOptions(sort: .added, descending: true)
+        options = LibraryOptions(sort: .added, descending: true)
     }
 
     private var showsLetters: Bool { options.sort == .name && !options.descending && (list.count ?? 0) > 60 && (metrics.isCompact || metrics.height > 560) && !(isMusic && (tab == .genres || tab == .songs)) }
@@ -490,14 +503,17 @@ struct SearchPage: View {
                         .textFieldStyle(.plain).font(.ui(min(64, max(34, metrics.width * 0.036)), 620)).foregroundStyle(Theme.ink).tint(Theme.ink)
                         .focused($focused)
                         .autocorrectionDisabled().submitLabel(.search)
-                        .onSubmit { if !Platform.isMac { focused = false } else if let first = results.first?.items.first { model.open(first) } }
+                        .onSubmit(submit)
                     if !Platform.isMac, !text.isEmpty { IconButton("xmark", "Clear", size: 18) { text = ""; focused = true }.padding(.trailing, -10) }
                 }
                 .frame(minHeight: 44).padding(.horizontal, metrics.margin)
                 // On a phone it takes the line where the other places have their title.
                 .padding(.top, model.usesTabs ? -62 : 0)
                 if isBlank {
+                    let recent = model.remembered.memory.recent.prefix(metrics.isCompact ? 8 : Memory.mostRecent)
+                    if !recent.isEmpty { RecentList(entries: Array(recent)) { text = $0 }.padding(.horizontal, metrics.margin).transition(.opacity) }
                     if let suggestions = suggestions.value, !suggestions.isEmpty {
+                        if !recent.isEmpty { RowTitle("Suggested").padding(.horizontal, metrics.margin).padding(.bottom, 18 - metrics.rowSpacing) }
                         CardGrid(width: metrics.poster, ids: suggestions.map(\.id)) { Card(item: suggestions[$0], shape: .poster) }.padding(.horizontal, metrics.margin)
                     }
                 } else {
@@ -505,7 +521,7 @@ struct SearchPage: View {
                         let shape: Artwork.Shape = group.title == "Episodes" || group.title == "Videos" || group.title == "On TV" ? .wide : ["Albums", "Artists", "Songs", "Playlists", "Channels"].contains(group.title) ? .square : .poster
                         let width = group.title == "People" ? metrics.person : metrics.card(shape)
                         Row(data: group.items, cellWidth: width, label: { RowTitle(group.title) }) { item in
-                            item.isProgram ? .program(item, width: width, model) : Card(item: item, shape: shape, width: width, plays: item.type == "Episode" || item.isChannel, context: { item.isAudio ? [item] : [] })
+                            item.isProgram ? .program(item, width: width, model) : Card(item: item, shape: shape, width: width, plays: item.type == "Episode" || item.isChannel, context: { item.isAudio ? [item] : [] }, opened: { note(item) })
                         }
                     }
                     if results.isEmpty, searched == text { EmptyMessage(text: "Nothing found for “\(text)”.").padding(.horizontal, metrics.margin) }
@@ -516,13 +532,30 @@ struct SearchPage: View {
         .task(id: isActive) { if isActive, !model.usesTabs { try? await Task.sleep(for: .milliseconds(150)); focused = true } }
         .onChange(of: model.topRequests) { if isActive, model.usesTabs { focused = true } }
         // Otherwise the keyboard comes back up along with the page.
-        .onChange(of: isActive) { if !isActive { focused = false } }
+        .onChange(of: isActive) { if isActive { model.remembered.refresh() } else { focused = false } }
         .task {
             guard let client = model.client else { return }
             await suggestions.load(.suggestions(user: client.userID), from: client)
             await titles.load(.titles(user: client.userID), from: client)
         }
         .task(id: text) { await search() }
+    }
+
+    private func submit() {
+        let words = text.trimmingCharacters(in: .whitespaces)
+        if !Platform.isMac {
+            focused = false
+            if !words.isEmpty, !results.isEmpty { model.remembered.change { $0.add(.init(words: words)) } }
+        } else if let first = results.first?.items.first {
+            if !first.isProgram { note(first) }
+            model.open(first)
+        }
+    }
+
+    /// Keeps what was opened, which says more than the words that led to it.
+    private func note(_ item: Item) {
+        let words = text.trimmingCharacters(in: .whitespaces)
+        model.remembered.change { $0.add(.init(item), replacing: words) }
     }
 
     /// What matches among the titles that are already here, with the ones that start with it first.
@@ -568,4 +601,109 @@ struct SearchPage: View {
             searched = text
         }
     }
+}
+
+/// What was opened from here or searched for before, newest first.
+struct RecentList: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let entries: [Memory.Recent]
+    let search: (String) -> Void
+    @State private var items = Loaded<[Item]>("recent/" + PageStore.shared.user)
+
+    private var ids: [String] { entries.compactMap(\.item) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                RowTitle("Recent")
+                Spacer(minLength: 12)
+                TextOption(title: "Clear", size: metrics.nav) { withAnimation(Motion.arrive) { model.remembered.change { $0.recent = [] } } }.padding(.trailing, -11)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: metrics.isCompact ? 260 : 330), spacing: metrics.gap * 1.6)], alignment: .leading, spacing: metrics.isCompact ? 10 : 12) {
+                ForEach(entries) { entry in RecentLine(entry: entry, item: entry.item.flatMap { id in items.value?.first { $0.id == id } } ?? entry.placeholder, search: search) }
+            }
+        }
+        .animation(Motion.arrive, value: entries)
+        .task(id: "\(model.revision)" + ids.sorted().joined()) {
+            guard let client = model.client, !ids.isEmpty else { return }
+            let ids = ids
+            await items.load("recent/" + client.userID) { try await client.items(["ids": ids.joined(separator: ","), "enableTotalRecordCount": "false"]).items }
+        }
+    }
+}
+
+private struct RecentLine: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    let entry: Memory.Recent
+    let item: Item?
+    let search: (String) -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: open) {
+                HStack(spacing: 14) {
+                    picture.frame(width: 50, height: 70)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.words ?? item?.title ?? "").font(.ui(metrics.body, 600)).foregroundStyle(Theme.ink).lineLimit(1)
+                        if let line { Text(line).font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).lineLimit(1) }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainPress(scale: 0.985))
+            .contextMenu { if let item { ItemMenu(items: [item], extra: [ItemAction(title: "Remove from Recent", run: remove)]) } else { Button("Remove from Recent", action: remove) } }
+            IconButton("xmark", "Remove \(entry.words ?? item?.title ?? "") from Recent", size: 14, box: 36, action: remove).opacity(Platform.isMac ? hovering ? 0.8 : 0.35 : 0.6).padding(.trailing, metrics.isCompact ? -11 : 0)
+        }
+        .onHover { hovering = $0; if let item { model.prefetcher.point(at: item, $0) } }
+    }
+
+    @ViewBuilder private var picture: some View {
+        if let item {
+            let shape = Artwork.shape(item), isRound = ["Person", "MusicArtist"].contains(item.type ?? ""), isPoster = !isRound && shape != .square && !item.isChannel
+            ZStack { Cover(item: item, url: model.client.flatMap { isPoster ? Artwork.poster(item, client: $0, width: 160) : Artwork.url(item, shape, client: $0, width: 160) }, contentMode: item.isChannel ? .fit : .fill, alignment: isRound ? .top : .center) }
+                .frame(width: 50, height: isPoster ? 70 : 50)
+                .clipShape(RoundedRectangle(cornerRadius: isRound ? 25 : 6, style: .continuous))
+        } else {
+            Image(systemName: "magnifyingglass").font(.system(size: 20, weight: .medium)).foregroundStyle(Theme.soft)
+        }
+    }
+
+    private var line: String? {
+        guard let item else { return nil }
+        let kind: String? = switch item.type {
+        case "Movie": "Movie"
+        case "Series": "Show"
+        case "Episode": item.seriesName ?? "Episode"
+        case "Person": "Person"
+        case "BoxSet": "Collection"
+        case "MusicAlbum": item.albumArtist ?? "Album"
+        case "MusicArtist": "Artist"
+        case "Audio": item.albumArtist ?? "Song"
+        case "Playlist": "Playlist"
+        case "Book": "Book"
+        case "AudioBook": "Audiobook"
+        case "TvChannel", "LiveTvChannel": "Channel"
+        case "Video", "MusicVideo": "Video"
+        default: nil
+        }
+        let detail: String? = item.type == "Episode" ? item.episodeCode : ["Movie", "Series"].contains(item.type ?? "") ? item.productionYear.map(String.init) : nil
+        return [kind, detail].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func open() {
+        if let words = entry.words {
+            model.remembered.change { $0.add(.init(words: words)) }
+            return search(words)
+        }
+        guard let item else { return }
+        Card(item: item, plays: item.type == "Episode" || item.isChannel, context: { item.isAudio ? [item] : [] }).tap(picture: true, model)
+        // Its turn to be first comes once the page is out of sight.
+        Task { try? await Task.sleep(for: .milliseconds(600)); model.remembered.change { $0.add(entry) } }
+    }
+
+    private func remove() { withAnimation(Motion.arrive) { model.remembered.change { memory in memory.recent.removeAll { $0.id == entry.id } } } }
 }

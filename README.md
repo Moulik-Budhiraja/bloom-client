@@ -12,6 +12,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Picture in picture, AirPlay, SyncPlay, and remote control in both directions
 - Downloads that play without a connection, and carry on while the iPhone app is closed
 - Smaller downloads from 480p to 4K, with an estimate of the space each one takes. The device makes them itself, so the server needs no transcoding. HDR stays HDR at 4K and 1440p, and smaller sizes are SDR.
+- Recent searches, and a way to take something out of Continue watching or Next up without marking it as watched. Both are kept with your account on the server, so every device shows the same.
 - Several servers and accounts, Quick Connect, and a passcode for an account
 - On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x
 
@@ -37,7 +38,7 @@ Pushing a tag like `v1.2.3` on `main` releases both apps to [apps.moulik.dev](ht
 
 These need Node. `install-tv.sh` signs the app and puts it on the TV at that address. The TV first needs Developer mode: open Apps, press 1 2 3 4 5, turn it on, enter the address of the Mac you install from, and hold the power button until the TV restarts. TVs from 2023 on only accept a certificate from Samsung, so the script asks you to sign in to a Samsung account in a browser on that Mac. It keeps the certificates in `~/Library/Application Support/Bloom TV`, because the TV only updates an app that the same author signed.
 
-On the remote, left and right move through a film, down goes to the subtitles and other options, and Back goes one step back. Hold OK on something in Continue watching to open its page, or on an episode to mark it as watched. Channel up and down change the channel in live TV.
+On the remote, left and right move through a film, down goes to the subtitles and other options, and Back goes one step back. Hold OK on something in Continue watching or Next up to open its page, start it over, mark it as watched or take it out of the row. Hold it on an episode to mark it as watched, or on a recent search to remove it. Channel up and down change the channel in live TV.
 
 I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 
@@ -48,7 +49,7 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 - `App/UI` has the pages, which the Mac, iPhone and iPad share.
 - `App/Mac` and `App/Mobile` have what only one of them needs: windows, menus and updates on the Mac, and the tab bar and touch controls on iOS.
 - `App/Convert` makes smaller copies of videos while they download.
-- `App/Support` has accounts, settings, downloads, the artwork cache and what is fetched ahead of time.
+- `App/Support` has accounts, settings, recent searches, downloads, the artwork cache and what is fetched ahead of time.
 - `TV/src` is the TV app, and `TV/install` signs it and puts it on a TV.
 - `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, and a way to take single pictures from a file.
 

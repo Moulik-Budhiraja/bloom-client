@@ -5,7 +5,8 @@ import { ServerError } from './api.js'
 import { arrive } from './motion.js'
 import { prefs, read, setPref, write } from './store.js'
 import * as text from './text.js'
-import { Buttons, button, Grid, h, icon, Page, Row } from './ui.js'
+import { Buttons, button, Grid, h, icon, Menu, Page, Row } from './ui.js'
+import * as remembered from './remembered.js'
 import { SignInPage } from './signin.js'
 import { credits, getReady, titleData, TitlePage } from './title.js'
 import { drop, play, ready, still } from './player.js'
@@ -104,6 +105,10 @@ function barFor(current) {
 
 // Home
 
+/** What was just taken out of a row, until the server's list goes without it. */
+const withdrawn = new Set()
+const isShown = (item, row) => !withdrawn.has(`${row} ${item.Id}`) && !(row === 'next' && remembered.isHidden(item))
+
 export class HomePage extends Page {
   constructor() {
     super('home')
@@ -122,9 +127,11 @@ export class HomePage extends Page {
   hidden() { clearInterval(this.timer); clearTimeout(this.soon); cancelReady(); cancelOpening(); drop() }
   back() { if (this.line === this.bar) return false; const first = this.lines.find((l) => l.isReady && !l.isBar); return this.line === first ? this.focus(this.bar) : this.focus(first) }
 
-  async load() {
-    if (this.isLoading) return
+  /** `isStale` is for after something was changed: what's on its way then may be from before that. */
+  async load(isStale) {
+    if (this.isLoading) { if (isStale) this.isStale = true; return }
     this.isLoading = true
+    this.isStale = false
     try {
       const names = () => JSON.stringify(app.libraries.map((x) => x.Id + x.Name))
       const views = load('views', () => app.client.views(), (list) => {
@@ -149,6 +156,7 @@ export class HomePage extends Page {
       }
     }
     this.isLoading = false
+    if (this.isStale && app.client && app.pages.includes(this)) return this.load()
   }
   newBar() {
     this.hasBar = true
@@ -159,9 +167,11 @@ export class HomePage extends Page {
     if (hadFocus || this.at < 0) this.focus(bar)
   }
   show(data, isCopy) {
-    const wanted = []
-    if (data.resume.length) wanted.push(['resume', 'Continue watching', data.resume, 'wide', watchCard, play])
-    if (data.next.length) wanted.push(['next', 'Next up', data.next, 'still', watchCard, play])
+    const wanted = [], shown = (row) => data[row].filter((x) => isShown(x, row)), resume = shown('resume'), next = shown('next')
+    this.data = data
+    if (!isCopy) for (const row of ['resume', 'next']) withdrawn.forEach((x) => { if (x.startsWith(`${row} `) && !data[row].some((y) => x === `${row} ${y.Id}`)) withdrawn.delete(x) })
+    if (resume.length) wanted.push(['resume', 'Continue watching', resume, 'wide', watchCard, play])
+    if (next.length) wanted.push(['next', 'Next up', next, 'still', watchCard, play])
     for (const shelf of data.shelves) {
       const shape = shapeOf(shelf.items[0])
       wanted.push([shelf.id, shelf.id === 'live' ? 'On now' : `Recently added in ${shelf.name}`, shelf.items, shape, cardFor(shelf.items[0]), show])
@@ -170,13 +180,39 @@ export class HomePage extends Page {
     wanted.forEach(([id, title, items, shape, draw, run], i) => {
       if (this.rows[id]) return this.rows[id].set(items)
       const after = wanted.slice(i + 1).map((w) => this.rows[w[0]]).find(Boolean)
-      this.rows[id] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: run, hold: show, sleeps: true, focused: run === play ? pointedAtPlayable : (item, next) => { cancelOpening(); drop(); pointedAt(item, next) } }), after)
+      this.rows[id] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: run, hold: run === play ? (item) => this.ask(item, id) : show, sleeps: true, focused: run === play ? pointedAtPlayable : (item, next) => { cancelOpening(); drop(); pointedAt(item, next) } }), after)
       // A copy is there from the first moment, along with the page.
       if (!isCopy) arrive(this.rows[id].el)
     })
     if (!wanted.length && !this.message) this.message = this.scroll.appendChild(h('h2', 'quiet', 'This server has nothing to watch yet.'))
     // The bar has focus only until there's something to watch, unless someone went there.
     if (!this.wasUsed && wanted.length) { this.wasUsed = true; this.focus(this.rows[wanted[0][0]]) } else this.wakeNear()
+  }
+  /** What can be done to something in Continue watching or Next up. */
+  ask(item, row) {
+    const place = item.Type === 'Episode' ? 'show' : item.Type === 'Movie' ? 'movie' : 'video', isWatching = row === 'resume'
+    open(new Menu(item.Type === 'Episode' ? item.SeriesName || item.Name : item.Name, [item.Type === 'Episode' ? text.code(item) : text.year(item), item.Type === 'Episode' ? item.Name : '', text.place(item) ? text.left(text.seconds(item) - text.place(item)) : ''].filter(Boolean).join(' · '), [
+      item.Type === 'Episode' && !item.SeriesId ? null : [`Go to ${place}`, () => show(item)],
+      text.place(item) ? ['Play from the start', () => play(item, { from: 0 })] : null,
+      ['Mark as watched', () => this.withdraw(item, row, () => this.each(item, (id) => app.client.setPlayed(id, true)))],
+      [`Remove from ${isWatching ? 'Continue watching' : 'Next up'}`, () => {
+        // What's left of a half-watched episode would only move over to the row below.
+        if (!isWatching || item.Type === 'Episode') remembered.hide(item)
+        if (isWatching) this.withdraw(item, row, () => this.each(item, (id) => app.client.setPosition(id, 0)), () => remembered.unhide(item)); else this.show(this.data, true)
+      }],
+    ], close))
+  }
+  /** It's gone at once, and back if the server refuses. */
+  withdraw(item, row, send, undo) {
+    const key = `${row} ${item.Id}`
+    withdrawn.add(key)
+    this.show(this.data, true)
+    send().then(() => { changed(); return this.load(true) }, () => { withdrawn.delete(key); if (undo) undo(); this.show(this.data, true) })
+  }
+  /** Jellyfin 10.8 keeps a place for every file of a title, and the row shows one of them. */
+  async each(item, send) {
+    const { client } = app, all = client.isModern ? [] : (await client.resume()).filter((x) => x.Id !== item.Id && titleKey(x) === titleKey(item))
+    for (const one of [item].concat(all)) await send(one.Id)
   }
   /** The first screen of each library, and the pictures further along the rows. */
   prepareOthers() {
@@ -194,11 +230,11 @@ async function homeData() {
   const { client } = app, quiet = (p) => p.catch(() => [])
   const order = { movies: 0, tvshows: 1, homevideos: 3, musicvideos: 5 }
   const sources = app.libraries.filter((x) => WATCHABLE.includes(x.CollectionType) && !['livetv', 'boxsets', 'playlists', 'folders'].includes(x.CollectionType))
-    .map((x, i) => ({ id: x.Id, name: x.Name, rank: (order[x.CollectionType] == null ? 2 : order[x.CollectionType]) * 1000 + i })).sort((a, b) => a.rank - b.rank)
+    .map((x, i) => ({ id: x.Id, name: x.Name, library: x, rank: (order[x.CollectionType] == null ? 2 : order[x.CollectionType]) * 1000 + i })).sort((a, b) => a.rank - b.rank)
   const [resume, next, live, ...latest] = await Promise.all([
     client.resume(), client.nextUp(),
     app.libraries.some((x) => x.CollectionType === 'livetv') ? quiet(client.channels()) : [],
-    ...sources.map((x) => quiet(client.latest(x.id))),
+    ...sources.map((x) => quiet(client.latest(x.library))),
   ])
   const resumed = withoutVersions(resume), seen = resumed.map((x) => x.Id)
   const shelves = sources.map((x, i) => ({ id: x.id, name: x.name, items: latest[i] || [] })).filter((x) => x.items.length)
@@ -206,11 +242,12 @@ async function homeData() {
   return { resume: resumed, next: next.filter((x) => !seen.includes(x.Id)), shelves }
 }
 
+const titleKey = (item) => (item.Type === 'Episode' ? (item.IndexNumber == null ? item.Id : [item.SeriesId || item.SeriesName, item.ParentIndexNumber, item.IndexNumber].join('/')) : [item.Type, item.Name, item.ProductionYear].join('/'))
 /** Jellyfin 10.8 lists a title once for each of its files that was started. The one with the progress is the one to carry on. */
 export function withoutVersions(items) {
   const best = new Map()
   for (const item of items) {
-    const key = item.Type === 'Episode' ? (item.IndexNumber == null ? item.Id : [item.SeriesId || item.SeriesName, item.ParentIndexNumber, item.IndexNumber].join('/')) : [item.Type, item.Name, item.ProductionYear].join('/')
+    const key = titleKey(item)
     if (!best.has(key) || (!text.place(best.get(key)) && text.place(item))) best.set(key, item)
   }
   return Array.from(best.values())
@@ -459,7 +496,8 @@ export class LibraryPage extends ListPage {
   pick(change) {
     Object.assign(this.picked, change)
     const { sort, keep, genre } = this.picked, query = usualQuery(this.library)
-    if (sort) Object.assign(query, { sortBy: SORTS[sort][1], sortOrder: SORTS[sort][2] ? 'Descending' : 'Ascending' })
+    // A show is as new as its newest episode, as it is on the home page.
+    if (sort) Object.assign(query, { sortBy: sort === 1 && query.includeItemTypes === 'Series' ? 'DateLastContentAdded,SortName' : SORTS[sort][1], sortOrder: SORTS[sort][2] ? 'Descending' : 'Ascending' })
     if (keep) query.filters = KEEPS[keep][1]
     if (genre) query.genreIds = genre.Id
     this.query = query
@@ -508,15 +546,72 @@ class Input {
   key(key) { if (key === 'ok') { if (this.isTyping && this.done) this.done(); else this.el.focus(); return true } return key === 'left' || key === 'right' }
 }
 export { Input }
+/** The keyboard covers half the screen, so it only comes by itself when there's nothing else to see. After that OK brings it. */
+class SearchInput extends Input {
+  focus() { this.el.classList.add('f'); if (this.isEager) { this.isEager = false; this.el.focus() } }
+}
 
+const RECENT_TYPES = ['Movie', 'Series', 'Episode', 'Person', 'BoxSet', 'Video', 'MusicVideo', 'TvChannel']
+const recents = () => remembered.memory().recent.filter((x) => x.words || RECENT_TYPES.includes(x.type))
 export class SearchPage extends Page {
   constructor() {
     super('search')
     this.rows = {}
-    this.input = new Input('Search', (words) => this.changed(words), () => { this.input.el.blur(); this.key('down') })
+    this.words = ''
+    this.input = new SearchInput('Search', (words) => this.changed(words), () => { this.input.el.blur(); if (this.words && this.lines.some((x) => x instanceof Row)) remembered.searched(this.words); this.key('down') })
   }
   shown() {
-    if (!this.bar) { this.bar = this.add(barFor('search')); this.add(this.input); this.focus(this.input) }
+    if (!this.bar) {
+      this.bar = this.add(barFor('search'))
+      this.add(this.input)
+      this.input.isEager = !recents().length
+      this.focus(this.input)
+      remembered.refresh().then(() => { if (!this.words && app.pages.includes(this)) this.showRecent() })
+      load('suggestions', () => app.client.suggestions(), (list) => { this.suggested = list; if (!this.words) this.showRecent() }, { keeps: true, freshFor: 3600000 }).catch(() => {})
+    }
+    if (!this.words) this.showRecent()
+  }
+  /** What was opened from here or searched for before, for as long as nothing has been typed. */
+  showRecent() {
+    const all = recents(), ids = all.filter((x) => x.item).map((x) => x.item), known = this.known || (this.known = new Map((read(`page recent ${app.account.user}`) || []).map((x) => [x.Id, x])))
+    const items = all.filter((x) => x.item).map((x) => known.get(x.item) || { Id: x.item, Name: x.name, Type: x.type })
+    this.show([['Recent', items, 'poster', recentCard, (x) => this.ask(x)], ['Suggested', this.suggested || [], 'poster', posterCard]].filter((x) => x[1].length))
+    this.showWords(all.filter((x) => x.words).map((x) => x.words))
+    if (!ids.length || this.askedFor === ids.join()) return
+    this.askedFor = ids.join()
+    load('recent', () => app.client.items({ ids: ids.join(), enableTotalRecordCount: false }).then((x) => x.Items), (list) => {
+      list.forEach((x) => known.set(x.Id, x))
+      if (!this.words && app.pages.includes(this)) this.showRecent()
+    }, { keeps: true }).catch(() => { this.askedFor = null })
+  }
+  /** Words are a line of their own, over the titles. */
+  showWords(list) {
+    const drawn = JSON.stringify(list)
+    if (this.drawnWords === drawn) return
+    this.drawnWords = drawn
+    if (!list.length) { if (this.wordLine) { const line = this.wordLine; this.wordLine = null; if (this.line === line) this.focus(this.input); this.drop(line) } return }
+    const buttons = list.map((words) => ({ el: h('div', 'button', icon('search'), words), run: () => { this.input.el.value = words; this.focus(this.input); remembered.searched(words); this.find(words) }, hold: () => this.askWords(words) }))
+    if (this.wordLine) this.wordLine.set(buttons)
+    else this.wordLine = this.add(new Buttons(buttons, 'recent'), this.lines[this.lines.indexOf(this.input) + 1])
+  }
+  askWords(words) {
+    open(new Menu(words, 'Search', [
+      ['Remove from Recent', () => { remembered.forget(remembered.idOf({ words })); this.showRecent() }],
+      ['Clear Recent', () => { remembered.forgetAll(); this.showRecent() }],
+    ], close))
+  }
+  ask(item) {
+    open(new Menu(item.Name, recentCard(item).line, [
+      [item.Type === 'TvChannel' ? 'Watch' : 'Open', () => this.open(item)],
+      ['Remove from Recent', () => { remembered.forget(item.Id); this.showRecent() }],
+      ['Clear Recent', () => { remembered.forgetAll(); this.showRecent() }],
+    ], close))
+  }
+  open(item) {
+    const { words } = this
+    show(item)
+    // Its turn to be first comes once another page is over this one.
+    setTimeout(() => { if (app.client) remembered.opened(item, words) }, 400)
   }
   hidden() { cancelReady() }
   changed(words) {
@@ -525,24 +620,33 @@ export class SearchPage extends Page {
   }
   async find(words) {
     this.words = words
-    if (!words) return this.show([])
+    if (!words) return this.showRecent()
     const { client } = app, quiet = (p) => p.then((x) => x.Items || x, () => null)
     const items = (types, limit = 24) => quiet(client.items({ searchTerm: words, recursive: true, includeItemTypes: types, limit, enableTotalRecordCount: false }))
     const found = await Promise.all([items('Movie'), items('Series'), items('Episode', 12), quiet(client.people(words)), items('BoxSet'), items('MusicVideo,Video', 12)])
     if (words !== this.words) return
+    this.showWords([])
     if (found.every((x) => !x)) return this.show([], `${serverName()} isn’t answering`)
     this.show([['Movies', found[0], 'poster', posterCard], ['Shows', found[1], 'poster', posterCard], ['Episodes', found[2], 'wide', watchCard], ['People', found[3], 'person', personItem], ['Collections', found[4], 'poster', posterCard], ['Videos', found[5], 'wide', wideCard]].filter((x) => x[1] && x[1].length), 'Nothing found')
   }
   show(list, words) {
-    for (const name of Object.keys(this.rows)) { const row = this.rows[name]; delete this.rows[name]; if (this.line === row) this.focus(this.input); this.drop(row) }
+    for (const name of Object.keys(this.rows)) if (!list.some((x) => x[0] === name)) { const row = this.rows[name]; delete this.rows[name]; if (this.line === row) this.focus(this.input); this.drop(row) }
     if (this.note) { this.note.remove(); this.note = null }
     if (!list.length && words) this.note = this.scroll.appendChild(h('h2', 'quiet', words))
-    for (const [title, items, shape, draw] of list) this.rows[title] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: show, focused: pointedAt, sleeps: true }))
+    // The rows that were there stay, with what's in them now.
+    list.forEach(([title, items, shape, draw, hold], i) => {
+      const row = this.rows[title]
+      if (row) { if (!row.hasFocus && title !== 'Recent') row.rewind(); return row.set(items) }
+      const after = list.slice(i + 1).map((x) => this.rows[x[0]]).find(Boolean)
+      this.rows[title] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: title === 'Suggested' ? show : (x) => this.open(x), hold, focused: pointedAt, sleeps: true }), after)
+      arrive(this.rows[title].el)
+    })
     this.wakeNear()
-    for (const [title] of list) arrive(this.rows[title].el)
   }
   back() { if (this.line === this.input || this.line === this.bar) return false; return this.focus(this.input) }
 }
+const KINDS = { Movie: 'Movie', Series: 'Show', Person: 'Person', BoxSet: 'Collection', TvChannel: 'Channel', Video: 'Video', MusicVideo: 'Video' }
+const recentCard = (item) => ({ picture: art.poster(item, posterWidth()), title: item.Name, line: item.Type === 'Episode' ? [item.SeriesName, text.code(item)].filter(Boolean).join(' · ') : [KINDS[item.Type], ['Movie', 'Series'].includes(item.Type) ? item.ProductionYear : ''].filter(Boolean).join(' · ') })
 const personItem = (item) => ({ picture: art.poster(item, 268), title: item.Name, line: '' })
 
 // Settings

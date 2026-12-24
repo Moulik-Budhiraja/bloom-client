@@ -137,8 +137,7 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
         }
         let items = card.menuItems(model)
         guard items.count == 1 else { return UIMenu(children: model.selectionActions.map(entry)) }
-        var groups = [UIMenu(options: .displayInline, children: model.actions(for: items[0], plays: card.plays && !card.isCurrent).map(entry))]
-        if !card.extra.isEmpty { groups.append(UIMenu(options: .displayInline, children: card.extra.map(entry))) }
+        var groups = [UIMenu(options: .displayInline, children: model.actions(for: items[0], plays: card.plays && !card.isCurrent, extra: card.extra).map(entry))]
         if model.selection.isEmpty { groups.append(UIMenu(options: .displayInline, children: [UIAction(title: "Select") { _ in model.toggleSelection(items[0]) }])) }
         return UIMenu(children: groups)
     }
