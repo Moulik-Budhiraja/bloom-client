@@ -89,7 +89,8 @@ struct PlayerView: View {
             #else
             TouchSurface(model: model, controls: controls)
             #endif
-            if playback.isBuffering, playback.error == nil, !playback.asksStillWatching { Spinner(size: 44).artShadow(0.6).transition(.opacity) }
+            let waits = playback.isBuffering && playback.error == nil && !playback.asksStillWatching
+            ZStack { if waits { Spinner(size: 44).artShadow(0.6).transition(.opacity) } }.animation(Motion.arrive, value: waits).allowsHitTesting(false)
             if let text = controls.skipText, !controls.isVisible || controls.skipSide != nil { Text(text).font(.ui(metrics.heading * 1.1, 640)).monospacedDigit().foregroundStyle(Theme.ink).artShadow(0.8).frame(maxWidth: metrics.width * 0.68, alignment: controls.skipSide.map { $0 == .leading ? .leading : .trailing } ?? .center).transition(.opacity).allowsHitTesting(false) }
             // On a phone the options need the whole picture, so what lies under them steps aside.
             if controls.showsStats, !(isShort && controls.tray != nil && controls.isVisible) {
@@ -111,13 +112,17 @@ struct PlayerView: View {
     // MARK: The picture
 
     @ViewBuilder private var picture: some View {
-        if let player = playback.player {
+        if let player = playback.player ?? playback.leaving?.player {
             MPVVideoPlayer(player: player).id(ObjectIdentifier(player)).allowsHitTesting(false)
         }
-        if playback.isPreparing || playback.showsStaleFrame, let item = playback.item, let client = model.client, !playback.hasStarted {
-            // The title's own art, dimmed, until the first frame.
-            Picture(url: Artwork.wide(item, client: client, width: 1920), hash: Artwork.hash(item, .wide)).overlay(Color.black.opacity(0.55)).transition(.opacity)
+        let waits = !playback.hasStarted && playback.error == nil && (playback.airPlay.isActive ? playback.isPreparing : !playback.hasPicture)
+        ZStack {
+            if waits, let item = playback.item, let client = model.client {
+                // The title's own art, dimmed, until the first frame.
+                Picture(url: Artwork.wide(item, client: client, width: 1920), hash: Artwork.hash(item, .wide)).overlay(Color.black.opacity(0.55)).transition(.opacity)
+            }
         }
+        .animation(Motion.arrive, value: waits)
     }
 
     private var captions: some View {

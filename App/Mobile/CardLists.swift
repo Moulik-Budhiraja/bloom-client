@@ -45,7 +45,7 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
     }
 
     /// Takes in what the list holds now. Only a list that has become a different one is built again.
-    func update(count: Int, ids: [AnyHashable]?, size: CardSize, metrics: Metrics, isOnArt: Bool, card: @escaping (Int) -> Card?) {
+    func update(count: Int, ids: [AnyHashable]?, size: CardSize, metrics: Metrics, isOnArt: Bool, fades: Bool, card: @escaping (Int) -> Card?) {
         let isNew = self.count != count || self.ids != ids || self.size != size
         self.count = count
         self.ids = ids
@@ -54,14 +54,18 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
         self.isOnArt = isOnArt
         self.card = card
         guard let view else { return }
-        if isNew { UIView.performWithoutAnimation { view.reloadData() } } else { refresh() }
+        guard isNew else { return refresh(fades) }
+        // What's on the screen turns into what comes next, instead of being swapped for it.
+        if fades, view.window != nil { view.layer.fadeOver() }
+        // The cards are put in their places here, or a change that's animated would have them fly in from a corner.
+        UIView.performWithoutAnimation { view.reloadData(); if fades { view.layoutIfNeeded() } }
     }
 
-    private func refresh() {
+    private func refresh(_ fades: Bool) {
         guard let view, let size else { return }
         for path in view.indexPathsForVisibleItems where path.section == section {
             guard let cell = view.cellForItem(at: path) as? CardCell else { continue }
-            cell.show(face(path.item), size, isOnArt: isOnArt)
+            cell.show(face(path.item), size, isOnArt: isOnArt, fades: fades)
         }
     }
 
@@ -133,7 +137,7 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
         }
         let items = card.menuItems(model)
         guard items.count == 1 else { return UIMenu(children: model.selectionActions.map(entry)) }
-        var groups = [UIMenu(options: .displayInline, children: model.actions(for: items[0]).map(entry))]
+        var groups = [UIMenu(options: .displayInline, children: model.actions(for: items[0], plays: card.plays && !card.isCurrent).map(entry))]
         if !card.extra.isEmpty { groups.append(UIMenu(options: .displayInline, children: card.extra.map(entry))) }
         if model.selection.isEmpty { groups.append(UIMenu(options: .displayInline, children: [UIAction(title: "Select") { _ in model.toggleSelection(items[0]) }])) }
         return UIMenu(children: groups)
@@ -168,7 +172,8 @@ struct CardStrip: View {
         let _ = watchCards(model)
         let size = CardSize(ids.isEmpty ? nil : cell(0), width: width, model, metrics)
         Strip(model: model, ids: ids, start: start, size: size, metrics: metrics, isOnArt: soft != Theme.soft, isSeen: seen, cell: cell)
-            .frame(height: ids.isEmpty ? 0 : size.height)
+            // The cards fade in where they belong. A line that grew into its height would have them slide there.
+            .frame(height: ids.isEmpty ? 0 : size.height).animation(nil, value: ids.isEmpty)
             .onScrollVisibilityChange(threshold: 0.05) { seen = $0 }
     }
 
@@ -203,7 +208,7 @@ struct CardStrip: View {
             view.line.minimumLineSpacing = metrics.gap
             let inset = UIEdgeInsets(top: 0, left: metrics.margin, bottom: 0, right: metrics.margin)
             if view.contentInset != inset { view.contentInset = inset; view.contentOffset.x = -inset.left }
-            known.list.update(count: ids.count, ids: ids, size: size, metrics: metrics, isOnArt: isOnArt, card: cell)
+            known.list.update(count: ids.count, ids: ids, size: size, metrics: metrics, isOnArt: isOnArt, fades: context.transaction.animation != nil, card: cell)
             known.list.isSeen = isSeen
             if start != known.start || start != nil && known.ids.isEmpty { view.start = start }
             known.start = start
@@ -263,7 +268,7 @@ struct CardBlock: View {
         let room = metrics.columns(minimum, in: metrics.width - 2 * metrics.margin)
         let size = CardSize(ids.isEmpty ? nil : cell(0), width: room.width, model, metrics), rows = (ids.count + room.count - 1) / room.count
         Block(model: model, ids: ids, size: size, metrics: metrics, gap: room.gap, cell: cell)
-            .frame(height: rows == 0 ? 0 : CGFloat(rows) * (size.height + metrics.gridSpacing) - metrics.gridSpacing)
+            .frame(height: rows == 0 ? 0 : CGFloat(rows) * (size.height + metrics.gridSpacing) - metrics.gridSpacing).animation(nil, value: rows)
     }
 
     private struct Block: UIViewRepresentable {
@@ -289,7 +294,7 @@ struct CardBlock: View {
             grid.itemSize = CGSize(width: size.width, height: size.height)
             grid.minimumInteritemSpacing = gap
             grid.minimumLineSpacing = metrics.gridSpacing
-            context.coordinator.update(count: ids.count, ids: ids, size: size, metrics: metrics, isOnArt: false, card: cell)
+            context.coordinator.update(count: ids.count, ids: ids, size: size, metrics: metrics, isOnArt: false, fades: context.transaction.animation != nil, card: cell)
         }
     }
 }
@@ -373,10 +378,10 @@ struct CardPage<Header: View>: View {
             known.environment = context.environment
             if before == nil || before?.size != size || before?.columns != columns || before?.metrics != metrics { view.setCollectionViewLayout(layout, animated: false) }
             if view.contentInset.bottom != foot { view.contentInset.bottom = foot }
-            known.list.update(count: page.count, ids: page.ids, size: size, metrics: metrics, isOnArt: false, card: page.cell)
+            known.list.update(count: page.count, ids: page.ids, size: size, metrics: metrics, isOnArt: false, fades: context.transaction.animation != nil, card: page.cell)
             if let cell = known.header {
-                cell.show(top(context.environment))
-                if context.transaction.animation != nil { UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) { view.layoutIfNeeded() } }
+                cell.show(top(context.environment), fades: context.transaction.animation != nil)
+                if context.transaction.animation != nil { UIView.animate(springDuration: 0.34, bounce: 0, options: .allowUserInteraction) { view.layoutIfNeeded() } }
             }
             guard let before else { return }
             if isActive, !before.isActive { model.barGlass = known.amount }
@@ -426,7 +431,10 @@ final class HeaderCell: UICollectionViewCell {
 
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
 
-    func show(_ content: AnyView) { host.rootView = content }
+    func show(_ content: AnyView, fades: Bool = false) {
+        if fades { host.view.layer.fadeOver() }
+        host.rootView = content
+    }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()

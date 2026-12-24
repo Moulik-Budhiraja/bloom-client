@@ -204,11 +204,11 @@ final class ArtModel {
             let fresh = steps.isEmpty
             let made = await Task.detached(priority: .userInitiated) { (drawing.cropped(whole, scale: scale), fresh ? drawing.veil(whole, stretched: false) : nil, fresh ? ArtDrawing.steps.map { drawing.step($0, whole, stretched: false) } : []) }.value
             guard !Task.isCancelled else { return }
-            let hadNothing = art == nil || isPreview
             art = made.0
             isPreview = false
             if fresh { veil = made.1; steps = made.2 }
-            changed(fades: hadNothing)
+            // The small one was soft, and turning sharp all at once is seen.
+            changed(fades: true)
         }
     }
 
@@ -255,12 +255,7 @@ final class ArtStage: UIView {
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
 
     func refresh(fades: Bool) {
-        if fades, window != nil {
-            let fade = CATransition()
-            fade.type = .fade
-            fade.duration = 0.18
-            layer.add(fade, forKey: "arriving")
-        }
+        if fades, window != nil { layer.fadeOver() }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         art.contentsGravity = model.isPreview ? .resize : .resizeAspectFill

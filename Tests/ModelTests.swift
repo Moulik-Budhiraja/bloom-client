@@ -320,4 +320,16 @@ final class SettingsTests: XCTestCase {
         settings.move(.continueWatching, by: -1)
         XCTAssertEqual(settings.homeSections, [.continueWatching, .liveTV, .latest])
     }
+
+    /// Pressing a card in Continue watching plays it, so its menu has to lead to its page.
+    @MainActor func testAMenuLeadsToThePageOfWhatPlays() {
+        let model = AppModel(defaults: UserDefaults(suiteName: "tests.menu")!)
+        let film = Item(id: "film", name: "Film", type: "Movie")
+        let titles = { (item: Item, plays: Bool) in model.actions(for: item, plays: plays).map(\.title).filter { $0.hasPrefix("Go to") } }
+        XCTAssertEqual(titles(film, true), ["Go to movie"])
+        XCTAssertEqual(titles(film, false), [])
+        XCTAssertEqual(titles(Item(id: "episode", name: "Episode", type: "Episode"), true), ["Go to episode"])
+        model.actions(for: film, plays: true).first { $0.title == "Go to movie" }?.run()
+        XCTAssertEqual(model.page.route, .detail(film))
+    }
 }

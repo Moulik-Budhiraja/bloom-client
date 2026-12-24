@@ -55,6 +55,8 @@ struct PhonePage: View {
             }
             .padding(.horizontal, metrics.margin)
             .frame(height: Theme.barHeight).touchRow().padding(.top, metrics.safe.top)
+            // Search has its field where the title would be, and an empty bar over it would take the tap.
+            .allowsHitTesting(isSelecting || !isRoot || page.route != .search)
         }
     }
 

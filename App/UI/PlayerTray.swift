@@ -266,7 +266,10 @@ private struct FindSubtitles: View {
         guard let id = model.playback.entry?.item.id, let client = model.client else { return }
         results = nil
         failure = nil
-        do { results = try await client.searchSubtitles(id, language: language) } catch is CancellationError {} catch { if !Task.isCancelled { failure = "The server couldn't search for subtitles." } }
+        do {
+            let found = try await client.searchSubtitles(id, language: language)
+            withAnimation(Motion.arrive) { results = found }
+        } catch is CancellationError {} catch { if !Task.isCancelled { failure = "The server couldn't search for subtitles." } }
     }
 
     private func add(_ result: RemoteSubtitle) {

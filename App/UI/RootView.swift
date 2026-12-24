@@ -86,12 +86,14 @@ struct RootView: View {
     #if os(macOS)
     // Earlier pages stay alive underneath, so going back is instant and lands where you left.
     @ViewBuilder private func pages(_ metrics: Metrics) -> some View {
-        ForEach(model.stack) { page in
+        ForEach(Array(model.stack.enumerated()), id: \.element.id) { place, page in
             let isTop = page.id == model.page.id
             PageView(page: page)
                 .environment(\.isActivePage, isTop && !isCovered)
-                .opacity(isTop ? 1 : 0).allowsHitTesting(isTop && !isCovered).accessibilityHidden(!isTop || isCovered)
-                .transition(.opacity)
+                // The page under another stays whole until that one has faded in over it, or is there at once when the other fades away.
+                .opacity(isTop ? 1 : 0).animation(.linear(duration: 0.01).delay(isTop ? 0 : Motion.turning), value: isTop)
+                .allowsHitTesting(isTop && !isCovered).accessibilityHidden(!isTop || isCovered)
+                .transition(.opacity).zIndex(Double(place))
         }
     }
     #endif
@@ -116,37 +118,65 @@ struct RootView: View {
             // The upright pages mustn't push a player that lies on its side out of place.
             .frame(width: metrics.width, height: metrics.height, alignment: .top)
             #else
-            pages(metrics)
+            ZStack { pages(metrics) }
             if model.showsFooter { PlayingBar().transition(.opacity.combined(with: .offset(y: 30))) }
             TopBar().accessibilityElement(children: .contain).accessibilityHidden(isCovered)
             #endif
-            if let show = model.photo { PhotoViewer(show: show).transition(.opacity).zIndex(2) }
             if let book = model.book { BookReader(item: book).transition(.opacity).zIndex(2) }
-            if let trailer = model.trailer { TrailerView(url: trailer).transition(.opacity).zIndex(2) }
             #if os(iOS)
+            let isSideways = Platform.isPhone && metrics.width > metrics.height
+            TurnedAway(value: model.photo, isSideways: isSideways) { PhotoViewer(show: $0) }.zIndex(2)
+            TurnedAway(value: model.trailer, isSideways: isSideways) { TrailerView(url: $0) }.zIndex(2)
             // The small window's picture belongs to the player's own view, which has to stay for as long as the window does.
-            let isAside = !model.playback.showsPlayer
-            if !isAside || model.playback.isInPictureInPicture {
-                PlayerView(controls: controls).allowsHitTesting(!isAside).accessibilityHidden(isAside).transition(.opacity).zIndex(isAside ? -1 : 3)
-                    .onChange(of: isAside) { _, isAside in if isAside { controls.tray = nil; controls.isVisible = false } else { controls.wake() } }
+            let isAside = !model.playback.showsPlayer, isSmall = isAside && model.playback.isInPictureInPicture
+            TurnedAway(value: !isAside || isSmall ? true : nil, isSideways: isSideways) { _ in
+                PlayerView(controls: controls)
+                    .onChange(of: isAside) { _, isAside in if isAside { withAnimation(Motion.turn) { controls.tray = nil; controls.isVisible = false } } else { controls.wake() } }
             }
+            .allowsHitTesting(!isAside).accessibilityHidden(isAside).zIndex(isSmall ? -1 : 3)
             #else
+            if let show = model.photo { PhotoViewer(show: show).transition(.opacity).zIndex(2) }
+            if let trailer = model.trailer { TrailerView(url: trailer).transition(.opacity).zIndex(2) }
             if model.playback.showsPlayer { PlayerView(controls: controls).transition(.opacity).zIndex(3) }
             #endif
         }
-        .animation(.easeOut(duration: 0.15), value: model.playback.showsPlayer)
+        .animation(Motion.turn, value: model.playback.showsPlayer)
         // What was open or locked over one video has no place over the next.
         .onChange(of: model.playback.showsPlayer) { _, shows in if !shows { controls.tray = nil; controls.isLocked = false } }
         .onChange(of: model.playback.isInPictureInPicture) { _, isOn in model.playback.pictureInPictureChanged(isOn) }
         .onChange(of: model.playback.isActive && model.playback.isAudio) { _, isOn in if !isOn { model.leaveNowPlaying() } }
         .animation(.easeOut(duration: 0.3), value: model.showsFooter)
-        .animation(.easeOut(duration: 0.15), value: model.photo == nil)
-        .animation(.easeOut(duration: 0.15), value: model.book?.id)
-        .animation(.easeOut(duration: 0.15), value: model.trailer)
+        .animation(Motion.turn, value: model.photo == nil)
+        .animation(Motion.turn, value: model.book?.id)
+        .animation(Motion.turn, value: model.trailer)
     }
 
     private var isCovered: Bool { model.playback.showsPlayer || model.photo != nil || model.book != nil || model.trailer != nil }
 }
+
+#if os(iOS)
+/// What a phone may lie on its side for. When it's closed that way, it stays until the phone has turned upright under it, and then fades:
+/// the page would be seen sideways otherwise.
+private struct TurnedAway<Value, Content: View>: View {
+    let value: Value?
+    let isSideways: Bool
+    @ViewBuilder let content: (Value) -> Content
+    @State private var kept: Value?
+
+    private struct Place: Equatable { let isOpen, isSideways: Bool }
+
+    var body: some View {
+        ZStack { if let shown = value ?? kept { content(shown).allowsHitTesting(value != nil).transition(.opacity) } }
+            .task(id: Place(isOpen: value != nil, isSideways: isSideways)) {
+                if let value { kept = isSideways ? value : nil; return }
+                guard kept != nil else { return }
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+                withAnimation(Motion.turn) { kept = nil }
+            }
+    }
+}
+#endif
 
 struct PageView: View {
     let page: Page

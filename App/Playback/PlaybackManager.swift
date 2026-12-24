@@ -34,6 +34,9 @@ final class PlaybackManager {
     private(set) var source: MediaSource?
     private(set) var method = PlayMethod.direct
     private(set) var player: MPVPlayer?
+    /// What was on the screen of a video that was just closed, for as long as that takes to fade away.
+    private(set) var leaving: Leaving?
+    struct Leaving { let player: MPVPlayer, position, duration: Double, chapters: [Chapter], isPaused: Bool }
     private(set) var error: String?
     /// True from choosing something until its first frame.
     private(set) var isPreparing = false
@@ -140,11 +143,11 @@ final class PlaybackManager {
     }
     private(set) var clock = Date()
     @ObservationIgnored private var openedAt: Date?
-    var isPaused: Bool { airPlay.isActive ? airPlay.isPaused : player?.isPaused ?? true }
+    var isPaused: Bool { airPlay.isActive ? airPlay.isPaused : player?.isPaused ?? leaving?.isPaused ?? true }
     /// Always exact, but views reading it only update a few times a second. The player itself reports every frame.
     var position: Double {
         _ = beats
-        return airPlay.isActive ? airPlay.position : showsStaleFrame ? 0 : player?.currentPosition.seconds ?? 0
+        return airPlay.isActive ? airPlay.position : showsStaleFrame ? 0 : player?.currentPosition.seconds ?? leaving?.position ?? 0
     }
     var bufferedEnd: Double {
         _ = beats
@@ -155,11 +158,13 @@ final class PlaybackManager {
     @ObservationIgnored private var lastBeat = 0.0
     /// The first frame is up.
     private(set) var hasStarted = false
+    /// The player shows a picture of what was chosen.
+    var hasPicture: Bool { !showsStaleFrame && player?.hasVideoFrame == true }
     var duration: Double {
         // Another version of the same film can be longer or shorter than the item says.
         if let ticks = source?.runTimeTicks, ticks > 0 { return Double(ticks) / ticksPerSecond }
         if let runtime = item?.runtime, runtime > 0 { return runtime }
-        return player?.duration.seconds ?? 0
+        return player?.duration.seconds ?? leaving?.duration ?? 0
     }
     var isBuffering: Bool {
         if airPlay.isActive { return airPlay.isBuffering }
@@ -171,6 +176,7 @@ final class PlaybackManager {
     /// Older servers don't list the chapters of audiobooks, but the file has them.
     var chapters: [Chapter] {
         if let listed = item?.chapters, !listed.isEmpty { return listed }
+        if item == nil, let leaving { return leaving.chapters }
         guard isAudio, !showsStaleFrame else { return [] }
         return player?.mediaInformation.chapters.map { Chapter(startPositionTicks: Int64($0.startTime.seconds * ticksPerSecond), name: $0.title) } ?? []
     }
@@ -209,7 +215,8 @@ final class PlaybackManager {
             showsUpNext = upNext
             if upNext, let next = nextEntry?.item { getReady(for: next, opens: !isInPictureInPicture, afterThis: true) }
         }
-        if (time > 0) != hasStarted { hasStarted = time > 0 }
+        // The clock stands at the right place well before there's anything to see.
+        if !hasStarted, isVideo && !airPlay.isActive ? hasPicture : time > 0 { hasStarted = true }
     }
 
     /// The picture for what's playing: the one saved with a download when the server can't be reached.
@@ -1030,8 +1037,7 @@ final class PlaybackManager {
         showsUpNext = false
         hasStarted = false
         if player?.pictureInPicture.isActive == true { player?.pictureInPicture.stop() }
-        player?.stop()
-        player = nil
+        letGo()
         airPlay.stop()
         queue = []
         originalOrder = []
@@ -1051,6 +1057,20 @@ final class PlaybackManager {
         setSleepTimer(nil)
         keepAwake(false)
         nowPlaying.clear()
+    }
+
+    private func letGo() {
+        guard let player else { return }
+        defer { self.player = nil }
+        guard isVideo, showsPlayer, !airPlay.isActive, hasPicture else { return player.stop() }
+        leaving?.player.stop()
+        leaving = Leaving(player: player, position: position, duration: duration, chapters: chapters, isPaused: isPaused)
+        player.pause()
+        Task {
+            try? await Task.sleep(for: .milliseconds(650))
+            player.stop()
+            if leaving?.player === player { leaving = nil }
+        }
     }
 
     // MARK: Queue editing

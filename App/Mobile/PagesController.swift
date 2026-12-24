@@ -141,13 +141,15 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
         // A new page is drawn before it starts to move, so that nothing has to be built on the way.
         if isNew { fit(now); now.view.layoutIfNeeded() }
         let isBack = gone.contains { $0 === before }
-        guard isTurning, isAnimated, let before, isNew || isBack, view.window != nil else {
+        // From one tab or library to another nothing slides, because neither is over the other.
+        let fades = !isAnimated && wanted.usesTabs
+        guard isTurning, let before, view.window != nil, fades || isAnimated && (isNew || isBack) else {
             for sheet in gone where sheet !== now { remove(sheet) }
             return settle()
         }
         for sheet in gone where sheet !== before { remove(sheet) }
         if isBack { leaving = [before] }
-        turn(from: before, to: now, isBack: isBack)
+        turn(from: before, to: now, isBack: isBack && !fades, slides: wanted.usesTabs && !fades)
     }
 
     private func make(_ page: Page) -> Sheet {
@@ -185,8 +187,8 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
     }
 
     /// Slides on a phone and fades everywhere else.
-    private func turn(from old: Sheet, to new: Sheet, isBack: Bool) {
-        let slides = wanted?.usesTabs == true, top = isBack ? old : new, below = isBack ? new : old
+    private func turn(from old: Sheet, to new: Sheet, isBack: Bool, slides: Bool) {
+        let top = isBack ? old : new, below = isBack ? new : old
         view.bringSubviewToFront(top.view)
         below.view.isHidden = false
         top.view.isHidden = false
@@ -204,7 +206,7 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
             }
         } else {
             if !isBack { top.view.alpha = 0 }
-            animator = UIViewPropertyAnimator(duration: 0.15, curve: .easeOut) { top.view.alpha = isBack ? 0 : 1 }
+            animator = UIViewPropertyAnimator(duration: Motion.turning, curve: .easeOut) { top.view.alpha = isBack ? 0 : 1 }
         }
         animator.isUserInteractionEnabled = true
         start(animator)

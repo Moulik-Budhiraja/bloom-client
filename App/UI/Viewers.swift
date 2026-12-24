@@ -206,7 +206,7 @@ struct BookReader: View {
             let length = switch opened { case let .pdf(document): document.pageCount; case let .pages(files): files.count; case let .chapters(files, _): files.count }
             model.bookLength = length
             model.bookPlace = min(max(0, length - 1), AppModel.savedPlace(item))
-            book = opened
+            withAnimation(Motion.arrive) { book = opened }
         } catch { failure = error is JellyfinError ? error.localizedDescription : "This book can't be opened." }
     }
 }

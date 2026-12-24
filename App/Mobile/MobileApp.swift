@@ -74,12 +74,20 @@ struct MobileSetup: ViewModifier {
     @Environment(\.scenePhase) private var phase
     @State private var wasAway = false
     @State private var resumes = false
+    @State private var hasTurned = false
 
     private var turns: Bool { model.playback.showsPlayer || model.photo != nil || model.trailer != nil }
 
     func body(content: Content) -> some View {
         content
-            .onChange(of: turns) { _, turns in Orientation.turn(free: turns, sideways: model.playback.showsPlayer || model.trailer != nil) }
+            .task(id: turns) {
+                guard turns || hasTurned else { return }
+                // The page underneath would be seen turning, and cut short by the new shape, so the video covers it first.
+                if turns { try? await Task.sleep(for: .seconds(Motion.turning)) }
+                guard !Task.isCancelled else { return }
+                hasTurned = turns
+                Orientation.turn(free: turns, sideways: model.playback.showsPlayer || model.trailer != nil)
+            }
             .task(id: phase) {
                 if phase == .active { ConvertingOutside.shared.returned() }
                 guard phase == .active, let new = await Updates.shared.check(), !turns, model.notice == nil else { return }

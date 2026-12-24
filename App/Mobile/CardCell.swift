@@ -101,6 +101,8 @@ final class CardCell: UICollectionViewCell {
     private var size: CardSize?
     private var isOnArt = false
     private var shown: URL?
+    /// Holds a place for a title that's still on its way.
+    private var isEmpty = false
     private var fetch: Task<Void, Never>?
     private(set) var touch = CGPoint.zero
     var hovered: ((Bool) -> Void)?
@@ -132,7 +134,7 @@ final class CardCell: UICollectionViewCell {
 
     // MARK: What it shows
 
-    func show(_ face: CardFace?, _ size: CardSize, isOnArt: Bool) {
+    func show(_ face: CardFace?, _ size: CardSize, isOnArt: Bool, fades: Bool = false) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -150,6 +152,9 @@ final class CardCell: UICollectionViewCell {
         let before = self.face
         self.face = face
         guard let face else { return empty(size) }
+        // A title that has come in, or one that was watched or chosen while it's on the screen.
+        if window != nil, isEmpty || before.map({ fades || $0.url == face.url }) == true { contentView.layer.fadeOver() }
+        isEmpty = false
         art.alpha = 1
         contentView.alpha = face.isDim ? 0.5 : 1
         if title.text != face.title { title.text = face.title }
@@ -180,6 +185,7 @@ final class CardCell: UICollectionViewCell {
 
     /// A place whose title is still on its way.
     private func empty(_ size: CardSize) {
+        isEmpty = true
         fetch?.cancel()
         shown = nil
         picture.contents = nil
@@ -285,13 +291,8 @@ final class CardCell: UICollectionViewCell {
             guard !Task.isCancelled, let self, self.face?.url == url else { return }
             guard let image else { return self.missing(face) }
             shown = url
-            // One that was already on this device is there before a fade would have started.
-            if asked.duration(to: .now) > .milliseconds(90) {
-                let fade = CATransition()
-                fade.type = .fade
-                fade.duration = 0.18
-                (logo ?? picture).add(fade, forKey: "arriving")
-            }
+            // One that's here within a frame or two comes along with whatever it's on.
+            if asked.duration(to: .now) > Picture.instant { (logo ?? picture).fadeOver() }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             put(image)
@@ -382,7 +383,11 @@ final class CardCell: UICollectionViewCell {
         super.prepareForReuse()
         fetch?.cancel()
         face = nil
+        isEmpty = false
         shown = nil
+        contentView.layer.removeAnimation(forKey: "arriving")
+        picture.removeAnimation(forKey: "arriving")
+        logo?.removeAnimation(forKey: "arriving")
         picture.contents = nil
         logo?.contents = nil
         art.transform = .identity

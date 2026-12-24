@@ -30,13 +30,15 @@ final class PagedItems {
             PageStore.shared.set(first, key)
             loading = []
         } catch is CancellationError {
-        } catch { if current == generation { failure = error.localizedDescription; loading = [] } }
+        } catch { if current == generation { withAnimation(Motion.arrive) { failure = error.localizedDescription }; loading = [] } }
     }
 
     private func show(_ first: ItemsResult) {
         let new = Dictionary(uniqueKeysWithValues: first.items.enumerated().map { ($0, $1) }), total = max(first.totalRecordCount ?? 0, first.items.count)
-        if items != new { items = new }
-        if count != total { count = total }
+        withAnimation(Motion.arrive) {
+            if items != new { items = new }
+            if count != total { count = total }
+        }
     }
 
     /// Brings in the rest of a list of a usual length a page at a time, so that scrolling through it never catches up.
@@ -59,7 +61,11 @@ final class PagedItems {
             let result = try? await fetch(page * size, size)
             guard current == generation else { return }
             loading.remove(page)
-            for (offset, item) in (result?.items ?? []).enumerated() { items[page * size + offset] = item }
+            guard let found = result?.items, !found.isEmpty else { return }
+            // In one go, or everything that shows the list is worked out again for each of them.
+            var all = items
+            for (offset, item) in found.enumerated() { all[page * size + offset] = item }
+            withAnimation(Motion.arrive) { items = all }
         }
     }
 
@@ -187,11 +193,11 @@ struct LibraryPage: View {
         .task(id: library.id) {
             options = model.preferences.libraryOptions(key ?? library.id, account: account) ?? .usual(for: library)
             isReady = true
-            filters = try? await model.client?.filters(parent: key == nil ? library.id : nil, types: types)
+            await loadFilters()
         }
         .task(id: loadKey) { await load() }
         .onChange(of: options) { _, new in if isReady { model.preferences.setLibraryOptions(new, key ?? library.id, account: account) } }
-        .onChange(of: tab) { _, _ in Task { filters = try? await model.client?.filters(parent: library.id, types: types) } }
+        .onChange(of: tab) { _, _ in Task { await loadFilters() } }
     }
 
     private var showsLetters: Bool { options.sort == .name && !options.descending && (list.count ?? 0) > 60 && (metrics.isCompact || metrics.height > 560) && !(isMusic && (tab == .genres || tab == .songs)) }
@@ -298,6 +304,11 @@ struct LibraryPage: View {
         await rest
     }
 
+    private func loadFilters() async {
+        let found = try? await model.client?.filters(parent: key == nil ? library.id : nil, types: types)
+        withAnimation(Motion.arrive) { filters = found }
+    }
+
     /// Everything further down, and its covers.
     private func needRest() async {
         guard !model.prefetcher.isMetered else { return }
@@ -310,7 +321,7 @@ struct LibraryPage: View {
         guard showsLetters else { return letters = [] }
         let saved = "letters/" + query.key(client)
         if let known: [(letter: String, index: Int)] = PageStore.shared.value(saved) {
-            letters = known
+            withAnimation(Motion.arrive) { letters = known }
             if PageStore.shared.isFresh(saved, within: 600) { return }
         }
         let options = options, id = library.id, types = types, fixed = fixed, own = key == nil, isArtists = isMusic && tab == .artists
@@ -332,10 +343,11 @@ struct LibraryPage: View {
         guard !Task.isCancelled, let count = list.count else { return }
         let sorted = found.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 < $1.1 }
         // Drop letters that nothing starts with.
-        letters = sorted.enumerated().compactMap { place, entry in
+        let kept: [(letter: String, index: Int)] = sorted.enumerated().compactMap { place, entry in
             let next = place + 1 < sorted.count ? sorted[place + 1].1 : count
             return next > entry.1 ? (entry.0, entry.1) : nil
         }
+        withAnimation(Motion.arrive) { letters = kept }
         PageStore.shared.set(letters, saved)
     }
 }
@@ -468,6 +480,7 @@ struct SearchPage: View {
     @State private var titles = Loaded<[Item]>(PageRequest.titles(user: PageStore.shared.user).key)
     @State private var searched = ""
     @FocusState private var focused: Bool
+    private var isBlank: Bool { text.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
         PageScroll {
@@ -483,7 +496,7 @@ struct SearchPage: View {
                 .frame(minHeight: 44).padding(.horizontal, metrics.margin)
                 // On a phone it takes the line where the other places have their title.
                 .padding(.top, model.usesTabs ? -62 : 0)
-                if text.trimmingCharacters(in: .whitespaces).isEmpty {
+                if isBlank {
                     if let suggestions = suggestions.value, !suggestions.isEmpty {
                         CardGrid(width: metrics.poster, ids: suggestions.map(\.id)) { Card(item: suggestions[$0], shape: .poster) }.padding(.horizontal, metrics.margin)
                     }
@@ -498,6 +511,7 @@ struct SearchPage: View {
                     if results.isEmpty, searched == text { EmptyMessage(text: "Nothing found for “\(text)”.").padding(.horizontal, metrics.margin) }
                 }
             }
+            .animation(Motion.arrive, value: isBlank)
         }
         .task(id: isActive) { if isActive, !model.usesTabs { try? await Task.sleep(for: .milliseconds(150)); focused = true } }
         .onChange(of: model.topRequests) { if isActive, model.usesTabs { focused = true } }
@@ -528,7 +542,7 @@ struct SearchPage: View {
         let term = text.trimmingCharacters(in: .whitespaces)
         guard !term.isEmpty, let client = model.client else { return results = [] }
         let known = Self.matches(term, in: titles.value ?? [])
-        if !known.isEmpty { results = known }
+        if !known.isEmpty { withAnimation(Motion.arrive) { results = known } }
         try? await Task.sleep(for: .milliseconds(180))
         guard !Task.isCancelled else { return }
         let groups = [("Movies", "Movie"), ("Shows", "Series"), ("Episodes", "Episode"), ("Collections", "BoxSet"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"),
@@ -549,7 +563,9 @@ struct SearchPage: View {
         guard !Task.isCancelled else { return }
         // A group with an exact match goes first.
         let exact = found.first { $0.2.contains { $0.title.localizedCaseInsensitiveCompare(term) == .orderedSame } }
-        results = ([exact].compactMap { $0 } + found.filter { $0.1 != exact?.1 }).map { ($0.1, $0.2) }
-        searched = text
+        withAnimation(Motion.arrive) {
+            results = ([exact].compactMap { $0 } + found.filter { $0.1 != exact?.1 }).map { ($0.1, $0.2) }
+            searched = text
+        }
     }
 }

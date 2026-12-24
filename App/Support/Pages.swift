@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftUI
 
 /// How long things take, for measuring in a debug build started with BLOOM_TIMES set.
 enum Stopwatch {
@@ -63,7 +64,7 @@ final class Loaded<Value: Codable & Equatable & Sendable> {
     func recall(_ key: String) async {
         if self.key != key { self.key = key; value = PageStore.shared.value(key) }
         if value == nil, let saved: Value = await DiskCache.shared.read(key), self.key == key, value == nil {
-            value = saved
+            withAnimation(Motion.arrive) { value = saved }
             PageStore.shared.set(saved, key, date: .distantPast)
         }
     }
@@ -75,18 +76,20 @@ final class Loaded<Value: Codable & Equatable & Sendable> {
         do {
             let fresh = try await fetch()
             guard !Task.isCancelled else { return }
-            failure = nil
-            if fresh != value { value = fresh }
+            withAnimation(Motion.arrive) {
+                failure = nil
+                if fresh != value { value = fresh }
+            }
             PageStore.shared.set(fresh, key)
             await DiskCache.shared.write(fresh, key)
         } catch is CancellationError {
-        } catch { if !Task.isCancelled { failure = error.localizedDescription } }
+        } catch { if !Task.isCancelled { withAnimation(Motion.arrive) { failure = error.localizedDescription } } }
     }
 
     func edit(_ change: (inout Value) -> Void) {
         guard var copy = value else { return }
         change(&copy)
-        value = copy
+        withAnimation(Motion.arrive) { value = copy }
         if let key { PageStore.shared.set(copy, key, date: .distantPast) }
     }
 }

@@ -176,14 +176,13 @@ private struct GuideView: View {
     private func load() async {
         guard let client = model.client else { return }
         do {
-            channels = try await client.channels()
-            isLoaded = true
-            failure = nil
+            let all = try await client.channels()
+            withAnimation(Motion.arrive) { channels = all; isLoaded = true; failure = nil }
             let found = try await client.programs(channels: channels.map(\.id), from: start, to: start.addingTimeInterval(hours * 3600))
             guard !Task.isCancelled else { return }
-            programs = Dictionary(grouping: found) { $0.channelId ?? "" }
+            withAnimation(Motion.arrive) { programs = Dictionary(grouping: found) { $0.channelId ?? "" } }
         } catch is CancellationError {
-        } catch { failure = error.localizedDescription }
+        } catch { withAnimation(Motion.arrive) { failure = error.localizedDescription } }
     }
 }
 
@@ -284,7 +283,10 @@ private struct ProgramLine: View {
         }
         .padding(.horizontal, metrics.margin).padding(.top, 46).padding(.bottom, 26 + model.footerHeight)
         .background { Rectangle().fill(Material.regular).materialActiveAppearance(.active).mask(LinearGradient(gradient: .eased(.black, from: 0, to: 1), startPoint: .top, endPoint: UnitPoint(x: 0.5, y: metrics.isCompact ? 0.17 : 0.35))) }
-        .task(id: program.id) { full = try? await model.client?.item(program.id) }
+        .task(id: program.id) {
+            let found = try? await model.client?.item(program.id)
+            withAnimation(Motion.arrive) { full = found }
+        }
     }
 }
 
@@ -357,8 +359,8 @@ private struct Scheduled: View {
         guard let client = model.client else { return }
         async let one = try? client.timers()
         async let many = try? client.seriesTimers()
-        timers = (await one ?? []).sorted { ($0.startDate ?? "") < ($1.startDate ?? "") }
-        series = await many ?? []
+        let single = (await one ?? []).sorted { ($0.startDate ?? "") < ($1.startDate ?? "") }, repeated = await many ?? []
+        withAnimation(Motion.arrive) { timers = single; series = repeated }
     }
 
     private func block(_ title: String, _ list: [RecordingTimer], when: @escaping (RecordingTimer) -> String, cancel: @escaping (RecordingTimer) async throws -> Void) -> some View {

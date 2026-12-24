@@ -155,7 +155,7 @@ struct CardView: View {
         .onHover { hovering = $0; model.prefetcher.point(at: item, $0) }
         .onAppear { model.prefetcher.shown(item) }
         .onDisappear { model.prefetcher.hidden(item) }
-        .contextMenu { if card.hasMenu { ItemMenu(items: card.menuItems(model), canSelect: true, extra: card.extra) } }
+        .contextMenu { if card.hasMenu { ItemMenu(items: card.menuItems(model), canSelect: true, plays: card.plays && !card.isCurrent, extra: card.extra) } }
         .draggable(item.title)
     }
 
@@ -210,12 +210,13 @@ struct ItemMenu: View {
     @Environment(AppModel.self) private var model
     let items: [Item]
     var canSelect = false
+    var plays = false
     /// What only makes sense where the item is shown, such as taking it out of a playlist.
     var extra: [ItemAction] = []
 
     var body: some View {
         if items.count == 1 {
-            ForEach(model.actions(for: items[0])) { entry($0) }
+            ForEach(model.actions(for: items[0], plays: plays)) { entry($0) }
             if !extra.isEmpty { Divider(); ForEach(extra) { entry($0) } }
             if canSelect, model.selection.isEmpty { Divider(); Button("Select") { model.toggleSelection(items[0]) } }
         } else {

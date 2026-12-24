@@ -429,7 +429,7 @@ struct DetailPage: View {
             FadingLine {
                 HStack(spacing: 0) {
                     ForEach(seasons) { entry in
-                        TextOption(title: entry.title, isOn: season?.id == entry.id, size: metrics.heading, dim: 0.5) { season = entry }
+                        TextOption(title: entry.title, isOn: season?.id == entry.id, size: metrics.heading, dim: 0.5) { withAnimation(Motion.arrive) { season = entry } }
                     }
                 }
             }
@@ -470,8 +470,10 @@ struct DetailPage: View {
     /// Opens the season to carry on with, along with the episodes that came with the page.
     private func chooseSeason() {
         guard let value = data.value else { return }
-        for (id, list) in value.episodes ?? [:] { episodes[id] = list }
-        if season == nil || !value.seasons.contains(where: { $0.id == season?.id }) { season = value.openingSeason }
+        withAnimation(Motion.arrive) {
+            for (id, list) in value.episodes ?? [:] where episodes[id] != list { episodes[id] = list }
+            if season == nil || !value.seasons.contains(where: { $0.id == season?.id }) { season = value.openingSeason }
+        }
     }
 
     /// The episode to carry on with: one that's half watched, then the next one, then the first.
@@ -486,7 +488,7 @@ struct DetailPage: View {
     private func loadEpisodes(again: Bool = false) async {
         guard let client = model.client, let season, let series = isShow ? item.id : item.seriesId, again || episodes[season.id] == nil else { return }
         let missing = model.user?.configuration?.displayMissingEpisodes == true
-        if let list = try? await client.episodes(of: series, season: season.id, missing: missing) { episodes[season.id] = list }
+        if let list = try? await client.episodes(of: series, season: season.id, missing: missing), episodes[season.id] != list { withAnimation(Motion.arrive) { episodes[season.id] = list } }
     }
 
     private func playTheme() async {
@@ -520,7 +522,7 @@ struct TitleArt: View {
         }
         .task(id: url) {
             guard let url else { return }
-            if let image = await ImageLoader.shared.image(url) { Stopwatch.note("logo"); withAnimation(.easeOut(duration: 0.15)) { logo = image } } else { failed = true }
+            if let image = await ImageLoader.shared.image(url) { Stopwatch.note("logo"); withAnimation(Motion.arrive) { logo = image } } else if !Task.isCancelled { withAnimation(Motion.arrive) { failed = true } }
         }
     }
 

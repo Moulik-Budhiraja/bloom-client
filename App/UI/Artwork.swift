@@ -122,20 +122,24 @@ struct Picture: View {
     var contentMode = ContentMode.fill
     var alignment = Alignment.center
     var onFailure: (() -> Void)?
+    /// Anything slower than this is seen to be missing first, so it fades in.
+    static let instant = Duration.milliseconds(25)
     @State private var loaded: (url: URL, image: CGImage)?
     @State private var early: (url: URL, image: CGImage)?
 
     var body: some View {
-        let image = url.flatMap { target in loaded?.url == target ? loaded?.image : ImageLoader.cached(target) }
-            ?? first.flatMap { target in early?.url == target ? early?.image : ImageLoader.cached(target) }
+        let whole = url.flatMap { target in loaded?.url == target ? loaded?.image : ImageLoader.cached(target) }
+        let image = whole ?? first.flatMap { target in early?.url == target ? early?.image : ImageLoader.cached(target) }
         Color.clear
             .overlay(alignment: alignment) {
                 ZStack {
                     if image == nil, contentMode == .fill, let hash, let blur = BlurHash.image(hash) {
-                        Image(decorative: blur, scale: 1).resizable().transition(.opacity)
+                        Image(decorative: blur, scale: 1).resizable().transition(.held(Motion.seconds))
                     }
                     if let image {
-                        Image(decorative: image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: contentMode).transition(.opacity)
+                        Image(decorative: image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: contentMode)
+                            // The whole picture fades in over the small one, which would jump to it otherwise.
+                            .id(whole == nil).transition(contentMode == .fill ? .held(Motion.seconds) : .opacity).zIndex(whole == nil ? 1 : 2)
                     }
                 }
             }
@@ -146,13 +150,13 @@ struct Picture: View {
                 let image = await ImageLoader.shared.image(url)
                 guard !Task.isCancelled else { return }
                 guard let image else { onFailure?(); return }
-                // One that was already on this device is there before a fade would have started.
-                if asked.duration(to: .now) < .milliseconds(90) { loaded = (url, image) } else { withAnimation(.easeOut(duration: 0.18)) { loaded = (url, image) } }
+                // One that's here within a frame or two comes along with whatever it's on.
+                if asked.duration(to: .now) < Self.instant { loaded = (url, image) } else { withAnimation(Motion.arrive) { loaded = (url, image) } }
             }
             .task(id: first) {
                 guard let first, first != url, url.map({ ImageLoader.cached($0) == nil }) ?? true, let image = await ImageLoader.shared.image(first), !Task.isCancelled else { return }
                 Stopwatch.note("small picture")
-                if loaded == nil { early = (first, image) }
+                if loaded == nil { withAnimation(Motion.arrive) { early = (first, image) } }
             }
             // A long list keeps every card it ever showed, and shouldn't keep their pictures too.
             .onDisappear { loaded = nil; early = nil }

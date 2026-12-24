@@ -252,12 +252,13 @@ struct TextOption: View {
             Text(title).font(.ui(size ?? metrics.menu, 660)).opacity(0)
                 .overlay { Text(title).font(.ui(size ?? metrics.menu, isOn ? 660 : 550)) }
                 .lineLimit(1).fixedSize()
-                .foregroundStyle(Theme.ink.opacity(isOn || hovering ? 1 : dim))
+                .foregroundStyle(Theme.ink)
+                // Only the brightness. Anything more would have the word fly along when what's around it moves.
+                .animation(.easeOut(duration: 0.15)) { $0.opacity(isOn || hovering ? 1 : dim) }
                 .padding(.horizontal, padding).padding(.vertical, 9)
         }
         .buttonStyle(PlainPress())
         .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.15), value: hovering)
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }
@@ -311,7 +312,7 @@ struct TabLine<Tab: RawRepresentable<String> & CaseIterable & Hashable>: View wh
         ScrollViewReader { reader in
             FadingLine {
                 HStack(spacing: 0) {
-                    ForEach(Tab.allCases, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { tab = item }.id(item) }
+                    ForEach(Tab.allCases, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { withAnimation(Motion.arrive) { tab = item } }.id(item) }
                 }
             }
             .onChange(of: tab) { _, new in withAnimation(.easeOut(duration: 0.25)) { reader.scrollTo(new, anchor: .center) } }

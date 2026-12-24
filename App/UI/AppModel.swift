@@ -205,7 +205,7 @@ final class AppModel {
         tab = .home
         if let landing { self.landing = nil; jump(to: landing) }
         guard let account = accounts.current else { return }
-        if let saved: [Item] = await DiskCache.shared.read("views/" + account.id) { libraries = saved }
+        if let saved: [Item] = await DiskCache.shared.read("views/" + account.id) { withAnimation(Motion.arrive) { libraries = saved } }
         await loadAccount()
     }
 
@@ -232,7 +232,7 @@ final class AppModel {
             isOffline = false
             Downloads.shared.connect(client)
             Task { await Downloads.shared.sendPlaces(to: client) }
-            if views != libraries { libraries = views }
+            if views != libraries { withAnimation(Motion.arrive) { libraries = views } }
             await DiskCache.shared.write(views, "views/" + account.id)
         } catch JellyfinError.unauthorized {
             // On another network the address can belong to something else entirely.
@@ -278,7 +278,7 @@ final class AppModel {
     }
 
     /// How pages change places: they slide on a phone and fade everywhere else.
-    private var turning: Animation { usesTabs ? .spring(response: 0.3, dampingFraction: 1) : .easeOut(duration: 0.15) }
+    private var turning: Animation { usesTabs ? .spring(response: 0.3, dampingFraction: 1) : Motion.turn }
 
     /// The app was opened from what the Lock Screen says about the downloads. Nobody may be signed in yet when it has just started.
     func follow(_ link: URL) {
@@ -361,7 +361,7 @@ final class AppModel {
         selection = []
         hasBrightArt = false
         if usesTabs { return jumpInTabs(to: route) }
-        withAnimation(.easeOut(duration: 0.12)) {
+        withAnimation(Motion.turn) {
             barGlass = 0
             stack = route == .home ? [Page(route: .home)] : [stack.first { $0.route == .home } ?? Page(route: .home), Page(route: route)]
         }
@@ -474,7 +474,7 @@ final class AppModel {
         data.playbackPositionTicks = 0
         data.playedPercentage = nil
         if played { data.unplayedItemCount = 0 }
-        userData[item.id] = data
+        withAnimation(Motion.arrive) { userData[item.id] = data }
         Task {
             do { try await client?.setPlayed(played, item.id); libraryChanged() } catch {
                 userData[item.id] = before
@@ -487,7 +487,7 @@ final class AppModel {
         var data = data(item) ?? UserData()
         let before = data
         data.isFavorite = favorite
-        userData[item.id] = data
+        withAnimation(Motion.arrive) { userData[item.id] = data }
         Task {
             do { try await client?.setFavorite(favorite, item.id) } catch {
                 userData[item.id] = before
@@ -537,13 +537,16 @@ final class AppModel {
 
     // MARK: What can be done to an item
 
-    func actions(for item: Item, onPage: Bool = false) -> [ItemAction] {
+    /// A card that plays when it's pressed (`plays`) has no other sure way to its page than its name.
+    func actions(for item: Item, onPage: Bool = false, plays: Bool = false) -> [ItemAction] {
         var list: [ItemAction] = []
         let isMedia = item.isVideo || item.isAudio || item.isPlayableFolder
         if !onPage, isMedia || item.isChannel || item.isBook {
             list.append(ItemAction(title: item.isBook ? "Read" : (data(item)?.playbackPositionTicks ?? 0) > 0 ? "Resume" : "Play") { self.play(item) })
         }
         if item.isVideo, (data(item)?.playbackPositionTicks ?? 0) > 0 { list.append(ItemAction(title: "Play from the start") { self.play(item, from: 0) }) }
+        if plays, let place = Self.pageName(item) { list.append(ItemAction(title: "Go to \(place)") { self.open(item) }) }
+        if item.type == "Episode", let series = item.seriesId { list.append(ItemAction(title: "Go to show") { self.open(id: series, name: item.seriesName, type: "Series") }) }
         if item.isPlayableFolder { list.append(ItemAction(title: "Shuffle") { self.play(item, shuffled: true) }) }
         if let sources = item.mediaSources, sources.count > 1 {
             list.append(ItemAction(title: "Versions", children: Self.versionNames(sources).enumerated().map { index, name in
@@ -579,7 +582,6 @@ final class AppModel {
             list.append(ItemAction(title: "Add to collection", children: collections.map { set in ItemAction(title: set.title) { self.add([item], to: set) } }
                     + [ItemAction(title: "New collection…") { self.newCollection([item]) }]))
         }
-        if item.type == "Episode", let series = item.seriesId { list.append(ItemAction(title: "Go to show") { self.open(id: series, name: item.seriesName, type: "Series") }) }
         if item.type == "Audio", let album = item.albumId { list.append(ItemAction(title: "Go to album") { self.open(id: album, name: item.album, type: "MusicAlbum") }) }
         if item.type == "Audio" || item.type == "MusicAlbum", let artist = item.albumArtists?.first ?? item.artistItems?.first {
             list.append(ItemAction(title: "Go to artist") { self.open(id: artist.id, name: artist.name, type: "MusicArtist") })
@@ -594,6 +596,16 @@ final class AppModel {
         if item.isVideo || item.isAudio { list.append(ItemAction(title: "Copy stream URL") { self.copyStream(item) }) }
         if item.canDelete == true { list.append(ItemAction(title: "Delete") { self.confirmDelete([item]) }) }
         return list
+    }
+
+    /// Extras and what's on a channel now have no page of their own.
+    private static func pageName(_ item: Item) -> String? {
+        switch item.type {
+        case "Movie": "movie"
+        case "Episode": "episode"
+        case "Video", "MusicVideo": item.extraType == nil ? "video" : nil
+        default: nil
+        }
     }
 
     /// Names versions by what sets them apart.
@@ -733,9 +745,11 @@ final class AppModel {
         switch message.type {
         case "UserDataChanged":
             PageStore.shared.expire()
+            var all = userData
             for data in (try? JSONDecoder.jellyfin.decode(ChangedData.self, from: message.data))?.userDataList ?? [] {
-                if let id = data.itemId { userData[id.replacingOccurrences(of: "-", with: "")] = data }
+                if let id = data.itemId { all[id.replacingOccurrences(of: "-", with: "")] = data }
             }
+            withAnimation(Motion.arrive) { userData = all }
             if !playback.showsPlayer { libraryChanged() }
         case "LibraryChanged":
             Task { await loadLibraries() }
