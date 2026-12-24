@@ -77,6 +77,11 @@ extension JellyfinClient {
     func approveQuickConnect(code: String) async throws { try await post("/QuickConnect/Authorize", ["code": code]) }
 
     func me() async throws -> User { try await get("/Users/Me") }
+
+    /// Whether the server takes this sign-in. Nothing when it can't say now.
+    func isSignedIn() async -> Bool? {
+        do { try await data("GET", "/Users/Me"); return true } catch { return (error as? JellyfinError) == .unauthorized ? false : nil }
+    }
     func signOut() async throws { try await post("/Sessions/Logout") }
 
     func save(_ configuration: UserConfiguration) async throws {

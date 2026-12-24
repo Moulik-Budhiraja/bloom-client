@@ -243,6 +243,62 @@ final class ServerTests: XCTestCase {
         accounts.signOut(accounts.current!)
     }
 
+    /// Its own for every test, because a sign-in left in the keychain by a run that was stopped makes macOS ask about it.
+    private let serverID = UUID().uuidString
+
+    /// Answers like a server that only takes one sign-in.
+    private func server(_ name: String, takes token: String) throws -> FakeServer {
+        try FakeServer { [serverID] request in
+            if request.path == "/System/Info/Public" { return .json(#"{"Id":"\#(serverID)","Version":"12.1.0","ServerName":"\#(name)"}"#) }
+            guard request.authorization?.contains("Token=\"\(token)\"") == true else { return .status(401) }
+            return .json(request.path == "/Users/Me" ? #"{"Id":"u","Name":"Test"}"# : #"{"Items":[{"Id":"films","Name":"Films","Type":"CollectionFolder"}],"TotalRecordCount":1}"#)
+        }
+    }
+
+    @MainActor private func account(_ url: URL, _ others: [URL], in name: String) throws -> UserDefaults {
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"mine","User":{"Id":"u","Name":"Test"}}"#.utf8))
+        let info = try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"\#(serverID)","Version":"12.1.0"}"#.utf8))
+        Accounts(defaults: defaults).add(result, info: info, url: url, others: others)
+        return defaults
+    }
+
+    @MainActor func testACopyOfTheServerIsNotMistakenForIt() async throws {
+        // The copy has the same ID and is quicker, but knows nothing of the sign-in.
+        let copy = try server("Copy", takes: "other"), own = try server("Own", takes: "mine")
+        let accounts = Accounts(defaults: try account(own.url, [copy.url], in: "tests.copy"))
+        let gone = await accounts.refresh()
+        XCTAssertEqual(gone, [copy.url])
+        XCTAssertEqual(accounts.current?.serverURL, own.url)
+        XCTAssertEqual(accounts.current?.otherURLs, [])
+        accounts.signOut(accounts.current!)
+    }
+
+    @MainActor func testAnAccountStuckOnACopyOfItsServerFindsItsWayBack() async throws {
+        let copy = try server("Copy", takes: "other"), own = try server("Own", takes: "mine")
+        let model = AppModel(defaults: try account(copy.url, [own.url], in: "tests.stuck"))
+        await model.loadLibraries()
+        XCTAssertEqual(model.accounts.current?.serverURL, own.url)
+        XCTAssertEqual(model.accounts.current?.serverName, "Own")
+        XCTAssertEqual(model.accounts.current?.otherURLs, [])
+        XCTAssertNil(model.accounts.expired)
+        await model.loadLibraries()
+        XCTAssertEqual(model.libraries.map(\.id), ["films"])
+        model.accounts.signOut(try XCTUnwrap(model.accounts.current))
+    }
+
+    @MainActor func testASignInThatReallyExpiredAsksForThePasswordAndKeepsTheAddresses() async throws {
+        let one = try server("One", takes: "new"), two = try server("Two", takes: "new")
+        let model = AppModel(defaults: try account(one.url, [two.url], in: "tests.expired"))
+        await model.loadLibraries()
+        XCTAssertNil(model.accounts.current)
+        XCTAssertEqual(model.accounts.expired?.userID, "u")
+        let expired = try XCTUnwrap(model.accounts.expired)
+        XCTAssertEqual(Set([expired.serverURL] + (expired.otherURLs ?? [])), [one.url, two.url])
+        model.accounts.signOut(model.accounts.all[0])
+    }
+
     func testMissingArtworkIsLookedUp() async throws {
         let film = try JSONDecoder.jellyfin.decode(Item.self, from: Data(#"{"Id":"film","Type":"Movie","ImageTags":{},"BackdropImageTags":[]}"#.utf8))
         let episode = try JSONDecoder.jellyfin.decode(Item.self, from: Data(#"{"Id":"episode","Type":"Episode","SeriesId":"show"}"#.utf8))

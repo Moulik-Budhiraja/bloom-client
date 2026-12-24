@@ -154,11 +154,17 @@ final class AppModel {
         networkTask = Task {
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled else { return }
-            await accounts.refresh()
+            await refreshAddress()
             guard !Task.isCancelled else { return }
             playback.use(client)
             if isOffline { libraryChanged() }
         }
+    }
+
+    /// Moves to the server's quickest address, and says so when one turned out to be another server.
+    func refreshAddress() async {
+        let gone = await accounts.refresh().map { $0.host() ?? $0.absoluteString }
+        if !gone.isEmpty { show("Removed \(gone.formatted()). It's a different copy of your server.") }
     }
 
     var client: JellyfinClient? { accounts.client }
@@ -246,11 +252,14 @@ final class AppModel {
             if views != libraries { withAnimation(Motion.arrive) { libraries = views } }
             await DiskCache.shared.write(views, "views/" + account.id)
         } catch JellyfinError.unauthorized {
+            // Another of its addresses may still take the sign-in.
+            await refreshAddress()
+            guard self.client === client else { return }
             // On another network the address can belong to something else entirely.
             guard let info = try? await JellyfinClient.publicInfo(at: client.base), info.id == account.serverID else { return isOffline = true }
             guard self.client === client else { return }
             show("Your sign-in has expired.")
-            accounts.showSignIn()
+            accounts.expire()
         } catch is CancellationError {
         } catch { if self.client === client { isOffline = true } }
     }

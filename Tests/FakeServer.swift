@@ -3,7 +3,7 @@ import Network
 
 /// A tiny HTTP server that answers like Jellyfin, for tests that need one.
 final class FakeServer: @unchecked Sendable {
-    struct Request: Sendable { let method: String; let path: String; let query: [String: String]; let body: Data; var range: String?
+    struct Request: Sendable { let method: String; let path: String; let query: [String: String]; let body: Data; var range: String?; var authorization: String?
         var json: [String: Any] { (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:] }
     }
     enum Reply: Sendable { case json(String), data(Data), status(Int)
@@ -54,7 +54,7 @@ final class FakeServer: @unchecked Sendable {
             guard body.count >= Int(header("content-length") ?? "") ?? 0 else { return isDone ? connection.cancel() : read(connection, all) }
             let words = lines[0].split(separator: " "), parts = URLComponents(string: String(words[1]))
             let query = Dictionary((parts?.queryItems ?? []).map { ($0.name, $0.value ?? "") }) { $1 }
-            let request = Request(method: String(words[0]), path: parts?.path ?? "", query: query, body: Data(body), range: header("range"))
+            let request = Request(method: String(words[0]), path: parts?.path ?? "", query: query, body: Data(body), range: header("range"), authorization: header("authorization"))
             lock.withLock { self.seen.append(request) }
             let reply = answer(request)
             connection.send(content: response(reply, range: header("range")), completion: .contentProcessed { _ in if case .stuck = reply { return }; connection.cancel() })

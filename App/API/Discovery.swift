@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct FoundServer: Codable, Hashable, Identifiable, Sendable {
     var address: String
@@ -126,9 +127,14 @@ enum Discovery {
     }
 
     /// Settles on the address that answers quickest, such as the one at home instead of the way round through the internet. The first one is in use, and stays unless another is clearly quicker.
-    static func quickest(_ urls: [URL], patience: Double = 1.5, accepts: @escaping @Sendable (PublicInfo) -> Bool = { _ in true }) async throws -> (info: PublicInfo, url: URL) {
-        guard urls.count > 1 else { return try await reach(urls, accepts: accepts) }
+    ///
+    /// A server that was copied to another computer keeps its ID, but the copies don't share sign-ins. So each address is also asked whether it takes the sign-in, and `strangers` are the ones that don't while another does.
+    static func quickest(_ urls: [URL], patience: Double = 1.5, accepts: @escaping @Sendable (PublicInfo) -> Bool = { _ in true },
+                         knows: @escaping @Sendable (URL) async -> Bool? = { _ in true }) async throws -> (info: PublicInfo, url: URL, strangers: [URL]) {
+        func only() async throws -> (PublicInfo, URL, [URL]) { let found = try await reach(urls, accepts: accepts); return (found.info, found.url, []) }
+        guard urls.count > 1 else { return try await only() }
         typealias Answer = (index: Int, info: PublicInfo, seconds: Double)
+        let strangers = OSAllocatedUnfairLock(initialState: Set<Int>())
         let answers = await withTaskGroup(of: Answer?.self) { group in
             for (index, url) in urls.enumerated() {
                 group.addTask {
@@ -139,6 +145,11 @@ enum Discovery {
                         let start = ContinuousClock.now
                         guard let info = try? await client.publicInfo(), accepts(info) else { return best }
                         let seconds = start.duration(to: .now) / .seconds(1)
+                        if best == nil {
+                            let isKnown = await knows(url)
+                            if isKnown == false { strangers.withLock { _ = $0.insert(index) } }
+                            guard isKnown == true else { return nil }
+                        }
                         if seconds < best?.seconds ?? .infinity { best = (index, info, seconds) }
                     }
                     return best
@@ -158,9 +169,10 @@ enum Discovery {
             group.cancelAll()
             return found
         }
-        guard let best = answers.min(by: { $0.seconds < $1.seconds }) else { return try await reach(urls, accepts: accepts) }
-        if let current = answers.first(where: { $0.index == 0 }), current.seconds < max(best.seconds * 1.5, best.seconds + 0.005) { return (current.info, urls[0]) }
-        return (best.info, urls[best.index])
+        guard let best = answers.min(by: { $0.seconds < $1.seconds }) else { return try await only() }
+        let others = strangers.withLock { $0 }.sorted().map { urls[$0] }
+        if let current = answers.first(where: { $0.index == 0 }), current.seconds < max(best.seconds * 1.5, best.seconds + 0.005) { return (current.info, urls[0], others) }
+        return (best.info, urls[best.index], others)
     }
 
     /// Turns whatever was typed into addresses worth trying, most likely first.

@@ -33,6 +33,8 @@ final class Accounts {
     private(set) var connection = 0
     /// Set while a passcode-protected account waits to be unlocked.
     var locked: Account?
+    /// Set while an account waits for its password, because the server doesn't take its sign-in anymore.
+    var expired: Account?
 
     private let defaults: UserDefaults
     @ObservationIgnored private var lastID: String?
@@ -91,8 +93,10 @@ final class Accounts {
             // The token is gone, so send the person back to sign in.
             current = nil
             client = nil
+            expired = account
             return
         }
+        expired = nil
         current = account
         client = JellyfinClient(base: account.serverURL, token: token, userID: account.userID, version: account.serverVersion)
         defaults.set(account.id, forKey: "currentAccount")
@@ -106,19 +110,34 @@ final class Accounts {
     }
 
     /// Refreshes what we know about the server, and switches to whichever of its addresses is quickest from here.
-    func refresh() async {
-        guard var account = current else { return }
-        let id = account.serverID
-        guard let (info, url) = try? await Discovery.quickest([account.serverURL] + (account.otherURLs ?? []), accepts: { $0.id == id }), current?.id == account.id else { return }
+    /// - Returns: The addresses it gave up, because a different copy of the server answers there.
+    @discardableResult
+    func refresh() async -> [URL] {
+        guard let asked = current, let client else { return [] }
+        let id = asked.serverID, token = client.token
+        let found = try? await Discovery.quickest([asked.serverURL] + (asked.otherURLs ?? []), accepts: { $0.id == id }, knows: { url in
+            await JellyfinClient(base: url, token: token, userID: asked.userID, version: asked.serverVersion).isSignedIn()
+        })
+        // Another answer can have come first, or someone changed the addresses meanwhile.
+        guard let (info, url, strangers) = found, var account = current, account.id == asked.id, account.serverURL == asked.serverURL, account.otherURLs == asked.otherURLs, self.client?.token == token else { return [] }
         let changed = url != account.serverURL || info.version != account.serverVersion
         if url != account.serverURL {
             account.otherURLs = ((account.otherURLs ?? []) + [account.serverURL]).filter { $0 != url }
             account.serverURL = url
         }
+        if !strangers.isEmpty { account.otherURLs?.removeAll { strangers.contains($0) } }
         account.serverVersion = info.version ?? account.serverVersion
         account.serverName = info.serverName ?? account.serverName
         update(account)
         if changed { activate(account) }
+        return strangers
+    }
+
+    /// Asks for the password of the current account again.
+    func expire() {
+        let account = current
+        showSignIn()
+        expired = account
     }
 
     /// The next launch still opens the last account, in case this was only a look.
@@ -127,6 +146,7 @@ final class Accounts {
         current = nil
         client = nil
         locked = nil
+        expired = nil
     }
 
     /// Whether there's an account to go back to from the sign-in page.

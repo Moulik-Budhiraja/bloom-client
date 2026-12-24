@@ -47,7 +47,7 @@ struct RootView: View {
         .preferredColorScheme(.dark)
         .tint(Theme.ink)
         .task(id: model.accounts.connection) { await model.connectionChanged() }
-        .task(id: model.accounts.current?.id) { await model.accounts.refresh() }
+        .task(id: model.accounts.current?.id) { await model.refreshAddress() }
         .onChange(of: model.playback.isVideo) { _, isOn in model.prefetcher.rest(isOn); if !Platform.isMac { Downloads.shared.pause(.playing, isOn) } }
         .onChange(of: model.playback.message) { _, text in if let text { model.show(text); model.playback.message = nil } }
         // A field left focused underneath would swallow the player's keys.

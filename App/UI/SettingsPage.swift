@@ -364,10 +364,12 @@ private struct AccountSettings: View {
                 do { found = try await Discovery.reach(Discovery.candidates(for: text)) } catch { return model.show((error as? JellyfinError) == .blocked ? error.localizedDescription : "There's no server at that address.") }
                 let (info, url) = found
                 guard info.id == account.serverID else { return model.show("That's a different server.") }
-                var changed = account
-                changed.otherURLs = Array(Set((account.otherURLs ?? []) + [url])).filter { $0 != account.serverURL }
+                let isKnown = await JellyfinClient(base: url, token: model.client?.token, userID: account.userID, version: info.version ?? account.serverVersion).isSignedIn()
+                guard isKnown == true else { return model.show(isKnown == false ? "That's a different copy of your server, and you aren't signed in there." : "The server at that address isn't answering properly.") }
+                guard var changed = model.accounts.current, changed.id == account.id else { return }
+                changed.otherURLs = Array(Set((changed.otherURLs ?? []) + [url])).filter { $0 != changed.serverURL }
                 model.accounts.update(changed)
-                await model.accounts.refresh()
+                await model.refreshAddress()
                 model.show(model.accounts.current?.serverURL == url ? "Added. It's faster, so it's in use now." : "Added. The other one is faster from here.")
             }
         }

@@ -56,7 +56,8 @@ struct SignInPage: View {
             }
         }
         .task { for await item in Discovery.search(for: 6) { withAnimation(.easeOut(duration: 0.2)) { if !found.contains(where: { $0.id == item.id }) { found.append(item) } } } }
-        .onAppear { if model.accounts.all.isEmpty || Platform.isMac { aim(.address) } }
+        .onAppear { if model.accounts.expired != nil { signInAgain() } else if model.accounts.all.isEmpty || Platform.isMac { aim(.address) } }
+        .onChange(of: model.accounts.expired) { signInAgain() }
         .onDisappear { quickTask?.cancel(); permissionTask?.cancel() }
     }
 
@@ -65,6 +66,7 @@ struct SignInPage: View {
         failure = nil
         if code != nil { withAnimation(.easeOut(duration: 0.2)) { code = nil }; return }
         if chosen != nil { withAnimation(.easeOut(duration: 0.2)) { chosen = nil }; return }
+        model.accounts.expired = nil
         if server != nil { withAnimation(.easeOut(duration: 0.2)) { server = nil; users = []; aim(.address) }; return }
         model.accounts.returnToLast()
     }
@@ -106,6 +108,13 @@ struct SignInPage: View {
         #endif
     }
 
+    /// Goes straight to the password of an account that has to sign in again.
+    private func signInAgain() {
+        guard let account = model.accounts.expired else { return }
+        name = account.userName
+        connect([account.serverURL] + (account.otherURLs ?? []), all: true)
+    }
+
     private func connect(_ text: String) { connect(Discovery.candidates(for: text)) }
 
     /// - Parameter all: Whether every address is known to be this server's, and worth keeping for other networks.
@@ -127,7 +136,8 @@ struct SignInPage: View {
                 canQuickConnect = await quick
                 disclaimer = await brand?.loginDisclaimer
                 withAnimation(.easeOut(duration: 0.25)) { server = Server(info: info, url: url, others: all ? candidates.filter { $0 != url } : []) }
-                aim(.name)
+                if let account = model.accounts.expired { chosen = users.first { $0.id == account.userID } }
+                aim(model.accounts.expired == nil ? .name : .password)
             } catch {
                 failure = error.localizedDescription
                 isBlocked = (error as? JellyfinError) == .blocked
