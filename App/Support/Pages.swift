@@ -69,8 +69,10 @@ final class Loaded<Value: Codable & Equatable & Sendable> {
         }
     }
 
-    /// - Parameter age: how many seconds old a copy may be for it not to be fetched again.
-    func load(_ key: String, unlessYoungerThan age: Double = 0, _ fetch: @MainActor () async throws -> Value) async {
+    /// - Parameters:
+    ///   - age: how many seconds old a copy may be for it not to be fetched again.
+    ///   - stays: keeps the copy that's shown, and the fresh one is for the next time. It's for lists the server makes up anew each time.
+    func load(_ key: String, unlessYoungerThan age: Double = 0, stays: Bool = false, _ fetch: @MainActor () async throws -> Value) async {
         await recall(key)
         if value != nil, PageStore.shared.isFresh(key, within: age) { return }
         do {
@@ -78,7 +80,7 @@ final class Loaded<Value: Codable & Equatable & Sendable> {
             guard !Task.isCancelled else { return }
             withAnimation(Motion.arrive) {
                 failure = nil
-                if fresh != value { value = fresh }
+                if fresh != value, !(stays && value != nil) { value = fresh }
             }
             PageStore.shared.set(fresh, key)
             await DiskCache.shared.write(fresh, key)

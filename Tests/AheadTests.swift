@@ -98,6 +98,15 @@ import XCTest
         XCTAssertEqual(fetches, 1)
     }
 
+    func testAListThatStaysIsReplacedTheNextTime() async {
+        let page = Loaded<String>("test list")
+        await page.load("test list", stays: true) { "first" }
+        XCTAssertEqual(page.value, "first")
+        await page.load("test list", stays: true) { "second" }
+        XCTAssertEqual(page.value, "first")
+        XCTAssertEqual(Loaded<String>("test list").value, "second")
+    }
+
     func testALibrarysListIsKnownByEverythingThatChangesIt() {
         let client = JellyfinClient(base: URL(string: "http://localhost")!, userID: "me", version: "10.8.10")
         let films = Item(id: "films", name: "Films", type: "CollectionFolder"), shows = Item(id: "shows", name: "Shows", type: "CollectionFolder")

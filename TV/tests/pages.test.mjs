@@ -396,7 +396,8 @@ test('recent searches go on top of what another device left, newest first and on
 })
 
 test('search opens on what was looked for before, and only brings the keyboard when there\u2019s nothing', async () => {
-  const kept = server({ more: { '/Items/Suggestions': () => ({ Items: movies(3) }), '/Items?': (path) => ({ Items: /ids=/.test(path) ? [film('a', 'Dune')] : [] }) } })
+  let many = 3
+  const kept = server({ more: { '/Items/Suggestions': () => ({ Items: movies(many) }), '/Items?': (path) => ({ Items: /ids=/.test(path) ? [film('a', 'Dune')] : [] }) } })
   let typed = 0
   const opened = () => { const page = new SearchPage(); page.input.el.focus = () => { typed++ }; page.input.el.blur = () => {}; start(page); return page }
   opened()
@@ -404,6 +405,8 @@ test('search opens on what was looked for before, and only brings the keyboard w
   await wait(60)
   kept.memory = { recent: [{ words: 'alien' }, { item: 'a', type: 'Movie', name: 'Dune' }, { item: 'song', type: 'Audio', name: 'A song' }], hidden: [] }
   await remembered.refresh()
+  many = 5
+  changed()
   const page = opened()
   assert.equal(typed, 1)
   assert.deepEqual(shownIn(page, 'Recent'), ['a'])
@@ -411,6 +414,8 @@ test('search opens on what was looked for before, and only brings the keyboard w
   await wait(120)
   assert.equal(page.rows.Recent.items[0].ProductionYear, 2020)
   assert.deepEqual(shownIn(page, 'Suggested'), ['m0', 'm1', 'm2'])
+  // Other suggestions wait for the next time.
+  assert.equal(JSON.parse(localStorage.getItem(`page suggestions ${account.user}`)).length, 5)
   page.key('ok')
   assert.equal(typed, 2)
   page.ask(page.rows.Recent.items[0])

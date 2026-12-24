@@ -514,7 +514,7 @@ struct SearchPage: View {
                     if !recent.isEmpty { RecentList(entries: Array(recent)) { text = $0 }.padding(.horizontal, metrics.margin).transition(.opacity) }
                     if let suggestions = suggestions.value, !suggestions.isEmpty {
                         if !recent.isEmpty { RowTitle("Suggested").padding(.horizontal, metrics.margin).padding(.bottom, 18 - metrics.rowSpacing) }
-                        CardGrid(width: metrics.poster, ids: suggestions.map(\.id)) { Card(item: suggestions[$0], shape: .poster) }.padding(.horizontal, metrics.margin)
+                        CardGrid(width: metrics.poster, ids: suggestions.map(\.id)) { index in Card(item: suggestions[index], shape: .poster, opened: { note(suggestions[index]) }) }.padding(.horizontal, metrics.margin)
                     }
                 } else {
                     ForEach(results, id: \.title) { group in
@@ -535,7 +535,8 @@ struct SearchPage: View {
         .onChange(of: isActive) { if isActive { model.remembered.refresh() } else { focused = false } }
         .task {
             guard let client = model.client else { return }
-            await suggestions.load(.suggestions(user: client.userID), from: client)
+            let request = PageRequest.suggestions(user: client.userID)
+            await suggestions.load(request.key, unlessYoungerThan: 60, stays: true) { try await request.fetch(client) }
             await titles.load(.titles(user: client.userID), from: client)
         }
         .task(id: text) { await search() }

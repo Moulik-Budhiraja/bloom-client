@@ -567,7 +567,8 @@ export class SearchPage extends Page {
       this.input.isEager = !recents().length
       this.focus(this.input)
       remembered.refresh().then(() => { if (!this.words && app.pages.includes(this)) this.showRecent() })
-      load('suggestions', () => app.client.suggestions(), (list) => { this.suggested = list; if (!this.words) this.showRecent() }, { keeps: true, freshFor: 3600000 }).catch(() => {})
+      // The server makes them up anew each time. Those on the screen stay, and the new ones are for the next time.
+      load('suggestions', () => app.client.suggestions(), (list) => { if (this.suggested && this.suggested.length) return; this.suggested = list; if (!this.words) this.showRecent() }, { keeps: true, freshFor: 3600000 }).catch(() => {})
     }
     if (!this.words) this.showRecent()
   }
@@ -638,7 +639,7 @@ export class SearchPage extends Page {
       const row = this.rows[title]
       if (row) { if (!row.hasFocus && title !== 'Recent') row.rewind(); return row.set(items) }
       const after = list.slice(i + 1).map((x) => this.rows[x[0]]).find(Boolean)
-      this.rows[title] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: title === 'Suggested' ? show : (x) => this.open(x), hold, focused: pointedAt, sleeps: true }), after)
+      this.rows[title] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: (x) => this.open(x), hold, focused: pointedAt, sleeps: true }), after)
       arrive(this.rows[title].el)
     })
     this.wakeNear()
