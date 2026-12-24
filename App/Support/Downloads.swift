@@ -30,10 +30,12 @@ final class Downloads {
         var batch: Date?
         /// The size it's made smaller to while it comes in. None is the original.
         var size: DownloadSize?
+        /// Smaller copies made by 0.1.7 are in HDR at every size, and don't have this.
+        var dropsHDR: Bool?
         var id: String { (account ?? "") + "|" + item.id }
         /// The version of the title that was downloaded.
         var source: MediaSource? { item.mediaSources?.first { $0.id == item.id } ?? item.mediaSources?.first }
-        var conversion: Conversion? { size.flatMap { size in source.flatMap { Conversion(size, of: $0) } } }
+        var conversion: Conversion? { size.flatMap { size in source.flatMap { Conversion(size, of: $0, keepsHDR: dropsHDR != true) } } }
         /// What the player finds in the file. A converted one isn't what the server has anymore.
         var kept: MediaSource? {
             guard let source, let conversion else { return source }
@@ -274,6 +276,7 @@ final class Downloads {
         let ext = full.path.map { ($0 as NSString).pathExtension }.flatMap { $0.isEmpty ? nil : $0 } ?? container ?? "mkv"
         new.fileName = client.userID.prefix(8) + "-" + full.id + "." + ext
         new.size = entry.size
+        new.dropsHDR = entry.size == nil ? nil : true
         if let conversion = new.conversion {
             new.bytes = conversion.bytes(for: full.runtime)
             new.fileName = client.userID.prefix(8) + "-" + full.id + "-\(conversion.size.rawValue).ts"

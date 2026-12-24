@@ -1,4 +1,5 @@
 import AVFoundation
+import VideoToolbox
 import XCTest
 @testable import Bloom
 
@@ -31,9 +32,9 @@ final class ConvertTests: XCTestCase {
         return item
     }
 
-    func testAFilmInHDRStaysInHDRAtEverySize() throws {
+    func testAFilmInHDRStaysInHDRWhereItShows() throws {
         let choice = try XCTUnwrap(SizeChoice([film("Dune", source(3840, 1600, gigabytes: 60, range: "HDR10", transfer: "smpte2084"))], free: 10_000_000_000))
-        XCTAssertEqual(choice.options.map(\.name), ["Original, 4K HDR10", "4K HDR", "1440p HDR", "1080p HDR", "720p HDR", "480p HDR"])
+        XCTAssertEqual(choice.options.map(\.name), ["Original, 4K HDR10", "4K HDR", "1440p HDR", "1080p", "720p", "480p"])
         XCTAssertEqual(choice.title, "Dune")
         XCTAssertEqual(choice.options[0].bytes, 60_000_000_000)
         XCTAssertFalse(choice.options[0].isEstimate)
@@ -45,6 +46,58 @@ final class ConvertTests: XCTestCase {
         // The shape stays, in even numbers.
         let small = try XCTUnwrap(Conversion(.fhd, of: source(3840, 1600, gigabytes: 60)))
         XCTAssertEqual([small.width, small.height], [1920, 800])
+    }
+
+    func testNothingBelow1440pTakesSpaceForHDR() throws {
+        for (range, transfer) in [("HDR10", "smpte2084"), ("HLG", "arib-std-b67"), ("DOVIWithHDR10", "smpte2084"), ("HDR10Plus", "smpte2084")] {
+            // Also when the original isn't any bigger.
+            for film in [source(3840, 2160, gigabytes: 60, range: range, transfer: transfer), source(1920, 1080, gigabytes: 20, range: range, transfer: transfer)] {
+                for size in [DownloadSize.fhd, .hd, .sd] {
+                    let made = try XCTUnwrap(Conversion(size, of: film)), before = try XCTUnwrap(Conversion(size, of: film, keepsHDR: true))
+                    XCTAssertEqual(made.name, size.name)
+                    XCTAssertEqual(made.dropped, transfer == "smpte2084" ? .pq : .hlg)
+                    XCTAssertLessThan(made.bytes(for: 7200), before.bytes(for: 7200) * 9 / 10)
+                    XCTAssertNil(made.result(of: film, bytes: 5, subtitles: [:]).video?.rangeLabel)
+                    XCTAssertEqual(before.name, size.name + " HDR")
+                }
+            }
+            let big = try XCTUnwrap(Conversion(.qhd, of: source(3840, 2160, gigabytes: 60, range: range, transfer: transfer)))
+            XCTAssertEqual(big.name, "1440p HDR")
+            XCTAssertNil(big.dropped)
+        }
+        XCTAssertNil(try XCTUnwrap(Conversion(.fhd, of: source(3840, 2160, gigabytes: 60))).dropped)
+    }
+
+    /// 0.1.7 kept HDR at every size. One of those that's half done has to go on the way it began.
+    func testWhatWasMadeInHDRStaysThatWay() throws {
+        var entry = Downloads.Entry(item: film("f", source(3840, 2160, gigabytes: 60, range: "HDR10", transfer: "smpte2084")), fileName: "f.ts")
+        entry.size = .fhd
+        let old = try JSONDecoder().decode(Downloads.Entry.self, from: JSONEncoder().encode(entry))
+        XCTAssertEqual(old.conversion?.range, .pq)
+        XCTAssertEqual(old.kept?.video?.rangeLabel, "HDR10")
+        entry.dropsHDR = true
+        let new = try JSONDecoder().decode(Downloads.Entry.self, from: JSONEncoder().encode(entry))
+        XCTAssertEqual(new.conversion?.range, .standard)
+        XCTAssertNil(new.kept?.video?.rangeLabel)
+    }
+
+    func testHDRColoursBecomeOrdinaryOnes() {
+        func close(_ color: SIMD3<Double>, _ other: SIMD3<Double>, _ accuracy: Double = 0.01, line: UInt = #line) {
+            for part in 0 ..< 3 { XCTAssertEqual(color[part], other[part], accuracy: accuracy, line: line) }
+        }
+        for range in [Conversion.Range.pq, .hlg] {
+            close(ColorTable.color(.zero, range), .zero)
+            close(ColorTable.color(.one, range), .one)
+            // Grays stay gray and get brighter all the way.
+            let grays = stride(from: 0.0, through: 1, by: 0.05).map { ColorTable.color(SIMD3(repeating: $0), range) }
+            for gray in grays { close(gray, SIMD3(repeating: gray.x), 0.002) }
+            XCTAssertEqual(grays.map(\.x), grays.map(\.x).sorted())
+        }
+        // 50 nits, a quarter of white, is as dark as it was. 203 nits leaves room for highlights.
+        close(ColorTable.color(SIMD3(repeating: 0.4403), .pq), SIMD3(repeating: pow(50 / 203, 1 / 2.4)), 0.01)
+        XCTAssertEqual(ColorTable.color(SIMD3(repeating: 0.5807), .pq).x, 0.87, accuracy: 0.06)
+        // The reddest that ordinary video has, at 100 nits, stays just that.
+        close(ColorTable.color(SIMD3(0.4621, 0.2713, 0.1767), .pq), SIMD3(pow(100 / 203, 1 / 2.4), 0, 0), 0.05)
     }
 
     func testNothingIsMadeBiggerOrBarelySmaller() {
@@ -71,8 +124,9 @@ final class ConvertTests: XCTestCase {
         let original = source(3840, 2160, gigabytes: 60, range: "DOVIWithHDR10", transfer: "smpte2084", profile: 8)
         let conversion = try XCTUnwrap(Conversion(.fhd, of: original)), made = conversion.result(of: original, bytes: 5, subtitles: [4: "a.ass"])
         XCTAssertEqual(conversion.track(in: original), 2)
-        XCTAssertEqual(made.video?.rangeLabel, "HDR10")
+        XCTAssertNil(made.video?.rangeLabel)
         XCTAssertEqual(made.video?.resolution, "1080p")
+        XCTAssertEqual(try XCTUnwrap(Conversion(.qhd, of: original)).result(of: original, bytes: 5, subtitles: [:]).video?.rangeLabel, "HDR10")
         XCTAssertEqual(made.audio.map(\.index), [2])
         XCTAssertEqual(made.subtitles.map(\.index), [4])
         XCTAssertEqual(made.subtitles.first?.isExternal, true)
@@ -138,6 +192,117 @@ final class ConvertTests: XCTestCase {
     private func pictures(_ url: URL) throws -> [Double] {
         let data = try Data(contentsOf: url), video = TransportFile.tracks(in: data).video
         return (0 ..< data.count / TransportFile.size).compactMap { TransportFile.Packet(data, $0) }.filter { $0.track == video }.compactMap(\.time)
+    }
+
+    /// Four fields of one colour each in HDR, as an MP4.
+    private func fields(_ colors: [SIMD3<Double>], _ range: Conversion.Range) async throws -> Data {
+        let url = folder.appending(path: UUID().uuidString + ".mp4"), writer = try AVAssetWriter(url: url, fileType: .mp4), transfer = range == .hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_SMPTE_ST_2084_PQ
+        let picture = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: 1280, AVVideoHeightKey: 720,
+            AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020, AVVideoTransferFunctionKey: transfer, AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020],
+            AVVideoCompressionPropertiesKey: [AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel as String, AVVideoAverageBitRateKey: 8_000_000]])
+        let pixels = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: picture, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720])
+        writer.add(picture)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+        for number in 0 ..< 48 {
+            while !picture.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(2)) }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pixels.pixelBufferPool!, &buffer)
+            CVBufferSetAttachments(buffer!, [kCVImageBufferColorPrimariesKey: kCVImageBufferColorPrimaries_ITU_R_2020, kCVImageBufferTransferFunctionKey: transfer, kCVImageBufferYCbCrMatrixKey: kCVImageBufferYCbCrMatrix_ITU_R_2020] as CFDictionary, .shouldPropagate)
+            CVPixelBufferLockBaseAddress(buffer!, [])
+            for plane in 0 ..< 2 {
+                let base = CVPixelBufferGetBaseAddressOfPlane(buffer!, plane)!, row = CVPixelBufferGetBytesPerRowOfPlane(buffer!, plane)
+                for y in 0 ..< 720 >> plane {
+                    let line = (base + y * row).assumingMemoryBound(to: UInt16.self)
+                    for x in 0 ..< 1280 {
+                        let color = colors[x / 320], gray = 0.2627 * color.x + 0.678 * color.y + 0.0593 * color.z
+                        let value = plane == 0 ? 64 + 876 * gray : 512 + 896 * (x % 2 == 0 ? (color.z - gray) / 1.8814 : (color.x - gray) / 1.4746)
+                        line[x] = UInt16(value.rounded()) << 6
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buffer!, [])
+            pixels.append(buffer!, withPresentationTime: CMTime(value: Int64(number), timescale: 24))
+        }
+        picture.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+        return try Data(contentsOf: url)
+    }
+
+    /// What's in the middle of each of the four fields, read the way ordinary video is.
+    private func colors(in file: URL) throws -> [SIMD3<Double>] {
+        // The system doesn't open transport streams, so this takes the first picture out of it.
+        let data = try Data(contentsOf: file), track = TransportFile.tracks(in: data).video
+        let packets = (0 ..< data.count / TransportFile.size).compactMap { place in TransportFile.Packet(data, place).map { (packet: $0, place: place) } }.filter { $0.packet.track == track }
+        var bytes: [UInt8] = []
+        for (number, one) in packets.enumerated() {
+            if one.packet.starts, number > 0 { break }
+            let body = one.packet.starts ? one.packet.body + 9 + one.packet[one.packet.body + 8] : one.packet.body
+            bytes += data[(one.place * TransportFile.size + body) ..< ((one.place + 1) * TransportFile.size)]
+        }
+        let starts = (0 ..< bytes.count - 3).filter { bytes[$0] == 0 && bytes[$0 + 1] == 0 && bytes[$0 + 2] == 1 }
+        let units = starts.enumerated().map { number, start in
+            var end = number + 1 < starts.count ? starts[number + 1] : bytes.count
+            while end > start + 3, bytes[end - 1] == 0 { end -= 1 }
+            return Array(bytes[(start + 3) ..< end])
+        }
+        func kind(_ unit: [UInt8]) -> Int { Int(unit[0] >> 1 & 0x3F) }
+        let sets = [32, 33, 34].compactMap { wanted in units.first { kind($0) == wanted } }
+        XCTAssertEqual(sets.count, 3)
+        var format: CMFormatDescription?
+        let pointers = sets.map { set in let copy = UnsafeMutablePointer<UInt8>.allocate(capacity: set.count); copy.initialize(from: set, count: set.count); return copy }
+        defer { pointers.forEach { $0.deallocate() } }
+        CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: nil, parameterSetCount: 3, parameterSetPointers: pointers.map { UnsafePointer($0) }, parameterSetSizes: sets.map(\.count), nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &format)
+        let details = try XCTUnwrap(format).extensions
+        XCTAssertEqual(details[.colorPrimaries], .colorPrimaries(.itu_R_709_2))
+        XCTAssertEqual(details[.transferFunction], .transferFunction(.itu_R_709_2))
+        XCTAssertEqual(details[.yCbCrMatrix], .yCbCrMatrix(.itu_R_709_2))
+        // Brightness data for HDR would make a TV switch over.
+        XCTAssertFalse(units.contains { kind($0) == 39 && [137, 144].contains($0[2]) })
+
+        var slices = Data()
+        for unit in units where kind(unit) < 32 { withUnsafeBytes(of: UInt32(unit.count).bigEndian) { slices.append(contentsOf: $0) }; slices.append(contentsOf: unit) }
+        var block: CMBlockBuffer?, sample: CMSampleBuffer?, session: VTDecompressionSession?, size = slices.count
+        CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: size, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: size, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+        slices.withUnsafeBytes { _ = CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block!, offsetIntoDestination: 0, dataLength: size) }
+        CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
+        VTDecompressionSessionCreate(allocator: nil, formatDescription: format!, decoderSpecification: nil, imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange] as CFDictionary, outputCallback: nil, decompressionSessionOut: &session)
+        var picture: CVImageBuffer?
+        VTDecompressionSessionDecodeFrame(try XCTUnwrap(session), sampleBuffer: try XCTUnwrap(sample), flags: [], infoFlagsOut: nil) { _, _, buffer, _, _ in picture = buffer }
+        let buffer = try XCTUnwrap(picture)
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let wide = CVPixelBufferGetWidth(buffer), high = CVPixelBufferGetHeight(buffer)
+        func value(_ plane: Int, _ x: Int) -> Double {
+            let line = CVPixelBufferGetBaseAddressOfPlane(buffer, plane)! + ((high / 2) >> plane) * CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
+            return Double(line.assumingMemoryBound(to: UInt16.self)[x] >> 6)
+        }
+        return (0 ..< 4).map { field in
+            let x = (wide * (2 * field + 1) / 8) & ~1
+            let gray = (value(0, x) - 64) / 876, blue = gray + 1.8556 * (value(1, x) - 512) / 896, red = gray + 1.5748 * (value(1, x + 1) - 512) / 896
+            return SIMD3(red, (gray - 0.2126 * red - 0.0722 * blue) / 0.7152, blue)
+        }
+    }
+
+    func testAFilmInHDRHasTheRightColoursWithoutIt() async throws {
+        try needsAnEncoder()
+        let paper = 0.5807, colors = [SIMD3(paper, paper, paper), SIMD3(0.5, 0.25, 0.2), SIMD3(0.2, 0.3, 0.55), SIMD3(0.75, 0.7, 0.6)]
+        for (range, kind, transfer) in [(Conversion.Range.pq, "HDR10", "smpte2084"), (.hlg, "HLG", "arib-std-b67")] {
+            let film = try await fields(colors, range), file = folder.appending(path: "made-\(kind).ts")
+            let server = try FakeServer { _ in .data(film) }
+            let original = MediaSource(id: "f", container: "mp4", size: 900_000_000, runTimeTicks: 20_000_000, mediaStreams: [MediaStream(index: 0, type: "Video", codec: "hevc", width: 1280, height: 720, bitDepth: 10, averageFrameRate: 24, videoRange: "HDR", videoRangeType: kind, colorTransfer: transfer)])
+            for size in [DownloadSize.hd, .sd] {
+                try? FileManager.default.removeItem(at: file)
+                let conversion = try XCTUnwrap(Conversion(size, of: original))
+                let end = await Converter().run(.init(url: server.url.appending(path: "stream.mp4"), conversion: conversion, track: nil, file: file, seconds: 2)) { _ in }
+                XCTAssertEqual(end, .finished)
+                for (made, original) in zip(try self.colors(in: file), colors) {
+                    let wanted = ColorTable.color(original, range)
+                    for part in 0 ..< 3 { XCTAssertEqual(made[part], wanted[part], accuracy: 0.025, "\(kind) \(size) \(original) became \(made) and not \(wanted)") }
+                }
+            }
+        }
     }
 
     private let streams = #""MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":1280,"Height":720,"AverageFrameRate":24},{"Index":1,"Type":"Audio","Codec":"aac","Channels":1},{"Index":2,"Type":"Subtitle","Codec":"subrip","IsTextSubtitleStream":true}]"#

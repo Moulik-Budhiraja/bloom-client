@@ -37,9 +37,14 @@ final class Converter {
             }.value
             guard !isStopped else { return .stopped }
             progress(start)
+            var table: URL?
+            if let range = job.conversion.dropped {
+                do { table = try await Task.detached(priority: .utility) { try ColorTable.file(for: range) }.value } catch { return .failed(error.localizedDescription) }
+                guard !isStopped else { return .stopped }
+            }
             let writer: TransportWriter
             do { writer = try TransportWriter(job.file, adding: start > 0 ? TransportFile.tracks(of: job.file) : nil) } catch { return .failed(error.localizedDescription) }
-            let converter = MPVConverter(url: job.url, headers: job.headers, options: job.conversion.options(track: job.track, from: start), output: writer.input)
+            let converter = MPVConverter(url: job.url, headers: job.headers, options: job.conversion.options(track: job.track, from: start, table: table), output: writer.input)
             current = converter
             let ticks = Task {
                 while !Task.isCancelled {

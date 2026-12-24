@@ -16,7 +16,10 @@ enum DownloadSize: Int, Codable, CaseIterable, Sendable {
         }
     }
 
-    /// Bits a second that look good for a picture that fills the box, at up to 30 pictures a second.
+    /// On anything smaller HDR takes more space than it's worth.
+    fileprivate var isWorthHDR: Bool { rawValue >= DownloadSize.qhd.rawValue }
+
+    /// Bits a second that look good for a picture in HDR that fills the box, at up to 30 pictures a second.
     fileprivate var bits: Double {
         switch self {
         case .uhd: 18_000_000
@@ -37,6 +40,8 @@ struct Conversion: Equatable, Sendable {
     /// Whether the picture has to be made smaller, or only takes less space.
     let isScaled: Bool
     let range: Range
+    /// The HDR that's turned into ordinary colours on the way.
+    let dropped: Range?
     let isDeep: Bool, isInterlaced: Bool
     let videoBits: Int, soundBits: Int
     let pictures: Double
@@ -46,8 +51,8 @@ struct Conversion: Equatable, Sendable {
     /// What the picture is called when it keeps its own size, such as a DVD's 576p.
     private let own: String?
 
-    /// Nothing when it can't be done, or wouldn't save anything worth the wait.
-    init?(_ size: DownloadSize, of source: MediaSource) {
+    /// Nothing when it can't be done, or wouldn't save anything worth the wait. `keepsHDR` is for the ones made when every size had it.
+    init?(_ size: DownloadSize, of source: MediaSource, keepsHDR: Bool = false) {
         guard let video = source.video, let wide = video.width, let high = video.height, wide > 0, high > 0, source.isRemote != true, source.isInfiniteStream != true else { return nil }
         // Its colours only make sense to a Dolby decoder.
         if video.dvProfile == 5 { return nil }
@@ -59,13 +64,16 @@ struct Conversion: Equatable, Sendable {
         width = isScaled ? Int((Double(wide) * scale / 2).rounded()) * 2 : wide
         height = isScaled ? Int((Double(high) * scale / 2).rounded()) * 2 : high
         own = isScaled ? nil : video.resolution
-        range = switch video.rangeLabel { case nil: .standard; case "HLG": .hlg; default: video.colorTransfer == "arib-std-b67" ? .hlg : .pq }
-        isDeep = range != .standard || (video.bitDepth ?? 8) > 8
+        let original: Range = switch video.rangeLabel { case nil: .standard; case "HLG": .hlg; default: video.colorTransfer == "arib-std-b67" ? .hlg : .pq }
+        dropped = original != .standard && !size.isWorthHDR && !keepsHDR ? original : nil
+        range = dropped == nil ? original : .standard
+        // Skies stay smooth without HDR too, as long as they keep their ten bits.
+        isDeep = original != .standard || (video.bitDepth ?? 8) > 8
         isInterlaced = video.isInterlaced == true
         let rate = video.averageFrameRate ?? video.realFrameRate ?? 24
         pictures = rate.isFinite && rate > 1 && rate < 240 ? rate : 24
         let share = Double(width * height) / Double(box.width * box.height)
-        videoBits = Int(size.bits * max(0.4, min(1, share)) * (pictures > 31 ? 1.4 : 1))
+        videoBits = Int(size.bits * max(0.4, min(1, share)) * (pictures > 31 ? 1.4 : 1) / (range == .standard ? 1.2 : 1))
         let tracks = source.audio.filter { $0.isExternal != true }
         audio = tracks.first { $0.index == source.defaultAudioStreamIndex } ?? tracks.first { $0.isDefault == true } ?? tracks.first
         isSurround = (audio?.channels ?? 2) > 5
@@ -79,15 +87,20 @@ struct Conversion: Equatable, Sendable {
     var label: String { own ?? size.name }
     var name: String { range == .standard ? label : label + " HDR" }
 
-    /// How mpv's encoder is told. Going on from a place needs the times to stay those of the original.
-    func options(track: Int?, from start: Double) -> [String: String] {
+    /// How mpv's encoder is told. Going on from a place needs the times to stay those of the original. `table` has the colours for what isn't kept in HDR.
+    func options(track: Int?, from start: Double, table: URL? = nil) -> [String: String] {
         var filters: [String] = []
         if isInterlaced { filters.append("bwdif=mode=send_frame:deint=interlaced") }
-        if isScaled { filters.append("scale=\(width):\(height):flags=bilinear") }
+        let scale = "scale=\(width):\(height):flags=bilinear"
+        if dropped != nil, let table {
+            filters += [scale + ":in_color_matrix=bt2020:out_range=pc", "format=gbrp10", "lut3d='\(table.path)'"]
+            filters.append("scale=in_primaries=bt709:in_transfer=bt709:out_primaries=bt709:out_transfer=bt709:out_color_matrix=bt709:out_range=tv")
+        } else if isScaled { filters.append(scale) }
         filters.append("format=\(isDeep ? "p010" : "nv12")")
         var video = "b=\(videoBits),g=\(Int((pictures * 4).rounded())),bf=0,allow_sw=1"
         if isDeep { video += ",profile=main10" }
         if range != .standard { video += ",color_primaries=bt2020,color_trc=\(range == .hlg ? "arib-std-b67" : "smpte2084"),colorspace=bt2020nc" }
+        if dropped != nil { video += ",color_primaries=bt709,color_trc=bt709,colorspace=bt709" }
         return [
             "of": "mpegts", "ofopts": "mpegts_copyts=1,output_ts_offset=\(Int(TransportFile.offset)),mpegts_flags=+initial_discontinuity", "orawts": "yes",
             "start": String(start), "vid": "1", "aid": track.map(String.init) ?? "no",
@@ -116,6 +129,7 @@ struct Conversion: Equatable, Sendable {
         (picture.width, picture.height, picture.bitRate, picture.isInterlaced) = (width, height, videoBits, false)
         (picture.dvProfile, picture.videoDoViTitle) = (nil, nil)
         if range != .standard { (picture.videoRange, picture.videoRangeType, picture.colorTransfer) = ("HDR", range == .hlg ? "HLG" : "HDR10", range == .hlg ? "arib-std-b67" : "smpte2084") }
+        if dropped != nil { (picture.videoRange, picture.videoRangeType, picture.colorTransfer) = ("SDR", "SDR", "bt709") }
         var streams = [picture]
         if var sound = audio {
             (sound.codec, sound.profile, sound.audioSpatialFormat, sound.bitRate, sound.channels) = ("aac", nil, nil, soundBits, isSurround ? 6 : 2)
