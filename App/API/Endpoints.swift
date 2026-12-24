@@ -39,8 +39,10 @@ extension JellyfinClient {
 
     // MARK: Signing in
 
-    static func publicInfo(at url: URL) async throws -> PublicInfo {
-        let info: PublicInfo = try await JellyfinClient(base: url).get("/System/Info/Public")
+    static func publicInfo(at url: URL) async throws -> PublicInfo { try await JellyfinClient(base: url).publicInfo() }
+
+    func publicInfo() async throws -> PublicInfo {
+        let info: PublicInfo = try await get("/System/Info/Public")
         guard info.id != nil, info.version != nil else { throw JellyfinError.notJellyfin }
         return info
     }

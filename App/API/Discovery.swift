@@ -125,6 +125,44 @@ enum Discovery {
         }
     }
 
+    /// Settles on the address that answers quickest, such as the one at home instead of the way round through the internet. The first one is in use, and stays unless another is clearly quicker.
+    static func quickest(_ urls: [URL], patience: Double = 1.5, accepts: @escaping @Sendable (PublicInfo) -> Bool = { _ in true }) async throws -> (info: PublicInfo, url: URL) {
+        guard urls.count > 1 else { return try await reach(urls, accepts: accepts) }
+        typealias Answer = (index: Int, info: PublicInfo, seconds: Double)
+        let answers = await withTaskGroup(of: Answer?.self) { group in
+            for (index, url) in urls.enumerated() {
+                group.addTask {
+                    let client = JellyfinClient(base: url)
+                    var best: Answer?
+                    // The first request also has to connect, which says little about the ones after it.
+                    for _ in 0 ..< 4 {
+                        let start = ContinuousClock.now
+                        guard let info = try? await client.publicInfo(), accepts(info) else { return best }
+                        let seconds = start.duration(to: .now) / .seconds(1)
+                        if seconds < best?.seconds ?? .infinity { best = (index, info, seconds) }
+                    }
+                    return best
+                }
+            }
+            var found: [Answer] = [], waiting = urls.count
+            while let next = await group.next() {
+                if let next, next.index < 0 { break }
+                waiting -= 1
+                if let next {
+                    // One that takes much longer than this isn't the quickest.
+                    if found.isEmpty { group.addTask { try? await Task.sleep(for: .seconds(patience)); return (-1, next.info, 0) } }
+                    found.append(next)
+                }
+                if waiting == 0 { break }
+            }
+            group.cancelAll()
+            return found
+        }
+        guard let best = answers.min(by: { $0.seconds < $1.seconds }) else { return try await reach(urls, accepts: accepts) }
+        if let current = answers.first(where: { $0.index == 0 }), current.seconds < max(best.seconds * 1.5, best.seconds + 0.005) { return (current.info, urls[0]) }
+        return (best.info, urls[best.index])
+    }
+
     /// Turns whatever was typed into addresses worth trying, most likely first.
     static func candidates(for text: String) -> [URL] {
         var typed = text.trimmingCharacters(in: .whitespacesAndNewlines)

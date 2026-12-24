@@ -214,5 +214,8 @@ enum Format {
     static func aboutBytes(_ count: Int64) -> String {
         count >= 999_500_000 ? "\((Double(count) / 1e9).formatted(.number.precision(.fractionLength(count < 9_950_000_000 ? 1 : 0)))) GB" : "\(max(1, Int((Double(count) / 1e6).rounded()))) MB"
     }
+    static func speed(_ bytes: Double) -> String {
+        bytes < 999_500 ? "\(max(1, Int((bytes / 1e3).rounded()))) KB/s" : "\((bytes / 1e6).formatted(.number.precision(.fractionLength(bytes < 9_950_000 ? 1 : 0)))) MB/s"
+    }
     static func bitrate(_ bits: Int) -> String { bits >= 1_000_000 ? "\((Double(bits) / 1_000_000).formatted(.number.precision(.fractionLength(0 ... 1)))) Mbps" : "\(bits / 1000) kbps" }
 }

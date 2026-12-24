@@ -105,11 +105,11 @@ final class Accounts {
         save()
     }
 
-    /// Refreshes what we know about the server, and switches address when the usual one can't be reached.
+    /// Refreshes what we know about the server, and switches to whichever of its addresses is quickest from here.
     func refresh() async {
         guard var account = current else { return }
         let id = account.serverID
-        guard let (info, url) = try? await Discovery.reach([account.serverURL] + (account.otherURLs ?? []), accepts: { $0.id == id }), current?.id == account.id else { return }
+        guard let (info, url) = try? await Discovery.quickest([account.serverURL] + (account.otherURLs ?? []), accepts: { $0.id == id }), current?.id == account.id else { return }
         let changed = url != account.serverURL || info.version != account.serverVersion
         if url != account.serverURL {
             account.otherURLs = ((account.otherURLs ?? []) + [account.serverURL]).filter { $0 != url }

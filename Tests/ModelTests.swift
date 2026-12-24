@@ -210,6 +210,22 @@ final class ServerTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 5)
     }
 
+    func testTheQuickestAddressIsUsed() async throws {
+        let slow = try FakeServer { _ in Thread.sleep(forTimeInterval: 0.06); return .json(#"{"Id":"a","Version":"12.1.0"}"#) }
+        let quick = try publicServer("a"), same = try publicServer("a"), other = try publicServer("b"), silent = URL(string: "http://192.0.2.1:8096")!
+        let isA: @Sendable (PublicInfo) -> Bool = { $0.id == "a" }
+        let moved = try await Discovery.quickest([slow.url, other.url, quick.url], accepts: isA)
+        XCTAssertEqual(moved.url, quick.url)
+        let kept = try await Discovery.quickest([quick.url, slow.url], accepts: isA)
+        XCTAssertEqual(kept.url, quick.url)
+        let alike = try await Discovery.quickest([same.url, quick.url], accepts: isA)
+        XCTAssertEqual(alike.url, same.url, "It doesn't go back and forth between two that are alike")
+        let start = Date(), away = try await Discovery.quickest([silent, slow.url], patience: 0.3, accepts: isA)
+        XCTAssertEqual(away.url, slow.url)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+        do { _ = try await Discovery.quickest([other.url, other.url], accepts: isA); XCTFail("Another server was accepted") } catch {}
+    }
+
     @MainActor func testAnAccountMovesToTheAddressThatWorks() async throws {
         let server = try publicServer("a")
         let defaults = UserDefaults(suiteName: "tests.addresses")!

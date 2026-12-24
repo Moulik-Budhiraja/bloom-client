@@ -309,7 +309,8 @@ private struct AccountSettings: View {
                 SettingsLine("Address") {
                     TextOption(title: account.serverURL.absoluteString, isOn: true) {}
                     ForEach(account.otherURLs ?? [], id: \.self) { url in
-                        TextOption(title: url.absoluteString) { var changed = account; changed.otherURLs?.removeAll { $0 == url }; model.accounts.update(changed); model.show("Removed \(url.host() ?? "that address")") }.help("Click to remove")
+                        Text(url.absoluteString).font(.ui(metrics.menu, 550)).foregroundStyle(Theme.ink.opacity(0.68)).lineLimit(1).fixedSize().padding(.leading, 11)
+                        IconButton("xmark", "Remove \(url.absoluteString)", size: 13, box: 34) { var changed = account; changed.otherURLs?.removeAll { $0 == url }; model.accounts.update(changed); model.show("Removed \(url.host() ?? "that address")") }.opacity(0.68).padding(.trailing, 8)
                     }
                     TextOption(title: "Add another…") { addAddress(account) }
                 }
@@ -359,12 +360,15 @@ private struct AccountSettings: View {
     private func addAddress(_ account: Account) {
         model.ask("Another address for \(account.serverName)", placeholder: "Address") { text in
             Task {
-                guard let (info, url) = try? await Discovery.reach(Discovery.candidates(for: text)) else { return model.show("There's no server at that address.") }
+                let found: (info: PublicInfo, url: URL)
+                do { found = try await Discovery.reach(Discovery.candidates(for: text)) } catch { return model.show((error as? JellyfinError) == .blocked ? error.localizedDescription : "There's no server at that address.") }
+                let (info, url) = found
                 guard info.id == account.serverID else { return model.show("That's a different server.") }
                 var changed = account
                 changed.otherURLs = Array(Set((account.otherURLs ?? []) + [url])).filter { $0 != account.serverURL }
                 model.accounts.update(changed)
-                model.show("Added")
+                await model.accounts.refresh()
+                model.show(model.accounts.current?.serverURL == url ? "Added. It's faster, so it's in use now." : "Added. The other one is faster from here.")
             }
         }
     }
@@ -409,7 +413,7 @@ private struct DownloadRow: View {
                     .frame(width: item.isAudio ? 72 : metrics.isCompact ? 112 : 128, height: metrics.isCompact && !item.isAudio ? 63 : 72).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     VStack(alignment: .leading, spacing: 3) {
                         Text(item.title).font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(1)
-                        Text(status(progress)).font(.ui(metrics.body)).monospacedDigit().foregroundStyle(Theme.soft).lineLimit(1)
+                        if let progress, entry.failed == nil, !waits, progress > 0 { TimelineView(.periodic(from: .now, by: 1)) { time in coming(progress, at: time.date) } } else { line(status(progress)) }
                         if let progress { ProgressLine(value: progress).frame(maxWidth: 320).padding(.top, 5).accessibilityHidden(true) }
                     }
                     Spacer(minLength: 0)
@@ -431,12 +435,22 @@ private struct DownloadRow: View {
         model.playback.play(all, at: all.firstIndex { $0.id == item.id } ?? 0)
     }
 
+    private var waits: Bool { entry.size != nil && Downloads.shared.pauses.contains(.playing) }
+
+    private func line(_ text: String) -> some View { Text(text).font(.ui(metrics.body)).monospacedDigit().foregroundStyle(Theme.soft).lineLimit(1) }
+
+    /// How far it is and how fast it's going. A phone has room for them only one under the other.
+    @ViewBuilder private func coming(_ progress: Double, at date: Date) -> some View {
+        let share = "\(Int(progress * 100))% of \(entry.size == nil ? Format.bytes(entry.bytes) : "about " + Format.aboutBytes(entry.bytes))"
+        let speed = Downloads.shared.speed(of: entry, at: date).map { [Format.speed($0.bytes), $0.left.map(Format.left)].compactMap { $0 } } ?? []
+        if metrics.isCompact {
+            VStack(alignment: .leading, spacing: 1) { line(share); line(speed.isEmpty ? " " : speed.joined(separator: " · ")) }
+        } else { line(([share] + speed).joined(separator: " · ")) }
+    }
+
     private func status(_ progress: Double?) -> String {
         if let failed = entry.failed { return failed }
-        if let progress {
-            let waits = entry.size != nil && Downloads.shared.pauses.contains(.playing)
-            return waits ? "Goes on after the video" : progress == 0 ? "Waiting" : "\(Int(progress * 100))% of \(entry.size == nil ? Format.bytes(entry.bytes) : "about " + Format.aboutBytes(entry.bytes))"
-        }
+        if progress != nil { return waits ? "Goes on after the video" : "Waiting" }
         return [entry.item.subtitle, entry.size == nil ? "" : entry.conversion?.name ?? "", Format.bytes(entry.bytes)].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }

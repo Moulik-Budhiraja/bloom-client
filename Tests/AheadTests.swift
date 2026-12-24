@@ -99,12 +99,14 @@ import XCTest
     }
 
     func testAListThatStaysIsReplacedTheNextTime() async {
-        let page = Loaded<String>("test list")
-        await page.load("test list", stays: true) { "first" }
+        // It's kept on the disk too, over the next run.
+        let key = "test list " + UUID().uuidString
+        let page = Loaded<String>(key)
+        await page.load(key, stays: true) { "first" }
         XCTAssertEqual(page.value, "first")
-        await page.load("test list", stays: true) { "second" }
+        await page.load(key, stays: true) { "second" }
         XCTAssertEqual(page.value, "first")
-        XCTAssertEqual(Loaded<String>("test list").value, "second")
+        XCTAssertEqual(Loaded<String>(key).value, "second")
     }
 
     func testALibrarysListIsKnownByEverythingThatChangesIt() {

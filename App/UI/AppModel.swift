@@ -148,7 +148,7 @@ final class AppModel {
         libraryChanged()
     }
 
-    /// Leaving home or coming back can call for the server's other address.
+    /// Leaving home or coming back can make the server's other address the quicker one.
     private func networkChanged() {
         networkTask?.cancel()
         networkTask = Task {

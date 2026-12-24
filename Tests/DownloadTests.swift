@@ -108,6 +108,56 @@ final class DownloadTests: XCTestCase {
         XCTAssertNotNil(server.requests(to: "/Items/e1/Download").last?.range, "only the rest should be asked for")
     }
 
+    /// Leaving home takes the address there away, or a quicker one turns up. The file goes on over the new one, from where it was.
+    func testADownloadGoesOnOverAnotherAddress() async throws {
+        let body = Data((0 ..< 4_000_000).map { UInt8(truncatingIfNeeded: $0 / 7) })
+        func server(stuck: Bool) throws -> FakeServer {
+            try FakeServer { request in
+                guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":4000000}]}"#) }
+                return stuck ? .stuck(body, after: 1_500_000) : .file(body, breaksAt: nil)
+            }
+        }
+        let home = try server(stuck: true), away = try server(stuck: false), downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        downloads.add([Item(id: "e1")], client: client(home, "11111111"))
+        let hasBegun = await eventually { (downloads.progress(for: "e1") ?? 0) > 0.2 }
+        XCTAssertTrue(hasBegun)
+        // The other address can have a path of its own.
+        let other = JellyfinClient(base: away.url.appending(path: "jellyfin"), token: "t", userID: "11111111", version: "12.4.0")
+        downloads.connect(other)
+        downloads.connect(other)
+        let done = await ready(downloads, ["e1"])
+        XCTAssertTrue(done)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e1"))), body)
+        XCTAssertEqual(away.requests(to: "/jellyfin/Items/e1/Download").count, 1)
+        XCTAssertNotNil(away.requests(to: "/jellyfin/Items/e1/Download").last?.range, "only the rest should be asked for")
+        XCTAssertEqual(home.requests(to: "/Items/e1/Download").count, 1)
+    }
+
+    /// The connection can be gone before the new address is known.
+    func testABrokenDownloadGoesOnOverAnotherAddress() async throws {
+        let body = Data((0 ..< 4_000_000).map { UInt8(truncatingIfNeeded: $0 / 7) })
+        func server(breaksAt: Int?) throws -> FakeServer {
+            try FakeServer { request in
+                guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":4000000}]}"#) }
+                return .file(body, breaksAt: breaksAt)
+            }
+        }
+        let home = try server(breaksAt: 1_500_000), away = try server(breaksAt: nil), downloads = Downloads(folder: folder)
+        downloads.waits = [1.5]
+        downloads.account = "one"
+        downloads.add([Item(id: "e1")], client: client(home, "11111111"))
+        let isBroken = await eventually { home.requests(to: "/Items/e1/Download").count == 1 && (downloads.progress(for: "e1") ?? 0) > 0.2 }
+        XCTAssertTrue(isBroken)
+        try await Task.sleep(for: .milliseconds(500))
+        downloads.connect(client(away, "11111111"))
+        let done = await ready(downloads, ["e1"])
+        XCTAssertTrue(done)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e1"))), body)
+        XCTAssertNotNil(away.requests(to: "/Items/e1/Download").last?.range)
+        XCTAssertEqual(home.requests(to: "/Items/e1/Download").count, 1)
+    }
+
     /// What was added without a connection starts once there is one.
     func testDownloadsWaitForTheServer() async throws {
         let downloads = Downloads(folder: folder), nowhere = JellyfinClient(base: URL(string: "http://127.0.0.1:9")!, token: "t", userID: "11111111", version: "12.4.0")
@@ -167,6 +217,41 @@ final class DownloadTests: XCTestCase {
         XCTAssertNil(pace.perSecond)
         for second in 0 ... 40 { pace.add(1000, at: start + Double(second)) }
         XCTAssertEqual(try XCTUnwrap(pace.perSecond), 1000, accuracy: 1)
+        XCTAssertNotNil(pace.perSecond(at: start + 43))
+        XCTAssertNil(pace.perSecond(at: start + 60), "It stands still")
+    }
+
+    func testSpeedInWords() {
+        XCTAssertEqual(Format.speed(0), "1 KB/s")
+        XCTAssertEqual(Format.speed(840_000), "840 KB/s")
+        XCTAssertEqual(Format.speed(999_700), "1.0 MB/s")
+        XCTAssertEqual(Format.speed(4_560_000), "4.6 MB/s")
+        XCTAssertEqual(Format.speed(112_400_000), "112 MB/s")
+    }
+
+    /// A big file takes a while to get to the first percent, and isn't waiting meanwhile.
+    func testTheFirstBitOfADownloadShows() async throws {
+        let body = Data(count: 80_000_000)
+        let server = try FakeServer { request in
+            guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":80000000}]}"#) }
+            return .stuck(body, after: 300_000)
+        }
+        let downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        let shows = await eventually { (downloads.progress(for: "e1") ?? 0) > 0 }
+        XCTAssertTrue(shows)
+        downloads.remove(item: "e1")
+    }
+
+    /// Each one on its own, and gone once it's here.
+    func testTheSpeedOfADownload() async throws {
+        let server = try server(), downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        let done = await ready(downloads, ["e1"])
+        XCTAssertTrue(done)
+        XCTAssertNil(try downloads.speed(of: XCTUnwrap(downloads.entry(for: "e1"))))
     }
 
     #if os(iOS)

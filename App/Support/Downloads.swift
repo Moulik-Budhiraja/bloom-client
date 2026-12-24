@@ -61,6 +61,8 @@ final class Downloads {
     /// The ones that are on their way.
     private var coming = Set<String>()
     @ObservationIgnored private var tasks: [String: URLSessionDownloadTask] = [:]
+    /// The ones that stop where they are, to go on over another address of the server.
+    @ObservationIgnored private var moving = Set<String>()
     @ObservationIgnored private var waiting: [String] = []
     @ObservationIgnored private var client: JellyfinClient?
     @ObservationIgnored private var preparing: Task<Void, Never>?
@@ -71,6 +73,8 @@ final class Downloads {
     @ObservationIgnored var waits: [Double] = [2, 10, 30, 60, 120]
     @ObservationIgnored private var received: [String: Int64] = [:]
     @ObservationIgnored private var pace = Pace()
+    /// The same for each one on its own.
+    @ObservationIgnored private var paces: [String: Pace] = [:]
     @ObservationIgnored private lazy var session = URLSession(configuration: configuration, delegate: Watcher(owner: self), delegateQueue: .main)
     /// On a phone the system carries on with the downloads while the app is away, or not even running.
     @ObservationIgnored private let runsInBackground: Bool
@@ -150,6 +154,13 @@ final class Downloads {
     func isComing(_ item: String) -> Bool { entry(for: item).map { coming.contains($0.id) } ?? false }
     func progress(for item: String) -> Double? { entry(for: item).flatMap { running[$0.id] } }
 
+    /// How many bytes come in each second, and the seconds that are left at that pace. Nothing while it stands still. It changes all the time, so whoever shows it asks again.
+    func speed(of entry: Entry, at date: Date = .now) -> (bytes: Double, left: Double?)? {
+        guard running[entry.id] != nil, let bytes = paces[entry.id]?.perSecond(at: date) else { return nil }
+        let left = Double(entry.bytes - (received[entry.id] ?? 0))
+        return (bytes, entry.bytes > 0 && left > 0 ? left / bytes : nil)
+    }
+
     func file(for item: String) -> URL? {
         guard let entry = entry(for: item), entry.isComplete else { return nil }
         let url = folder.appending(path: entry.fileName)
@@ -199,8 +210,16 @@ final class Downloads {
 
     /// The server can be reached: what was waiting for it goes on.
     func connect(_ client: JellyfinClient) {
+        // What's on its way goes on over the server's new address, from where it was.
+        if let old = self.client, old.base != client.base, old.userID == client.userID { converting?.converter.stop() }
         self.client = client
         guard isPickedUp else { return }
+        for entry in entries where !moving.contains(entry.id) {
+            guard let task = tasks[entry.id], let url = task.originalRequest?.url, url != file(of: entry, on: client) else { continue }
+            moving.insert(entry.id)
+            // How far it got comes with the news that it stopped.
+            task.cancel { _ in }
+        }
         for entry in entries where !entry.isComplete && (entry.failed == nil || entry.isInterrupted == true) && tasks[entry.id] == nil && converting?.id != entry.id && !waiting.contains(entry.id) && retries[entry.id] == nil {
             change(entry.id) { $0.failed = nil; $0.isInterrupted = nil }
             attempts[entry.id] = nil
@@ -383,6 +402,7 @@ final class Downloads {
     private func converted(_ id: String, _ file: URL) {
         running[id] = nil
         received[id] = nil
+        paces[id] = nil
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? nil
         change(id) { $0.isComplete = true; $0.failed = nil; $0.bytes = size ?? $0.bytes }
         save()
@@ -391,6 +411,25 @@ final class Downloads {
 
     /// What there is of a download that broke off, for the system to go on from.
     private func rest(of entry: Entry) -> URL { folder.appending(path: entry.fileName + ".rest") }
+
+    private func file(of entry: Entry, on client: JellyfinClient) -> URL { client.url("/Items/\(entry.item.id)/Download") }
+
+    /// The system goes on with a download only at the address it began with, which is written in what it keeps of it.
+    static func moved(_ rest: Data, to url: URL) -> Data {
+        // The same on every address: /Items/{id}/Download.
+        let end = "/" + url.pathComponents.suffix(3).joined(separator: "/")
+        func moved(_ value: Any) -> Any {
+            switch value {
+            case let text as String: text.hasPrefix("http") && text.hasSuffix(end) ? url.absoluteString : text
+            case let list as [Any]: list.map(moved)
+            case let fields as [String: Any]: fields.mapValues(moved)
+            case let data as Data where data.starts(with: Data("bplist".utf8)): self.moved(data, to: url)
+            default: value
+            }
+        }
+        guard let fields = try? PropertyListSerialization.propertyList(from: rest, format: nil) else { return rest }
+        return (try? PropertyListSerialization.data(fromPropertyList: moved(fields), format: .binary, options: 0)) ?? rest
+    }
 
     private func startNext() {
         // The system does its own queueing, and must have all of them before the app goes away.
@@ -401,7 +440,8 @@ final class Downloads {
             let task: URLSessionDownloadTask
             if let data = try? Data(contentsOf: rest(of: entry)) {
                 try? FileManager.default.removeItem(at: rest(of: entry))
-                task = session.downloadTask(withResumeData: data)
+                let own = entry.account == account ? client : nil
+                task = session.downloadTask(withResumeData: own.map { Self.moved(data, to: file(of: entry, on: $0)) } ?? data)
             } else if let client { task = session.downloadTask(with: client.request("GET", "/Items/\(entry.item.id)/Download")) } else { continue }
             task.taskDescription = id
             tasks[id] = task
@@ -417,10 +457,12 @@ final class Downloads {
 
     func remove(_ entry: Entry) {
         tasks.removeValue(forKey: entry.id)?.cancel()
+        moving.remove(entry.id)
         if converting?.id == entry.id { converting?.converter.stop() }
         waiting.removeAll { $0 == entry.id }
         retries.removeValue(forKey: entry.id)?.cancel()
         received[entry.id] = nil
+        paces[entry.id] = nil
         running[entry.id] = nil
         // The folder itself is what a download that hasn't been looked up yet would name.
         for file in [entry.fileName, entry.fileName + ".rest"] + (entry.subtitles ?? [:]).values + [entry.picture].compactMap({ $0 }) where !entry.fileName.isEmpty { try? FileManager.default.removeItem(at: folder.appending(path: file)) }
@@ -462,18 +504,24 @@ final class Downloads {
         guard let index = all.firstIndex(where: { $0.id == id }) else { return }
         let size = total > 0 ? total : all[index].bytes
         if total > 0, all[index].bytes != total { all[index].bytes = total }
-        pace.add(done - (received[id] ?? done))
+        let new = done - (received[id] ?? done)
+        pace.add(new)
+        paces[id, default: Pace()].add(new)
         received[id] = done
         attempts[id] = nil
         let value = size > 0 ? min(1, Double(done) / Double(size)) : 0
-        if abs(value - (running[id] ?? 0)) > 0.005 { running[id] = value }
+        // The first bit counts however small it is, because until then it seems to wait.
+        let shown = running[id] ?? 0
+        if abs(value - shown) > 0.005 || (shown == 0 && value > 0) { running[id] = value }
         changed()
     }
 
     fileprivate func finished(_ id: String, file: URL) {
+        moving.remove(id)
         tasks[id] = nil
         running[id] = nil
         received[id] = nil
+        paces[id] = nil
         guard let index = all.firstIndex(where: { $0.id == id }) else { return startNext() }
         let target = folder.appending(path: all[index].fileName)
         try? FileManager.default.removeItem(at: target)
@@ -489,9 +537,12 @@ final class Downloads {
 
     /// The connection broke, or the system was told to stop because the app was closed by hand. It goes on from where it was, by itself.
     fileprivate func brokeOff(_ id: String, _ reason: String, rest: Data?) {
+        let isMoving = moving.remove(id) != nil
         tasks[id] = nil
+        paces[id] = nil
         guard let entry = all.first(where: { $0.id == id }), !entry.isComplete else { return startNext() }
         if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
+        if isMoving { waiting.insert(id, at: 0); return startNext() }
         let tried = attempts[id] ?? 0
         // The system can keep the encoder from an app that isn't on the screen. It goes on once the app is back.
         if entry.size != nil, tried > 0, isAway { attempts[id] = nil; pause(.away, true); return startNext() }
@@ -513,9 +564,11 @@ final class Downloads {
     }
 
     fileprivate func end(_ id: String, _ reason: String, isInterrupted: Bool = false) {
+        moving.remove(id)
         tasks[id] = nil
         running[id] = nil
         received[id] = nil
+        paces[id] = nil
         change(id) { $0.failed = reason; $0.isInterrupted = isInterrupted ? true : nil }
         save()
         startNext()
@@ -583,6 +636,9 @@ final class Downloads {
             // The first part arrived before the time that's counted.
             return Double(parts.dropFirst().reduce(0) { $0 + $1.bytes }) / last.date.timeIntervalSince(first.date)
         }
+
+        /// The same as it's seen at a moment: nothing once nothing has come in for a while.
+        func perSecond(at date: Date) -> Double? { parts.last.flatMap { date.timeIntervalSince($0.date) < 6 ? perSecond : nil } }
     }
 
     private func save() {

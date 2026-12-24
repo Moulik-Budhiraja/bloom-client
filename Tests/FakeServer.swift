@@ -11,6 +11,8 @@ final class FakeServer: @unchecked Sendable {
         case cut(Data, after: Int)
         /// A file as Jellyfin sends it for downloading, which breaks off at some point if it's told to.
         case file(Data, breaksAt: Int?)
+        /// The same, but nothing more comes after so many bytes and the connection stays.
+        case stuck(Data, after: Int)
     }
 
     private let listener: NWListener
@@ -54,7 +56,8 @@ final class FakeServer: @unchecked Sendable {
             let query = Dictionary((parts?.queryItems ?? []).map { ($0.name, $0.value ?? "") }) { $1 }
             let request = Request(method: String(words[0]), path: parts?.path ?? "", query: query, body: Data(body), range: header("range"))
             lock.withLock { self.seen.append(request) }
-            connection.send(content: response(answer(request), range: header("range")), completion: .contentProcessed { _ in connection.cancel() })
+            let reply = answer(request)
+            connection.send(content: response(reply, range: header("range")), completion: .contentProcessed { _ in if case .stuck = reply { return }; connection.cancel() })
         }
     }
 
@@ -69,6 +72,7 @@ final class FakeServer: @unchecked Sendable {
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             guard start < limit else { return make(503, "text/html", Data()) }
             return Data("HTTP/1.1 206 X\r\nContent-Type: application/octet-stream\r\nContent-Length: \(data.count - start)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n\r\n".utf8) + data[start ..< limit]
+        case let .stuck(data, limit): return response(.file(data, breaksAt: limit), range: range)
         case let .file(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             let head = range == nil ? "200 OK" : "206 X", part = range == nil ? "" : "Content-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n"
