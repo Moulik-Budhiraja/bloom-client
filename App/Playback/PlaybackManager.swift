@@ -109,7 +109,22 @@ final class PlaybackManager {
     @ObservationIgnored private var userTracks: UserTracks?
     @ObservationIgnored private var isAtHome = true
     /// On a mobile connection, or one that's meant to be used sparingly.
-    @ObservationIgnored var isMetered = false
+    @ObservationIgnored var isMetered = false { didSet { reserve?.reach = reach } }
+    /// The parts of the film that are kept here, and what they're of. Nothing when it isn't read straight from its file on the server.
+    @ObservationIgnored private(set) var reserve: Reserve?
+    @ObservationIgnored private var reserved: Film?
+    /// The film that something went wrong with when it was read from there.
+    @ObservationIgnored private var shunned: Film?
+    private struct Film: Equatable { let id: String, source: String?, size: Int64, tag: String? }
+    /// Where the film is on its way to. Everything shows this place until the picture is there too.
+    private struct Aim { let time: Double, since: TimeInterval; var hasLeft = false }
+    @ObservationIgnored private var aim: Aim?
+    /// How far the last skip landed from where it was meant to go, and when that was.
+    @ObservationIgnored private var owed = 0.0
+    @ObservationIgnored private var lastSkip = 0.0
+    @ObservationIgnored private var glide = Glide()
+    @ObservationIgnored private var lastLook = 0.0
+    @ObservationIgnored private var lookTask: Task<Void, Never>?
     @ObservationIgnored private(set) lazy var nowPlaying = NowPlayingCenter(self)
 
     /// What to try next when a file won't play.
@@ -130,6 +145,8 @@ final class PlaybackManager {
         if self.client?.token != client?.token || self.client?.base != client?.base || self.client?.userID != client?.userID { dropReadiness() }
         self.client = client
         sync.client = client
+        // The rest of the film comes from the new address. Over AirPlay something else may be on than what's open here.
+        if let client, let reserve, let item, let source, openedID == item.id, reserved == film(item, source), case let (url, .direct)? = try? streamURL(client, item: item, source: source, session: playSession) { reserve.move(to: url, headers: Self.headers(client)) }
         Task { isAtHome = await client?.isOnLocalNetwork() ?? true }
     }
 
@@ -153,11 +170,12 @@ final class PlaybackManager {
     /// Always exact, but views reading it only update a few times a second. The player itself reports every frame.
     var position: Double {
         _ = beats
-        return airPlay.isActive ? airPlay.position : showsStaleFrame ? 0 : player?.currentPosition.seconds ?? leaving?.position ?? 0
+        return airPlay.isActive ? airPlay.position : showsStaleFrame ? 0 : aim?.time ?? player?.currentPosition.seconds ?? leaving?.position ?? 0
     }
     var bufferedEnd: Double {
         _ = beats
-        return player?.currentBufferStatus.bufferedEnd?.seconds ?? 0
+        let own = player?.currentBufferStatus.bufferedEnd?.seconds ?? 0
+        return reserve.map { max(own, $0.end(from: position)) } ?? own
     }
     private var beats = 0
     @ObservationIgnored private var beatTask: Task<Void, Never>?
@@ -213,7 +231,9 @@ final class PlaybackManager {
 
     /// Moves the interface on. Each value is only set when it changes, so that nothing redraws for no reason.
     private func beat() {
+        settle()
         let time = position
+        if !airPlay.isActive, !showsStaleFrame { reserve?.note(place: time, speed: speed, isPlaying: !isPaused, isArriving: aim != nil || !hasPicture) }
         if time != lastBeat { lastBeat = time; beats &+= 1 }
         let segment = findSegment(at: time), upNext = isUpNext(at: time)
         if segment != currentSegment { currentSegment = segment }
@@ -404,6 +424,7 @@ final class PlaybackManager {
             skipped = []
             dismissedUpNext = false
             brokeOffAt = nil
+            shunned = nil
             secondSubtitleIndex = nil
             audioDelay = 0
             subtitleDelay = 0
@@ -480,9 +501,15 @@ final class PlaybackManager {
             chooseTracks(in: chosen, audio: audio, subtitle: subtitle)
             reportedStart = false
             lastPosition = start
+            // Whoever skipped until now did so in what was on before.
+            aim = nil
+            owed = 0
+            lastSkip = 0
             clock = .now
 
+            let last = reserve
             if airPlay.isActive {
+                // The player here stays open where it was, and still reads from its reserve.
                 await airPlay.load(item: item ?? target, at: start)
                 guard generation == loadGeneration else { return }
                 guard airPlay.isOpen else {
@@ -498,13 +525,14 @@ final class PlaybackManager {
                 let opened = download == nil && !isInPictureInPicture ? ready?.takePlayer(configuration, source: chosen.id, at: start) : nil
                 if let opened { adopt(opened, source: chosen) }
                 let player = opened ?? preparedPlayer(for: chosen, client: client)
+                keepReserve(for: target, source: chosen, url: url, method: method, start: start, from: opened == nil ? nil : ready)
                 openedID = target.id
                 applySound()
                 isRecovering = false
                 openedAt = .now
                 Stopwatch.note(opened == nil ? "opening" : "was open")
+                setCache(of: player, isAhead: false, hasReserve: reserve != nil)
                 if opened != nil {
-                    player.setProperty("demuxer-max-bytes", to: "\(configuration.cache.maximumBytes)")
                     keepAwake()
                     #if os(iOS)
                     player.setProperty("ao", to: Self.speaker)
@@ -514,10 +542,12 @@ final class PlaybackManager {
                 } else {
                     // When a converted stream can't be opened, mpv would otherwise read its playlist as a list of files and try each in turn.
                     player.setProperty("demuxer", to: url.pathExtension == "m3u8" ? "+lavf" : "")
-                    player.load(url, playAutomatically: !paused, startTime: .seconds(start))
+                    player.load(reserve?.source(for: .film, name: "film" + chosen.fileExtension) ?? .init(url: url), playAutomatically: !paused, startTime: .seconds(start))
                 }
                 player.setPlaybackRate(isLive ? 1 : speed)
             }
+            // Only now, as nothing reads from it any more.
+            if let last, last !== reserve { last.close() }
             // This one's details may still be on their way, and are wanted.
             ready?.full = nil
             dropReadiness()
@@ -602,7 +632,57 @@ final class PlaybackManager {
         guard !item.isChannel, source.isInfiniteStream != true, duration > 0 else { return nil }
         if let file = Downloads.shared.file(for: item.id), Downloads.shared.entry(for: item.id)?.source?.id == source.id { return .init(url: file, headers: nil, duration: duration, mayFetch: true) }
         let url = client.url("/Videos/\(item.id)/stream\(source.fileExtension)", ["static": "true", "mediaSourceId": source.id, "tag": source.eTag, "deviceId": client.deviceID])
-        return .init(url: url, headers: "Authorization: MediaBrowser Token=\"\(client.token ?? "")\"", duration: duration, mayFetch: !isMetered)
+        // What's kept of the film serves both, so a place that's looked at is half way to being played.
+        let shared = reserved == film(item, source) ? reserve?.source(for: .picture, name: "film" + source.fileExtension) : nil
+        return .init(url: url, headers: "Authorization: MediaBrowser Token=\"\(client.token ?? "")\"", duration: duration, mayFetch: !isMetered, source: shared)
+    }
+
+    // MARK: Keeping parts of the film
+
+    private static func headers(_ client: JellyfinClient) -> [String: String] {
+        ["Authorization": "MediaBrowser Token=\"\(client.token ?? "")\"", "User-Agent": "Bloom/\(Device.version)"]
+    }
+
+    private var reach: Foresight.Reach { isMetered ? .sparing : .all }
+
+    private func film(_ item: Item, _ source: MediaSource) -> Film? { source.size.map { Film(id: item.id, source: source.id, size: $0, tag: source.eTag) } }
+
+    /// Keeps parts of a film that's read straight from its file on the server. Everything else is up to the player.
+    private func newReserve(for item: Item, source: MediaSource, url: URL, method: PlayMethod, start: Double, reach: Foresight.Reach) -> Reserve? {
+        let length = source.runTimeTicks.map { Double($0) / ticksPerSecond } ?? item.runtime ?? 0
+        guard method == .direct, item.isVideo, !item.isChannel, source.isInfiniteStream != true, source.liveStreamId == nil, source.isRemote != true, !url.isFileURL,
+              [".mkv", ".webm", ".mp4", ".m4v", ".mov"].contains(source.fileExtension.lowercased()), let size = source.size, size > 0, length > 0, let client else { return nil }
+        let new = Reserve(url: url, headers: Self.headers(client), size: size, duration: length, start: start, reach: reach)
+        new?.set(stepBack: Double(preferences.skipBack), stepForward: Double(preferences.skipForward))
+        return new
+    }
+
+    /// Takes over what was opened ahead of time, goes on with the same film's, or starts anew.
+    private func keepReserve(for item: Item, source: MediaSource, url: URL, method: PlayMethod, start: Double, from ready: Readiness?) {
+        let film = film(item, source)
+        if let taken = ready?.reserve { ready?.reserve = nil; reserve = taken } else if ready != nil { reserve = nil }
+        else if film != nil, film == shunned { reserve = nil }
+        else if let reserve, film != nil, reserved == film, method == .direct, !url.isFileURL, !reserve.isBroken { reserve.move(to: url, headers: client.map(Self.headers) ?? [:]) }
+        else { reserve = newReserve(for: item, source: source, url: url, method: method, start: start, reach: reach) }
+        reserved = reserve == nil ? nil : film
+        reserve?.reach = reach
+        noteText()
+        reserve?.go(to: start)
+    }
+
+    /// With subtitles from the file on, the player reads from a little earlier.
+    private func noteText() {
+        reserve?.readsText = source?.subtitles.contains { $0.isExternal != true && ($0.index == subtitleIndex || $0.index == secondSubtitleIndex) } == true
+    }
+
+    /// How much the player itself holds on to. Little is enough with a reserve behind it.
+    private func setCache(of player: MPVPlayer, isAhead: Bool, hasReserve: Bool) {
+        let bytes = hasReserve ? min(Self.cacheBytes, 96 << 20) : Self.cacheBytes
+        player.setProperty("cache", to: hasReserve ? "yes" : "auto")
+        player.setProperty("cache-secs", to: hasReserve ? "12" : "60")
+        // Only the first seconds, until it really plays.
+        player.setProperty("demuxer-max-bytes", to: "\(isAhead ? 24 << 20 : bytes)")
+        player.setProperty("demuxer-max-back-bytes", to: "\(bytes / 4)")
     }
 
     func playbackInfo(_ client: JellyfinClient, item: Item, source: String?, start: Double, audio: Int?, subtitle: Int?,
@@ -709,6 +789,7 @@ final class PlaybackManager {
         var answer: Task<Answer?, Never>?
         var opening: Task<Void, Never>?
         var player: MPVPlayer?
+        var reserve: Reserve?
         /// The version that's open, and where.
         var source: String?, start = 0.0
         init(_ item: Item, _ settings: Settings) { self.item = item; self.settings = settings }
@@ -725,6 +806,8 @@ final class PlaybackManager {
             opening = nil
             player?.stop()
             player = nil
+            reserve?.close()
+            reserve = nil
         }
 
         func drop() {
@@ -800,12 +883,12 @@ final class PlaybackManager {
             // Reaching for the speaker would stop the music that another app is playing, so that waits until this really plays.
             player.setProperty("ao", to: "null")
             #endif
-            // Only the first seconds, until it really plays.
-            player.setProperty("demuxer-max-bytes", to: "\(24 << 20)")
+            ready.reserve = newReserve(for: item, source: source, url: url, method: method, start: answer.start, reach: .start)
+            setCache(of: player, isAhead: true, hasReserve: ready.reserve != nil)
             player.setVolume(preferences.volume)
             player.setMuted(preferences.muted)
             player.prepareWithoutView()
-            player.load(url, playAutomatically: false, startTime: .seconds(answer.start))
+            player.load(ready.reserve?.source(for: .film, name: "film" + source.fileExtension) ?? .init(url: url), playAutomatically: false, startTime: .seconds(answer.start))
             ready.player = player
             Stopwatch.note("ahead: opening")
             ready.source = source.id
@@ -873,6 +956,7 @@ final class PlaybackManager {
         guard let player, event.generation == player.generation else { return }
         switch event.change {
         case let .stateChanged(state):
+            if state == .seeking { aim?.hasLeft = true } else { settle() }
             switch state {
             case .playing, .paused, .ready:
                 Stopwatch.note("\(state)")
@@ -915,14 +999,21 @@ final class PlaybackManager {
         isRecovering = true
         NSLog("Bloom: playback failed (%@, stage %d)", reason, fallback.rawValue)
         guard entry != nil, !isAudio || fallback != .transcode else { return fail(reason) }
-        switch fallback {
-        case .none:
-            if reason.contains("Dolby Vision") { Self.lacksNativeDolbyVision = true }
-            fallback = isAudio || preferences.renderer == .metal ? .transcode : .metal
-        case .metal: fallback = .transcode
-        case .transcode: return fail("This video can't be played. \(reason)")
-        }
         let position = max(lastPosition, self.position)
+        if reserve?.isBroken == true {
+            // That may be all that's wrong. The player reads the file by itself then, once more in the same way, and in the same window.
+            shunned = reserved
+            Task { await load(index, position: position, source: source?.id, audio: audioIndex, subtitle: subtitleIndex, keepsFallback: true) }
+            return
+        } else {
+            switch fallback {
+            case .none:
+                if reason.contains("Dolby Vision") { Self.lacksNativeDolbyVision = true }
+                fallback = isAudio || preferences.renderer == .metal ? .transcode : .metal
+            case .metal: fallback = .transcode
+            case .transcode: return fail("This video can't be played. \(reason)")
+            }
+        }
         guard isInPictureInPicture || isEnteringPictureInPicture else {
             Task { await load(index, position: position, source: source?.id, audio: audioIndex, subtitle: subtitleIndex, keepsFallback: true) }
             return
@@ -943,7 +1034,13 @@ final class PlaybackManager {
     private func fail(_ text: String) {
         isPreparing = false
         error = text
-        if showsStaleFrame { player?.stop() }
+        if case .failed? = player?.state { player?.pictureInPicture.stop() }
+        if showsStaleFrame {
+            player?.stop()
+            reserve?.close()
+            reserve = nil
+            reserved = nil
+        }
         if !showsPlayer { message = text }
         updateAwake()
     }
@@ -971,23 +1068,90 @@ final class PlaybackManager {
         if player.state == .ended || player.state == .stopped { Task { await load(index, position: 0) } } else { player.play() }
     }
 
-    func seek(to time: Double, exact: Bool = true) {
+    /// - Parameter slack: How many seconds beside the place are close enough, for one that was only pointed at.
+    func seek(to time: Double, exact: Bool = true, slack: Double = 0) {
         guard !isLive || player?.isSeekable == true else { return }
-        let end = duration > 0 ? duration - 0.5 : .greatestFiniteMagnitude
-        let target = min(max(0, time), max(0, end))
+        let target = reachable(time)
         if sync.isActive { return sync.requestSeek(target) }
-        applySeek(target, exact: exact)
+        applySeek(target, exact: exact, slack: .init(before: slack, after: slack))
     }
 
-    func applySeek(_ target: Double, exact: Bool = true) {
-        lastPosition = target
+    private func reachable(_ time: Double) -> Double { min(max(0, time), max(0, duration > 0 ? duration - 0.5 : .greatestFiniteMagnitude)) }
+
+    /// - Parameter step: How far that is, when it's by one of the steps that the buttons and keys take.
+    func applySeek(_ target: Double, exact: Bool = true, slack: Foresight.Slack = .init(), step: Double? = nil) {
+        let now = Reserve.now
+        var place = target, isKeyFrame = false
+        if !airPlay.isActive, let film = reserve?.index, target < film.duration - 5 {
+            if exact, let near = Foresight.landing(at: target, slack, in: film) { place = near; isKeyFrame = true }
+            if !exact, let last = film.keyFrame(before: target) { place = last; isKeyFrame = true }
+        }
+        lastPosition = place
         seeks += 1
+        owed = step == nil ? 0 : target - place
+        lastSkip = step == nil ? 0 : now
         // Going back to before a segment should offer or skip it again.
-        for segment in segments where segment.start > target { skipped.remove(segment.id ?? "") }
-        if airPlay.isActive { airPlay.seek(to: target) } else { player?.seek(to: .seconds(target), precision: exact ? .exact : .keyframes) }
+        for segment in segments where segment.start > place { skipped.remove(segment.id ?? "") }
+        if airPlay.isActive { return airPlay.seek(to: target) }
+        reserve?.go(to: place, step: step, owed: owed)
+        // Those who watch together have to know when the picture is really there.
+        if !sync.isActive, player != nil { aim = Aim(time: place, since: now) }
+        // A little past the key frame, so that rounding never makes it the one before.
+        player?.seek(to: .seconds(isKeyFrame ? place + 0.08 : place), precision: exact && !isKeyFrame ? .exact : .keyframes)
+        beat()
     }
 
-    func skip(_ seconds: Double) { seek(to: position + seconds) }
+    /// Goes on by one step. Several of them quickly after another add up, wherever the picture has got to.
+    func skip(_ seconds: Double) {
+        guard !isLive || player?.isSeekable == true else { return }
+        let target = reachable(position + (Reserve.now - lastSkip < Foresight.makesUp ? owed : 0) + seconds)
+        if sync.isActive { return sync.requestSeek(target) }
+        applySeek(target, slack: Foresight.slack(for: seconds), step: seconds)
+    }
+
+    /// Lets go of the aim once the picture is there.
+    private func settle() {
+        guard let aim else { return }
+        guard let player, !airPlay.isActive else { return self.aim = nil }
+        let age = Reserve.now - aim.since
+        switch player.state {
+        case .playing, .paused, .ready:
+            let past = player.currentPosition.seconds - aim.time
+            guard past > -1 && past < 1.5 + age * speed || aim.hasLeft && age > 0.5 || age > 5 else { return }
+            Stopwatch.note("landed at \(Int(aim.time)) after \(Int(age * 1000)) ms")
+        case .loading, .seeking, .buffering: return
+        default: break
+        }
+        self.aim = nil
+    }
+
+    /// A finger moves along the timeline, or a pointer over it. Nothing when it's gone.
+    /// - Parameter grain: How many seconds of film one point of the line stands for.
+    func look(at time: Double?, grain: Double = 1) {
+        lookTask?.cancel()
+        guard let time, isVideo, !isLive, !airPlay.isActive, duration > 0 else {
+            glide.reset()
+            reserve?.look(at: nil)
+            return
+        }
+        glide.grain = grain
+        glide.move(to: time, at: Reserve.now)
+        // Something asked for should have the time to get here before it's given up for a place further on.
+        if Reserve.now - lastLook > min(0.4, max(0.05, 2 * (reserve?.line.delay ?? 0))) { expect() }
+        // Nothing says that it has stopped.
+        lookTask = Task {
+            try? await Task.sleep(for: .milliseconds(80))
+            if !Task.isCancelled { expect() }
+        }
+    }
+
+    /// Gets the place ready where the hand will probably stop.
+    private func expect() {
+        lastLook = Reserve.now
+        let aims = glide.aims(at: lastLook, duration: duration)
+        reserve?.look(at: aims)
+        if let stop = aims.first { previews?.expect(stop.time) }
+    }
 
     func next() {
         if sync.isActive { return sync.requestNext() }
@@ -1129,6 +1293,9 @@ final class PlaybackManager {
         source = nil
         // They read the file with a decoder of their own.
         previews = nil
+        lookTask?.cancel()
+        glide.reset()
+        aim = nil
         isPreparing = false
         error = nil
         showsPlayer = false
@@ -1142,15 +1309,19 @@ final class PlaybackManager {
     }
 
     private func letGo() {
-        guard let player else { return }
+        let reserve = reserve
+        self.reserve = nil
+        reserved = nil
+        guard let player else { reserve?.close(); return }
         defer { self.player = nil }
-        guard isVideo, showsPlayer, !airPlay.isActive, hasPicture else { return player.stop() }
+        guard isVideo, showsPlayer, !airPlay.isActive, hasPicture else { player.stop(); reserve?.close(); return }
         leaving?.player.stop()
         leaving = Leaving(player: player, position: position, duration: duration, chapters: chapters, isPaused: isPaused)
         player.pause()
         Task {
             try? await Task.sleep(for: .milliseconds(650))
             player.stop()
+            reserve?.close()
             if leaving?.player === player { leaving = nil }
         }
     }
@@ -1213,7 +1384,7 @@ final class PlaybackManager {
         guard let entry else { return }
         if isLive { return fail("This channel stopped.") }
         let reached = lastPosition
-        if Self.brokeOff(at: reached, of: duration), !airPlay.isActive {
+        if Self.brokeOff(at: reached, of: duration) || reserve?.isCutOff == true, !airPlay.isActive {
             // The player gives up on a server that stays away and calls it the end. It mustn't count as watched.
             guard let last = brokeOffAt, reached < last + 30 else {
                 brokeOffAt = reached
@@ -1404,6 +1575,7 @@ final class PlaybackManager {
 
     private func applySubtitle(_ index: Int?, role: MPVSubtitleRole) {
         guard let player, let source else { return }
+        noteText()
         guard let index, let stream = source.subtitles.first(where: { $0.index == index }) else {
             player.selectSubtitle(nil, for: role)
             if role == .primary { captions = TextSubtitleSnapshot() }

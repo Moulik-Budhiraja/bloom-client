@@ -109,6 +109,11 @@ final class AirPlayEngine {
             let end = position, paused = isPaused
             isActive = false
             player.pause()
+            // Something else may have come on since, and the player here never opened that.
+            guard manager.openedID == manager.item?.id else {
+                Task { await manager.load(manager.index, position: end, source: manager.source?.id, audio: manager.audioIndex, subtitle: manager.subtitleIndex, paused: paused) }
+                return
+            }
             manager.applySeek(end)
             if !paused { manager.player?.play() }
         }

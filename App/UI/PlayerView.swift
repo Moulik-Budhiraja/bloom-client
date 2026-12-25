@@ -564,6 +564,7 @@ struct Timeline: View {
                     pull.hasMoved = true
                     #endif
                     dragged = time
+                    if pull.hasMoved { playback.look(at: time, grain: duration / max(1, width)) }
                     dragX = Platform.isMac ? value.location.x : duration > 0 ? width * time / duration : 0
                     controls.isScrubbing = true
                     if pull.hasMoved, playback.previews == nil { playback.seek(to: time, exact: false) }
@@ -572,10 +573,13 @@ struct Timeline: View {
                     // A finger that didn't move has nothing to go to.
                     let target = pull.hasMoved ? dragged : nil
                     pull = Pull()
-                    if let target { playback.seek(to: target) } else { dragged = nil }
+                    let slack = Glide.slack(duration / max(1, width))
+                    if let target { playback.seek(to: target, slack: slack) } else { dragged = nil }
+                    // After that, so that what's on its way to this place isn't given up.
+                    playback.look(at: nil)
                     // Stay where it was let go until the video gets there, rather than jumping back first.
                     Task {
-                        for _ in 0 ..< 20 where abs(playback.position - (target ?? 0)) > 1 && dragged == target { try? await Task.sleep(for: .milliseconds(100)) }
+                        for _ in 0 ..< 20 where abs(playback.position - (target ?? 0)) > 1 + slack && dragged == target { try? await Task.sleep(for: .milliseconds(100)) }
                         if dragged == target, !controls.isScrubbing { dragged = nil }
                     }
                     // Let go away from the line: nothing is under the pointer any more.
@@ -583,7 +587,10 @@ struct Timeline: View {
                     dragX = nil
                     controls.isScrubbing = false
                 })
-            .onContinuousHover { phase in if case let .active(point) = phase { hover = point.x } else { hover = nil } }
+            .onContinuousHover { phase in
+                if case let .active(point) = phase { hover = point.x } else { hover = nil }
+                if dragged == nil { playback.look(at: hover.map { min(1, max(0, $0 / max(1, width))) * duration }, grain: duration / max(1, width)) }
+            }
             .overlay(alignment: .topLeading) {
                 if let pointer, duration > 0, !playback.isLive, controls.tray == nil { peek(at: pointer, width: width, duration: duration) }
             }

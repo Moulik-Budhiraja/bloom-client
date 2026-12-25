@@ -2,21 +2,24 @@ import CMPV
 import Foundation
 
 /// Bridges only the current session's sources. Native readers never acquire the playback queue.
-final class MPVStreamRegistry: @unchecked Sendable {
+package final class MPVStreamRegistry: @unchecked Sendable {
 
-    enum Role {
+    package enum Role {
 
         case primary
         case external
     }
 
-    final class Entry: @unchecked Sendable {
+    package final class Entry: @unchecked Sendable {
+
+        private struct Reader { weak var stream: (any MPVSeekableStream)? }
 
         let url: URL
         let open: @Sendable () throws -> any MPVSeekableStream
         private let onFailure: @Sendable (Entry) -> Void
         private let lock = NSLock()
         private var firstFailure: String?
+        private var readers: [Reader] = []
 
         var failure: String? {
             lock.withLock { firstFailure }
@@ -26,6 +29,17 @@ final class MPVStreamRegistry: @unchecked Sendable {
             self.url = url
             self.open = open
             self.onFailure = onFailure
+        }
+
+        func add(_ stream: any MPVSeekableStream) {
+            lock.withLock {
+                readers.removeAll { $0.stream == nil }
+                readers.append(Reader(stream: stream))
+            }
+        }
+
+        func abandonReads(before uptime: TimeInterval) {
+            for reader in lock.withLock({ readers }) { reader.stream?.abandonRead(before: uptime) }
         }
 
         func fail(_ message: String) {
@@ -63,6 +77,7 @@ final class MPVStreamRegistry: @unchecked Sendable {
                 entry.fail("The stream reported a negative byte count.")
                 return nil
             }
+            entry.add(stream)
         }
 
         func read(_ bytes: UnsafeMutablePointer<CChar>, count: UInt64) -> Int64 {
@@ -80,6 +95,9 @@ final class MPVStreamRegistry: @unchecked Sendable {
 
                 offset += Int64(length)
                 return Int64(length)
+            } catch is MPVStreamPause {
+                // To mpv this is the end for now. It asks again after the next seek.
+                return cancellation.isCancelled ? -1 : 0
             } catch {
                 return fail(error.localizedDescription)
             }
@@ -121,7 +139,14 @@ final class MPVStreamRegistry: @unchecked Sendable {
         lock.withLock { primary }?.failure
     }
 
-    func bind(_ source: MPVMediaSource, as role: Role, onFailure: @escaping @Sendable (Entry) -> Void) -> URL {
+    package init() {}
+
+    /// Reads that began before a moment, and are only for a place that playback has already left.
+    func abandonPrimaryReads(before uptime: TimeInterval) {
+        lock.withLock { primary }?.abandonReads(before: uptime)
+    }
+
+    package func bind(_ source: MPVMediaSource, as role: Role, onFailure: @escaping @Sendable (Entry) -> Void) -> URL {
         guard let open = source.open else { return source.url }
 
         // mpv identifies each demuxer by its address. Give the primary open a private
@@ -163,7 +188,7 @@ final class MPVStreamRegistry: @unchecked Sendable {
         }
     }
 
-    func install(on handle: OpaquePointer) -> Int32 {
+    package func install(on handle: OpaquePointer) -> Int32 {
         mpv_stream_cb_add_ro(handle, MPVMediaSource.streamScheme, Unmanaged.passUnretained(self).toOpaque()) { context, uri, info in
             guard let context, let uri, let info, let url = URL(string: String(cString: uri)),
                   let entry = Unmanaged<MPVStreamRegistry>.fromOpaque(context).takeUnretainedValue().reader(for: url),

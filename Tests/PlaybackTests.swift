@@ -1,5 +1,4 @@
-import AVFoundation
-import CoreImage
+import ImageIO
 import XCTest
 @testable import Bloom
 
@@ -342,32 +341,9 @@ final class PlaybackTests: XCTestCase {
     }
 }
 
-/// Takes pictures out of a video made here, which is red, green, blue and white for ten seconds each.
+/// Takes pictures out of a video, or gets them from the server.
 @MainActor
 final class PreviewTests: XCTestCase {
-    private static let colors: [(CGFloat, CGFloat, CGFloat)] = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]
-
-    private func film() async throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appending(path: "film-\(UUID().uuidString).mp4")
-        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 640, AVVideoHeightKey: 360, AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: 10]])
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 640, kCVPixelBufferHeightKey as String: 360])
-        writer.add(input)
-        XCTAssertTrue(writer.startWriting())
-        writer.startSession(atSourceTime: .zero)
-        for frame in 0 ..< 400 {
-            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
-            var made: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &made)
-            let buffer = try XCTUnwrap(made), color = Self.colors[frame / 100]
-            CIContext().render(CIImage(color: CIColor(red: color.0, green: color.1, blue: color.2)).cropped(to: CGRect(x: 0, y: 0, width: 640, height: 360)), to: buffer)
-            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 10))
-        }
-        input.markAsFinished()
-        await writer.finishWriting()
-        return url
-    }
-
     /// Two sheets of four pictures, ten seconds each: red, green, blue and white, then the other way round.
     private final class Sheets: @unchecked Sendable {
         let lock = NSLock()
@@ -454,7 +430,7 @@ final class PreviewTests: XCTestCase {
     }
 
     func testPicturesComeFromTheRightPlaces() async throws {
-        let url = try await film()
+        let url = try await TestFilm.file()
         defer { try? FileManager.default.removeItem(at: url) }
         let shelf = FrameShelf(file: .init(url: url, headers: nil, duration: 40, mayFetch: true))
         let aspect = await shelf.open()
@@ -469,7 +445,7 @@ final class PreviewTests: XCTestCase {
 
     /// Moving along the line asks for many places and gives up on most of them. The last one has to come through.
     func testOnlyTheLastPlaceIsWaitedFor() async throws {
-        let url = try await film()
+        let url = try await TestFilm.file()
         defer { try? FileManager.default.removeItem(at: url) }
         let shelf = FrameShelf(file: .init(url: url, headers: nil, duration: 40, mayFetch: true))
         var asked: [Task<CGImage?, Never>] = []

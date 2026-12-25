@@ -23,6 +23,8 @@ final class FakeServer: @unchecked Sendable {
         case file(Data, breaksAt: Int?)
         /// The same, but nothing more comes after so many bytes and the connection stays.
         case stuck(Data, after: Int)
+        /// Just the part that was asked for, as Jellyfin sends a film. It can take a while, or end before it should.
+        case part(Data, after: Double = 0, stamp: String = "Tue, 22 Dec 2026 10:00:00 GMT", only: Int? = nil)
     }
 
     private let listener: NWListener
@@ -68,7 +70,9 @@ final class FakeServer: @unchecked Sendable {
             lock.withLock { self.seen.append(request) }
             let reply = answer(request)
             var wait = 0.0
-            switch reply { case let .late(_, seconds), let .after(seconds, _): wait = seconds; default: break }
+            if case let .after(seconds, _) = reply { wait = seconds }
+            if case let .late(_, seconds) = reply { wait = seconds }
+            if case let .part(_, seconds, _, _) = reply { wait = seconds }
             queue.asyncAfter(deadline: .now() + wait) { connection.send(content: self.response(reply, range: header("range")), completion: .contentProcessed { _ in if case .stuck = reply { return }; connection.cancel() }) }
         }
     }
@@ -93,6 +97,12 @@ final class FakeServer: @unchecked Sendable {
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             let head = range == nil ? "200 OK" : "206 X", part = range == nil ? "" : "Content-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n"
             return Data("HTTP/1.1 \(head)\r\nContent-Type: video/x-matroska\r\nContent-Length: \(data.count - start)\r\nLast-Modified: Tue, 22 Dec 2026 10:00:00 GMT\r\nETag: \"one\"\r\nConnection: close\r\nAccept-Ranges: bytes\r\n\(part)\r\n".utf8) + data[start ..< (limit ?? data.count)]
+        case let .part(data, _, stamp, only):
+            let ends = (range ?? "").dropFirst(6).split(separator: "-", omittingEmptySubsequences: false).map { Int($0) }
+            guard let start = ends.first ?? nil, start < data.count else { return make(range == nil ? 200 : 416, "video/mp4", range == nil ? data : Data()) }
+            let end = min(data.count, ((ends.count > 1 ? ends[1] : nil) ?? data.count - 1) + 1)
+            return Data("HTTP/1.1 206 X\r\nContent-Type: video/mp4\r\nContent-Length: \(end - start)\r\nLast-Modified: \(stamp)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(end - 1)/\(data.count)\r\n\r\n".utf8)
+                + data[data.startIndex + start ..< data.startIndex + min(end, start + (only ?? end))]
         case let .data(data):
             guard let range, let start = Int(range.dropFirst(6).prefix { $0.isNumber }), start < data.count else { return make(200, "application/octet-stream", data, "Accept-Ranges: bytes\r\n") }
             return make(206, "application/octet-stream", data.dropFirst(start), "Accept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n")

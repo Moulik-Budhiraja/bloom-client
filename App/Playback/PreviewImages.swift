@@ -10,6 +10,8 @@ final class PreviewImages {
     struct File { let url: URL; let headers: String?; let duration: Double
         /// Whether pictures can be taken ahead of time without slowing anything down.
         let mayFetch: Bool
+        /// Where the player reads it, so that nothing is fetched twice.
+        var source: MPVMediaSource?
     }
 
     private enum Kind {
@@ -74,6 +76,15 @@ final class PreviewImages {
         switch kind {
         case let .grabbed(shelf): shelf.fill(while: hasRoom)
         case let .tiles(shelf): shelf.fill(around: time)
+        default: break
+        }
+    }
+
+    /// Somebody will probably look at this place in a moment.
+    func expect(_ time: Double) {
+        switch kind {
+        case let .grabbed(shelf): shelf.expect(time)
+        case let .tiles(shelf): shelf.expect(time)
         default: break
         }
     }
@@ -191,6 +202,12 @@ final class TileShelf {
         return cut(image, place)
     }
 
+    /// Decodes a sheet before it's needed.
+    func expect(_ time: Double) {
+        guard whole.object(forKey: spot(time).sheet as NSNumber) == nil, decoding.isEmpty else { return }
+        Task { _ = await image(at: time) }
+    }
+
     /// Fetches every sheet, the closest to a place first.
     func fill(around time: Double) {
         guard fillTask == nil else { return }
@@ -248,7 +265,7 @@ final class FrameShelf {
     private var restTask: Task<Void, Never>?
 
     init(file: PreviewImages.File) {
-        grabber = MPVFrameGrabber(url: file.url, headers: file.headers)
+        grabber = MPVFrameGrabber(source: file.source ?? .init(url: file.url), headers: file.headers)
         duration = file.duration
         mayFetch = file.mayFetch
         step = max(2, duration / 720)
@@ -283,6 +300,12 @@ final class FrameShelf {
         if let known = picture(slot) { return known }
         guard !Task.isCancelled else { return nil }
         return await take(slot)
+    }
+
+    /// Takes a picture before anyone waits for it, as long as nobody waits for another one.
+    func expect(_ time: Double) {
+        guard !isBusy, frames[slot(time)] == nil else { return }
+        Task { _ = await image(at: time) }
     }
 
     /// Takes pictures all along the video, far apart at first and then in between, so that there's always one close by.
