@@ -167,8 +167,7 @@ final class PlaybackManager {
     /// Told about it again and again, on the screen or not.
     @ObservationIgnored var askForConnection: ((Bool) -> Void)?
     @ObservationIgnored private var isStreaming = false
-    /// The most a channel has had in store lately.
-    @ObservationIgnored private var most = 0.0
+    @ObservationIgnored private var channel = ChannelStore()
     private var beats = 0
     @ObservationIgnored private var beatTask: Task<Void, Never>?
     @ObservationIgnored private var lastBeat = 0.0
@@ -491,7 +490,7 @@ final class PlaybackManager {
             self.isOffline = isOffline
             isConverted = download?.size != nil
             isStreaming = !url.isFileURL
-            most = 0
+            channel = .init()
             self.method = method
             playSession = info.playSessionId
             chooseTracks(in: chosen, audio: audio, subtitle: subtitle)
@@ -1351,7 +1350,31 @@ final class PlaybackManager {
     }
 
     /// The same for a channel, which never has more in store than what has been broadcast. That can be one second all the time, so it's measured by what this one usually has.
-    nonisolated static func needsConnection(_ now: Bool, ahead: Double, most: Double) -> Bool { max(0, ahead) < min(now ? 8 : 4, most * (now ? 0.6 : 0.25)) }
+    struct ChannelStore {
+        private var most = 0.0
+        /// For how many seconds it still has the connection to itself. The first few show what it usually has.
+        private var alone = 5.0
+        /// The same for the next time it runs dry.
+        private var next = 60.0
+        private var hasPlayed = false
+
+        /// Asked every half a second.
+        mutating func needsConnection(_ now: Bool, ahead: Double, isBuffering: Bool) -> Bool {
+            guard !isBuffering else {
+                // With so little in store it's too late when it shows. So the downloads leave it alone after that, for longer each time.
+                if hasPlayed, !now { alone = next; next = min(next * 2, 1800) }
+                return true
+            }
+            hasPlayed = true
+            alone = max(0, alone - 0.5)
+            // One that has less from now on gets by with that as well after a minute.
+            most = max(ahead, most * 0.99)
+            return alone > 0 || max(0, ahead) < min(now ? 8 : 4, most * (now ? 0.6 : 0.25))
+        }
+
+        /// It was paused, and it's nobody's fault that it has to be loaded again.
+        mutating func stopped() { hasPlayed = false }
+    }
 
     private func checkConnection() {
         var needs = false
@@ -1359,14 +1382,12 @@ final class PlaybackManager {
         if isStreaming || airPlay.isActive, isVideo, error == nil, !asksStillWatching, isPreparing || !isPaused {
             let ahead = airPlay.isActive ? airPlay.ahead : bufferedEnd - position
             if isLive {
-                // One that has less from now on gets by with that as well after a minute.
-                most = max(ahead, most * 0.99)
-                needs = isBuffering || Self.needsConnection(needsConnection, ahead: ahead, most: most)
+                needs = channel.needsConnection(needsConnection, ahead: ahead, isBuffering: isBuffering || isPreparing)
             } else {
                 let room = source?.bitrate.map { Double(Self.cacheBytes) * 8 / Double(max(1, $0)) } ?? 60
                 needs = isBuffering || Self.needsConnection(needsConnection, ahead: ahead, left: duration - position, room: room)
             }
-        }
+        } else { channel.stopped() }
         needsConnection = needs
         askForConnection?(needs)
     }

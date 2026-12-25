@@ -67,12 +67,46 @@ final class PlaybackTests: XCTestCase {
 
     /// Every download stood still for as long as a channel was on, because it never has much in store.
     func testAChannelGivesTheConnectionBack() {
-        func needs(_ now: Bool, _ ahead: Double, _ most: Double) -> Bool { PlaybackManager.needsConnection(now, ahead: ahead, most: most) }
+        /// One that usually has this much in store, after its first seconds.
+        func channel(_ usual: Double) -> PlaybackManager.ChannelStore {
+            var channel = PlaybackManager.ChannelStore()
+            XCTAssertTrue(channel.needsConnection(false, ahead: 0, isBuffering: true))
+            XCTAssertTrue(channel.needsConnection(true, ahead: usual, isBuffering: false), "nobody knows yet how much it usually has")
+            for _ in 0 ..< 10 { _ = channel.needsConnection(true, ahead: usual, isBuffering: false) }
+            return channel
+        }
+        func needs(_ now: Bool, _ ahead: Double, _ usual: Double) -> Bool { var channel = channel(usual); return channel.needsConnection(now, ahead: ahead, isBuffering: false) }
         XCTAssertFalse(needs(true, 1, 1), "someone else is watching it already, so there's nothing but the present")
         XCTAssertFalse(needs(true, -3000, 0), "a receiver that doesn't say how much it has")
         // A download gets in its way. It takes the connection, and gives it back when it has caught up.
         XCTAssertEqual([needs(false, 2, 6), needs(false, 1, 6), needs(true, 3, 6), needs(true, 4, 6)], [false, true, true, false])
         XCTAssertEqual([needs(false, 5, 60), needs(true, 9, 60)], [false, false], "a few seconds are enough")
+    }
+
+    /// With a second in store it ran dry before anyone noticed, got its second back, and ran dry again.
+    func testAChannelThatRunsDryIsLeftAlone() {
+        var channel = PlaybackManager.ChannelStore(), now = false
+        /// For how many seconds it has the connection to itself, with one second in store.
+        func alone() -> Double {
+            var seconds = 0.0
+            while channel.needsConnection(now, ahead: 1, isBuffering: false), seconds < 5000 { now = true; seconds += 0.5 }
+            now = false
+            return seconds
+        }
+        func runsDry() { for _ in 0 ..< 4 { now = channel.needsConnection(now, ahead: 0, isBuffering: true) } }
+        runsDry()
+        XCTAssertEqual(alone(), 5, accuracy: 1, "it had to start, which is nobody's fault")
+        runsDry()
+        XCTAssertEqual(alone(), 60, accuracy: 1)
+        runsDry()
+        XCTAssertEqual(alone(), 120, accuracy: 1)
+        // Paused, it has to be loaded again as well.
+        channel.stopped()
+        runsDry()
+        XCTAssertEqual(alone(), 0)
+        for _ in 0 ..< 8 { runsDry(); _ = alone() }
+        runsDry()
+        XCTAssertEqual(alone(), 1800, accuracy: 1, "there's still some time for the downloads")
     }
 
     func testAFilmAsksForTheConnectionWhileItStarts() async throws {
