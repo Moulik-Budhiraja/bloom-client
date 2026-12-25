@@ -5,6 +5,8 @@ import UIKit
 @MainActor
 final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDelegate, UICollectionViewDataSourcePrefetching {
     private let model: AppModel
+    /// Only what can be seen has its page fetched ahead of time.
+    private let titles: SeenTitles
     private var metrics = Metrics()
     private var isOnArt = false
     private(set) var size: CardSize?
@@ -19,18 +21,11 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
     /// Draws whatever is above the cards.
     var header: ((UICollectionView, IndexPath) -> UICollectionViewCell)?
     var scrolled: ((UIScrollView) -> Void)?
-    /// Only what can be seen has its page fetched ahead of time.
-    var isSeen: Bool {
-        didSet {
-            guard isSeen != oldValue, let view else { return }
-            for path in view.indexPathsForVisibleItems where path.section == section { tell(path.item, isSeen) }
-        }
-    }
 
-    init(_ model: AppModel, section: Int = 0, isSeen: Bool = true) {
+    init(_ model: AppModel, _ titles: SeenTitles, section: Int = 0) {
         self.model = model
+        self.titles = titles
         self.section = section
-        self.isSeen = isSeen
     }
 
     func attach(_ view: UICollectionView) {
@@ -66,15 +61,13 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
         for path in view.indexPathsForVisibleItems where path.section == section {
             guard let cell = view.cellForItem(at: path) as? CardCell else { continue }
             cell.show(face(path.item), size, isOnArt: isOnArt, fades: fades)
+            titles.set(item(path.item), at: path.item)
         }
     }
 
     private func face(_ index: Int) -> CardFace? { index < count ? card(index).map { CardFace($0, model, metrics) } : nil }
 
-    private func tell(_ index: Int, _ isShown: Bool) {
-        guard index < count, let item = card(index)?.item else { return }
-        if isShown { model.prefetcher.shown(item) } else { model.prefetcher.hidden(item) }
-    }
+    private func item(_ index: Int) -> Item? { index < count ? card(index)?.item : nil }
 
     // MARK: Cells
 
@@ -91,8 +84,8 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
         return cell
     }
 
-    func collectionView(_: UICollectionView, willDisplay _: UICollectionViewCell, forItemAt path: IndexPath) { if isSeen, path.section == section { tell(path.item, true) } }
-    func collectionView(_: UICollectionView, didEndDisplaying _: UICollectionViewCell, forItemAt path: IndexPath) { if isSeen, path.section == section { tell(path.item, false) } }
+    func collectionView(_: UICollectionView, willDisplay _: UICollectionViewCell, forItemAt path: IndexPath) { if path.section == section { titles.set(item(path.item), at: path.item) } }
+    func collectionView(_: UICollectionView, didEndDisplaying _: UICollectionViewCell, forItemAt path: IndexPath) { if path.section == section { titles.set(nil, at: path.item) } }
 
     // MARK: What's about to come into view
 
@@ -167,15 +160,15 @@ struct CardStrip: View {
     var start: Int?
     let width: CGFloat
     let cell: (Int) -> Card
-    @State private var seen = false
+    @State private var titles = SeenTitles()
 
     var body: some View {
         let _ = watchCards(model)
         let size = CardSize(ids.isEmpty ? nil : cell(0), width: width, model, metrics)
-        Strip(model: model, ids: ids, start: start, size: size, metrics: metrics, isOnArt: soft != Theme.soft, isSeen: seen, cell: cell)
+        Strip(model: model, ids: ids, start: start, size: size, metrics: metrics, isOnArt: soft != Theme.soft, titles: titles, cell: cell)
             // The cards fade in where they belong. A line that grew into its height would have them slide there.
             .frame(height: ids.isEmpty ? 0 : size.height).animation(nil, value: ids.isEmpty)
-            .onScrollVisibilityChange(threshold: 0.05) { seen = $0 }
+            .fetchesPages(of: titles, isRow: true)
     }
 
     private struct Strip: UIViewRepresentable {
@@ -185,17 +178,17 @@ struct CardStrip: View {
         let size: CardSize
         let metrics: Metrics
         let isOnArt: Bool
-        let isSeen: Bool
+        let titles: SeenTitles
         let cell: (Int) -> Card
 
         @MainActor final class Coordinator {
             let list: CardList
             var start: Int?
             var ids: [AnyHashable] = []
-            init(_ model: AppModel) { list = CardList(model, isSeen: false) }
+            init(_ model: AppModel, _ titles: SeenTitles) { list = CardList(model, titles) }
         }
 
-        func makeCoordinator() -> Coordinator { Coordinator(model) }
+        func makeCoordinator() -> Coordinator { Coordinator(model, titles) }
 
         func makeUIView(context: Context) -> StripView {
             let view = StripView()
@@ -210,7 +203,6 @@ struct CardStrip: View {
             let inset = UIEdgeInsets(top: 0, left: metrics.margin, bottom: 0, right: metrics.margin)
             if view.contentInset != inset { view.contentInset = inset; view.contentOffset.x = -inset.left }
             known.list.update(count: ids.count, ids: ids, size: size, metrics: metrics, isOnArt: isOnArt, fades: context.transaction.animation != nil, card: cell)
-            known.list.isSeen = isSeen
             if start != known.start || start != nil && known.ids.isEmpty { view.start = start }
             known.start = start
             known.ids = ids
@@ -263,13 +255,15 @@ struct CardBlock: View {
     let ids: [AnyHashable]
     let minimum: CGFloat
     let cell: (Int) -> Card
+    @State private var titles = SeenTitles()
 
     var body: some View {
         let _ = watchCards(model)
         let room = metrics.columns(minimum, in: metrics.width - 2 * metrics.margin)
         let size = CardSize(ids.isEmpty ? nil : cell(0), width: room.width, model, metrics), rows = (ids.count + room.count - 1) / room.count
-        Block(model: model, ids: ids, size: size, metrics: metrics, gap: room.gap, cell: cell)
+        Block(model: model, ids: ids, size: size, metrics: metrics, gap: room.gap, titles: titles, cell: cell)
             .frame(height: rows == 0 ? 0 : CGFloat(rows) * (size.height + metrics.gridSpacing) - metrics.gridSpacing).animation(nil, value: rows)
+            .fetchesPages(of: titles)
     }
 
     private struct Block: UIViewRepresentable {
@@ -278,9 +272,10 @@ struct CardBlock: View {
         let size: CardSize
         let metrics: Metrics
         let gap: CGFloat
+        let titles: SeenTitles
         let cell: (Int) -> Card
 
-        func makeCoordinator() -> CardList { CardList(model) }
+        func makeCoordinator() -> CardList { CardList(model, titles) }
 
         func makeUIView(context: Context) -> UICollectionView {
             let view = UICollectionView(frame: .zero, collectionViewLayout: UICollectionViewFlowLayout())
@@ -314,6 +309,7 @@ struct CardPage<Header: View>: View {
     let goTo: GridPlace?
     let header: Header
     let cell: (Int) -> Card?
+    @State private var titles = SeenTitles()
 
     var body: some View {
         let _ = watchCards(model)
@@ -321,6 +317,7 @@ struct CardPage<Header: View>: View {
         let size = CardSize(count == 0 ? nil : cell(0), shape: shape, width: room.width, model, metrics)
         Grid(page: self, model: model, size: size, columns: room.count, gap: room.gap, metrics: metrics, isActive: isActive, glass: pageGlass,
              foot: model.footerHeight + (metrics.isCompact ? 34 : 70), top: model.topRequests, asked: goTo?.asked ?? 0)
+            .fetchesPages(of: titles)
     }
 
     private struct Grid: UIViewRepresentable {
@@ -343,10 +340,10 @@ struct CardPage<Header: View>: View {
             var amount = 0.0
             var environment = EnvironmentValues()
             weak var header: HeaderCell?
-            init(_ model: AppModel) { list = CardList(model, section: 1) }
+            init(_ model: AppModel, _ titles: SeenTitles) { list = CardList(model, titles, section: 1) }
         }
 
-        func makeCoordinator() -> Coordinator { Coordinator(model) }
+        func makeCoordinator() -> Coordinator { Coordinator(model, page.titles) }
 
         func makeUIView(context: Context) -> UICollectionView {
             let known = context.coordinator
