@@ -103,6 +103,8 @@ final class SeerrClient: Sendable {
             (code, data) = try await send(request(method, path, query, body))
         }
         switch code {
+        // It takes a request it won't do anything with, and only the message says so.
+        case 202: if let message = Self.message(data) { throw SeerrError.refused(message) } else { return data }
         case 200 ..< 300: return data
         case 401, 403: throw path.hasPrefix("/auth/") ? SeerrError.signedOut : .refused(Self.message(data) ?? "Your account isn't allowed to do that.")
         default: throw SeerrError.refused(Self.message(data) ?? "Seerr returned error \(code).")
@@ -141,7 +143,11 @@ final class SeerrClient: Sendable {
     func signIn(through jellyfin: JellyfinClient) async throws -> SeerrUser {
         struct Start: Decodable { var code: String; var secret: String }
         let start: Start
-        do { start = try await post("/auth/jellyfin/quickconnect/initiate") } catch SeerrError.unreachable { throw SeerrError.unreachable } catch { throw SeerrError.signedOut }
+        do {
+            // With its protection against forged requests on, Seerr only takes something from who has asked for something before.
+            try await data("GET", "/settings/public")
+            start = try await post("/auth/jellyfin/quickconnect/initiate")
+        } catch SeerrError.unreachable { throw SeerrError.unreachable } catch { throw SeerrError.signedOut }
         do { try await jellyfin.approveQuickConnect(code: start.code) } catch { throw SeerrError.signedOut }
         return try await post("/auth/jellyfin/quickconnect/authenticate", ["secret": start.secret])
     }
@@ -187,11 +193,13 @@ final class SeerrClient: Sendable {
     }
 
     func request(_ title: TitleID, seasons: [Int]) async throws -> SeerrRequest {
-        struct Order: Encodable { var mediaType: String; var mediaId: Int; var seasons: [Int]? }
+        struct Order: Encodable { var mediaType: String; var mediaId: Int; var is4k = false; var seasons: [Int]? }
         return try await post("/request", Order(mediaType: title.kind, mediaId: title.id, seasons: title.isShow ? seasons : nil))
     }
 
     func cancel(_ request: Int) async throws { try await data("DELETE", "/request/\(request)") }
+    /// Takes a title out of Radarr or Sonarr, with whatever it has of it.
+    func removeFiles(of media: Int) async throws { try await data("DELETE", "/media/\(media)/file") }
     func answer(_ request: Int, approves: Bool) async throws { try await data("POST", "/request/\(request)/\(approves ? "approve" : "decline")") }
     func retry(_ request: Int) async throws { try await data("POST", "/request/\(request)/retry") }
 }
@@ -219,6 +227,8 @@ struct SeerrUser: Codable, Hashable, Sendable {
     /// Whether they answer other people's requests.
     var manages: Bool { has(2, 16) }
     func canRequest(show: Bool) -> Bool { has(2, 16, 32, show ? 524_288 : 262_144) }
+    /// Seerr lets the people who answer requests take back any, and everyone else only their own and only until it's approved.
+    func canCancel(_ request: SeerrRequest) -> Bool { manages || request.status == 1 && request.requestedBy?.id == id }
 }
 
 struct SeerrList: Decodable, Sendable {
@@ -289,6 +299,7 @@ struct SeerrRequest: Codable, Hashable, Sendable {
     var media: SeerrMedia?
     var seasons: [Season]?
     var requestedBy: SeerrUser?
+    /// Whether it has been handed on to Radarr or Sonarr and can be taken out of there. Taking back the request itself is another matter.
     var canRemove: Bool?
 
     var titleID: TitleID? { media?.tmdbId.map { TitleID(isShow: (type ?? media?.mediaType) == "tv", id: $0) } }
@@ -360,6 +371,25 @@ struct SeerrWork: Codable, Sendable {
     var crew: [SeerrTitle]?
 }
 
+// MARK: - Days
+
+/// Seerr says on which day something comes out, and that's a day wherever someone is. Taken as a moment it would be the evening before in America.
+func startOfDay(_ text: String) -> String? {
+    let parts = text.prefix(10).split(separator: "-").compactMap { Int($0) }
+    guard parts.count == 3 else { return nil }
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = .current
+    return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])).map(isoString)
+}
+
+/// The day it is here, the way Seerr writes them.
+func dayString(_ date: Date = .now) -> String {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = .current
+    let parts = calendar.dateComponents([.year, .month, .day], from: date)
+    return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+}
+
 // MARK: - As items
 
 extension Item {
@@ -373,7 +403,7 @@ extension Item {
         originalLanguage = found.originalLanguage
         overview = found.overview
         productionYear = found.year
-        premiereDate = found.date.map { $0 + "T00:00:00Z" }
+        premiereDate = found.date.flatMap(startOfDay)
         if (found.voteCount ?? 0) > 0 { communityRating = found.voteAverage }
     }
 
@@ -383,8 +413,8 @@ extension Item {
         self.init(id: Self.listedID("person", person.id), name: person.name, type: "Person")
         listing = Listing(id: person.id, poster: person.profilePath)
         overview = person.biography
-        premiereDate = person.birthday.flatMap { $0.isEmpty ? nil : $0 + "T00:00:00Z" }
-        endDate = person.deathday.flatMap { $0.isEmpty ? nil : $0 + "T00:00:00Z" }
+        premiereDate = person.birthday.flatMap(startOfDay)
+        endDate = person.deathday.flatMap(startOfDay)
     }
 
     /// Everything Seerr says about a title, in the places Jellyfin has for it.
@@ -396,7 +426,7 @@ extension Item {
         let minutes = details.runtime ?? details.episodeRunTime?.first ?? 0
         if minutes > 0 { runTimeTicks = Int64(Double(minutes * 60) * ticksPerSecond) }
         status = isShow ? (details.status == "Returning Series" || details.status == "In Production" ? "Continuing" : "Ended") : details.status
-        if isShow, status == "Ended" { endDate = details.lastAirDate.flatMap { $0.isEmpty ? nil : $0 + "T00:00:00Z" } }
+        if isShow, status == "Ended" { endDate = details.lastAirDate.flatMap(startOfDay) }
         officialRating = details.ageRating(region) ?? details.ageRating("US")
         let makers = isShow ? (details.createdBy ?? []).map { Person(id: $0.id.map { Self.listedID("person", $0) }, name: $0.name, type: "Creator", primaryImageTag: $0.profilePath ?? $0.profile_path) }
             : (details.credits?.crew ?? []).filter { ["Director", "Writer", "Screenplay"].contains($0.job ?? "") }.sorted { ($0.job == "Director" ? 0 : 1) < ($1.job == "Director" ? 0 : 1) }
@@ -423,7 +453,7 @@ extension SeerrDetails {
     /// When it can first be had at home, for a film that's still in cinemas or not out at all. 4 and 5 are digital and disc.
     func homeRelease(_ region: String = Locale.current.region?.identifier ?? "US") -> Date? {
         let all = releases?.results ?? []
-        func dates(_ countries: [Country]) -> [Date] { countries.flatMap { $0.release_dates ?? [] }.filter { [4, 5].contains($0.type ?? 0) }.compactMap { $0.release_date.flatMap(parseDate) } }
+        func dates(_ countries: [Country]) -> [Date] { countries.flatMap { $0.release_dates ?? [] }.filter { [4, 5].contains($0.type ?? 0) }.compactMap { $0.release_date.flatMap(startOfDay).flatMap(parseDate) } }
         return dates(all).min() ?? dates(all.filter { $0.iso_3166_1 == region }).min()
     }
 
