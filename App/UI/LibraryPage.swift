@@ -503,10 +503,12 @@ struct SearchPage: View {
     @State private var titles = Loaded<[Item]>(PageRequest.titles(user: PageStore.shared.user).key)
     @State private var searched: Search?
     @State private var failure: String?
+    @State private var tries = 0
     @FocusState private var focused: Bool
     private var words: String { text.trimmingCharacters(in: .whitespaces) }
-    private struct Search: Equatable { let words: String; let scope: SearchScope; let isOn: Bool }
-    private var wanted: Search { Search(words: words, scope: scope, isOn: scope == .library || model.requests.isOn) }
+    /// At another address of the server it starts again, because the old one may never answer.
+    private struct Search: Equatable { let words: String; let scope: SearchScope; let isOn: Bool; let tries: Int; let address: URL? }
+    private var wanted: Search { Search(words: words, scope: scope, isOn: scope == .library || model.requests.isOn, tries: tries, address: model.client?.base) }
 
     var body: some View {
         PageScroll {
@@ -578,7 +580,7 @@ struct SearchPage: View {
         }
         if results.isEmpty, searched == wanted {
             // Not having it is the reason to look further.
-            if let failure { EmptyMessage(text: failure).padding(.horizontal, metrics.margin) }
+            if let failure { EmptyMessage(text: failure, button: "Try again") { tries += 1 }.padding(.horizontal, metrics.margin) }
             else if scope == .library { EmptyMessage(text: "“\(words)” isn't in your library.", button: "Search everything") { choose(.everything) }.padding(.horizontal, metrics.margin) }
             else { EmptyMessage(text: "Nothing found for “\(words)”.").padding(.horizontal, metrics.margin) }
         }
@@ -624,41 +626,65 @@ struct SearchPage: View {
         }
     }
 
+    /// From top to bottom.
+    private static let order = ["Movies", "Shows", "Episodes", "Collections", "Videos", "Albums", "Songs", "Artists", "Playlists", "Books", "On TV", "Channels", "People"]
+
+    private static func isExact(_ row: Group, _ term: String) -> Bool { row.items.contains { $0.title.localizedCaseInsensitiveCompare(term) == .orderedSame } }
+
+    /// The rows in their order, the last one there is of each. One with an exact match goes first.
+    static func arranged(_ rows: [Group], for term: String) -> [Group] {
+        let found = order.compactMap { title in rows.last { $0.title == title } }.filter { !$0.items.isEmpty }
+        let exact = found.first { isExact($0, term) }
+        return [exact].compactMap { $0 } + found.filter { $0.title != exact?.title }
+    }
+
+    /// What's known of a new word, and what the server found for the last one, which would otherwise go and come back with every letter.
+    static func early(_ known: [Group], on page: [Group], for term: String) -> [Group] {
+        // Return opens what's first, so nothing for the last word can be above the new one's.
+        let below = order.drop { $0 != known.first?.title }.filter { !["Movies", "Shows", "Collections"].contains($0) }
+        return arranged(known + page.filter { below.contains($0.title) && !isExact($0, term) }, for: term)
+    }
+
     private func search() async {
         let search = wanted, term = search.words
         guard !term.isEmpty, let client = model.client else { return results = [] }
         if search.scope == .everything { return await searchEverything(search) }
         let known = Self.matches(term, in: titles.value ?? [])
-        if !known.isEmpty { withAnimation(Motion.arrive) { results = known } }
+        if !known.isEmpty { withAnimation(Motion.arrive) { results = Self.early(known, on: results, for: term) } }
         try? await Task.sleep(for: .milliseconds(180))
         guard !Task.isCancelled else { return }
         let groups = [("Movies", "Movie"), ("Shows", "Series"), ("Episodes", "Episode"), ("Collections", "BoxSet"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"),
                       ("Songs", "Audio"), ("Playlists", "Playlist"), ("Books", "Book,AudioBook"), ("On TV", "LiveTvProgram"), ("Channels", "LiveTvChannel")]
-        let answers = await withTaskGroup(of: (Int, String, [Item]?).self) { group in
-            for (index, entry) in groups.enumerated() {
+        // What's known stays wherever the server doesn't answer.
+        var found = known, answered = 0, failed = 0
+        await withTaskGroup(of: (String, [Item]?)?.self) { group in
+            for entry in groups {
                 group.addTask {
                     let items = try? await client.items(["searchTerm": term, "includeItemTypes": entry.1, "recursive": "true", "limit": "24", "enableTotalRecordCount": "false", "minEndDate": entry.1 == "LiveTvProgram" ? isoString(.now) : nil, "sortBy": entry.1 == "LiveTvProgram" ? "StartDate" : nil, "fields": entry.1 == "LiveTvProgram" ? "ChannelInfo,PrimaryImageAspectRatio" : nil]).items
-                    return (index, entry.0, items)
+                    return (entry.0, items)
                 }
             }
-            group.addTask { (20, "People", try? await client.people(search: term)) }
-            group.addTask { (6, "Artists", try? await client.artists(parent: nil, albumArtistsOnly: false, query: ["searchTerm": term, "limit": "12"]).items) }
-            var all: [(Int, String, [Item]?)] = []
-            for await entry in group { all.append(entry) }
-            return all.sorted { $0.0 < $1.0 }
+            group.addTask { ("People", try? await client.people(search: term)) }
+            group.addTask { ("Artists", try? await client.artists(parent: nil, albumArtistsOnly: false, query: ["searchTerm": term, "limit": "12"]).items) }
+            // One that hangs doesn't keep the others off the page: they get a second from the first answer on. Without any answer the last word's rows go after three.
+            group.addTask { try? await Task.sleep(for: .seconds(3)); return nil }
+            for await answer in group {
+                guard !Task.isCancelled else { break }
+                if let (title, items) = answer {
+                    if let items { found.append((title, items)); answered += 1 } else { failed += 1 }
+                    if answered + failed == groups.count + 2 { break }
+                    if items == nil || answered > 1 { continue }
+                } else {
+                    withAnimation(Motion.arrive) { results = Self.arranged(found, for: term) }
+                }
+                group.addTask { try? await Task.sleep(for: .seconds(1)); return nil }
+            }
+            group.cancelAll()
         }
         guard !Task.isCancelled else { return }
-        // What the app remembers of the library is all there is while the server can't be reached.
-        if answers.allSatisfy({ $0.2 == nil }) {
-            withAnimation(Motion.arrive) { results = known; failure = "Can't reach \(model.accounts.current?.serverName ?? "the server")."; searched = search }
-            return
-        }
-        let found = answers.compactMap { answer in answer.2.flatMap { $0.isEmpty ? nil : (answer.0, answer.1, $0) } }
-        // A group with an exact match goes first.
-        let exact = found.first { $0.2.contains { $0.title.localizedCaseInsensitiveCompare(term) == .orderedSame } }
         withAnimation(Motion.arrive) {
-            results = ([exact].compactMap { $0 } + found.filter { $0.1 != exact?.1 }).map { ($0.1, $0.2) }
-            failure = nil; searched = search
+            results = Self.arranged(found, for: term)
+            failure = failed == 0 ? nil : answered > 0 ? "Part of the search didn't work." : "Can't reach \(model.accounts.current?.serverName ?? "the server")."; searched = search
         }
     }
 
