@@ -14,14 +14,25 @@ export function clean(words) {
     .replace(/<(?!\/?i>)[^>]*>/gi, '').trim()
 }
 
+const isInFile = (session, stream) => canReadFile(session.source) && !stream.IsExternal
+
+/** Reads what's shown around a moment before the film is played. Only from the film itself: the server would have to go through all of it, for a title that may never be played. */
+export function readAhead(session, time) {
+  const { subtitle } = session
+  if (!subtitle || session.isBurnedIn || !isInFile(session, subtitle)) return null
+  const file = new FileSubtitles(session, subtitle)
+  file.open().then((found) => { if (found) file.near(time) }, () => file.close())
+  return file
+}
+
 /**
  * Gets hold of a track's lines: from the file itself, or else from the server, which can do it for text. Throws `Away` when it's worth asking again.
- * With `isLong` that's only when nobody answers, because trouble that the server still has after a while won't pass.
+ * With `isLong` that's only when nobody answers, because trouble that the server still has after a while won't pass. `turn` knows the file while it's being opened.
  */
 async function find(session, stream, turn, isLong) {
-  if (canReadFile(session.source) && !stream.IsExternal) {
-    const file = new FileSubtitles(session, stream)
-    try { if (await file.open()) return { file } } catch (e) { if (e instanceof Away && !(isLong && e.status)) throw e /* The server can still help. */ }
+  if (isInFile(session, stream)) {
+    if (!turn.file || !turn.file.isOpen) turn.file = new FileSubtitles(session, stream)
+    try { if (await turn.file.open()) return { file: turn.file } } catch (e) { turn.file = null; if (e instanceof Away && !(isLong && e.status)) throw e /* The server can still help. */ }
     if (turn.isOver) return null
   }
   if (isPGS(stream)) throw new Error('These can’t be read')
@@ -32,11 +43,11 @@ async function find(session, stream, turn, isLong) {
 export class Subtitles {
   constructor(el, canvas) { this.el = el; this.canvas = canvas; this.delay = 0 }
 
-  /** Shows a track, or none. `failed` hears about one that can't be read. */
-  async use(session, stream, failed) {
+  /** Shows a track, or none. `failed` hears about one that can't be read. `early` is what `readAhead` gave. */
+  async use(session, stream, failed, early) {
     this.stop()
     if (!stream) return
-    const mine = this.turn = { isOver: false }
+    const mine = this.turn = { file: early, isOver: false }
     // A line that's gone says nothing about the track, so it's tried again for as long as the film is on.
     for (let tries = 0; !mine.isOver; tries++) {
       let found = null
@@ -46,9 +57,8 @@ export class Subtitles {
     }
   }
   stop() {
-    if (this.turn) this.turn.isOver = true
+    if (this.turn) { this.turn.isOver = true; if (this.turn.file) this.turn.file.close() }
     this.turn = null
-    if (this.file) this.file.close()
     this.file = null
     this.lines = null
     this.write([])
