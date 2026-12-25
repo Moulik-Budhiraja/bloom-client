@@ -21,6 +21,8 @@ const isShared = computed(() => isActive.value && !isAway.value && lastQueue.val
 const canRejoin = computed(() => isAway.value && lastQueue.value !== null)
 
 let playlist: string[] = [], offset = 0, lastCommand: Command | null = null, lastQueueUpdate = 0, waitsForReady = false
+/** What the group is on hasn't been opened here yet. It stays so when a newer list comes in before that. */
+let hasToLoad = false
 /** Goes up with each command, so that one that's overtaken stops. */
 let turn = 0, clock = 0, watcher = 0
 
@@ -41,6 +43,7 @@ function stepAway() {
   if (!isActive.value || isAway.value) return
   isAway.value = true
   waitsForReady = false
+  hasToLoad = false
   turn++
   send('SetIgnoreWait', { IgnoreWait: true })
 }
@@ -50,10 +53,10 @@ async function rejoin() {
   const info = lastQueue.value, command = lastCommand
   if (!canRejoin.value || !info) return
   isAway.value = false
+  hasToLoad = true
   await send('SetIgnoreWait', { IgnoreWait: false })
   const isCurrent = command?.PlaylistItemId === info.Playlist[info.PlayingItemIndex]?.PlaylistItemId
-  await load(info, command && isCurrent ? placeOf(command) : (info.StartPositionTicks ?? 0) / TICKS)
-  if (command?.Command !== 'Unpause' || isAway.value) return
+  if (!await load(info, command && isCurrent ? placeOf(command) : (info.StartPositionTicks ?? 0) / TICKS) || command?.Command !== 'Unpause') return
   for (let i = 0; i < 200 && playback.isBuffering.value; i++) await wait(100)
   // A newer command has already put it right.
   if (command === lastCommand) { playback.applySeek(placeOf(command)); playback.applyPlay() }
@@ -67,7 +70,7 @@ function placeOf(command: Command) {
 
 function reset() {
   groupName.value = null; participants.value = []; isWaiting.value = false; isAway.value = false; lastQueue.value = null
-  playlist = []; lastCommand = null; lastQueueUpdate = 0; waitsForReady = false
+  playlist = []; lastCommand = null; lastQueueUpdate = 0; waitsForReady = false; hasToLoad = false
   turn++
   clearTimeout(clock)
   clearInterval(watcher)
@@ -106,26 +109,37 @@ async function follow(info: QueueInfo) {
   lastQueue.value = info.Playlist.length ? info : null
   playlist = info.Playlist.map((one) => one.PlaylistItemId)
   if (!info.Playlist[info.PlayingItemIndex]) return
+  if (isAway.value && info.Reason !== 'NewPlaylist') return
+  if (['NewPlaylist', 'SetCurrentItem', 'NextItem', 'PreviousItem'].includes(info.Reason ?? 'NewPlaylist') || previous !== playlist[info.PlayingItemIndex]) hasToLoad = true
   // Someone picked something new, so everyone's in again.
   if (isAway.value) {
-    if (info.Reason !== 'NewPlaylist') return
     isAway.value = false
     await send('SetIgnoreWait', { IgnoreWait: false })
+    if (!isLatest(info)) return
   }
   playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
   const start = (info.StartPositionTicks ?? 0) / TICKS
-  if (['NewPlaylist', 'SetCurrentItem', 'NextItem', 'PreviousItem'].includes(info.Reason ?? 'NewPlaylist') || previous !== playlist[info.PlayingItemIndex]) {
-    waitsForReady = true
-    await load(info, start)
-    await sendReady(start)
-  } else {
+  if (hasToLoad) { if (await load(info, start)) await sendReady(start) } else {
     const items = await itemsOf(info)
-    // Finding out about new items takes a moment, and a newer list may be here by then.
-    if (lastQueue.value === info) playback.updateQueue(items, info.PlayingItemIndex)
+    if (isLatest(info)) playback.updateQueue(items, info.PlayingItemIndex)
   }
 }
+/** Finding out about the items takes a moment. By then a newer list may be here, or the video was closed. */
+const isLatest = (info: QueueInfo) => lastQueue.value === info && !isAway.value
 
-const load = async (info: QueueInfo, start: number) => playback.replaceQueue(await itemsOf(info), info.PlayingItemIndex, start, true)
+let loads = 0
+/** Opens what the group is on. Says whether that's still what it's on afterwards. */
+async function load(info: QueueInfo, start: number) {
+  const mine = ++loads
+  waitsForReady = true
+  // Nobody needs to hear anymore that what was on before is ready.
+  turn++
+  const items = await itemsOf(info)
+  if (!isLatest(info)) return false
+  hasToLoad = false
+  await playback.replaceQueue(items, info.PlayingItemIndex, start, true)
+  return mine === loads && isActive.value && !isAway.value
+}
 
 async function itemsOf(info: QueueInfo): Promise<Item[]> {
   const ids = info.Playlist.map((one) => one.ItemId.replaceAll('-', '')), known = new Map(playback.queue.value.map((one) => [one.item.Id, one.item]))

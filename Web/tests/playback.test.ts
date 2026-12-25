@@ -17,6 +17,8 @@ const channel = (Id: string): Item => ({ Id, Name: Id, Type: 'TvChannel' }) as I
 let asked: Asked[] = [], streams = 0
 /** How long the server takes to say how something plays. */
 let slowness = 0
+/** Answers that take their time, by something in their address. */
+let late: [what: string, time: number][] = []
 /** Answers like a server. Everything it has open for someone is in the answers. */
 function server(items: Item[], more: (one: Asked) => unknown = () => undefined) {
   asked = serve((one) => {
@@ -32,7 +34,7 @@ function server(items: Item[], more: (one: Asked) => unknown = () => undefined) 
     return one.path.startsWith('/Sessions') || one.path.startsWith('/LiveStreams') || one.path.startsWith('/Videos') || one.path.startsWith('/SyncPlay') ? new Response(null, { status: 204 }) : undefined
   })
   const answer = globalThis.fetch
-  globalThis.fetch = (async (...all: Parameters<typeof fetch>) => { if (slowness && String(all[0]).includes('PlaybackInfo')) await wait(slowness); return answer(...all) }) as typeof fetch
+  globalThis.fetch = (async (...all: Parameters<typeof fetch>) => { if (slowness && String(all[0]).includes('PlaybackInfo')) await wait(slowness); for (const [what, time] of late) if (String(all[0]).includes(what)) await wait(time); return answer(...all) }) as typeof fetch
 }
 const sentTo = (path: string) => asked.filter((one) => one.path === path)
 const closed = () => sentTo('/LiveStreams/Close').map((one) => one.query.get('liveStreamId')).sort()
@@ -47,6 +49,7 @@ beforeEach(async () => {
   await wait()
   streams = 0
   slowness = 0
+  late = []
   video.isRefusing = false
   change({ playNext: true, stillWatchingAfter: 0, cinemaMode: false, segmentActions: { Intro: 'ask', Outro: 'ask' } })
   playback.message.value = null
@@ -217,6 +220,54 @@ test('changes to the list of a group go to everyone', async () => {
   playback.jump(playback.queue.value[2].key)
   await wait()
   assert.deepEqual(sentTo('/SyncPlay/SetPlaylistItem').map((one) => one.body), [{ PlaylistItemId: 'entry-four' }])
+})
+test('a group that moves on twice quickly ends up on the last one', async () => {
+  server(['one', 'two', 'three'].map((id) => film(id)))
+  joined()
+  late = [['ids=one', 60], ['ids=two', 10]]
+  group('NewPlaylist', ['one'])
+  await wait(5)
+  group('NewPlaylist', ['two'])
+  await wait(120)
+  video.arrives()
+  video.tell('canplay')
+  for (let i = 0; i < 100 && !sentTo('/SyncPlay/Ready').length; i++) await wait(10)
+  assert.equal(playback.entry.value?.item.Id, 'two')
+  assert.equal(sentTo('/Items/one/PlaybackInfo').length, 0)
+  assert.deepEqual(sentTo('/SyncPlay/Ready').map((one) => one.body.PlaylistItemId), ['entry-two'])
+})
+test('a longer list that comes in before the first one is open still opens what the group is on', async () => {
+  server(['one', 'two', 'three'].map((id) => film(id)))
+  playback.play(film('three'))
+  await wait(20)
+  video.arrives()
+  joined()
+  late = [['ids=one', 30]]
+  group('NewPlaylist', ['one'])
+  await wait(5)
+  group('Queue', ['one', 'two'])
+  await wait(80)
+  video.arrives()
+  video.tell('canplay')
+  for (let i = 0; i < 100 && !sentTo('/SyncPlay/Ready').length; i++) await wait(10)
+  await wait(120)
+  assert.deepEqual([playback.queue.value.map((one) => one.item.Id), playback.item.value?.Id], [['one', 'two'], 'one'])
+  assert.equal(sentTo('/Items/one/PlaybackInfo').length, 1)
+  assert.equal(sentTo('/SyncPlay/Ready').length, 1)
+})
+test("a video that was closed before it was found doesn't come back", async () => {
+  server([film('one'), film('two')])
+  joined()
+  group('NewPlaylist', ['one'])
+  await wait(20)
+  video.arrives()
+  late = [['ids=two', 30]]
+  group('NewPlaylist', ['two'])
+  await wait(5)
+  playback.stop()
+  await wait(60)
+  assert.equal(playback.isActive.value, false)
+  assert.equal(sync.canRejoin.value, true)
 })
 test('the server hears where a film stopped when a group moves on', async () => {
   server([film('one'), film('two')])

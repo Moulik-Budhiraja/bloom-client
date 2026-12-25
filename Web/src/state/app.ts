@@ -143,6 +143,14 @@ export function playAll(items: Item[], index = 0, shuffled = false) {
   if (devices.target.value) return devices.send(items, index, 0)
   playback.playList(items, index, { shuffled })
 }
+/** Plays what the server finds, unless something else was started while it was looking. */
+export async function playFound(find: Promise<Item[]> | undefined, nothing = "There's nothing to play here.") {
+  const mine = ++starts, owner = client.value
+  playback.unlock()
+  const found = await find?.catch(() => null)
+  if (mine !== starts || owner !== client.value) return
+  if (found?.length) playAll(found); else show(nothing)
+}
 /** Plays the songs of a page's list from one of them on. All of them go into the queue, also those that were never scrolled to. */
 export async function playFrom(item: Item, list: PagedItems) {
   const mine = ++starts, owner = client.value, isSent = !!devices.target.value || sync.isActive.value
@@ -248,7 +256,7 @@ export function actionsFor(item: Item, { onPage = false, plays = false, extra = 
     add('Add to queue', async () => playback.addToQueue(await inside(item)))
   }
   if (['Audio', 'MusicAlbum', 'MusicArtist', 'MusicGenre'].includes(item.Type ?? '') || (item.Type === 'Playlist' && item.MediaType === 'Audio')) {
-    add('Instant mix', async () => { playback.unlock(); const mix = await client.value?.instantMix(item).catch(() => null); if (mix?.length) playAll(mix); else show("There's nothing to mix.") })
+    add('Instant mix', () => playFound(client.value?.instantMix(item), "There's nothing to mix."))
   }
   if (!onPage && (isMedia || isBook(item)) && MARKABLE(item)) {
     const played = isPlayed(item)
@@ -293,11 +301,7 @@ async function inside(item: Item): Promise<Item[]> {
 }
 
 /** Plays several things one after the other, with everything in each. */
-async function playInside(items: Item[]) {
-  playback.unlock()
-  const all = (await Promise.all(items.map(inside))).flat()
-  if (all.length) playAll(all); else show("There's nothing to play here.")
-}
+const playInside = (items: Item[]) => playFound(Promise.all(items.map(inside)).then((all) => all.flat()))
 
 async function addTo(list: Item, items: Item[]) {
   const ids = items.map((item) => item.Id)
@@ -392,9 +396,9 @@ export const devices = {
     if (session) this.timer = window.setInterval(() => { if (!document.hidden) this.refresh() }, 1500)
   },
   async play(item: Item, { from, shuffled }: PlayOptions) {
-    const { build } = await import('../player/queue')
+    const mine = starts, { build } = await import('../player/queue')
     const made = await build(client.value!, item, shuffled).catch(() => null)
-    if (made?.items.length) this.send(made.items, made.start, from != null ? from * TICKS : dataOf(made.items[made.start])?.PlaybackPositionTicks ?? 0)
+    if (mine === starts && made?.items.length) this.send(made.items, made.start, from != null ? from * TICKS : dataOf(made.items[made.start])?.PlaybackPositionTicks ?? 0)
   },
   async send(items: Item[], index: number, ticks: number) {
     const target = this.target.value
@@ -563,10 +567,11 @@ function handle({ type, data }: Message) {
 export async function startFrom(request: { ItemIds?: string[]; StartPositionTicks?: number; PlayCommand?: string; StartIndex?: number }) {
   const ids = request?.ItemIds ?? []
   if (!ids.length || !client.value) return
+  const isAdded = request.PlayCommand === 'PlayNext' || request.PlayCommand === 'PlayLast', mine = isAdded ? starts : ++starts, owner = client.value
   const known = new Map<string, Item>()
   await client.value.byId([...new Set(ids)], known).catch(() => {})
   const items = ids.flatMap((id) => known.get(id) ?? [])
-  if (!items.length) return
+  if (!items.length || owner !== client.value || (!isAdded && mine !== starts)) return
   // Pictures and books have viewers of their own, and can't wait in the queue.
   const isLookedAt = (item: Item) => isPhoto(item) || (isBook(item) && item.Type !== 'AudioBook'), playable = items.filter((item) => !isLookedAt(item))
   if (request.PlayCommand === 'PlayNext') return playback.playNext(playable)
@@ -575,6 +580,7 @@ export async function startFrom(request: { ItemIds?: string[]; StartPositionTick
   if (isLookedAt(chosen)) return void leaveLayers().then(() => (isPhoto(chosen) ? showPhoto(items, chosen) : openBook(chosen)))
   // A video would begin behind a book that's still open.
   if (photo.value || book.value || trailer.value) await leaveLayers()
+  if (mine !== starts) return
   const from = (request.StartPositionTicks ?? 0) / TICKS
   if (playable.length === 1 && (isPlayableFolder(chosen) || isVideo(chosen))) return playback.play(chosen, { from })
   const made = sent(playable, playable.indexOf(chosen))
