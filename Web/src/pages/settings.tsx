@@ -49,7 +49,9 @@ async function refreshUser() {
 }
 async function editConfiguration<K extends keyof UserConfiguration>(name: K, value: UserConfiguration[K]) {
   const owner = client.peek(), before = user.peek()?.Configuration
-  if (!owner || !before) return
+  if (!owner) return
+  // It isn't known yet what else there is to send along.
+  if (!before) { show("The server didn't save that."); return void refreshUser() }
   const changed = { ...before, [name]: value }, set = (configuration: UserConfiguration) => follow({ ...user.peek()!, Configuration: configuration })
   set(changed)
   // One after the other, so that the last choice is also the last to arrive.

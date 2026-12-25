@@ -1,17 +1,27 @@
 // What's kept in this browser: small things at once in localStorage, and whole pages in IndexedDB.
 
+/** A browser that has no room, or was told to keep nothing, throws when it's asked to. What it doesn't take lasts until the page is closed. */
+function box(name: 'localStorage' | 'sessionStorage') {
+  const memory = new Map<string, string>()
+  const real = <T>(use: (storage: Storage) => T): T | undefined => { try { return use(globalThis[name]) } catch { return undefined } }
+  return {
+    get: (key: string): string | null => memory.get(key) ?? real((storage) => storage.getItem(key)) ?? null,
+    set(key: string, value: string) { memory.delete(key); if (!real((storage) => { storage.setItem(key, value); return true })) memory.set(key, value) },
+    remove(key: string) { memory.delete(key); real((storage) => storage.removeItem(key)) },
+    keys: () => [...memory.keys(), ...real((storage) => Object.keys(storage)) ?? []],
+  }
+}
+/** Shared by all tabs, and there again on the next visit. */
+export const local = box('localStorage')
+/** This tab's own, also after reloading it. */
+export const session = box('sessionStorage')
+
 const PREFIX = 'bloom.'
 export function read<T>(key: string): T | null {
-  try { return JSON.parse(localStorage.getItem(PREFIX + key) ?? 'null') } catch { return null }
+  try { return JSON.parse(local.get(PREFIX + key) ?? 'null') } catch { return null }
 }
-export function write(key: string, value: unknown) {
-  try {
-    if (value == null) localStorage.removeItem(PREFIX + key); else localStorage.setItem(PREFIX + key, JSON.stringify(value))
-  } catch { /* The browser has no room for it, or keeps nothing in a private window. */ }
-}
-export function forgetAll(start: string) {
-  for (const key of Object.keys(localStorage)) if (key.startsWith(PREFIX + start)) localStorage.removeItem(key)
-}
+export function write(key: string, value: unknown) { if (value == null) local.remove(PREFIX + key); else local.set(PREFIX + key, JSON.stringify(value)) }
+export function forgetAll(start: string) { for (const key of local.keys()) if (key.startsWith(PREFIX + start)) local.remove(key) }
 
 let opening: Promise<IDBDatabase> | null = null
 const open = () => (opening ??= new Promise((resolve, reject) => {

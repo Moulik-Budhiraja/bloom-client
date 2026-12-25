@@ -2,7 +2,7 @@ import { computed, signal } from '@preact/signals'
 import { Client } from '../api/client'
 import type { AuthResult, PublicInfo } from '../api/types'
 import { deviceId } from './device'
-import { disk, forgetAll, read, write } from './storage'
+import { disk, forgetAll, local, read, session, write } from './storage'
 
 export interface Account {
   userId: string
@@ -26,20 +26,28 @@ export const locked = signal<Account | null>(null)
 /** Set while an account waits for its password, because the server doesn't take its sign-in anymore. */
 export const expired = signal<Account | null>(null)
 export const server = signal<PublicInfo>({})
-export const canReturn = computed(() => !current.value && !locked.value && accounts.value.length > 0)
+/** Whether there's a way in without the password. */
+const canOpen = (account: Account) => !!(account.token || account.sealed)
+export const canReturn = computed(() => !current.value && !locked.value && accounts.value.some(canOpen))
 let last: string | null = null
 
-const save = () => write('accounts', accounts.value)
+/** Other tabs change the list too, so every change starts from what's kept and not from what this tab last saw. */
+function edit(change: (all: Account[]) => Account[]) {
+  accounts.value = change(read<Account[]>('accounts') ?? [])
+  write('accounts', accounts.value)
+}
+/** The sign-ins of accounts with a passcode, for as long as they're open in this tab. */
 const openTokens = {
-  read: (account: Account) => sessionStorage.getItem(`bloom.open/${account.userId}`),
-  write: (account: Account, token: string | null) => (token ? sessionStorage.setItem(`bloom.open/${account.userId}`, token) : sessionStorage.removeItem(`bloom.open/${account.userId}`)),
+  read: (account: Account) => session.get(`bloom.open/${account.userId}`),
+  write: (account: Account, token: string | null) => (token ? session.set(`bloom.open/${account.userId}`, token) : session.remove(`bloom.open/${account.userId}`)),
 }
 
 /** Opens who was here last. Someone who's only signed in on Jellyfin's own pages is signed in here too. */
 export async function start() {
   server.value = read<PublicInfo>('server') ?? {}
   accounts.value = read<Account[]>('accounts') ?? []
-  const id = read<string>('current'), account = accounts.value.find((one) => one.userId === id)
+  // A tab stays with its person, whoever is in front in another one.
+  const find = (id: string | null) => accounts.value.find((one) => one.userId === id), account = find(session.get('bloom.current')) ?? find(read<string>('current'))
   if (account) open(account)
   const asked = new Client().publicInfo().then((info) => { server.value = info; write('server', info); return info })
   if (!accounts.value.length) await adopt(asked).catch(() => {})
@@ -54,11 +62,9 @@ async function adopt(asked: Promise<PublicInfo>) {
 }
 
 export function add(result: AuthResult) {
-  const old = accounts.value.find((one) => one.userId === result.User.Id)
   const account: Account = { userId: result.User.Id, userName: result.User.Name ?? '', imageTag: result.User.PrimaryImageTag, token: result.AccessToken, device: result.SessionInfo?.DeviceId, isAdmin: result.User.Policy?.IsAdministrator === true }
   // Signing in with the password again takes the passcode away, which is the way out for someone who forgot it.
-  accounts.value = old ? accounts.value.map((one) => (one === old ? account : one)) : [...accounts.value, account]
-  save()
+  edit((all) => (all.some((one) => one.userId === account.userId) ? all.map((one) => (one.userId === account.userId ? account : one)) : [...all, account]))
   activate(account, result.AccessToken)
 }
 
@@ -67,40 +73,61 @@ export function open(account: Account) {
   if (account.sealed) {
     const token = openTokens.read(account)
     if (token) return activate(account, token)
-    current.value = null; client.value = null
+    close()
+    native.clear()
     locked.value = account
     return
   }
   if (account.token) return activate(account, account.token)
-  current.value = null; client.value = null
+  close()
   expired.value = account
+}
+/** Nobody is in front anymore, or someone else is. Coming back to an account with a passcode asks for it again. */
+function close(next?: Account) {
+  if (current.value?.sealed && current.value.userId !== next?.userId) openTokens.write(current.value, null)
+  if (!next) { current.value = null; client.value = null; locked.value = null; expired.value = null }
 }
 
 function activate(account: Account, token: string) {
+  close(account)
   expired.value = null
   locked.value = null
   current.value = account
   client.value = new Client(token, account.userId, account.device)
   write('current', account.userId)
+  session.set('bloom.current', account.userId)
   if (account.sealed) native.clear(); else native.share(account, token)
 }
 
-export function update(edit: Partial<Account>) {
+export function update(changes: Partial<Account>) {
   const now = current.value
   if (!now) return
-  const changed = { ...now, ...edit }
-  accounts.value = accounts.value.map((one) => (one.userId === now.userId ? changed : one))
-  current.value = changed
-  save()
+  edit((all) => all.map((one) => (one.userId === now.userId ? { ...one, ...changes } : one)))
+  current.value = accounts.value.find((one) => one.userId === now.userId) ?? { ...now, ...changes }
+}
+
+/** Someone set a passcode, signed out or signed in anew in another tab of Bloom. */
+export function followOtherTabs() {
+  addEventListener('storage', (event) => {
+    if (event.key !== 'bloom.accounts') return
+    accounts.value = read<Account[]>('accounts') ?? []
+    const before = current.value, token = client.value?.token, waiting = locked.value ?? expired.value, now = accounts.value.find((one) => one.userId === (before ?? waiting)?.userId)
+    if (!before) { if (waiting) if (now) open(now); else showSignIn(); return }
+    if (!now) return showSignIn()
+    if (now.sealed) { if (!before.sealed && token) openTokens.write(now, token); current.value = now; return }
+    if (now.token === token) { openTokens.write(now, null); current.value = now; return }
+    // The server ends a sign-in when the same person signs in here again, and there's a new one now.
+    open(now)
+  })
 }
 
 /** The next visit still opens the last account, in case this was only a look. */
 export function showSignIn() {
   last = current.value?.userId ?? last
-  current.value = null; client.value = null; locked.value = null; expired.value = null
+  close()
 }
 export function returnToLast() {
-  const account = accounts.value.find((one) => one.userId === last) ?? accounts.value[0]
+  const able = accounts.value.filter(canOpen), account = able.find((one) => one.userId === last) ?? able[0]
   if (account) open(account)
 }
 /** Asks for the password of the current account again. */
@@ -109,25 +136,27 @@ export function expire() {
   showSignIn()
   if (!account) return
   openTokens.write(account, null)
-  accounts.value = accounts.value.map((one) => (one.userId === account.userId ? { ...one, token: undefined, sealed: undefined } : one))
-  save()
+  edit((all) => all.map((one) => (one.userId === account.userId ? { ...one, token: undefined, sealed: undefined } : one)))
   native.clear()
   expired.value = accounts.value.find((one) => one.userId === account.userId) ?? null
 }
 
+let parting = (): Promise<unknown> | void => {}
+export const beforeSignOut = (run: () => Promise<unknown>) => { parting = run }
 export function signOut(account: Account) {
   const token = account.token ?? openTokens.read(account), isCurrent = current.value?.userId === account.userId
-  if (token) new Client(token, account.userId, account.device).signOut().catch(() => {})
+  const said = isCurrent ? parting() : undefined
+  if (token) { const end = () => new Client(token, account.userId, account.device).signOut().catch(() => {}); if (said) said.then(end); else end() }
   openTokens.write(account, null)
-  accounts.value = accounts.value.filter((one) => one.userId !== account.userId)
-  save()
+  edit((all) => all.filter((one) => one.userId !== account.userId))
   native.clear()
   forgetAll(`remembered/${account.userId}`)
   forgetAll(`library/${account.userId}`)
   disk.forget(account.userId)
   if (!isCurrent) { if (current.value?.token) native.share(current.value, current.value.token); return }
   write('current', null)
-  const next = accounts.value[0]
+  session.remove('bloom.current')
+  const next = accounts.value.find(canOpen)
   if (next) open(next); else showSignIn()
 }
 
@@ -176,8 +205,8 @@ interface NativeServer { Id?: string; Name?: string; UserId?: string | null; Acc
 /** Where Jellyfin's own pages at /web/ look for who's signed in. They're on the same address, so they can have it from here. */
 export const native = {
   key: 'jellyfin_credentials',
-  read(): NativeServer[] { try { return JSON.parse(localStorage.getItem(this.key) ?? '{}').Servers ?? [] } catch { return [] } },
-  write(servers: NativeServer[]) { try { localStorage.setItem(this.key, JSON.stringify({ Servers: servers })) } catch { /* Then they ask for the password themselves. */ } },
+  read(): NativeServer[] { try { return JSON.parse(local.get(this.key) ?? '{}').Servers ?? [] } catch { return [] } },
+  write(servers: NativeServer[]) { local.set(this.key, JSON.stringify({ Servers: servers })) },
   share(account: Account, token: string) {
     const id = server.value.Id
     if (!id) return
@@ -192,7 +221,7 @@ export const native = {
   },
 }
 
-/** Where people who run the server look after it. It's Jellyfin's own, which is signed in the same way when it opens. */
+/** Where people who run the server look after it. It's Jellyfin's own, which is signed in the same way when it opens. For someone with a passcode, native.js ends that when it's left. */
 export function openDashboard() {
   const account = current.value, token = client.value?.token
   if (!account || !token) return

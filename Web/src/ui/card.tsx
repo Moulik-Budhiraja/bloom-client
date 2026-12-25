@@ -80,7 +80,8 @@ export function Card(card: CardProps) {
     event.preventDefault()
     if (swallow()) return
     closeMenu()
-    if (isSelecting) return toggleSelection(item)
+    // What plays has no page to open in a tab, so there it chooses.
+    if (isSelecting || (hasMenu && (event.metaKey || event.ctrlKey))) return toggleSelection(item)
     card.opened?.()
     if (isPicture && card.action) return card.action()
     if (isPicture && card.plays) return play(item)

@@ -67,8 +67,8 @@ async function load(from: Client): Promise<HomeData> {
 export function HomePage() {
   const { wide, still, square, isCompact } = metrics.value, { homeSections, nextUpDays, nextUpRewatching } = settings.value
   const { value, failure } = useLoaded<HomeData>({
-    key: 'home', fetch: async (from) => { const made = await load(from); settle('Continue watching', made.resume); settle('Next up', made.next); settle('Continue listening', made.listen); return made },
-  }, { age: 20, every: visibleLibraries.value.some((one) => one.CollectionType === 'livetv') ? 60 : 300, waits: !knowsLibraries.value, depends: JSON.stringify([visibleLibraries.value.map((one) => one.Id), homeSections, nextUpDays, nextUpRewatching, user.value?.Configuration?.LatestItemsExcludes]) })
+    key: 'home', fetch: async (from, signal) => { const made = await load(from); if (!signal.aborted) { settle('Continue watching', made.resume); settle('Next up', made.next); settle('Continue listening', made.listen) } return made },
+  }, { age: 20, every: visibleLibraries.value.some((one) => one.CollectionType === 'livetv') ? 60 : 300, waits: !knowsLibraries.value, depends: JSON.stringify([visibleLibraries.value.map((one) => one.Id), homeSections, nextUpDays, nextUpRewatching, user.value?.Configuration?.LatestItemsExcludes ?? []]) })
   const rows = value ? homeSections.flatMap((section) => {
     switch (section) {
       case 'continueWatching': {

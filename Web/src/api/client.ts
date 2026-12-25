@@ -20,6 +20,9 @@ export function withQuery(path: string, query: Query): string {
 
 /** Talks to the server that this page came from, as one user. */
 export class Client {
+  /** Told when the server doesn't take a sign-in anymore. */
+  static onRefused = (_client: Client) => {}
+
   constructor(readonly token: string | null = null, readonly userId = '', readonly deviceId = ownDevice()) {}
 
   get authorization() {
@@ -46,6 +49,7 @@ export class Client {
         throw unreachable()
       }
       if (response.ok) return response
+      if (response.status === 401 && this.token) Client.onRefused(this)
       if (response.status === 401) throw new ServerError('unauthorized', 'Your sign-in has expired.', 401)
       // What stands in front of the server answers for it while it's off.
       if ([502, 503, 504].includes(response.status)) throw unreachable()

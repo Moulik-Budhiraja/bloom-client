@@ -1,5 +1,6 @@
 import type { ComponentChildren, JSX } from 'preact'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
+import { Client } from '../api/client'
 import type { User } from '../api/types'
 import { client } from '../state/accounts'
 import { settings, change, usual, type Settings } from '../state/preferences'
@@ -7,10 +8,10 @@ import { Icon, type IconName } from './icons'
 import { metrics } from './metrics'
 import { Picture } from './picture'
 
-interface IconButtonProps { icon: IconName; label: string; size?: number; box?: number; isOn?: boolean; isDisabled?: boolean; seconds?: number; class?: string; expanded?: boolean; onClick: (event: JSX.TargetedMouseEvent<HTMLButtonElement>) => void }
-export function IconButton({ icon, label, size = 23, box = 40, isOn = false, isDisabled = false, seconds, class: extra = '', expanded, onClick }: IconButtonProps) {
+interface IconButtonProps { icon: IconName; label: string; size?: number; box?: number; isOn?: boolean; isDisabled?: boolean; seconds?: number; class?: string; expanded?: boolean; hasMenu?: boolean; onClick: (event: JSX.TargetedMouseEvent<HTMLButtonElement>) => void }
+export function IconButton({ icon, label, size = 23, box = 40, isOn = false, isDisabled = false, seconds, class: extra = '', expanded, hasMenu, onClick }: IconButtonProps) {
   return (
-    <button type="button" class={`icon-button ${isOn ? 'on' : ''} ${extra}`} style={{ width: box, height: box }} title={label} aria-label={label} aria-pressed={isOn || undefined} aria-expanded={expanded} disabled={isDisabled} onClick={onClick}>
+    <button type="button" class={`icon-button ${isOn ? 'on' : ''} ${extra}`} style={{ width: box, height: box }} title={label} aria-label={label} aria-pressed={isOn || undefined} aria-expanded={expanded} aria-haspopup={hasMenu ? 'menu' : undefined} disabled={isDisabled} onClick={onClick}>
       <Icon name={icon} size={size} seconds={seconds} />
     </button>
   )
@@ -122,7 +123,7 @@ export const EmptyMessage = ({ text, button, onClick }: { text: string; button?:
 const COLORS = ['#b5664a', '#547a6b', '#596b99', '#8c6185', '#998047']
 const colorOf = (name: string) => COLORS[[...name].reduce((sum, one) => (sum * 31 + one.codePointAt(0)!) & 0xffff, 0) % COLORS.length]
 export function Avatar({ name, user, size }: { name: string; user?: User | null; size: number }) {
-  const url = user ? client.value?.userImageUrl(user) ?? null : null
+  const url = user ? (client.value ?? new Client()).userImageUrl(user) : null
   return <span class="avatar" style={{ width: size, height: size, background: colorOf(name), fontSize: size * 0.46 }}>{[...name][0]?.toUpperCase()}{url && <Picture url={url} isEager />}</span>
 }
 

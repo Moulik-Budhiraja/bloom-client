@@ -41,7 +41,27 @@ export function libraryQuery({ library, options, fixed, tab }: LibraryQuery, sta
   } else Object.assign(query, { recursive: true, includeItemTypes: types })
   return { ...query, ...fixed }
 }
+/** Lists in random order. The server would shuffle anew for every part of one, so it's asked for the whole order once. */
+const orders = new Map<string, Promise<string[]>>()
+let shuffles = 0
+/** What a list is kept under. One in random order is only good until it's shuffled again. */
+export const listKey = (asked: LibraryQuery) => queryKey(asked) + (asked.options.sort === 'random' ? `/${shuffles}/${loadedAt}` : '')
+const loadedAt = Date.now()
+export const shuffleAgain = () => { shuffles++; orders.clear() }
+async function fetchShuffled(asked: LibraryQuery, from: Client, start: number, limit: number): Promise<ItemsResult> {
+  const key = listKey(asked), plain = { enableImages: false, enableUserData: false, fields: undefined, enableImageTypes: undefined }
+  const isArtists = kindOf(asked.library) === 'music' && asked.tab === 'Artists', { startIndex: _, limit: __, ...query } = libraryQuery(asked, 0, 0)
+  const order = orders.get(key) ?? (isArtists ? from.artists(asked.library.Id, true, { ...optionsQuery(asked.options), ...plain }) : from.items({ ...query, ...plain })).then((all) => all.Items.map((one) => one.Id))
+  orders.set(key, order)
+  order.catch(() => orders.delete(key))
+  const ids = await order, wanted = ids.slice(start, start + limit)
+  const found = wanted.length ? (await from.items({ ids: wanted.join() })).Items : [], known = new Map(found.map((one) => [one.Id, one]))
+  // Something that was deleted since keeps its place, so that nothing else moves.
+  return { Items: wanted.map((id) => known.get(id) ?? { Id: id }), TotalRecordCount: ids.length }
+}
+
 export async function fetchLibrary(asked: LibraryQuery, from: Client, start: number, limit: number): Promise<ItemsResult> {
+  if (asked.options.sort === 'random' && !(kindOf(asked.library) === 'music' && asked.tab === 'Genres')) return fetchShuffled(asked, from, start, limit)
   const isMusic = kindOf(asked.library) === 'music'
   if (isMusic && asked.tab === 'Artists') return from.artists(asked.library.Id, true, { ...optionsQuery(asked.options), startIndex: start, limit })
   if (isMusic && asked.tab === 'Genres') { const all = await from.musicGenres(asked.library.Id); return { Items: all, TotalRecordCount: all.length } }
@@ -57,7 +77,7 @@ export function sortsFor(kind: string): SortKey[] {
 export interface Letter { letter: string; index: number }
 /** Where each letter starts, from how many titles sort before it. Letters that nothing starts with are left out. */
 export function startsOf(counts: Letter[], total: number): Letter[] {
-  const sorted = counts.toSorted((a, b) => a.index - b.index || (a.letter < b.letter ? -1 : 1))
+  const sorted = [...counts].sort((a, b) => a.index - b.index || (a.letter < b.letter ? -1 : 1))
   return sorted.filter((one, i) => (sorted[i + 1]?.index ?? total) > one.index)
 }
 export async function fetchLetters(asked: LibraryQuery, from: Client, total: number): Promise<Letter[]> {

@@ -14,8 +14,10 @@ export function NoticeLine() {
 function Line({ notice: { text, answers, placeholder, submit, isSecret, canBeEmpty } }: { notice: Notice }) {
   const [value, setValue] = useState('')
   const finish = () => { const words = isSecret ? value : value.trim(); if (!words && !canBeEmpty) return; dismissNotice(); submit?.(words) }
+  // The same as in the apps: never over the buttons of a title's page.
+  const isAtTop = isCompact.value && isImmersive.value && !playback.showsPlayer.value && !placeholder
   return (
-    <div class={`notice ${playback.showsPlayer.value ? 'playing' : isImmersive.value ? 'immersive' : ''} ${showsFooter() || (isCompact.value && !isImmersive.value) ? 'over-bar' : ''}`} role={answers.length || placeholder ? 'dialog' : 'status'} aria-label={text}>
+    <div class={`notice ${isAtTop ? 'at-top' : ''} ${placeholder ? 'asks' : ''} ${playback.showsPlayer.value ? 'playing' : isImmersive.value ? 'immersive' : ''} ${!isAtTop && (showsFooter() || (isCompact.value && !isImmersive.value)) ? 'over-bar' : ''}`} role={answers.length || placeholder ? 'dialog' : 'status'} aria-label={text}>
       <div>
         <span>{text}</span>
         {placeholder && <form style={{ display: 'contents' }} onSubmit={(event) => { event.preventDefault(); finish() }}><Field value={value} onInput={setValue} placeholder={placeholder} isSecret={isSecret} isFocused /></form>}

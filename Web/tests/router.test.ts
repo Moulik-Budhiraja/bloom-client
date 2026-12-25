@@ -19,14 +19,14 @@ test('Back returns to the page as it was left', async () => {
   router.open({ page: 'library', id: ID })
   await wait()
   const library = router.page.value
-  library.scroll = 1200
+  router.remember(library.key, { top: 1200 })
   router.open({ page: 'title', id: OTHER })
   await wait()
   assert.equal(entries[current].hash, `#/title/${OTHER}`)
   router.back()
   await wait()
   assert.equal(router.page.value, library)
-  assert.equal(router.page.value.scroll, 1200)
+  assert.equal(router.memoryOf(router.page.value.key).top, 1200)
   assert.equal(router.canGoBack.value, true)
 })
 test('Back closes what lies over the page first', async () => {
@@ -53,4 +53,41 @@ test('a link that someone follows opens a page of its own', async () => {
   router.back()
   await wait()
   assert.equal(router.route.value.page, 'library')
+})
+test('a page far back is made again and still knows how it was left', async () => {
+  router.open({ page: 'library', id: OTHER })
+  await wait()
+  const { key } = router.page.value
+  router.remember(key, { top: 900 })
+  const pages = '12345678'.split('').map((one) => one.repeat(32))
+  for (const id of pages) { router.open({ page: 'title', id }); await wait() }
+  assert.ok(!router.pages.value.some((one) => one.key === key), 'it was still there')
+  for (const _ of pages) { router.back(); await wait() }
+  assert.deepEqual(router.route.value, { page: 'library', id: OTHER })
+  assert.equal(router.memoryOf(router.page.value.key).top, 900)
+  assert.equal(new Set(router.pages.value.map((one) => one.key)).size, router.pages.value.length)
+})
+test("Forward doesn't stop at something that was closed", async () => {
+  const under = router.page.value
+  router.addLayer('player', () => {})
+  router.back()
+  await wait()
+  history.forward()
+  await wait(20)
+  assert.equal(router.page.value, under)
+  router.addLayer('player', () => { closed = true })
+  let closed = false
+  router.back()
+  await wait()
+  assert.ok(closed, 'the first Back did nothing')
+})
+test('Back leaves nothing of someone else, also from the sign-in page', async () => {
+  router.open({ page: 'settings' })
+  await wait()
+  router.addLayer('sign-in', () => {})
+  router.restart()
+  assert.deepEqual(router.pages.value.map((one) => one.route), [{ page: 'home' }])
+  await wait(20)
+  assert.equal(entries[current].hash, '#/')
+  assert.equal(entries[current].state.layer, 0)
 })

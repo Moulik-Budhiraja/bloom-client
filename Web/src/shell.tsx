@@ -10,24 +10,24 @@ import { SearchPage } from './pages/search'
 import { PasscodePage, SignInPage } from './pages/signin'
 import { TitlePage } from './pages/title'
 import { playback } from './player/playback'
-import { client, current, locked } from './state/accounts'
+import { client, current, expired, locked } from './state/accounts'
 import { book, isCovered, photo, trailer } from './state/app'
 import { PageContext } from './state/pages'
 import { page, pages, pageTitle, type Page } from './state/router'
 import { title } from './api/item'
 import { TabBar, TopBar, useFooter } from './ui/bar'
-import { later } from './ui/later'
+import { fetchLater, later } from './ui/later'
 import { closeMenu, MenuLayer } from './ui/menu'
 import { isCompact } from './ui/metrics'
 import { NoticeLine } from './ui/notice'
 import { usePresence } from './ui/pieces'
-import { PlaceContext } from './ui/scroll'
+import { KeyContext } from './ui/scroll'
 
-const SettingsPage = later(() => import('./pages/settings').then((one) => one.SettingsPage))
-const LiveTVPage = later<{ id: string }>(() => import('./pages/livetv').then((one) => one.LiveTVPage))
-const AlbumPage = later<{ id: string }>(() => import('./pages/album').then((one) => one.AlbumPage))
-const ArtistPage = later<{ id: string }>(() => import('./pages/artist').then((one) => one.ArtistPage))
-const PlayingPage = later(() => import('./pages/playing').then((one) => one.PlayingPage))
+const SettingsPage = later(() => import('./pages/settings').then((one) => one.SettingsPage), true)
+const LiveTVPage = later<{ id: string }>(() => import('./pages/livetv').then((one) => one.LiveTVPage), true)
+const AlbumPage = later<{ id: string }>(() => import('./pages/album').then((one) => one.AlbumPage), true)
+const ArtistPage = later<{ id: string }>(() => import('./pages/artist').then((one) => one.ArtistPage), true)
+const PlayingPage = later(() => import('./pages/playing').then((one) => one.PlayingPage), true)
 const PlayingBar = later(() => import('./ui/playing-bar').then((one) => one.PlayingBar))
 const PhotoViewer = later(() => import('./viewers/photo').then((one) => one.PhotoViewer))
 const BookViewer = later(() => import('./viewers/book').then((one) => one.BookViewer))
@@ -54,9 +54,16 @@ function Contents({ page: { route } }: { page: Page }) {
 
 function PageLayer({ page: one, motion }: { page: Page; motion: 'arriving' | 'leaving' | '' }) {
   const isFront = useComputed(() => page.value.key === one.key), isActive = useComputed(() => isFront.value && !isCovered.value), context = useMemo(() => ({ isActive }), [])
+  // Whoever goes by the keyboard comes back to where they were, and not to the top of the page.
+  const last = useRef<HTMLElement | null>(null)
+  useSignalEffect(() => {
+    if (!isActive.value) return
+    const timer = setTimeout(() => { if (document.activeElement === document.body && last.current?.isConnected && !last.current.matches('input, textarea')) last.current.focus({ preventScroll: true }) })
+    return () => clearTimeout(timer)
+  })
   return (
-    <main class={`page ${isFront.value ? 'front' : ''} ${motion}`} inert={!isActive.value}>
-      <PageContext.Provider value={context}><PlaceContext.Provider value={`${one.at}/${one.key}`}><Contents page={one} /></PlaceContext.Provider></PageContext.Provider>
+    <main class={`page ${isFront.value ? 'front' : ''} ${motion}`} inert={!isActive.value} onFocusIn={(event) => { last.current = event.target as HTMLElement }}>
+      <PageContext.Provider value={context}><KeyContext.Provider value={one.key}><Contents page={one} /></KeyContext.Provider></PageContext.Provider>
     </main>
   )
 }
@@ -76,7 +83,8 @@ function Pages() {
 
 /** Fades out when a video is closed. */
 function Player() {
-  const isOn = playback.isActive.value && !playback.isAudio.value, { isThere } = usePresence(isOn, 250)
+  // It's there from the first moment, also while the server is still asked what to play.
+  const isOn = (playback.isActive.value && !playback.isAudio.value) || (playback.showsPlayer.value && playback.isPreparing.value), { isThere } = usePresence(isOn, 250)
   return isThere ? <div class={isOn ? '' : 'player leaving'}>{isOn && <PlayerView />}</div> : null
 }
 
@@ -87,13 +95,14 @@ export function App() {
     document.title = name ? `${name} · Bloom` : 'Bloom'
   })
   useSignalEffect(() => { if (isCovered.value) closeMenu() })
-  if (!client.value) return <>{locked.value ? <PasscodePage key={locked.value.userId} /> : <SignInPage />}<NoticeLine /><MenuLayer /></>
+  useSignalEffect(() => { if (!client.value) return; const timer = setTimeout(fetchLater, 6000); return () => clearTimeout(timer) })
+  if (!client.value) return <>{locked.value ? <PasscodePage key={locked.value.userId} /> : <SignInPage key={expired.value?.userId} />}<NoticeLine /><MenuLayer /></>
   return (
     <div class="fill" key={current.value?.userId}>
-      <Pages />
       {/* A film that someone else starts can cover all this at any time, and it must not keep the keyboard then. */}
+      <div class="bars" inert={isCovered.value}><TopBar /></div>
+      <Pages />
       <div class="bars" inert={isCovered.value}>
-        <TopBar />
         {isCompact.value && <TabBar />}
         <PlayingBar />
       </div>

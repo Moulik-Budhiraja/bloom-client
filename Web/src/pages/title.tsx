@@ -6,8 +6,8 @@ import { TICKS, type Item, type MediaStream, type Person } from '../api/types'
 import { playTheme, stopTheme } from '../player/theme'
 import { playback } from '../player/playback'
 import { client } from '../state/accounts'
-import { canDownload, chosenSeason, dataOf, download, isFavorite, isPlayed, openTrailer, play, setFavorite, setPlayed, user } from '../state/app'
-import { useIsActive, useLoaded, usePageTitle } from '../state/pages'
+import { canDownload, chosenSeason, dataOf, download, isFavorite, isPlayed, libraryChanged, openTrailer, play, setFavorite, setPlayed, user } from '../state/app'
+import { revision, useIsActive, useLoaded, usePageTitle } from '../state/pages'
 import { settings } from '../state/preferences'
 import { savedPlace } from '../state/reading'
 import { openingSeason, titleRequest, type TitleData } from '../state/requests'
@@ -37,7 +37,7 @@ export function TitlePage({ id }: { id: string }) {
     const to = routeOf(value.item)
     if (to && to.page !== 'title') replace(to)
   }, [value?.item.Id])
-  if (!item) return failure ? <PageScroll><div class="inset-x"><EmptyMessage text={failure} /></div></PageScroll> : null
+  if (!item) return failure ? <PageScroll><div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div></PageScroll> : null
   return <Title item={item} data={value} />
 }
 
@@ -150,7 +150,7 @@ function TitleArt({ item }: { item: Item }) {
 
 function Episodes({ data }: { data: TitleData }) {
   const { item, seasons } = data, { still, heading } = metrics.value, owner = client.value, isShow = item.Type === 'Series', series = isShow ? item.Id : item.SeriesId
-  const [chosen, setChosen] = useState<string | null>(null), [lists, setLists] = useState<Record<string, Item[]>>(data.episodes ?? {}), missing = user.value?.Configuration?.DisplayMissingEpisodes === true
+  const [chosen, setChosen] = useState<string | null>(null), [lists, setLists] = useState<Record<string, Item[]>>(data.episodes ?? {}), missing = user.value?.Configuration?.DisplayMissingEpisodes === true, [failure, setFailure] = useState<string | null>(null), changes = revision.value
   const wanted = chosenSeason.value
   useLayoutEffect(() => { if (wanted && seasons.some((one) => one.Id === wanted)) { setChosen(wanted); chosenSeason.value = null } }, [wanted])
   const opening = openingSeason(data), season = seasons.find((one) => one.Id === chosen) ?? opening, list = season ? lists[season.Id] : undefined
@@ -158,9 +158,10 @@ function Episodes({ data }: { data: TitleData }) {
   useEffect(() => {
     if (!season || !series || !owner || data.episodes?.[season.Id]) return
     let isOver = false
-    owner.episodes(series, season.Id, missing).then((found) => { if (!isOver) setLists((old) => ({ ...old, [season.Id]: found })) }, () => {})
+    setFailure(null)
+    owner.episodes(series, season.Id, missing).then((found) => { if (!isOver) setLists((old) => ({ ...old, [season.Id]: found })) }, (error) => { if (!isOver) setFailure(error.message) })
     return () => { isOver = true }
-  }, [season?.Id, data, missing])
+  }, [season?.Id, data, missing, changes])
   const now = isShow ? data.upNext?.Id : item.Id, start = Math.max(0, list?.findIndex((one) => one.Id === now) ?? 0)
   return (
     <div class="episodes" style={{ minHeight: still * 9 / 16 + 150 }}>
@@ -168,6 +169,7 @@ function Episodes({ data }: { data: TitleData }) {
         key={season?.Id} items={list ?? []} width={still} start={start} card={(one) => episodeCard(one, still, one.Id === item.Id)}
         title={<FadingLine at={season?.Id} role="tablist" label="Seasons">{seasons.map((one) => <TextOption key={one.Id} title={title(one)} isOn={one.Id === season?.Id} size={heading} dim={0.5} role="tab" onClick={() => setChosen(one.Id)} />)}</FadingLine>}
       />
+      {!list && failure && <div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div>}
     </div>
   )
 }

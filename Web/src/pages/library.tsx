@@ -1,56 +1,58 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
 import type { Query } from '../api/client'
 import { isAudio, isPhoto, title } from '../api/item'
 import type { Filters, Item } from '../api/types'
 import { client, current } from '../state/accounts'
 import { libraries, libraryChanged, newestFirst, playAll, show, showsBack } from '../state/app'
-import { fetchLetters, fetchLibrary, kindOf, MUSIC_TABS, queryKey, shapeIn, sortsFor, typesOf, usualOptions, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
+import { fetchLetters, fetchLibrary, kindOf, listKey, MUSIC_TABS, queryKey, shapeIn, shuffleAgain, sortsFor, typesOf, usualOptions, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
 import { PAGE, PagedItems } from '../state/paged'
 import { keyFor, revision, store, useIsActive, useLoaded, usePageTitle } from '../state/pages'
 import { filterCount, libraryOptions, optionsQuery, saveLibraryOptions, SORTS, withoutFilters, type LibraryOptions } from '../state/preferences'
-import { lookUp } from '../state/router'
+import { lookUp, memoryOf, remember } from '../state/router'
 import { shapeOf } from '../ui/art'
 import { cardWidth, metrics } from '../ui/metrics'
 import { Choices, EmptyMessage, FadingLine, LabelledRow, Lines, PageTitle, TextOption } from '../ui/pieces'
 import { CardGrid } from '../ui/rows'
-import { PageScroll } from '../ui/scroll'
+import { KeyContext, PageScroll } from '../ui/scroll'
 import { SongList } from '../ui/songs'
 
 /** An item that a page is about, when nothing but its ID is known. */
-function useItem(id: string): Item | undefined {
-  const known = libraries.value.find((one) => one.Id === id) ?? lookUp(id), { value } = useLoaded<Item>(known?.Name ? null : { key: `item/${id}`, fetch: (from) => from.item(id) })
-  return known?.Name ? known : value
+function useItem(id: string): { item?: Item; failure: string | null } {
+  const known = libraries.value.find((one) => one.Id === id) ?? lookUp(id), { value, failure } = useLoaded<Item>(known?.Name ? null : { key: `item/${id}`, fetch: (from) => from.item(id) })
+  return { item: known?.Name ? known : value, failure }
 }
 export function LibraryPage({ id }: { id: string }) {
-  const library = useItem(id)
-  return library ? <Library key={id} library={library} /> : null
+  const { item: library, failure } = useItem(id)
+  return library ? <Library key={id} library={library} /> : <NotThere failure={failure} />
 }
+/** Stands in for a page that couldn't be fetched. */
+export const NotThere = ({ failure }: { failure: string | null }) => (failure ? <PageScroll><div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div></PageScroll> : null)
 /** What one genre has in it. */
 export function GenrePage({ id, library }: { id: string; library?: string }) {
-  const genre = useItem(id), isMusic = genre?.Type === 'MusicGenre'
+  const { item: genre, failure } = useItem(id), isMusic = genre?.Type === 'MusicGenre'
   const fixed = useMemo((): Query => ({ genreIds: id, parentId: library, recursive: true, includeItemTypes: isMusic ? 'MusicAlbum' : 'Movie,Series' }), [id, library, isMusic])
-  return genre ? <Library library={{ Id: id, Name: title(genre), Type: genre.Type, CollectionType: 'favorites' }} fixed={fixed} /> : null
+  return genre ? <Library library={{ Id: id, Name: title(genre), Type: genre.Type, CollectionType: 'favorites' }} fixed={fixed} /> : <NotThere failure={failure} />
 }
 
 function Library({ library, fixed }: { library: Item; fixed?: Query }) {
   const owner = client.value, isActive = useIsActive(), all = metrics.value, { isCompact } = all, kind = kindOf(library), isMusic = kind === 'music', account = current.value?.userId
   const saved = `${account}/${fixed ? 'genre' : library.Id}`, passing = useRef(false)
   const [options, set] = useState<LibraryOptions>(() => libraryOptions(saved) ?? usualOptions(library))
-  const [tab, setTab] = useState<MusicTab>('Albums'), [filters, setFilters] = useState<Filters>(), [showsFilters, setShowsFilters] = useState(false), [letters, setLetters] = useState<Letter[]>([]), [goTo, setGoTo] = useState({ index: 0, asked: 0 })
+  const page = useContext(KeyContext), [tab, setTab] = useState(() => (memoryOf(page).tab ?? 'Albums') as MusicTab), [filters, setFilters] = useState<Filters>(), [showsFilters, setShowsFilters] = useState(false), [letters, setLetters] = useState<Letter[]>([]), [goTo, setGoTo] = useState({ index: 0, asked: 0 })
   const list = useMemo(() => new PagedItems(), []), count = list.count.value, items = list.items.value, failure = list.failure.value, now = revision.value
   usePageTitle(title(library))
 
   // The order it's opened in from the home page only becomes the library's own once something is changed.
   const wanted = newestFirst.value
-  useLayoutEffect(() => { if (fixed || wanted !== library.Id) return; newestFirst.value = null; passing.current = true; set({ ...usualOptions(library), sort: 'added', descending: true }) }, [wanted])
-  const change = (next: LibraryOptions) => { passing.current = false; set(next); saveLibraryOptions(saved, next) }
+  useLayoutEffect(() => { if (fixed || !isActive || wanted !== library.Id) return; newestFirst.value = null; passing.current = true; set({ ...usualOptions(library), sort: 'added', descending: true }) }, [wanted, isActive])
+  const change = (next: LibraryOptions) => { passing.current = false; if (next.sort === 'random') shuffleAgain(); set(next); saveLibraryOptions(saved, next) }
 
   const query: LibraryQuery = { library, options, fixed, tab }, key = queryKey(query), isFlat = isMusic && (tab === 'Genres' || tab === 'Songs')
   const showsLetters = options.sort === 'name' && !options.descending && (count ?? 0) > 60 && (isCompact || all.height > 560) && !isFlat
   useEffect(() => {
     if (!owner || !isActive || wanted === library.Id && !fixed) return
-    list.reset(key, (start, limit) => fetchLibrary(query, owner, start, limit)).then(() => list.needRest())
-  }, [key, now, isActive, owner, wanted])
+    list.reset(listKey(query), (start, limit) => fetchLibrary(query, owner, start, limit)).then(() => list.needRest())
+  }, [listKey(query), now, isActive, owner, wanted])
   useEffect(() => {
     if (!showsLetters || !owner || !isActive || !count) return
     const name = keyFor(`letters/${key}`), known = store.get<Letter[]>(name)
@@ -69,7 +71,7 @@ function Library({ library, fixed }: { library: Item; fixed?: Query }) {
     if (found?.length) playAll(found); else show("There's nothing to play here.")
   }
   const chosen = filterCount(options), hasTitle = !isCompact || showsBack.value, toggle = () => setShowsFilters(!showsFilters)
-  const tabs = isMusic && <Choices options={MUSIC_TABS.map((one) => [one, one] as const)} value={tab} onChange={setTab} size={isCompact ? undefined : all.nav} isTabs label="Music" />
+  const tabs = isMusic && <Choices options={MUSIC_TABS.map((one) => [one, one] as const)} value={tab} onChange={(next) => { setTab(next); remember(page, { tab: next }) }} size={isCompact ? undefined : all.nav} isTabs label="Music" />
   const top = (
     <div class="library-top">
       {isCompact && hasTitle && <PageTitle text={title(library)} />}
@@ -157,7 +159,7 @@ function FilterPanel({ options, onChange, filters, kind }: { options: LibraryOpt
         ))}
         {choices('Genre', filters?.Genres, 'genres')}
         {choices('Age rating', filters?.OfficialRatings, 'ratings')}
-        {years.length > 1 && choices('Year', years.toSorted((a, b) => b - a), 'years')}
+        {years.length > 1 && choices('Year', [...years].sort((a, b) => b - a), 'years')}
         {choices('Tag', filters?.Tags, 'tags')}
         {filterCount(options) > 0 && <><div class="label" /><div class="content"><TextOption title="Clear filters" isOn onClick={() => onChange(withoutFilters(options))} /></div></>}
       </Lines>
