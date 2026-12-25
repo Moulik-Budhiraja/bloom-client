@@ -154,6 +154,12 @@ final class PagesController: UIViewController {
         guard isTurning || !gone.isEmpty else { return }
         // The finger has already done this one.
         if let pulled, before === pulled, gone.contains(where: { $0 === pulled }), now === under { return self.pulled = nil }
+        // The page under the finger left by itself, as it does when the music stops. Letting go mustn't take away the one after it.
+        if isTurning, under != nil, [.began, .changed].contains(swipe.state) {
+            settle()
+            swipe.isEnabled = false
+            swipe.isEnabled = model.canGoBack && !wanted.isCovered
+        }
         finishTurning()
         // A new page is drawn before it starts to move, so that nothing has to be built on the way.
         if isNew { fit(now); now.view.layoutIfNeeded() }
@@ -291,7 +297,7 @@ final class PagesController: UIViewController {
             fallthrough
         case .changed: drag(top, way)
         case .ended: finish(top, way, swipe.speed, leaves: swipe.leaves(of: length))
-        case .cancelled, .failed: finish(top, way, 0, leaves: false)
+        case .cancelled, .failed: if under != nil { finish(top, way, 0, leaves: false) }
         default: break
         }
     }

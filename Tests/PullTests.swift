@@ -1,7 +1,15 @@
 #if os(iOS)
 import PDFKit
+import SwiftUI
 import XCTest
 @testable import Bloom
+
+@MainActor @Observable private final class Music { var isOn = true }
+/// Does what the app's own view does when the music stops.
+private struct Listener: View {
+    let music: Music, model: AppModel
+    var body: some View { Color.clear.onChange(of: music.isOn) { model.leaveNowPlaying() } }
+}
 
 /// What tells a pull from a scroll, and what keeps its own swipes.
 @MainActor final class PullTests: XCTestCase {
@@ -185,6 +193,23 @@ import XCTest
         model.finishSwipe()
         XCTAssertEqual(model.page.route, .home)
         XCTAssertTrue(model.selection.isEmpty)
+    }
+
+    /// The music can stop at the very moment somebody goes back, and then the page about it is asked to leave twice.
+    func testHomeStaysWhenTheMusicStopsWhileGoingBack() throws {
+        let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first)
+        for swiped in [false, true] {
+            let model = model(), music = Music(), host = UIHostingController(rootView: Listener(music: music, model: model))
+            host.view.frame = CGRect(x: 0, y: 0, width: 10, height: 10)
+            window.addSubview(host.view)
+            defer { host.view.removeFromSuperview() }
+            model.open(.nowPlaying)
+            RunLoop.main.run(until: .now + 0.2)
+            music.isOn = false
+            swiped ? model.finishSwipe() : model.back()
+            RunLoop.main.run(until: .now + 0.2)
+            XCTAssertEqual(model.stack.map(\.route), [.home])
+        }
     }
 
     func testVoiceOversGestureGoesBack() {

@@ -397,8 +397,12 @@ final class AppModel {
         if requests.seasons != nil { return requests.closeSeasons() }
         if !selection.isEmpty { return selection = [] }
         guard canGoBack else { return }
-        move(turning) { leavePage(); stack.removeLast() }
+        let open = page
+        move(turning) { leavePage(); leave(open) }
     }
+
+    /// Only this page goes. When the music stops at the same moment, the page about it leaves by itself, and taking away the last one after that would take away home.
+    private func leave(_ page: Page) { stack.removeAll { $0 == page } }
 
     /// Sends the picture that's enlarged back into its place.
     func shrink() { enlarged?.isLeaving = true }
@@ -418,7 +422,8 @@ final class AppModel {
     /// The page has already been swiped away by hand.
     func finishSwipe() {
         guard canGoBack else { return }
-        move(nil) { leavePage(); stack.removeLast() }
+        let open = page
+        move(nil) { leavePage(); leave(open) }
     }
 
     func select(_ new: Tab) {
