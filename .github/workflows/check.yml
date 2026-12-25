@@ -26,6 +26,11 @@ jobs:
           set -o pipefail
           ./build-ios.sh test | tee ios.log | grep -E "error:|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)"
           grep -q "TEST SUCCEEDED" ios.log
+      - name: Web tests
+        run: |
+          command -v node >/dev/null || brew install node
+          ./build-web.sh test
+          ./build-web.sh
       - name: TV tests
         run: |
           command -v node >/dev/null || brew install node

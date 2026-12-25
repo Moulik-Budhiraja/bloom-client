@@ -29,10 +29,12 @@ export function openingSeason({ item, seasons, upNext }: TitleData): Item | unde
 
 /** Whether the account wants to see episodes that the server doesn't have. */
 export const showsMissing = { value: false }
-export const titleRequest = (id: string): Request<TitleData> => ({
+/** `found` is told about the title itself, before what belongs to it is in. */
+export const titleRequest = (id: string, found?: (item: Item) => void): Request<TitleData> => ({
   key: `title/${id}`,
   fetch: async (from) => {
     const item = await from.item(id), show = item.Type === 'Series' ? item.Id : item.Type === 'Episode' ? item.SeriesId : undefined, missing = showsMissing.value
+    found?.(item)
     const [similar, extras, trailers, collections, seasons, upNext] = await Promise.all([
       item.Type === 'Episode' ? [] : from.similar(item).catch(() => []), item.SpecialFeatureCount ? from.extras(id).catch(() => []) : [], item.LocalTrailerCount ? from.trailers(id).catch(() => []) : [],
       item.Type === 'Movie' || item.Type === 'Series' ? from.collectionsWith(id).catch(() => []) : [], show ? from.seasons(show, missing).catch(() => []) : [], item.Type === 'Series' ? nextOf(from, item.Id) : null,

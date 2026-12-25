@@ -25,7 +25,8 @@ export function Backdrop({ item, isCovered = false, isClear }: { item: Item; /**
     const image = new Image()
     image.crossOrigin = 'anonymous'
     image.src = first
-    image.decode().then(() => { const fresh = makeFrost(image); if (fresh) { made.set(first, fresh); if (made.size > 40) made.delete(made.keys().next().value!) } if (!isOver) setFrost(fresh) }, () => {})
+    // Safari can say that a picture is ready before there's anything to draw. The second time it's true.
+    image.decode().then(() => image.decode()).then(() => { const fresh = makeFrost(image); if (fresh) { made.set(first, fresh); if (made.size > 40) made.delete(made.keys().next().value!) } if (!isOver) setFrost(fresh) }, () => {})
     return () => { isOver = true }
   }, [first])
   const frame = { width, height: isTall ? height * 0.7 : height }, image = useRef<{ width: number; height: number }>({ width: 1920, height: 1080 })

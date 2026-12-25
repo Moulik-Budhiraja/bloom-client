@@ -26,7 +26,9 @@ import { Row } from '../ui/rows'
 import { PageScroll } from '../ui/scroll'
 
 export function TitlePage({ id }: { id: string }) {
-  const { value, failure } = useLoaded(titleRequest(id), { depends: String(user.value?.Configuration?.DisplayMissingEpisodes === true) }), first = useMemo(() => lookUp(id), [id]), item = value?.item ?? (first?.Name ? first : undefined)
+  const [early, setEarly] = useState<Item | null>(null), known = useMemo(() => lookUp(id), [id])
+  const { value, failure } = useLoaded(titleRequest(id, (item) => { if (item.Type !== 'Season' && routeOf(item)?.page === 'title') setEarly(item) }), { depends: String(user.value?.Configuration?.DisplayMissingEpisodes === true) })
+  const first = known?.Name ? known : early?.Id === id ? early : undefined, item = value?.item ?? first
   usePageTitle(item && (item.Type === 'Episode' && item.SeriesName ? `${item.SeriesName}: ${title(item)}` : title(item)))
   // An address can be for something that has another kind of page.
   useEffect(() => {

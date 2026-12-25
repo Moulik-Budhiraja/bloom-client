@@ -208,7 +208,8 @@ async function load(at: number, { position: wanted, source: version, audio, subt
     // A subtitle nobody chose isn't worth making the server draw it into every picture.
     if (mustBurn && subtitle == null && !picked?.subtitle && !settings.value.burnInSubtitles) tracks.subtitle = null
     const burns = mustBurn && tracks.subtitle != null
-    if ((audio == null && tracks.audio != null && tracks.audio !== found.DefaultAudioStreamIndex) || burns) {
+    // Songs don't say which sound is theirs, as there's only one.
+    if ((audio == null && tracks.audio != null && tracks.audio !== (found.DefaultAudioStreamIndex ?? audioOf(found)[0]?.Index)) || burns) {
       info = await ask(owner, target, { version: found.Id, from, audio: tracks.audio ?? undefined, subtitle: burns ? tracks.subtitle! : undefined })
       if (mine !== generation) return
       if (info.ErrorCode) throw new Error(describe(info.ErrorCode))
@@ -380,8 +381,12 @@ function setVolume(value: number) {
   const volume = Math.min(100, Math.max(0, value))
   change({ volume, muted: volume > 0 ? false : settings.value.muted })
   applySound()
+  reportSoon()
 }
-function setMuted(muted: boolean) { change({ muted }); applySound() }
+function setMuted(muted: boolean) { change({ muted }); applySound(); reportSoon() }
+let soon = 0
+/** Someone with a remote control sees the new volume right away. A drag along the line counts once. */
+function reportSoon() { clearTimeout(soon); soon = window.setTimeout(report, 400) }
 
 function applyRate() {
   const rate = isLive.value ? 1 : speed.value

@@ -38,7 +38,7 @@
 .book-viewer .count { color: var(--soft) }
 .reader { position: absolute; inset: var(--bar) 0 0 }
 .reader .middle { position: absolute; inset: 0; display: grid; place-items: center; padding-inline: var(--margin) }
-.chapter { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--background); color-scheme: dark }
+.reader .chapter { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--background); color-scheme: dark }
 .comic { position: absolute; inset: 0 0 16px }
 .comic .layer { object-fit: contain }
 .sheets { display: flex; flex-direction: column; align-items: center; gap: 10px; width: max-content; min-width: 100%; padding-block: 5px }
