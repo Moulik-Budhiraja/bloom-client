@@ -156,7 +156,11 @@ struct PersonPage: View {
         .task(id: Known(number: data.value?.item.providerIds?["Tmdb"].flatMap(Int.init), isOn: model.requests.isOn)) {
             guard !initial.isListed, let number = data.value?.item.providerIds?["Tmdb"].flatMap(Int.init), let seerr = model.requests.client else { return }
             await model.requests.loadLibrary()
-            await others.load("work/\(number)", unlessYoungerThan: 86400) { Array(Requests.known(for: try await seerr.work(of: number)).prefix(60)) }
+            await others.load("work/\(number)", unlessYoungerThan: 86400) {
+                let work = try await seerr.work(of: number)
+                model.requests.learn((work.cast ?? []) + (work.crew ?? []))
+                return Array(Requests.known(for: work).filter { model.requests.resolve($0).isListed }.prefix(60))
+            }
         }
         .task(id: model.revision) {
             guard let client = model.client else { return }

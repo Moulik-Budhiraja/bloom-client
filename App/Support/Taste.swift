@@ -103,7 +103,17 @@ enum Taste {
             let score = 0.6 * log1p(linked[index]) + 5 * content + 0.08 * ((item.communityRating ?? 6.5) - 6.5)
             return (index, score + 0.05 * chance(item.id, day))
         }.sorted { ($0.score, $1.index) > ($1.score, $0.index) }.map { shelf.items[$0.index] }
-        return Array(inOrder(ranked).prefix(limit))
+        // Nobody looks for something to watch and wants three minutes of it, so the shorts that come with a film are last.
+        let all = once(ranked), short = all.filter(isShort)
+        return Array((inOrder(all.filter { !isShort($0) }) + short).prefix(limit))
+    }
+
+    private static func isShort(_ item: Item) -> Bool { item.type == "Movie" && item.runtime > 0 && item.runtime < 35 * 60 }
+
+    /// A film can be in two libraries, such as one for 4K.
+    private static func once(_ items: [Item]) -> [Item] {
+        var seen = Set<TitleID>()
+        return items.filter { $0.titleID.map { seen.insert($0).inserted } ?? true }
     }
 
     /// Of films that belong together only the first one that hasn't been seen, in the best place that any of them had. The others come last.
@@ -120,8 +130,9 @@ enum Taste {
     /// Titles in the library that are about the same things, for when Seerr can't be asked.
     static func alike(_ item: Item, in shelf: Shelf, limit: Int = 20) -> [Item] {
         guard let own = shelf.items.firstIndex(where: { $0.id == item.id || $0.titleID != nil && $0.titleID == item.titleID }) else { return [] }
-        let ranked = shelf.items.indices.filter { $0 != own }.map { index in (index: index, score: shelf.likeness(own, index) + 0.02 * ((shelf.items[index].communityRating ?? 6.5) - 6.5)) }
-        return ranked.filter { $0.score > 0.06 }.sorted { ($0.score, $1.index) > ($1.score, $0.index) }.prefix(limit).map { shelf.items[$0.index] }
+        let title = shelf.items[own].titleID
+        let ranked = shelf.items.indices.filter { $0 != own && (title == nil || shelf.items[$0].titleID != title) }.map { index in (index: index, score: shelf.likeness(own, index) + 0.02 * ((shelf.items[index].communityRating ?? 6.5) - 6.5)) }
+        return Array(once(ranked.filter { $0.score > 0.06 }.sorted { ($0.score, $1.index) > ($1.score, $0.index) }.map { shelf.items[$0.index] }).prefix(limit))
     }
 
     // MARK: What isn't in the library
@@ -189,7 +200,10 @@ enum Taste {
         }.sorted { ($0.score, $1.title.id) > ($1.score, $0.title.id) }
     }
 
-    /// Whether two titles are parts of one thing, going by their names alone: the same words before a colon, or one that starts with all of the other.
+    /// Words that say nothing about which series a title is from.
+    private static let small: Set<Substring> = ["a", "an", "the", "of", "and", "in", "on", "to", "for", "with", "my", "is"]
+
+    /// Whether two titles are parts of one thing, going by their names alone: the same words before a colon, one that starts with all of the other, or the same name at the start of both, such as Harry Potter.
     static func isSameSeries(_ a: String, _ b: String) -> Bool {
         func stem(_ name: String) -> String {
             let end = [":", "–", " - "].compactMap { name.range(of: $0)?.lowerBound }.min() ?? name.endIndex
@@ -197,6 +211,8 @@ enum Taste {
         }
         let a = a.lowercased(), b = b.lowercased()
         if stem(a) == stem(b) { return true }
+        let shared = zip(a.split(separator: " "), b.split(separator: " ")).prefix { $0 == $1 }.map(\.0).filter { !small.contains($0) }
+        if shared.count > 1, shared.reduce(0, { $0 + $1.count }) > 7 { return true }
         let (short, long) = a.count < b.count ? (a, b) : (b, a)
         guard short.count > 3, long.hasPrefix(short) else { return false }
         return long.dropFirst(short.count).first.map { !$0.isLetter && !$0.isNumber } ?? true

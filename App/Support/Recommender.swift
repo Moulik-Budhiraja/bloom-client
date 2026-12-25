@@ -288,7 +288,9 @@ actor Recommender {
         for item in recent.prefix(1) + turns where because.count < 3 {
             guard let id = item.titleID else { continue }
             let close = (links[id] ?? []).compactMap { pool.titles[$0] }.filter { isNew($0) && isOut($0) && Taste.quality($0) > 6 }
-            if let row = row("Because you watched \(item.title)", Taste.oneOfEach(close), atLeast: 6) { because.append(row) }
+            // A film and a show can have the same name.
+            let name = "Because you watched \(item.title)"
+            if !because.contains(where: { $0.title == name }), let row = row(name, Taste.oneOfEach(close), atLeast: 6) { because.append(row) }
         }
 
         func best(_ titles: [SeerrTitle]) -> [SeerrTitle] { Taste.oneOfEach(Taste.ranked(titles, links: links, profile: profile, now: now).map(\.title)) }
@@ -310,18 +312,24 @@ actor Recommender {
     // MARK: More like a title
 
     /// From everywhere when Seerr answers, and from the library alone when it doesn't.
-    /// - Returns: `titles` are the same ones as Seerr has them, as far as they come from there.
-    func related(to item: Item, _ client: SeerrClient?, dismissed: Set<String>) async -> (items: [Item], titles: [SeerrTitle], isWhole: Bool) {
-        guard let client, let id = item.titleID, let (around, isWhole) = await surroundings(id, client) else { return (alike(item), [], false) }
-        let items = Taste.related(around, library: library, dismissed: dismissed), shown = Set(items.filter(\.isListed).compactMap(\.titleID))
-        let titles = around.recommended + around.parts + around.subjects.flatMap(\.titles)
-        return (items, titles.filter { $0.titleID.map(shown.contains) ?? false }, isWhole)
+    struct Related: Sendable {
+        var items: [Item]
+        /// What Seerr has just said about titles. What it said earlier may no longer be so.
+        var fresh: [SeerrTitle] = []
+        /// Whether it's from everywhere, and not from the library alone.
+        var isMixed = false
+        /// Whether everything that was asked for has arrived.
+        var isWhole = false
+    }
+
+    func related(to item: Item, _ client: SeerrClient?, dismissed: Set<String>) async -> Related {
+        guard let client, let id = item.titleID, let found = await surroundings(id, client) else { return Related(items: alike(item)) }
+        return Related(items: Taste.related(found.around, library: library, dismissed: dismissed), fresh: found.fresh, isMixed: true, isWhole: found.isWhole)
     }
 
     func alike(_ item: Item) -> [Item] { Taste.alike(item, in: shelf) }
 
-    /// - Returns: also whether everything that was asked for has arrived.
-    private func surroundings(_ id: TitleID, _ client: SeerrClient) async -> (Taste.Surroundings, Bool)? {
+    private func surroundings(_ id: TitleID, _ client: SeerrClient) async -> (around: Taste.Surroundings, fresh: [SeerrTitle], isWhole: Bool)? {
         guard let details = try? await client.details(id) else { return nil }
         let words = Array((details.keywords ?? []).filter { $0.id != nil && $0.name != nil }.prefix(14)), path = id.isShow ? "/discover/tv" : "/discover/movies"
         async let first = try? client.titles(id.path + "/recommendations")
@@ -349,6 +357,6 @@ actor Recommender {
         guard !Task.isCancelled else { return nil }
         let around = Taste.Surroundings(title: id, details: details, subjects: words.compactMap { word in known[word.id!].map { .init(name: word.name!, total: $0.total, titles: $0.titles) } },
                                         recommended: (start ?? []) + (more ?? []), parts: (others ?? []).filter { $0.titleID != id })
-        return (around, start != nil && more != nil && others != nil && found.count == new.count)
+        return (around, around.recommended + around.parts + found.flatMap(\.1.results), start != nil && more != nil && others != nil && found.count == new.count)
     }
 }

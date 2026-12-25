@@ -411,8 +411,8 @@ struct NoticeLine: View {
 
     private func prompt(_ text: String) -> Text { Text(text).foregroundStyle(Theme.ink.opacity(0.36)) }
     private func submit(_ notice: Notice) {
-        let value = text.trimmingCharacters(in: .whitespaces)
-        guard !value.isEmpty else { return }
+        let value = notice.isExact ? text : text.trimmingCharacters(in: .whitespaces)
+        guard notice.isExact || !value.isEmpty else { return }
         model.dismissNotice()
         notice.submit?(value)
     }

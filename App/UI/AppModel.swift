@@ -41,6 +41,8 @@ struct Notice: Identifiable {
     /// Asks for a line of text when set.
     var placeholder: String?
     var isSecret = false
+    /// Takes what was typed as it is, also spaces and nothing at all. An account doesn't have to have a password.
+    var isExact = false
     var submit: (@MainActor (String) -> Void)?
 }
 
@@ -665,8 +667,8 @@ final class AppModel {
         }
     }
 
-    func ask(_ text: String, placeholder: String, secret: Bool = false, submit: @escaping @MainActor (String) -> Void) {
-        present(Notice(text: text, placeholder: placeholder, isSecret: secret, submit: submit))
+    func ask(_ text: String, placeholder: String, secret: Bool = false, isExact: Bool = false, submit: @escaping @MainActor (String) -> Void) {
+        present(Notice(text: text, placeholder: placeholder, isSecret: secret, isExact: isExact, submit: submit))
     }
 
     private func present(_ new: Notice) {
