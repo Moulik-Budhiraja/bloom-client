@@ -451,7 +451,7 @@ final class AppModel {
         case "MusicAlbum", "Playlist": open(.album(item))
         case "MusicArtist": open(.artist(item))
         case "Person": open(.person(item))
-        case "Genre", "MusicGenre": open(.genre(item, library: nil))
+        case "Genre", "MusicGenre", "Studio": open(.genre(item, library: nil))
         case "BoxSet": open(.collection(item))
         case "CollectionFolder", "UserView", "Folder", "PhotoAlbum", "AggregateFolder", "ManualPlaylistsFolder":
             open(item.collectionType == "livetv" ? .liveTV(item) : .library(item))

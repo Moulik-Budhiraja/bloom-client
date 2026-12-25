@@ -273,7 +273,7 @@ struct DetailPage: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8)).enlarges(item.title, url, radius: 8)
                     .frame(maxWidth: metrics.width * (metrics.isTall ? 0.6 : 0.4), maxHeight: metrics.height * 0.42, alignment: .leading).padding(.bottom, 34).transition(.opacity)
             }
-            TitleArt(item: item)
+            title
             HStack(spacing: metrics.isCompact ? 14 : 18) { ForEach(facts, id: \.self) { Text($0).lineLimit(1) } }
                 .font(.ui(min(22, max(17, metrics.width * 0.0125)), 550)).foregroundStyle(Theme.ink).artShadow()
                 .padding(.top, metrics.isCompact ? 14 : 22).padding(.bottom, metrics.isCompact ? 16 : 20)
@@ -282,6 +282,11 @@ struct DetailPage: View {
         .padding(.horizontal, metrics.margin)
         .padding(.bottom, min(56, max(metrics.isCompact ? 12 : 30, metrics.height * (metrics.isCompact ? 0.015 : 0.042))) + model.pageFooterHeight)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// An episode has the name of its show over its own, which leads there.
+    @ViewBuilder private var title: some View {
+        if item.type == "Episode", let series = item.seriesId { TitleArt(item: item) { model.open(id: series, name: item.seriesName, type: "Series") } } else { TitleArt(item: item) }
     }
 
     private var facts: [String] {
@@ -503,6 +508,8 @@ struct TitleArt: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     let item: Item
+    /// Opens the show whose name is over the episode's.
+    var openShow: (() -> Void)?
     @State private var logo: CGImage?
     @State private var failed = false
 
@@ -510,13 +517,13 @@ struct TitleArt: View {
         let url = model.preferences.showsLogos ? model.client.flatMap { Artwork.logo(item, client: $0) } : nil
         VStack(alignment: .leading, spacing: 14) {
             if let image = logo ?? url.flatMap(ImageLoader.cached) {
-                Image(decorative: image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+                leadsToShow { Image(decorative: image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: .fit) }
+                    .accessibilityLabel(item.seriesName ?? item.title)
                     .frame(maxWidth: min(metrics.width * (metrics.isCompact ? 0.72 : 0.4), 760), maxHeight: min(metrics.height * (metrics.isTall ? 0.16 : 0.27), 300), alignment: .bottomLeading)
                     .shadow(color: .black.opacity(0.45), radius: 11, y: 2)
-                    .accessibilityLabel(item.seriesName ?? item.title)
                     .transition(.opacity)
             } else if url == nil || failed {
-                if let series = item.seriesName, item.type == "Episode" { Text(series).font(.ui(metrics.heading, 620)).foregroundStyle(Theme.ink).artShadow() }
+                if let series = item.seriesName, item.type == "Episode" { leadsToShow { Text(series).font(.ui(metrics.heading, 620)).foregroundStyle(Theme.ink).artShadow() } }
             }
             if item.type == "Episode" || url == nil || failed { name }
         }
@@ -524,6 +531,10 @@ struct TitleArt: View {
             guard let url else { return }
             if let image = await ImageLoader.shared.image(url) { Stopwatch.note("logo"); withAnimation(Motion.arrive) { logo = image } } else if !Task.isCancelled { withAnimation(Motion.arrive) { failed = true } }
         }
+    }
+
+    @ViewBuilder private func leadsToShow(@ViewBuilder _ name: () -> some View) -> some View {
+        if let openShow { Button(action: openShow, label: name).buttonStyle(PlainPress()).help("Go to show") } else { name() }
     }
 
     private var name: some View {
@@ -561,7 +572,9 @@ struct MediaDetails: View {
             if let genres = item.genreItems, !genres.isEmpty {
                 line("Genres") { WordList(words: genres.map { genre in (genre.name ?? "", { model.open(id: genre.id, name: genre.name, type: "Genre") }) }) }
             }
-            text("Studios", item.studios?.compactMap(\.name).joined(separator: ", "))
+            if let studios = item.studios?.filter({ $0.name?.isEmpty == false }), !studios.isEmpty {
+                line("Studios") { WordList(words: studios.map { studio in (studio.name ?? "", { model.open(id: studio.id, name: studio.name, type: "Studio") }) }) }
+            }
             if let original = item.originalTitle, original != item.name { text("Original title", original) }
             text("Rating", item.communityRating.map { $0.formatted(.number.precision(.fractionLength(1))) })
             text("Critics", item.criticRating.map { "\(Int($0))%" })

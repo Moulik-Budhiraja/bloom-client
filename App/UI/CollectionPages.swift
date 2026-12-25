@@ -175,13 +175,16 @@ struct LongText: View {
     }
 }
 
+/// Everything of one genre or from one studio.
 struct GenrePage: View {
     let genre: Item
     var library: Item?
     var body: some View {
-        let isMusic = genre.type == "MusicGenre"
-        LibraryPage(library: { var item = Item(id: genre.id, name: genre.title, type: genre.type); item.collectionType = "favorites"; return item }(),
-                    fixed: ["genreIds": genre.id, "parentId": library?.id, "recursive": "true", "includeItemTypes": isMusic ? "MusicAlbum" : "Movie,Series"], key: "genre")
+        LibraryPage(library: { var item = Item(id: genre.id, name: genre.title, type: genre.type); item.collectionType = "favorites"; return item }(), fixed: Self.query(genre, in: library), key: "genre")
+    }
+
+    static func query(_ genre: Item, in library: Item?) -> Query {
+        [genre.type == "Studio" ? "studioIds" : "genreIds": genre.id, "parentId": library?.id, "recursive": "true", "includeItemTypes": genre.type == "MusicGenre" ? "MusicAlbum" : "Movie,Series"]
     }
 }
 
