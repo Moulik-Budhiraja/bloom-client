@@ -1,7 +1,7 @@
 /* Photos, books and trailers fill the window */
 .viewer { position: fixed; inset: 0; z-index: 10; overflow: hidden; background: var(--background); outline: none; animation: arrive .2s ease-out }
 .viewer.leaving { animation: leave .2s ease-out forwards; pointer-events: none }
-.viewer-bar { position: absolute; inset: 0 0 auto; z-index: 2; display: flex; align-items: center; gap: 8px; height: var(--bar); padding: var(--safe-top) 24px 0; font-size: 17px }
+.viewer-bar { position: absolute; inset: 0 0 auto; z-index: 2; display: flex; align-items: center; gap: 8px; height: var(--bar); padding: var(--safe-top) max(24px, var(--safe-right)) 0 max(24px, var(--safe-left)); font-size: 17px }
 .touch .viewer-bar, .compact .viewer-bar { padding-inline: calc(var(--margin) - 12px) calc(var(--margin) - 10px) }
 .viewer-bar h1 { min-width: 0; font-size: 19px; font-weight: 620; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .viewer-bar .space { flex: 1 }

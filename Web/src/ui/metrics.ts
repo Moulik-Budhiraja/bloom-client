@@ -4,16 +4,19 @@ import { canHover } from '../state/device'
 import { settings } from '../state/preferences'
 import type { Shape } from './art'
 
-const read = () => ({ width: document.documentElement.clientWidth || 1440, height: window.innerHeight || 900 })
-export const size = signal(typeof document === 'undefined' ? { width: 1440, height: 900 } : read())
+const read = () => {
+  const page = document.documentElement, style = getComputedStyle(page), safe = (side: string) => parseFloat(style.getPropertyValue(`--safe-${side}`)) || 0
+  return { width: page.clientWidth || 1440, height: window.innerHeight || 900, /** What a phone's camera takes from the sides when the phone is turned. */ side: Math.max(safe('left'), safe('right')) }
+}
+export const size = signal(typeof document === 'undefined' ? { width: 1440, height: 900, side: 0 } : read())
 
 const smallest = canHover ? 15 : 16
 export const metrics = computed(() => {
-  const { width, height } = size.value, cards = settings.value.cardSize / 100, text = settings.value.textSize / 100
+  const { width, height, side } = size.value, cards = settings.value.cardSize / 100, text = settings.value.textSize / 100
   const scaled = (low: number, share: number, high: number) => Math.min(high, Math.max(low, Math.round(width * share)))
   /** A phone, or a window squeezed to a phone's width. */
   const isCompact = width < 640
-  const margin = isCompact ? 20 : scaled(32, 0.036, 88), room = width - 2 * margin
+  const margin = Math.max(side, isCompact ? 20 : scaled(32, 0.036, 88)), room = width - 2 * margin
   const poster = Math.round((isCompact ? 124 : scaled(148, 0.126, 270)) * cards)
   return {
     width, height, isCompact, margin,
@@ -44,7 +47,7 @@ export const cardWidth = (shape: Shape, all = metrics.value) => (shape === 'post
 /** The stylesheet has every one of them under its own name. */
 export function startMetrics() {
   let frame = 0
-  addEventListener('resize', () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { const now = read(); if (now.width !== size.value.width || now.height !== size.value.height) size.value = now }) })
+  addEventListener('resize', () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { const now = read(); if (now.width !== size.value.width || now.height !== size.value.height || now.side !== size.value.side) size.value = now }) })
   effect(() => {
     const style = document.documentElement.style
     for (const [name, value] of Object.entries(metrics.value)) if (typeof value === 'number') style.setProperty(`--${name}`, `${Math.round(value * 100) / 100}px`)
