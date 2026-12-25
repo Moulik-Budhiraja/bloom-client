@@ -203,6 +203,7 @@ struct LibraryPage: View {
             await loadFilters()
         }
         .onChange(of: model.newestFirst) { if isReady { showNewest() } }
+        .unfolds(showsFilters) { toggleFilters() }
         .task(id: loadKey) { await load() }
         .onChange(of: options) { _, new in if isReady, new != passing { model.preferences.setLibraryOptions(new, key ?? library.id, account: account) } }
         .onChange(of: tab) { _, new in

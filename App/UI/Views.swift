@@ -13,7 +13,7 @@ struct PageScroll<Content: View>: View {
     #endif
 
     var body: some View {
-        ScrollView(.vertical) { content.padding(.top, metrics.bar + (metrics.isCompact ? 14 : 34)).padding(.bottom, model.footerHeight + (metrics.isCompact ? 34 : 70)) }
+        ScrollView(.vertical) { content.padding(.top, metrics.bar + (metrics.isCompact ? 14 : 34)).padding(.bottom, model.footerHeight + (metrics.isCompact ? 34 : 70)).scrollsWithKeys() }
             .scrollIndicators(.automatic)
             #if os(iOS)
             .scrollPosition($position)

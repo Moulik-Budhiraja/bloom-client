@@ -227,7 +227,7 @@ struct DetailPage: View {
                     front.padding(.top, hasNothing ? metrics.bar + 40 : 0).frame(height: hasNothing ? nil : metrics.height)
                     if parts > 0 { rest.padding(.bottom, 60 + model.pageFooterHeight) }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading).scrollsWithKeys()
             }
             .onScrollGeometryChange(for: Double.self) { Frost.amount(scrolled: $0.contentOffset.y + $0.contentInsets.top, height: metrics.height) } action: { _, new in frost.amount = new }
             .fadesUnderArrow(frost)
