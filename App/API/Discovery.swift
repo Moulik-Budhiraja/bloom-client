@@ -130,53 +130,74 @@ enum Discovery {
         }
     }
 
-    /// Settles on the address that answers quickest, such as the one at home instead of the way round through the internet. The first one is in use, and stays unless another is clearly quicker.
+    /// Settles on the address that answers quickest, such as the one at home instead of the way round through the internet. Those that are about as quick go by their order, so it doesn't go back and forth between them. The first one is in use, or was until it said nothing.
     ///
     /// A server that was copied to another computer keeps its ID, but the copies don't share sign-ins. So each address is also asked whether it takes the sign-in, and `strangers` are the ones that don't while another does.
-    static func quickest(_ urls: [URL], patience: Double = 1.5, accepts: @escaping @Sendable (PublicInfo) -> Bool = { _ in true },
-                         knows: @escaping @Sendable (URL) async -> Bool? = { _ in true }) async throws -> (info: PublicInfo, url: URL, strangers: [URL]) {
-        func only() async throws -> (PublicInfo, URL, [URL]) { let found = try await reach(urls, accepts: accepts); return (found.info, found.url, []) }
+    ///
+    /// When the first one says nothing while another takes the sign-in, it's most likely out of reach, and there's nothing to compare. A single packet that got lost looks the same, so it's asked once more before it's given up, and has `shortest` seconds at least. `isCompared` tells whether it was measured beside the others.
+    static func quickest(_ urls: [URL], patience: Double = 1.5, shortest: Double = 0.5, accepts: @escaping @Sendable (PublicInfo) -> Bool = { _ in true },
+                         knows: @escaping @Sendable (URL) async -> Bool? = { _ in true }) async throws -> (info: PublicInfo, url: URL, strangers: [URL], isCompared: Bool) {
+        func only() async throws -> (PublicInfo, URL, [URL], Bool) { let found = try await reach(urls, accepts: accepts); return (found.info, found.url, [], found.url == urls[0]) }
         guard urls.count > 1 else { return try await only() }
         typealias Answer = (index: Int, info: PublicInfo, seconds: Double)
-        let strangers = OSAllocatedUnfairLock(initialState: Set<Int>())
-        let answers = await withTaskGroup(of: Answer?.self) { group in
-            for (index, url) in urls.enumerated() {
-                group.addTask {
-                    let client = JellyfinClient(base: url)
-                    var best: Answer?
-                    // The first request also has to connect, which says little about the ones after it.
-                    for _ in 0 ..< 4 {
-                        let start = ContinuousClock.now
-                        guard let info = try? await client.publicInfo(), accepts(info) else { return best }
-                        let seconds = start.duration(to: .now) / .seconds(1)
-                        if best == nil {
-                            let isKnown = await knows(url)
-                            if isKnown == false { strangers.withLock { _ = $0.insert(index) } }
-                            guard isKnown == true else { return nil }
-                        }
-                        if seconds < best?.seconds ?? .infinity { best = (index, info, seconds) }
+        enum Event: Sendable { case heard, known(Answer), done(Answer?), askAgain, silence, patienceOver }
+        let strangers = OSAllocatedUnfairLock(initialState: Set<Int>()), began = ContinuousClock.now
+        let (events, tell) = AsyncStream.makeStream(of: Event.self)
+        @Sendable func measure(_ index: Int, _ url: URL) async -> Answer? {
+            let client = JellyfinClient(base: url)
+            var best: Answer?
+            // The first request also has to connect, which says little about the ones after it.
+            for _ in 0 ..< 4 {
+                let start = ContinuousClock.now
+                guard let info = try? await client.publicInfo(), accepts(info) else { return best }
+                let seconds = start.duration(to: .now) / .seconds(1)
+                if best == nil {
+                    if index == 0 { tell.yield(.heard) }
+                    let isKnown = await knows(url)
+                    if isKnown == false { strangers.withLock { _ = $0.insert(index) } }
+                    guard isKnown == true else { return nil }
+                    tell.yield(.known((index, info, seconds)))
+                }
+                if seconds < best?.seconds ?? .infinity { best = (index, info, seconds) }
+            }
+            return best
+        }
+        let answers = await withTaskGroup(of: Void.self) { group -> [Answer] in
+            defer { group.cancelAll() }
+            func tellLater(_ event: Event, after seconds: Double) { group.addTask { try? await Task.sleep(for: .seconds(seconds)); tell.yield(event) } }
+            for (index, url) in urls.enumerated() { group.addTask { tell.yield(.done(await measure(index, url))) } }
+            var known: [Answer] = [], found: [Answer] = [], waiting = urls.count, isHeard = false
+            for await event in events {
+                switch event {
+                case .heard: isHeard = true
+                case .known(let answer):
+                    known.append(answer)
+                    guard known.count == 1, !isHeard else { continue }
+                    // Half as long again as this one took is enough for one that's there, on a slow line too.
+                    let took = began.duration(to: .now) / .seconds(1)
+                    tellLater(.askAgain, after: 0.25 - took)
+                    tellLater(.silence, after: max(shortest - took, 0.25, min(1.5, took / 2)))
+                case .askAgain:
+                    if !isHeard { group.addTask { if let info = try? await JellyfinClient.publicInfo(at: urls[0]), accepts(info) { tell.yield(.heard) } } }
+                // The first time an answer takes also has the connecting in it, so it only counts for one that isn't done.
+                case .silence: if !isHeard { return known.map { answer in found.first { $0.index == answer.index } ?? answer } }
+                case .done(let answer):
+                    waiting -= 1
+                    if let answer {
+                        // One that takes much longer than this isn't the quickest.
+                        if found.isEmpty { tellLater(.patienceOver, after: patience) }
+                        found.append(answer)
                     }
-                    return best
+                    if waiting == 0 { return found }
+                case .patienceOver: return found
                 }
             }
-            var found: [Answer] = [], waiting = urls.count
-            while let next = await group.next() {
-                if let next, next.index < 0 { break }
-                waiting -= 1
-                if let next {
-                    // One that takes much longer than this isn't the quickest.
-                    if found.isEmpty { group.addTask { try? await Task.sleep(for: .seconds(patience)); return (-1, next.info, 0) } }
-                    found.append(next)
-                }
-                if waiting == 0 { break }
-            }
-            group.cancelAll()
             return found
         }
         guard let best = answers.min(by: { $0.seconds < $1.seconds }) else { return try await only() }
         let others = strangers.withLock { $0 }.sorted().map { urls[$0] }
-        if let current = answers.first(where: { $0.index == 0 }), current.seconds < max(best.seconds * 1.5, best.seconds + 0.005) { return (current.info, urls[0], others) }
-        return (best.info, urls[best.index], others)
+        let chosen = answers.sorted { $0.index < $1.index }.first { $0.seconds < max(best.seconds * 1.5, best.seconds + 0.005) } ?? best
+        return (chosen.info, urls[chosen.index], others, others.contains(urls[0]) || answers.contains { $0.index == 0 })
     }
 
     /// Turns whatever was typed into addresses worth trying, most likely first.

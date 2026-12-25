@@ -14,6 +14,8 @@ struct Account: Codable, Hashable, Identifiable, Sendable {
     var otherURLs: [URL]?
     /// Whether opening this account on this device asks for a passcode.
     var hasPasscode: Bool?
+    /// What this person has set on the server for the lists, as it was the last time. See `AppModel.listSettings`.
+    var listSettings: [String]?
 
     var id: String { serverID + "/" + userID }
 }
@@ -36,6 +38,9 @@ final class Accounts {
     var locked: Account?
     /// Set while an account waits for its password, because the server doesn't take its sign-in anymore.
     var expired: Account?
+
+    /// The address that was left because it said nothing, or too little to compare it. It may only have been slow, so this stays until it has answered or nobody asks again.
+    @ObservationIgnored var leftInDoubt: URL?
 
     private let defaults: UserDefaults
     @ObservationIgnored private var lastID: String?
@@ -115,17 +120,20 @@ final class Accounts {
     @discardableResult
     func refresh() async -> [URL] {
         guard let asked = current, let client else { return [] }
-        let id = asked.serverID, token = client.token
-        let found = try? await Discovery.quickest([asked.serverURL] + (asked.otherURLs ?? []), accepts: { $0.id == id }, knows: { url in
+        let id = asked.serverID, token = client.token, others = asked.otherURLs ?? []
+        // One that was left in doubt goes first, so it's taken back when it's about as quick. The other one works meanwhile, so it gets more time to answer.
+        let left = others.first { $0 == leftInDoubt }
+        let found = try? await Discovery.quickest([left, asked.serverURL].compactMap { $0 } + others.filter { $0 != left }, shortest: left == nil ? 0.5 : 2, accepts: { $0.id == id }, knows: { url in
             await JellyfinClient(base: url, token: token, userID: asked.userID, version: asked.serverVersion).isSignedIn()
         })
-        // Another answer can have come first, or someone changed the addresses meanwhile.
-        guard let (info, url, strangers) = found, var account = current, account.id == asked.id, account.serverURL == asked.serverURL, account.otherURLs == asked.otherURLs, self.client?.token == token else { return [] }
+        // Another answer can have come first, or someone changed the addresses meanwhile. A look that was cut short hasn't heard everyone.
+        guard !Task.isCancelled, let (info, url, strangers, isCompared) = found, var account = current, account.id == asked.id, account.serverURL == asked.serverURL, account.otherURLs == asked.otherURLs, self.client?.token == token else { return [] }
         let changed = url != account.serverURL || info.version != account.serverVersion
         if url != account.serverURL {
             account.otherURLs = ((account.otherURLs ?? []) + [account.serverURL]).filter { $0 != url }
             account.serverURL = url
         }
+        leftInDoubt = isCompared ? nil : left ?? asked.serverURL
         if !strangers.isEmpty { account.otherURLs?.removeAll { strangers.contains($0) } }
         account.serverVersion = info.version ?? account.serverVersion
         account.serverName = info.serverName ?? account.serverName
