@@ -21,6 +21,78 @@ private let binaryTargets: [Target] = android ? [] : [
     ),
 ]
 
+private let coreTargets: [Target] = [
+    .target(
+        name: "CMPV",
+        dependencies: playback,
+        path: "Sources/CMPV",
+        publicHeadersPath: "include",
+        linkerSettings: android ? [.linkedLibrary("mpv")] : []
+    ),
+    .target(
+        name: "MPVCore",
+        dependencies: ["CMPV"],
+        path: "Sources/MPVCore",
+        exclude: android ? ["PrivacyInfo.xcprivacy"] : [],
+        resources: android ? [] : [.process("PrivacyInfo.xcprivacy")]
+    ),
+]
+
+private let platformTargets: [Target] = android ? [
+    .target(name: "MPVCoreAndroid", dependencies: ["MPVCore", "CMPV"], path: "Sources/MPVCoreAndroid"),
+] : [
+    .target(
+        name: "MPVUI",
+        dependencies: playback + [
+            "MPVCore",
+            .target(name: "_MPVUIPictureInPicture", condition: .when(platforms: [.macOS])),
+        ],
+        path: "Sources",
+        exclude: ["MPVCore", "MPVCoreAndroid", "CMPV", "Player/PictureInPicture/_MPVUIPictureInPicture"],
+        sources: ["Engine", "Models", "Player", "Views", "MPVCoreExports.swift"],
+        resources: [.process("PrivacyInfo.xcprivacy")],
+        linkerSettings: [
+            .linkedFramework("AVFoundation"),
+            .linkedFramework("AVKit"),
+            .linkedFramework("CoreImage"),
+            .linkedFramework("AudioToolbox"),
+            .linkedFramework("CoreAudio"),
+            .linkedFramework("CoreFoundation"),
+            .linkedFramework("CoreGraphics"),
+            .linkedFramework("CoreMedia"),
+            .linkedFramework("CoreText"),
+            .linkedFramework("CoreVideo"),
+            .linkedFramework("Foundation"),
+            .linkedFramework("IOSurface"),
+            .linkedFramework("Metal"),
+            .linkedFramework("QuartzCore"),
+            .linkedFramework("Security"),
+            .linkedFramework("VideoToolbox"),
+            .linkedFramework("AppKit", .when(platforms: [.macOS])),
+            .linkedFramework("OpenGL", .when(platforms: [.macOS])),
+            .linkedFramework("IOKit", .when(platforms: [.macOS])),
+            .linkedFramework("UIKit", .when(platforms: [.iOS, .tvOS, .visionOS])),
+            .linkedLibrary("bz2"),
+            .linkedLibrary("iconv"),
+            .linkedLibrary("expat"),
+            .linkedLibrary("resolv"),
+            .linkedLibrary("xml2"),
+            .linkedLibrary("z"),
+            .linkedLibrary("c++"),
+        ]
+    ),
+    .target(
+        name: "_MPVUIPictureInPicture",
+        path: "Sources/Player/PictureInPicture/_MPVUIPictureInPicture",
+        publicHeadersPath: "include",
+        linkerSettings: [.linkedFramework("AppKit", .when(platforms: [.macOS]))]
+    ),
+]
+
+private let player: Product = android
+    ? .library(name: "MPVCoreAndroid", type: .dynamic, targets: ["MPVCoreAndroid"])
+    : .library(name: "MPVUI", targets: ["MPVUI"])
+
 let package = Package(
     name: "MPVUI",
     platforms: [
@@ -28,80 +100,7 @@ let package = Package(
         .macOS(.v15),
         .tvOS(.v18),
     ],
-    products: [.library(name: "MPVCore", targets: ["MPVCore"])] + (android ? [.library(
-        name: "MPVCoreAndroid",
-        type: .dynamic,
-        targets: ["MPVCoreAndroid"]
-    )] : []) + (android ? [] : [
-        .library(
-            name: "MPVUI",
-            targets: ["MPVUI"]
-        ),
-    ]),
-    dependencies: [],
-    targets: [
-        .target(
-            name: "CMPV",
-            dependencies: playback,
-            path: "Sources/CMPV",
-            publicHeadersPath: "include",
-            linkerSettings: android ? [.linkedLibrary("mpv")] : []
-        ),
-        .target(
-            name: "MPVCore",
-            dependencies: ["CMPV"],
-            path: "Sources/MPVCore",
-            exclude: android ? ["PrivacyInfo.xcprivacy"] : [],
-            resources: android ? [] : [.process("PrivacyInfo.xcprivacy")]
-        ),
-    ] + (android ? [.target(name: "MPVCoreAndroid", dependencies: ["MPVCore", "CMPV"], path: "Sources/MPVCoreAndroid")] : []) +
-        (android ? [] : [
-            .target(
-                name: "MPVUI",
-                dependencies: playback + [
-                    "MPVCore",
-                    .target(name: "_MPVUIPictureInPicture", condition: .when(platforms: [.macOS])),
-                ],
-                path: "Sources",
-                exclude: ["MPVCore", "MPVCoreAndroid", "CMPV", "Player/PictureInPicture/_MPVUIPictureInPicture"],
-                sources: ["Engine", "Models", "Player", "Views", "MPVCoreExports.swift"],
-                resources: [.process("PrivacyInfo.xcprivacy")],
-                linkerSettings: [
-                    .linkedFramework("AVFoundation"),
-                    .linkedFramework("AVKit"),
-                    .linkedFramework("CoreImage"),
-                    .linkedFramework("AudioToolbox"),
-                    .linkedFramework("CoreAudio"),
-                    .linkedFramework("CoreFoundation"),
-                    .linkedFramework("CoreGraphics"),
-                    .linkedFramework("CoreMedia"),
-                    .linkedFramework("CoreText"),
-                    .linkedFramework("CoreVideo"),
-                    .linkedFramework("Foundation"),
-                    .linkedFramework("IOSurface"),
-                    .linkedFramework("Metal"),
-                    .linkedFramework("QuartzCore"),
-                    .linkedFramework("Security"),
-                    .linkedFramework("VideoToolbox"),
-                    .linkedFramework("AppKit", .when(platforms: [.macOS])),
-                    .linkedFramework("OpenGL", .when(platforms: [.macOS])),
-                    .linkedFramework("IOKit", .when(platforms: [.macOS])),
-                    .linkedFramework("UIKit", .when(platforms: [.iOS, .tvOS, .visionOS])),
-                    .linkedLibrary("bz2"),
-                    .linkedLibrary("iconv"),
-                    .linkedLibrary("expat"),
-                    .linkedLibrary("resolv"),
-                    .linkedLibrary("xml2"),
-                    .linkedLibrary("z"),
-                    .linkedLibrary("c++"),
-                ]
-            ),
-            .target(
-                name: "_MPVUIPictureInPicture",
-                path: "Sources/Player/PictureInPicture/_MPVUIPictureInPicture",
-                publicHeadersPath: "include",
-                linkerSettings: [.linkedFramework("AppKit", .when(platforms: [.macOS]))]
-            ),
-        ]) + binaryTargets,
+    products: [.library(name: "MPVCore", targets: ["MPVCore"]), player],
+    targets: coreTargets + platformTargets + binaryTargets,
     swiftLanguageModes: [.v6]
 )
