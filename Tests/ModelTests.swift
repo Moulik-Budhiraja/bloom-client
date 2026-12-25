@@ -354,6 +354,42 @@ final class ServerTests: XCTestCase {
         return defaults
     }
 
+    /// Its downloads go on while the phone is locked, but nobody gets to see it without the passcode.
+    @MainActor func testAnAccountBehindAPasscodeStaysClosed() async throws {
+        let own = try server("Own", takes: "mine"), gone = URL(string: "http://192.0.2.1:8096")!, defaults = try account(gone, [own.url], in: "tests.locked")
+        Accounts(defaults: defaults).setPasscode("1234")
+        let accounts = Accounts(defaults: defaults), locked = try XCTUnwrap(accounts.locked)
+        XCTAssertNil(accounts.current)
+        let strangers = await accounts.refresh()
+        XCTAssertEqual(strangers, [])
+        XCTAssertEqual(accounts.locked?.serverURL, own.url, "it's found wherever the phone is now")
+        let client = try XCTUnwrap(accounts.client(for: locked.id))
+        XCTAssertEqual(client.base, own.url)
+        let isSignedIn = await client.isSignedIn()
+        XCTAssertEqual(isSignedIn, true)
+        XCTAssertNil(accounts.current)
+        XCTAssertNil(accounts.client)
+        XCTAssertNil(accounts.client(for: "someone"))
+        XCTAssertFalse(accounts.unlock("4321"))
+        XCTAssertTrue(accounts.unlock("1234"))
+        XCTAssertEqual(accounts.current?.serverURL, own.url)
+        accounts.signOut(try XCTUnwrap(accounts.current))
+    }
+
+    /// Someone else's downloads go on with their own sign-in, which has to know where the server is now.
+    @MainActor func testEveryoneOnTheServerMovesAlong() async throws {
+        let own = try server("Own", takes: "mine"), gone = URL(string: "http://192.0.2.1:8096")!, defaults = try account(gone, [own.url], in: "tests.others"), accounts = Accounts(defaults: defaults)
+        let first = try XCTUnwrap(accounts.current), info = try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"\#(serverID)","Version":"12.1.0"}"#.utf8))
+        accounts.add(try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"mine","User":{"Id":"v","Name":"Other"}}"#.utf8)), info: info, url: gone, others: [own.url])
+        XCTAssertEqual(accounts.client(for: first.id)?.base, gone)
+        await accounts.refresh()
+        XCTAssertEqual(accounts.current?.serverURL, own.url)
+        XCTAssertNotEqual(accounts.current?.id, first.id)
+        XCTAssertEqual(accounts.client(for: first.id)?.base, own.url)
+        XCTAssertEqual(accounts.all.first { $0.id == first.id }?.otherURLs, [gone])
+        for account in accounts.all { accounts.signOut(account) }
+    }
+
     @MainActor func testACopyOfTheServerIsNotMistakenForIt() async throws {
         // The copy has the same ID and is quicker, but knows nothing of the sign-in.
         let copy = try server("Copy", takes: "other"), own = try server("Own", takes: "mine")
