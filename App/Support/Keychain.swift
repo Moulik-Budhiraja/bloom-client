@@ -19,13 +19,21 @@ enum Keychain {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
     }
 
-    static func read(_ account: String) -> String? {
+    static func read(_ account: String) -> String? { find(account).value }
+
+    /// What's kept, or whether it can't be read just now because the phone is locked.
+    static func find(_ account: String) -> (value: String?, isLocked: Bool) {
         var query = query(account)
         query[kSecReturnData as String] = true
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
-        return String(decoding: data, as: UTF8.self)
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return ((status == errSecSuccess ? result as? Data : nil).map { String(decoding: $0, as: UTF8.self) }, status == errSecInteractionNotAllowed)
     }
+
+    #if os(iOS)
+    /// Downloads go on while the phone is locked, and need the sign-in for it. Everything else stays locked with the phone.
+    static func keepReadable(_ account: String) { SecItemUpdate(query(account) as CFDictionary, [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock] as CFDictionary) }
+    #endif
 
     @discardableResult
     static func write(_ value: String?, _ account: String) -> Bool {

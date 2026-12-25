@@ -96,24 +96,44 @@ final class Accounts {
         return hash.base64EncodedString()
     }
 
+    /// The account whose sign-in couldn't be read yet.
+    @ObservationIgnored private var waiting: Account?
+    /// Opens it once the phone has been unlocked.
+    func wake() { if current == nil, locked == nil, let waiting { activate(waiting) } }
+
     private func activate(_ account: Account) {
-        guard let token = Keychain.read("token/" + account.id) else {
+        let found = Keychain.find("token/" + account.id)
+        waiting = found.isLocked ? account : nil
+        guard let token = found.value else {
+            // The system can start the app while the phone is locked.
+            if found.isLocked { return }
             // The token is gone, so send the person back to sign in.
             current = nil
             client = nil
             expired = account
             return
         }
+        #if os(iOS)
+        Keychain.keepReadable("token/" + account.id)
+        #endif
         expired = nil
         current = account
         client = JellyfinClient(base: account.serverURL, token: token, userID: account.userID, version: account.serverVersion)
         defaults.set(account.id, forKey: "currentAccount")
     }
 
+    /// Reaches the server for someone without opening their account, to go on with what they began.
+    func client(for id: String) -> JellyfinClient? {
+        if id == current?.id { return client }
+        guard let account = all.first(where: { $0.id == id }), let token = Keychain.find("token/" + id).value else { return nil }
+        return JellyfinClient(base: account.serverURL, token: token, userID: account.userID, version: account.serverVersion)
+    }
+
     func update(_ account: Account) {
         guard let index = all.firstIndex(where: { $0.id == account.id }) else { return }
         all[index] = account
         if current?.id == account.id { current = account }
+        if locked?.id == account.id { locked = account }
         save()
     }
 
@@ -121,7 +141,7 @@ final class Accounts {
     /// - Returns: The addresses it gave up, because a different copy of the server answers there.
     @discardableResult
     func refresh() async -> [URL] {
-        guard let asked = current, let client else { return [] }
+        guard let asked = current ?? locked, let client = client(for: asked.id) else { return [] }
         let id = asked.serverID, token = client.token, others = asked.otherURLs ?? []
         // One that was left in doubt goes first, so it's taken back when it's about as quick. The other one works meanwhile, so it gets more time to answer.
         let left = others.first { $0 == leftInDoubt }
@@ -129,7 +149,7 @@ final class Accounts {
             await JellyfinClient(base: url, token: token, userID: asked.userID, version: asked.serverVersion).isSignedIn()
         })
         // Another answer can have come first, or someone changed the addresses meanwhile. A look that was cut short hasn't heard everyone.
-        guard !Task.isCancelled, let (info, url, strangers, isCompared) = found, var account = current, account.id == asked.id, account.serverURL == asked.serverURL, account.otherURLs == asked.otherURLs, self.client?.token == token else { return [] }
+        guard !Task.isCancelled, let (info, url, strangers, isCompared) = found, var account = current ?? locked, account.id == asked.id, account.serverURL == asked.serverURL, account.otherURLs == asked.otherURLs, self.client(for: account.id)?.token == token else { return [] }
         let changed = url != account.serverURL || info.version != account.serverVersion
         if url != account.serverURL {
             account.otherURLs = ((account.otherURLs ?? []) + [account.serverURL]).filter { $0 != url }
@@ -140,6 +160,14 @@ final class Accounts {
         account.serverVersion = info.version ?? account.serverVersion
         account.serverName = info.serverName ?? account.serverName
         update(account)
+        // The others on this server have moved along with it.
+        for var other in all where other.id != account.id && other.serverID == id && other.serverURL != url && other.otherURLs?.contains(url) == true {
+            other.otherURLs = (other.otherURLs ?? []).filter { $0 != url } + [other.serverURL]
+            other.serverURL = url
+            update(other)
+        }
+        // One that waits for its passcode stays closed.
+        guard current != nil else { return [] }
         if changed { activate(account) }
         return strangers
     }
