@@ -94,7 +94,7 @@ export function App() {
     const now = playback.item.value, name = playback.showsPlayer.value && now ? title(now) : current.value ? pageTitle.value : ''
     document.title = name ? `${name} · Bloom` : 'Bloom'
   })
-  useSignalEffect(() => { if (isCovered.value) closeMenu() })
+  useSignalEffect(() => { if (isCovered.value || !client.value) closeMenu() })
   useSignalEffect(() => { if (!client.value) return; const timer = setTimeout(fetchLater, 6000); return () => clearTimeout(timer) })
   if (!client.value) return <>{locked.value ? <PasscodePage key={locked.value.userId} /> : <SignInPage key={expired.value?.userId} />}<NoticeLine /><MenuLayer /></>
   return (

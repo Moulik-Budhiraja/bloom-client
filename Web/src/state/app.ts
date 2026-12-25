@@ -183,16 +183,18 @@ const setData = (item: Item, data: UserData | undefined) => {
   userData.value = all
 }
 const notSaved = () => show("The server didn't save that.")
+/** Whether the person who began something is still here once it's done. */
+const isStill = (owner: Client | null) => owner?.userId === client.value?.userId
 
 export async function setPlayed(played: boolean, item: Item) {
-  const before = dataOf(item)
+  const before = dataOf(item), owner = client.value
   setData(item, { ...before, Played: played, PlaybackPositionTicks: 0, PlayedPercentage: undefined, UnplayedItemCount: played ? 0 : before?.UnplayedItemCount })
-  try { await client.value?.setPlayed(played, item.Id); libraryChanged() } catch { setData(item, before); notSaved() }
+  try { await owner?.setPlayed(played, item.Id); libraryChanged() } catch { if (isStill(owner)) { setData(item, before); notSaved() } }
 }
 export async function setFavorite(favorite: boolean, item: Item) {
-  const before = dataOf(item)
+  const before = dataOf(item), owner = client.value
   setData(item, { ...before, IsFavorite: favorite })
-  try { await client.value?.setFavorite(favorite, item.Id); store.expire() } catch { setData(item, before); notSaved() }
+  try { await owner?.setFavorite(favorite, item.Id); store.expire() } catch { if (isStill(owner)) { setData(item, before); notSaved() } }
 }
 
 // MARK: Taking things out of the rows on the home page
@@ -210,7 +212,7 @@ export const withdrawing = (item: Item, row: HomeRow): Action[] => [{ title: `Re
 
 function withdraw(item: Item, row: HomeRow) {
   // What's left of a half-watched episode would only move over to the row below.
-  const hides = row === 'Next up' || item.Type === 'Episode', before = dataOf(item)
+  const hides = row === 'Next up' || item.Type === 'Episode', before = dataOf(item), owner = client.value
   const clears = row !== 'Next up'
   if (clears) { withdrawn.value = [...withdrawn.value, { item: item.Id, row }]; setData(item, { ...before, PlaybackPositionTicks: 0, PlayedPercentage: undefined }) }
   // What's hidden needs nothing more, and comes back by itself when its show is watched.
@@ -220,12 +222,12 @@ function withdraw(item: Item, row: HomeRow) {
     if (clears) setData(item, before)
     if (hides) remembered.unhide(item)
   }
-  const clearing = clears ? client.value?.setPosition(0, item.Id).then(() => { libraryChanged(); return true }, () => { restore(); notSaved(); return false }) : null
+  const clearing = clears ? owner?.setPosition(0, item.Id).then(() => { libraryChanged(); return true }, () => { if (isStill(owner)) { restore(); notSaved() } return false }) : null
   show(`Removed from ${row}`, [{
     title: 'Undo', run: async () => {
       restore()
       if (!clearing || !await clearing) return
-      try { await client.value?.setPosition(before?.PlaybackPositionTicks ?? 0, item.Id); libraryChanged() } catch { notSaved() }
+      try { await owner?.setPosition(before?.PlaybackPositionTicks ?? 0, item.Id); libraryChanged() } catch { if (isStill(owner)) notSaved() }
     },
   }], 7)
 }
@@ -257,7 +259,7 @@ export function actionsFor(item: Item, { onPage = false, plays = false, extra = 
   const sources = item.MediaSources ?? []
   if (sources.length > 1) list.push({ title: 'Versions', children: versionNames(sources).map((name, i) => ({ title: name, run: () => play(item, { source: sources[i].Id }) })) })
   if (isMedia) {
-    const queueable = async () => { const all = (await inside(item)).filter((one) => !isLookedAt(one)); if (!all.length) show("There's nothing to play here."); return all }
+    const owner = client.value, queueable = async () => { const all = (await inside(item)).filter((one) => !isLookedAt(one)); if (!all.length && isStill(owner)) show("There's nothing to play here."); return all }
     if (playback.isActive.value) add('Play next', async () => playback.playNext(await queueable()))
     add('Add to queue', async () => playback.addToQueue(await queueable()))
   }
@@ -302,8 +304,11 @@ const setChoices = (items: Item[]): Action[] => [...collections.value.map((set) 
 
 /** What's in an item, or the item itself. */
 async function inside(item: Item): Promise<Item[]> {
-  if (!client.value) return []
-  return item.IsFolder || isPlayableFolder(item) ? contents(client.value, item).catch(() => []) : [item]
+  const owner = client.value
+  if (!owner) return []
+  if (!item.IsFolder && !isPlayableFolder(item)) return [item]
+  const found = await contents(owner, item).catch(() => [])
+  return isStill(owner) ? found : []
 }
 
 /** Plays several things one after the other, with everything in each. */
@@ -391,8 +396,8 @@ export const devices = {
   target: signal<RemoteSession | null>(null),
   timer: 0,
   async refresh() {
-    const found = await client.value?.sessions().catch(() => null)
-    if (!found) return
+    const owner = client.value, found = await owner?.sessions().catch(() => null)
+    if (!found || !isStill(owner)) return
     this.available.value = found
     const id = this.target.value?.Id
     if (id) this.target.value = found.find((one) => one.Id === id) ?? this.target.value
@@ -509,6 +514,8 @@ async function connect() {
     playback.leave()
     devices.choose(null)
     store.clear()
+    // An Undo or a question from before would be about the wrong person's things. What only says something can stay.
+    if (notice.value?.answers.length || notice.value?.submit) dismissNotice()
     batch(() => { devices.available.value = []; libraries.value = []; playlists.value = []; collections.value = []; userData.value = {}; withdrawn.value = []; selection.value = []; user.value = null; isOffline.value = false; knowsLibraries.value = false })
     // The first page may have been asked for by its address.
     if (openedFor !== null && account) restart()
@@ -641,7 +648,7 @@ async function obey(name: string | undefined, values: Record<string, string>) {
     case 'SetShuffleQueue': case 'SetPlaybackOrder': if (((value('ShuffleMode') ?? value('PlaybackOrder')) === 'Shuffle') !== playback.isShuffled.value) playback.toggleShuffle(); break
     case 'ToggleFullscreen': playback.toggleFullScreen(); break
     case 'DisplayMessage': { const text = value('Text'); if (text) show(text); break }
-    case 'DisplayContent': { const id = value('ItemId'), item = id ? await client.value?.item(id).catch(() => null) : null; if (item) leaveLayers().then(() => open(item)); break }
+    case 'DisplayContent': { const id = value('ItemId'), owner = client.value, item = id ? await owner?.item(id).catch(() => null) : null; if (item && isStill(owner)) leaveLayers().then(() => open(item)); break }
     case 'GoHome': go({ page: 'home' }); break
     case 'GoToSearch': go({ page: 'search' }); break
     default:
