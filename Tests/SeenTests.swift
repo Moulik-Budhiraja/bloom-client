@@ -7,13 +7,17 @@ import XCTest
     /// What the server does with some of the requests.
     private final class Trouble: @unchecked Sendable {
         private let lock = NSLock()
-        private var parts: [String] = [], seconds = 0.0
+        private var parts: [String] = [], seconds = 0.0, more = 0.0
         var failing: [String] { get { lock.withLock { parts } } set { lock.withLock { parts = newValue } } }
         /// How long it takes to describe a title.
         var delay: Double { get { lock.withLock { seconds } } set { lock.withLock { seconds = newValue } } }
+        /// And everything else on its page.
+        var rest: Double { get { lock.withLock { more } } set { lock.withLock { more = newValue } } }
     }
 
     private var model: AppModel!
+    /// What's on the screen now, as a picture.
+    private var look: (() -> CGImage?)?
     private var server: FakeServer!
     private let trouble = Trouble()
     /// A new one each time, because pages and pictures stay on the disk.
@@ -21,6 +25,8 @@ import XCTest
 
     override func setUp() async throws {
         let context = CGContext(data: nil, width: 40, height: 20, bitsPerComponent: 8, bytesPerRow: 160, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 40, height: 20))
         let file = NSMutableData(), destination = CGImageDestinationCreateWithData(file, "public.png" as CFString, 1, nil)!
         CGImageDestinationAddImage(destination, context.makeImage()!, nil)
         CGImageDestinationFinalize(destination)
@@ -29,7 +35,7 @@ import XCTest
             let place = request.path + "?" + (request.query["maxWidth"] ?? "")
             if trouble.failing.contains(where: place.contains) { return trouble.delay > 0 ? .late("", seconds: trouble.delay) : .status(500) }
             if request.path.contains("/Images/") { return .data(picture) }
-            guard let id = request.path.split(separator: "/").last.map(String.init), id.hasPrefix("film-") else { return .json(#"{"Items":[]}"#) }
+            guard let id = request.path.split(separator: "/").last.map(String.init), id.hasPrefix("film-") else { return .late(#"{"Items":[]}"#, seconds: trouble.rest) }
             return .late(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie","BackdropImageTags":["\#(tag)"],"ImageTags":{"Primary":"\#(tag)","Logo":"\#(tag)"}}"#, seconds: trouble.delay)
         }
         let defaults = UserDefaults(suiteName: "tests.seen")!
@@ -43,6 +49,7 @@ import XCTest
     }
 
     override func tearDown() async throws {
+        ahead.rest(false)
         model.accounts.signOut(model.accounts.current!)
         model = nil
         server = nil
@@ -55,6 +62,10 @@ import XCTest
         film.imageTags = ["Primary": user, "Logo": user]
         return film
     }
+    private func small(_ number: Int) -> URL { Artwork.behindAtFirst(film(number), client: model.client!)! }
+    private func isKept(_ number: Int) -> Bool { PageStore.shared.has(PageRequest.detail("film-\(number)", user: user).key) }
+    /// These films, each on one card.
+    private func once(_ numbers: some Sequence<Int>) -> [String: Int] { Dictionary(uniqueKeysWithValues: numbers.map { ("film-\($0)", 1) }) }
     /// The films whose pages were asked for, in that order.
     private var pages: [Int] { server.requests.compactMap { $0.path.contains("/Images/") ? nil : $0.path.split(separator: "/").last.flatMap { $0.hasPrefix("film-") ? Int($0.dropFirst(5)) : nil } } }
     /// How wide the pictures were that were asked for to go behind a film's page.
@@ -62,7 +73,7 @@ import XCTest
     /// Until nothing new has been asked for in a while.
     private func quiet() async throws {
         var count = -1
-        while count != server.requests.count { count = server.requests.count; try await Task.sleep(for: .seconds(0.6 + trouble.delay)) }
+        while count != server.requests.count { count = server.requests.count; try await Task.sleep(for: .seconds(0.6 + trouble.delay + trouble.rest)) }
     }
     /// It gets there, however busy the computer is, and nothing comes after it.
     private func ends<Value: Equatable>(_ value: @autoclosure () -> Value, _ end: Value, line: UInt = #line) async throws {
@@ -106,11 +117,11 @@ import XCTest
         for number in 1 ... 2 { ahead.shown(film(number)) }
         _ = await eventually { !self.pages.isEmpty && !self.backdrops(2).isEmpty }
         try await quiet()
-        XCTAssertFalse(PageStore.shared.has(PageRequest.detail("film-1", user: user).key))
+        XCTAssertFalse(isKept(1))
         trouble.failing = []
         for number in 1 ... 2 { ahead.hidden(film(number)); ahead.shown(film(number)) }
         try await ends(backdrops(1), ["960"])
-        XCTAssertTrue(PageStore.shared.has(PageRequest.detail("film-1", user: user).key))
+        XCTAssertTrue(isKept(1))
         try await ends(backdrops(2), ["960", "960"])
         // Nothing that did arrive is asked for again.
         let count = server.requests.count
@@ -162,14 +173,33 @@ import XCTest
         XCTAssertEqual(backdrops(4), [])
     }
 
+    /// A page has its film first and the rest a moment later.
+    func testNoHalfPageIsKeptWhenThePointerLeaves() async throws {
+        trouble.rest = 1
+        ahead.point(at: film(1), true)
+        let isHalf = await eventually { self.server.requests.contains { $0.path.hasSuffix("film-1/Collections") } }
+        XCTAssertTrue(isHalf)
+        ahead.point(at: film(1), false)
+        try await quiet()
+        XCTAssertFalse(isKept(1))
+        ahead.point(at: film(1), true)
+        try await ends(isKept(1), true)
+    }
+
     func testTheWholePictureIsOnItsWayAsATitleOpens() async throws {
         ahead.shown(film(1))
-        try await ends(ImageLoader.cached(Artwork.behindAtFirst(film(1), client: model.client!)!) != nil, true)
-        ahead.opening(film(1))
+        try await ends(backdrops(1), ["960"])
+        model.open(film(1))
         // What shows first would have to share the line with it here.
         ahead.opening(film(2))
         try await ends(backdrops(1), ["960", "3840"])
         XCTAssertEqual(backdrops(2), [])
+        // It doesn't matter whether the small one is in memory or only on the disk, as it is for the home page's rows.
+        ahead.further([film(4)], .poster, width: 400, pages: true)
+        try await ends(backdrops(4), ["960"])
+        XCTAssertNil(ImageLoader.cached(small(4)))
+        ahead.opening(film(4))
+        try await ends(backdrops(4), ["960", "3840"])
         // On a mobile connection the page's pictures aren't there ahead of time, and neither is this one.
         ahead.shown(film(3))
         try await ends(backdrops(3), ["960"])
@@ -229,17 +259,20 @@ import XCTest
     private func show(_ stage: Stage, _ view: some View, _ work: () async throws -> Void) async throws {
         let size = CGSize(width: 700, height: 1000)
         let whole = Page(stage: stage) { view }.environment(\.metrics, Metrics(width: size.width, height: size.height)).environment(model).frame(width: size.width, height: size.height)
+        defer { look = nil }
         #if os(macOS)
         let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: whole)
         window.contentView?.layoutSubtreeIfNeeded()
+        look = { window.contentView.flatMap { view in view.bitmapImageRepForCachingDisplay(in: view.bounds).map { view.cacheDisplay(in: view.bounds, to: $0); return $0 } }?.cgImage }
         #else
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(rootView: whole.ignoresSafeArea())
         window.windowLevel = .normal + 1
         window.isHidden = false
+        look = { UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }.cgImage }
         #endif
         try await quiet()
         try await work()
@@ -272,6 +305,8 @@ import XCTest
             XCTAssertLessThan(more.count, 8)
             stage.position.scrollTo(edge: .bottom)
             try await ends(rows().contains(9), true)
+            // The ones that were on the screen first aren't any longer.
+            XCTAssertEqual(ahead.onScreen.keys.filter { $0.count < "film-10".count }, [])
             XCTAssertEqual(Set(pages).count, pages.count)
         }
     }
@@ -280,31 +315,50 @@ import XCTest
         let stage = Stage()
         stage.isActive = false
         try await show(stage, Rows(stage: stage, film: film)) {
+            XCTAssertEqual(ahead.onScreen, [:])
+            // Another page opens over it while its films are still waiting for their turn.
+            ahead.rest(true)
+            stage.isActive = true
+            try await ends(ahead.onScreen["film-0"], 1)
+            stage.isActive = false
+            try await ends(ahead.onScreen, [:])
+            ahead.rest(false)
+            try await quiet()
             XCTAssertEqual(pages, [])
             stage.isActive = true
             try await ends(pages.contains(0), true)
-            // Another page opens over it while its films are still waiting for their turn.
-            let known = pages.count
-            trouble.delay = 0.4
-            stage.isActive = false
-            try await Task.sleep(for: .milliseconds(100))
-            stage.height = 1000
-            try await quiet()
-            XCTAssertEqual(pages.count, known)
         }
     }
 
-    /// A library that's sorted another way has other films in the same places.
+    /// A library's cards are known by their place. One that's sorted another way has the same films in other places.
+    func testFilmsThatMoveToOtherPlacesStillCount() async throws {
+        let stage = Stage()
+        stage.films = (0 ..< 6).map(film)
+        ahead.rest(true)
+        try await show(stage, Grid(stage: stage)) {
+            try await ends(ahead.onScreen, once(0 ..< 6))
+            stage.films.reverse()
+            try await ends(ahead.onScreen, once(0 ..< 6))
+            // Film 5 goes, and all the others move up.
+            stage.films.removeFirst()
+            try await ends(ahead.onScreen, once(0 ..< 5))
+            ahead.rest(false)
+            try await ends(pages.sorted(), Array(0 ..< 5))
+        }
+    }
+
     func testOtherFilmsInTheSamePlacesTakeOver() async throws {
         let stage = Stage()
         stage.films = (0 ..< 6).map(film)
-        trouble.delay = 0.4
         let grid = Grid(stage: stage)
         try await show(stage, grid) { try await ends(pages.sorted(), Array(0 ..< 6)) }
+        ahead.rest(true)
         try await show(stage, grid) {
-            stage.films = (10 ..< 16).map(film)
-            try await Task.sleep(for: .milliseconds(100))
-            stage.films = (20 ..< 26).map(film)
+            for first in [10, 20] {
+                stage.films = (first ..< first + 6).map(film)
+                try await ends(ahead.onScreen, once(first ..< first + 6))
+            }
+            ahead.rest(false)
             try await ends(pages.dropFirst(6).sorted(), Array(20 ..< 26))
         }
     }
@@ -315,5 +369,51 @@ import XCTest
         try await show(stage, Grid(stage: stage)) { try await ends(ahead.onScreen.count, 6) }
         try await show(stage, Rows(stage: stage, film: film)) { try await ends(ahead.onScreen.isEmpty, false) }
         try await ends(ahead.onScreen, [:])
+    }
+
+    // MARK: Opening one without a connection
+
+    private struct Art: View {
+        let film: Item
+        @State private var frost = Frost()
+        #if os(iOS)
+        @State private var art = ArtModel()
+        var body: some View { Backdrop(item: film, frost: frost, art: art) }
+        #else
+        var body: some View { Backdrop(item: film, frost: frost) }
+        #endif
+    }
+    /// How bright it is near the top of the page, where nothing lies on the art.
+    private var light: Double { look?()?.brightness(in: CGRect(x: 0.4, y: 0.08, width: 0.2, height: 0.04)) ?? -1 }
+
+    /// The small picture is here from when the title was seen, and the whole one can't be had.
+    func testAPageKeepsItsSmallPictureWithoutAConnection() async throws {
+        ahead.shown(film(1))
+        try await ends(backdrops(1), ["960"])
+        trouble.failing = ["Images/Backdrop"]
+        try await show(Stage(), Art(film: film(1))) {
+            let isAsked = await eventually { self.backdrops(1).contains("3840") }
+            XCTAssertTrue(isAsked)
+            try await quiet()
+            XCTAssertGreaterThan(light, 0.9)
+            // The back arrow turns black on it.
+            XCTAssertTrue(model.hasBrightArt)
+        }
+        model.hasBrightArt = false
+        // A title with neither has a dark page, and isn't asked for over and over.
+        try await show(Stage(), Art(film: film(2))) {
+            try await quiet()
+            XCTAssertLessThan(light, 0.2)
+            XCTAssertFalse(model.hasBrightArt)
+            XCTAssertLessThan(backdrops(2).count, 5)
+        }
+        #if os(macOS)
+        // The whole one shows when it's the small one that can't be had.
+        trouble.failing = ["?960"]
+        try await show(Stage(), Art(film: film(3))) {
+            try await ends(model.hasBrightArt, true)
+            XCTAssertGreaterThan(light, 0.9)
+        }
+        #endif
     }
 }

@@ -117,6 +117,8 @@ struct CardView: View {
     @Environment(\.softInk) private var soft
     let card: Card
     let titles: SeenTitles
+    /// This card, whichever title it shows. In a library the cards are known by their place, so a title can move from one to another.
+    @State private var place = UUID()
     @State private var hovering = false
 
     init(_ card: Card, in titles: SeenTitles) { self.card = card; self.titles = titles }
@@ -171,9 +173,9 @@ struct CardView: View {
         .frame(width: card.width)
         .opacity(card.isDim ? 0.5 : 1)
         .onHover { hovering = $0; model.prefetcher.point(at: item, $0) }
-        .onAppear { titles.set(item, at: item.id) }
-        .onDisappear { titles.set(nil, at: item.id) }
-        .onChange(of: item.id) { old, _ in titles.set(nil, at: old); titles.set(item, at: item.id) }
+        .onAppear { titles.set(item, at: place) }
+        .onDisappear { titles.set(nil, at: place) }
+        .onChange(of: item.id) { titles.set(item, at: place) }
         .contextMenu { if card.hasMenu { ItemMenu(items: card.menuItems(model), canSelect: card.canSelect, plays: card.plays && !card.isCurrent, extra: card.extra) } }
         .draggable(item.title)
     }
