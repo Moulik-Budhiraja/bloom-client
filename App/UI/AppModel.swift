@@ -95,6 +95,8 @@ final class AppModel {
     /// Whether anything of the window's own is in the corner of the bar.
     var isFullScreen = !Platform.isMac
     var photo: PhotoShow?
+    /// A picture that was clicked on its page, for as long as it's away from there.
+    var enlarged: Enlarged?
     var book: Item?
     /// The page or chapter that's open in the reader, and how many there are.
     var bookPlace = 0
@@ -302,6 +304,7 @@ final class AppModel {
     func open(_ route: Route) {
         guard page.route != route else { return }
         sizes = nil
+        enlarged = nil
         Stopwatch.begin("open")
         // Before the page goes, or the keyboard comes back along with it.
         if !Platform.isMac { Platform.endEditing() }
@@ -312,13 +315,18 @@ final class AppModel {
     }
 
     func back() {
+        if let enlarged, !enlarged.isLeaving { return shrink() }
         if sizes != nil { return closeSizes() }
         if barMenu != nil { return closeBarMenu() }
         if !selection.isEmpty { return selection = [] }
         guard canGoBack else { return }
         hasBrightArt = false
+        enlarged = nil
         withAnimation(turning) { _ = stack.removeLast() }
     }
+
+    /// Sends the picture that's enlarged back into its place.
+    func shrink() { enlarged?.isLeaving = true }
 
     /// How pages change places: they slide on a phone and fade everywhere else.
     private var turning: Animation { usesTabs ? .spring(response: 0.3, dampingFraction: 1) : Motion.turn }
@@ -407,6 +415,7 @@ final class AppModel {
     func jump(to route: Route) {
         Stopwatch.begin("jump")
         barMenu = nil
+        enlarged = nil
         selection = []
         hasBrightArt = false
         if usesTabs { return jumpInTabs(to: route) }

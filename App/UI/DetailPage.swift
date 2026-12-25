@@ -270,7 +270,7 @@ struct DetailPage: View {
             Spacer(minLength: 0)
             if hasOnlyCover, let client = model.client, let url = Artwork.poster(item, client: client, width: 900), let image = cover ?? ImageLoader.cached(url) {
                 Image(decorative: image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .clipShape(RoundedRectangle(cornerRadius: 8)).enlarges(item.title, url, radius: 8)
                     .frame(maxWidth: metrics.width * (metrics.isTall ? 0.6 : 0.4), maxHeight: metrics.height * 0.42, alignment: .leading).padding(.bottom, 34).transition(.opacity)
             }
             TitleArt(item: item)

@@ -118,8 +118,10 @@ struct PersonPage: View {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
                 AdaptiveStack(alignment: .top, spacing: metrics.gap * 1.6) {
                     if let client = model.client, item.imageTags?["Primary"] != nil {
-                        Picture(url: Artwork.poster(item, client: client, width: 900), alignment: .top)
+                        let url = Artwork.poster(item, client: client, width: 900)
+                        Picture(url: url, alignment: .top)
                             .frame(width: metrics.poster * 1.15, height: metrics.poster * 1.15 * 1.5).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                            .enlarges(item.title, url, isFromTop: true)
                     }
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 8) {

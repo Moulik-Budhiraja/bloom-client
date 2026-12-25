@@ -12,56 +12,25 @@ struct PhotoShow: Equatable {
     }
 }
 
-/// Pinch to zoom and drag to look around. At its own size a drag sideways turns to the next one, on a touch screen.
+/// Zooms and moves around in a picture. At its own size a drag sideways turns to the next one, on a touch screen.
 private struct Zoomable: ViewModifier {
     let page: String
     var doubleTap = true
     let turn: (Int) -> Void
     var tap: (() -> Void)?
     var dismiss: (() -> Void)?
-    @State private var zoom: CGFloat = 1
-    @State private var baseZoom: CGFloat = 1
-    @State private var offset = CGSize.zero
-    @State private var baseOffset = CGSize.zero
-    @State private var size = CGSize.zero
+    @State private var zoom = Zoom()
 
     func body(content: Content) -> some View {
         content
-            .scaleEffect(zoom).offset(offset)
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
-            .contentShape(Rectangle())
-            .gesture(MagnifyGesture().onChanged { zoom = min(8, max(1, baseZoom * $0.magnification)); offset = held(offset) }.onEnded { _ in baseZoom = zoom; baseOffset = offset; if zoom == 1 { reset() } })
-            .simultaneousGesture(DragGesture().onChanged {
-                if zoom > 1 { offset = held(CGSize(width: baseOffset.width + $0.translation.width, height: baseOffset.height + $0.translation.height)) }
-            }.onEnded { drag in
-                baseOffset = offset
-                #if os(iOS)
-                guard zoom == 1 else { return }
-                let (x, y) = (drag.translation.width, drag.translation.height)
-                if abs(x) > abs(y) { if abs(x) > 50 { turn(x < 0 ? 1 : -1) } } else if y > 90 { dismiss?() }
-                #endif
-            })
-            .modifier(Taps(double: doubleTap ? { withAnimation(.easeOut(duration: 0.25)) { if zoom > 1 { reset() } else { zoom = 2.5; baseZoom = 2.5 } } } : nil, single: tap))
-            .onChange(of: page) { reset() }
+            .scaleEffect(zoom.scale).offset(zoom.offset)
+            .modifier(ZoomGestures(zoom: $zoom, doubleTap: doubleTap, dragged: Platform.isMac ? nil : dragged, tap: tap))
+            .onChange(of: page) { zoom = Zoom() }
     }
 
-    /// Keeps the picture from being dragged off the screen.
-    private func held(_ offset: CGSize) -> CGSize {
-        let (x, y) = (size.width * (zoom - 1) / 2, size.height * (zoom - 1) / 2)
-        return CGSize(width: min(x, max(-x, offset.width)), height: min(y, max(-y, offset.height)))
-    }
-    private func reset() { zoom = 1; baseZoom = 1; offset = .zero; baseOffset = .zero }
-
-    private struct Taps: ViewModifier {
-        let double: (() -> Void)?, single: (() -> Void)?
-        func body(content: Content) -> some View {
-            switch (double, single) {
-            case let (double?, single?): content.onTapGesture(count: 2, perform: double).onTapGesture(perform: single)
-            case let (double?, nil): content.onTapGesture(count: 2, perform: double)
-            case let (nil, single?): content.onTapGesture(perform: single)
-            default: content
-            }
-        }
+    private func dragged(_ way: CGSize, _ thrown: CGSize?) {
+        guard thrown != nil else { return }
+        if abs(way.width) > abs(way.height) { if abs(way.width) > 50 { turn(way.width < 0 ? 1 : -1) } } else if way.height > 90 { dismiss?() }
     }
 }
 
