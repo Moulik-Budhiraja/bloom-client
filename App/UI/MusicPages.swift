@@ -114,7 +114,7 @@ struct AlbumPage: View {
                         .enlarges(item.title, url)
                 }
                 VStack(alignment: .leading, spacing: 0) {
-                    PageTitle(item.title)
+                    PageTitle(item.title).textSelection(.enabled)
                     HStack(spacing: 0) {
                         if let artist = item.albumArtists?.first ?? item.artistItems?.first {
                             WordLink(text: artist.name ?? "") { model.open(id: artist.id, name: artist.name, type: "MusicArtist") }.foregroundStyle(Theme.ink)
@@ -211,7 +211,7 @@ struct ArtistPage: View {
                         Picture(url: url).frame(width: size, height: size).clipShape(Circle()).enlarges(item.title, url, radius: size / 2)
                     }
                     VStack(alignment: .leading, spacing: 18) {
-                        PageTitle(item.title)
+                        PageTitle(item.title).textSelection(.enabled)
                         HStack(spacing: 6) {
                             SolidButton(title: "Play", symbol: "play.fill") { model.play(item) }.padding(.trailing, 10)
                             IconButton("shuffle", "Shuffle", size: 19, box: 48) { model.play(item, shuffled: true) }
