@@ -261,16 +261,13 @@ private struct ProgramLine: View {
     let program: Item
     let close: () -> Void
     @State private var full: Item?
+    @State private var hovering = false
 
     var body: some View {
-        let shown = full ?? program, isOn = (program.programStart ?? .distantFuture) <= .now && (program.programEnd ?? .distantPast) > .now
+        let isOn = (program.programStart ?? .distantFuture) <= .now && (program.programEnd ?? .distantPast) > .now
         AdaptiveStack(alignment: .center, spacing: metrics.isCompact ? 12 : 26) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(program.title).font(.ui(metrics.heading, 640)).foregroundStyle(Theme.ink).lineLimit(1)
-                Text([program.episodeTitle, program.channelName, "\(program.programStart?.formatted(date: .omitted, time: .shortened) ?? "") to \(program.programEnd?.formatted(date: .omitted, time: .shortened) ?? "")"].compactMap { $0 }.joined(separator: " · "))
-                    .font(.ui(metrics.body)).foregroundStyle(Theme.softOnArt).lineLimit(1)
-                if let overview = shown.overview { Text(overview).font(.ui(metrics.body)).foregroundStyle(Theme.ink).lineLimit(2).frame(maxWidth: 900, alignment: .leading) }
-            }
+            // Its page has the whole description.
+            Button { model.open(.detail(program)) } label: { words }.buttonStyle(PlainPress(scale: 1)).onHover { hovering = $0 }
             if !metrics.isCompact { Spacer(minLength: 0) }
             HStack(spacing: 0) {
                 TextOption(title: program.timerId == nil ? "Record" : "Don't record") { program.timerId == nil ? model.record(program, series: false) : model.cancelRecording(program); close() }
@@ -286,6 +283,15 @@ private struct ProgramLine: View {
         .task(id: program.id) {
             let found = try? await model.client?.item(program.id)
             withAnimation(Motion.arrive) { full = found }
+        }
+    }
+
+    private var words: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(program.title).font(.ui(metrics.heading, 640)).underline(hovering).foregroundStyle(Theme.ink).lineLimit(1)
+            Text([program.episodeTitle, program.channelName, "\(program.programStart?.formatted(date: .omitted, time: .shortened) ?? "") to \(program.programEnd?.formatted(date: .omitted, time: .shortened) ?? "")"].compactMap { $0 }.joined(separator: " · "))
+                .font(.ui(metrics.body)).foregroundStyle(Theme.softOnArt).lineLimit(1)
+            if let overview = (full ?? program).overview { Text(overview).font(.ui(metrics.body)).foregroundStyle(Theme.ink).lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: 900, alignment: .leading) }
         }
     }
 }
@@ -342,7 +348,7 @@ private struct Scheduled: View {
         VStack(alignment: .leading, spacing: 34) {
             if let timers {
                 if timers.isEmpty, series.isEmpty { EmptyMessage(text: "Nothing is set to record. Choose a program in the guide to record it.") }
-                if !timers.isEmpty { block("Coming up", timers) { timer in timer.startDate.flatMap(parseDate).map { $0.formatted(.dateTime.weekday(.wide).day().month().hour().minute()) } ?? "" } cancel: { timer in if let id = timer.id { try await model.client?.cancelTimer(id) } } }
+                if !timers.isEmpty { block("Coming up", timers, opens: true) { timer in timer.startDate.flatMap(parseDate).map { $0.formatted(.dateTime.weekday(.wide).day().month().hour().minute()) } ?? "" } cancel: { timer in if let id = timer.id { try await model.client?.cancelTimer(id) } } }
                 if !series.isEmpty { block("Series", series) { $0.recordNewOnly == true ? "New episodes" : "Every episode" } cancel: { timer in if let id = timer.id { try await model.client?.cancelSeriesTimer(id) } } }
             }
         }
@@ -363,13 +369,14 @@ private struct Scheduled: View {
         withAnimation(Motion.arrive) { timers = single; series = repeated }
     }
 
-    private func block(_ title: String, _ list: [RecordingTimer], when: @escaping (RecordingTimer) -> String, cancel: @escaping (RecordingTimer) async throws -> Void) -> some View {
+    private func block(_ title: String, _ list: [RecordingTimer], opens: Bool = false, when: @escaping (RecordingTimer) -> String, cancel: @escaping (RecordingTimer) async throws -> Void) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             RowTitle(title)
             ForEach(list) { timer in
                 HStack(spacing: 20) {
                     AdaptiveStack(spacing: metrics.isCompact ? 1 : 20) {
-                        Text(timer.name ?? "").font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        Group { if let program = timer.programId, opens { WordLink(text: timer.name ?? "") { model.open(id: program, name: timer.name, type: "Program") } } else { Text(timer.name ?? "") } }
+                            .font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                         if !metrics.isCompact { Text(timer.channelName ?? "").foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
                         Text(when(timer)).foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                     }
