@@ -579,13 +579,21 @@ final class PlaybackManager {
 
     /// Gets pictures along the timeline ahead of time, but only while that costs the film nothing: once enough of it is buffered.
     private func fillPreviews() {
-        let isHere = item.map { Downloads.shared.file(for: $0.id) != nil } ?? false
-        previews?.fill(around: position) { [weak self] in
+        let isHere = item.map { Downloads.shared.file(for: $0.id) != nil } ?? false, areGrabbed = previews?.areGrabbed == true
+        previews?.fill(around: { [weak self] in self?.position ?? 0 }) { [weak self] in
             guard let self else { return false }
-            // A phone that's hot or short of power has enough to do.
-            if !Platform.isMac, !isPaused, ProcessInfo.processInfo.isLowPowerModeEnabled || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue { return false }
-            return isHere || bufferedEnd - position > min(Platform.isMac ? 45 : 20, duration - position - 5)
+            let isTired = !Platform.isMac && !isPaused && (ProcessInfo.processInfo.isLowPowerModeEnabled || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue)
+            return Self.hasRoom(ahead: bufferedEnd - position, left: duration - position, bytes: player?.currentBufferStatus.bytesAhead ?? 0, limit: Self.cacheBytes,
+                                comesByItself: isHere || airPlay.isActive, areGrabbed: areGrabbed, isTired: isTired)
         }
+    }
+
+    /// Whether pictures along the timeline can come now without the film missing anything. It either has a head start, or doesn't come through this player's buffer: it's a download, or a TV plays it.
+    nonisolated static func hasRoom(ahead: Double, left: Double, bytes: Int64, limit: Int64, comesByItself: Bool, areGrabbed: Bool, isTired: Bool, headStart: Double = Platform.isMac ? 45 : 20) -> Bool {
+        // A phone that's hot or short of power has enough to do without taking pictures out of the file.
+        if areGrabbed, isTired { return false }
+        // The buffer of a heavy film is full before that many seconds are in it.
+        return comesByItself || ahead >= min(headStart, left - 5) || bytes >= limit / 10 * 9
     }
 
     /// Where the original file can be read, whatever is being played.
