@@ -10,6 +10,15 @@ enum JellyfinError: LocalizedError, Equatable {
     case server(Int, String)
     case badResponse
 
+    /// The same can work in a minute, such as while the server starts.
+    var isPassing: Bool {
+        switch self {
+        case .unreachable, .blocked: true
+        case let .server(code, _): code >= 500 || code == 408 || code == 429
+        default: false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .unreachable: "Can't reach the server."
@@ -137,6 +146,27 @@ final class JellyfinClient: Sendable {
             request.setValue("0", forHTTPHeaderField: "Content-Length")
         }
         return request
+    }
+
+    /// Asks for as little as possible of a title's file. The server can know a title whose disk is away, and only the file itself shows it.
+    func firstByte(of id: String) -> URLRequest {
+        var request = request("GET", "/Items/\(id)/File")
+        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        return request
+    }
+
+    /// What the server says to that. Nothing if it can't be asked.
+    func fileStatus(of id: String) async -> Int? {
+        guard let (bytes, response) = try? await session.bytes(for: firstByte(of: id)) else { return nil }
+        // One that knows nothing of parts would send all of it.
+        bytes.task.cancel()
+        return Self.status(of: response)
+    }
+
+    /// The sign-in page of a hotel's network, or what a proxy shows while the server is away, can come as if all were well. It says nothing about the server.
+    static func status(of response: URLResponse?) -> Int? {
+        guard let http = response as? HTTPURLResponse, !(http.mimeType == "text/html" && 200 ..< 300 ~= http.statusCode) else { return nil }
+        return http.statusCode
     }
 
     /// Whether it's the system that refuses the connection. The error itself looks the same as having no network.

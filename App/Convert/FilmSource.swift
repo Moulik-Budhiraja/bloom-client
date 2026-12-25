@@ -1,0 +1,221 @@
+import Foundation
+
+/// Why a film can't be read any further.
+enum FilmError: Error, Equatable {
+    /// It's nothing the video hardware is given here. mpv converts those.
+    case unsupported(String)
+    case connection(String)
+    /// The system gave the video hardware to someone else, which happens to an app that leaves the screen.
+    case takenAway
+    case stopped
+}
+
+/// The bytes of a film, from the server or from this device. Several pieces are on their way at once, so a server that's far away
+/// doesn't hold it up, and one that breaks off is asked for again. It's read from one thread, which waits for what isn't there yet.
+final class FilmSource: NSObject, @unchecked Sendable {
+    private static let piece = 4 << 20, ahead = 6
+
+    private(set) var size: Int64 = 0
+    /// Where the next byte is read.
+    private(set) var place: Int64 = 0
+
+    private final class Piece {
+        let start: Int64, count: Int
+        var data = Data(), isWhole = false, tries = 0
+        var task: URLSessionDataTask?
+        init(start: Int64, count: Int) { (self.start, self.count) = (start, count) }
+    }
+
+    private let url: URL
+    private let headers: [String: String]
+    /// How long to wait before each new try.
+    private let waits: [Double]
+    private let lock = NSCondition()
+    private var pieces: [Int64: Piece] = [:]
+    private var problem: FilmError?
+    private var isHeld = false
+    private var file: FileHandle?
+    private lazy var session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpMaximumConnectionsPerHost = Self.ahead
+        configuration.timeoutIntervalForRequest = 30
+        configuration.urlCache = nil
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .utility
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+    }()
+
+    /// What's read at the moment, so that small reads don't go through the lock.
+    private var current = Data(), from: Int64 = 0
+
+    /// - Parameter header: Sent along with every request, one "Name: value".
+    init(_ url: URL, header: String? = nil, waits: [Double] = [2, 10, 30]) {
+        self.url = url
+        self.waits = waits
+        let parts = header?.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) } ?? []
+        headers = parts.count == 2 ? [parts[0]: parts[1]] : [:]
+    }
+
+    /// Finds out how long it is, and starts to read.
+    func open() throws {
+        if url.isFileURL {
+            file = try FileHandle(forReadingFrom: url)
+            size = Int64(try file!.seekToEnd())
+            return
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        // It can have been stopped before it began, and then nothing may be asked for anymore.
+        if let problem { throw problem }
+        size = .max
+        ask(0)
+        while size == .max, problem == nil { lock.wait() }
+        if let problem { throw problem }
+    }
+
+    func stop() {
+        lock.lock()
+        problem = .stopped
+        pieces.removeAll()
+        let session = session
+        lock.broadcast()
+        lock.unlock()
+        // Without this it would keep itself alive.
+        session.invalidateAndCancel()
+    }
+
+    /// Leaves the connection to something else for a while. What's on its way stays where it is.
+    func hold(_ isOn: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isOn != isHeld else { return }
+        isHeld = isOn
+        for piece in pieces.values { if isOn { piece.task?.suspend() } else { piece.task?.resume() } }
+    }
+
+    // MARK: Reading
+
+    var isAtEnd: Bool { place >= size }
+    func move(to place: Int64) { self.place = place }
+
+    func read(_ count: Int) throws -> Data {
+        guard count >= 0, place >= 0, place <= size, Int64(count) <= size - place else { throw FilmError.unsupported("It ends too early.") }
+        // Nearly always within the piece that's being read.
+        if place >= from, place + Int64(count) <= from + Int64(current.count) {
+            let start = current.startIndex + Int(place - from)
+            place += Int64(count)
+            return current[start ..< start + count]
+        }
+        var all = Data(capacity: count)
+        while all.count < count {
+            if place < from || place >= from + Int64(current.count) { try turn() }
+            let start = Int(place - from), part = min(count - all.count, current.count - start)
+            all.append(current[(current.startIndex + start) ..< (current.startIndex + start + part)])
+            place += Int64(part)
+        }
+        return all
+    }
+
+    /// Gets the piece that the next byte is in.
+    private func turn() throws {
+        let start = place / Int64(Self.piece) * Int64(Self.piece)
+        if let file {
+            try file.seek(toOffset: UInt64(start))
+            current = try file.read(upToCount: Self.piece) ?? Data()
+            from = start
+            guard !current.isEmpty else { throw FilmError.unsupported("It ends too early.") }
+            return
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if let problem { throw problem }
+        // What's behind, or far ahead after a jump, isn't needed anymore.
+        let wanted = (0 ..< Self.ahead).map { start + Int64($0 * Self.piece) }.filter { $0 < size }
+        for (key, piece) in pieces where !wanted.contains(key) { piece.task?.cancel(); pieces[key] = nil }
+        for next in wanted where pieces[next] == nil { ask(next) }
+        // What has come in of it is enough to go on with. Over a slow connection it would otherwise stand still and then hurry.
+        while true {
+            if let problem { throw problem }
+            if let piece = pieces[start], piece.isWhole || place < start + Int64(piece.data.count) {
+                from = piece.isWhole ? start : place
+                // A copy, because more is added to the other.
+                current = piece.isWhole ? piece.data : Data(piece.data.dropFirst(Int(place - start)))
+                return
+            }
+            lock.wait()
+        }
+    }
+
+    // MARK: Asking for it
+
+    private func ask(_ start: Int64) {
+        let piece = Piece(start: start, count: Int(min(Int64(Self.piece), size - start)))
+        pieces[start] = piece
+        send(piece)
+    }
+
+    private func send(_ piece: Piece) {
+        var request = URLRequest(url: url)
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        request.setValue("bytes=\(piece.start + Int64(piece.data.count))-\(piece.start + Int64(piece.count) - 1)", forHTTPHeaderField: "Range")
+        let task = session.dataTask(with: request)
+        piece.task = task
+        if !isHeld { task.resume() }
+    }
+
+    private func piece(of task: URLSessionTask) -> Piece? { pieces.values.first { $0.task === task } }
+
+    private func fail(_ error: FilmError) {
+        if problem == nil { problem = error }
+        lock.broadcast()
+    }
+}
+
+extension FilmSource: URLSessionDataDelegate {
+    func urlSession(_: URLSession, dataTask task: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard piece(of: task) != nil, let answer = response as? HTTPURLResponse else { return completionHandler(.cancel) }
+        switch answer.statusCode {
+        case 206:
+            guard let total = answer.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap({ Int64($0) }) else { fail(.unsupported("Its length isn't known.")); return completionHandler(.cancel) }
+            if size == .max { size = total; lock.broadcast() } else if size != total { fail(.connection("The file has changed.")); return completionHandler(.cancel) }
+            completionHandler(.allow)
+        // All of it at once, which could be anything up to a hundred gigabytes.
+        case 200: fail(.unsupported("The server can't send parts of a file.")); completionHandler(.cancel)
+        case 500..., 408, 429: completionHandler(.cancel)
+        default: fail(.connection("The server returned error \(answer.statusCode).")); completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_: URLSession, dataTask task: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let piece = piece(of: task), !piece.isWhole else { return }
+        let count = Int(min(Int64(piece.count), size - piece.start))
+        piece.data.append(data.prefix(count - piece.data.count))
+        piece.tries = 0
+        lock.broadcast()
+        guard piece.data.count == count else { return }
+        piece.isWhole = true
+        // Some servers go on to the end of the file.
+        if task.countOfBytesExpectedToReceive > Int64(count) { task.cancel() }
+    }
+
+    func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard problem == nil, let piece = piece(of: task), !piece.isWhole else { return }
+        guard piece.tries < waits.count else { return fail(.connection(error?.localizedDescription ?? "The connection broke.")) }
+        let wait = waits[piece.tries]
+        piece.tries += 1
+        // It goes on after what has come in already.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + wait) { [weak self, weak piece] in
+            guard let self, let piece else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            if problem == nil, pieces[piece.start] === piece { send(piece) }
+        }
+    }
+}

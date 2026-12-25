@@ -150,11 +150,12 @@ final class ConvertTests: XCTestCase {
     }
 
     /// Pictures that keep changing, with a tone, as an MP4.
-    private func video(seconds: Int, rate: Int32 = 24) async throws -> Data {
+    private func video(seconds: Int, rate: Int32 = 24, isIndexFirst: Bool = false) async throws -> Data {
         let url = folder.appending(path: "original.mp4"), writer = try AVAssetWriter(url: url, fileType: .mp4)
         let picture = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 1280, AVVideoHeightKey: 720])
         let pixels = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: picture, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720])
         let sound = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64000])
+        writer.shouldOptimizeForNetworkUse = isIndexFirst
         picture.expectsMediaDataInRealTime = true
         sound.expectsMediaDataInRealTime = true
         writer.add(picture)
@@ -230,8 +231,8 @@ final class ConvertTests: XCTestCase {
         return try Data(contentsOf: url)
     }
 
-    /// What's in the middle of each of the four fields, read the way ordinary video is.
-    private func colors(in file: URL) throws -> [SIMD3<Double>] {
+    /// What's in the middle of each of the four fields, read the way a player does.
+    private func colors(in file: URL, _ range: Conversion.Range = .standard) throws -> [SIMD3<Double>] {
         // The system doesn't open transport streams, so this takes the first picture out of it.
         let data = try Data(contentsOf: file), track = TransportFile.tracks(in: data).video
         let packets = (0 ..< data.count / TransportFile.size).compactMap { place in TransportFile.Packet(data, place).map { (packet: $0, place: place) } }.filter { $0.packet.track == track }
@@ -255,9 +256,9 @@ final class ConvertTests: XCTestCase {
         defer { pointers.forEach { $0.deallocate() } }
         CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: nil, parameterSetCount: 3, parameterSetPointers: pointers.map { UnsafePointer($0) }, parameterSetSizes: sets.map(\.count), nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &format)
         let details = try XCTUnwrap(format).extensions
-        XCTAssertEqual(details[.colorPrimaries], .colorPrimaries(.itu_R_709_2))
-        XCTAssertEqual(details[.transferFunction], .transferFunction(.itu_R_709_2))
-        XCTAssertEqual(details[.yCbCrMatrix], .yCbCrMatrix(.itu_R_709_2))
+        XCTAssertEqual(details[.colorPrimaries], .colorPrimaries(range == .standard ? .itu_R_709_2 : .itu_R_2020))
+        XCTAssertEqual(details[.transferFunction], .transferFunction(range == .standard ? .itu_R_709_2 : range == .hlg ? .itu_R_2100_HLG : .smpte_ST_2084_PQ))
+        XCTAssertEqual(details[.yCbCrMatrix], .yCbCrMatrix(range == .standard ? .itu_R_709_2 : .itu_R_2020))
         // Brightness data for HDR would make a TV switch over.
         XCTAssertFalse(units.contains { kind($0) == 39 && [137, 144].contains($0[2]) })
 
@@ -280,8 +281,10 @@ final class ConvertTests: XCTestCase {
         }
         return (0 ..< 4).map { field in
             let x = (wide * (2 * field + 1) / 8) & ~1
-            let gray = (value(0, x) - 64) / 876, blue = gray + 1.8556 * (value(1, x) - 512) / 896, red = gray + 1.5748 * (value(1, x + 1) - 512) / 896
-            return SIMD3(red, (gray - 0.2126 * red - 0.0722 * blue) / 0.7152, blue)
+            // The numbers of BT.709, or of BT.2020 for HDR.
+            let (forBlue, forRed, partRed, partBlue) = range == .standard ? (1.8556, 1.5748, 0.2126, 0.0722) : (1.8814, 1.4746, 0.2627, 0.0593)
+            let gray = (value(0, x) - 64) / 876, blue = gray + forBlue * (value(1, x) - 512) / 896, red = gray + forRed * (value(1, x + 1) - 512) / 896
+            return SIMD3(red, (gray - partRed * red - partBlue * blue) / (1 - partRed - partBlue), blue)
         }
     }
 
@@ -303,6 +306,311 @@ final class ConvertTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// What stays in HDR is only made smaller. The video hardware changes the colours of a film when it isn't told what they are.
+    func testAFilmThatStaysInHDRKeepsItsColours() async throws {
+        try needsAnEncoder()
+        let colors = [SIMD3(0.5807, 0.5807, 0.5807), SIMD3(0.5, 0.25, 0.2), SIMD3(0.2, 0.3, 0.55), SIMD3(0.75, 0.7, 0.6)]
+        for (range, kind, transfer) in [(Conversion.Range.pq, "HDR10", "smpte2084"), (.hlg, "HLG", "arib-std-b67")] {
+            let film = folder.appending(path: "film-\(kind).mp4"), file = folder.appending(path: "kept-\(kind).ts")
+            try (try await fields(colors, range)).write(to: film)
+            let original = MediaSource(id: "f", container: "mp4", size: 900_000_000, runTimeTicks: 20_000_000, mediaStreams: [MediaStream(index: 0, type: "Video", codec: "hevc", width: 1280, height: 720, bitDepth: 10, averageFrameRate: 24, videoRange: "HDR", videoRangeType: kind, colorTransfer: transfer)])
+            let conversion = try XCTUnwrap(Conversion(.sd, of: original, keepsHDR: true))
+            try await FilmConverter(.init(url: film, conversion: conversion, track: nil, file: file, seconds: 2), from: 0, adding: nil).run()
+            XCTAssertEqual(try pictures(file).count, 48)
+            for (made, original) in zip(try self.colors(in: file, range), colors) { for part in 0 ..< 3 { XCTAssertEqual(made[part], original[part], accuracy: 0.01, "\(kind) \(original) became \(made)") } }
+        }
+    }
+
+    /// The same table in two forms: mpv reads it from a file, and the video hardware's pictures go through it here.
+    func testBothColourTablesAreTheSame() throws {
+        func buffer(_ kind: OSType) throws -> CVPixelBuffer { var made: CVPixelBuffer?; CVPixelBufferCreate(nil, 64, 64, kind, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &made); return try XCTUnwrap(made) }
+        let from = try buffer(kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange), to = try buffer(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange), grid = ColorTable.grid(for: .pq)
+        // Colours that are in the table as they are, in every order of red, green and blue.
+        let colors: [SIMD3<Double>] = [SIMD3(18, 18, 18), SIMD3(19, 10, 3), SIMD3(3, 10, 19), SIMD3(6, 22, 13), SIMD3(13, 6, 22), SIMD3(22, 6, 16), SIMD3(10, 19, 3), SIMD3(0, 0, 0), SIMD3(32, 32, 32)]
+        for color in colors.map({ $0 / 32 }) {
+            let gray = 0.2627 * color.x + 0.678 * color.y + 0.0593 * color.z, blue = (color.z - gray) / 1.8814, red = (color.x - gray) / 1.4746
+            let stored = [64 + 876 * gray, 512 + 896 * blue, 512 + 896 * red].map { UInt16($0.rounded()) << 6 }
+            CVPixelBufferLockBaseAddress(from, [])
+            for y in 0 ..< 64 {
+                let one = (CVPixelBufferGetBaseAddressOfPlane(from, 0)! + y * CVPixelBufferGetBytesPerRowOfPlane(from, 0)).assumingMemoryBound(to: UInt16.self), two = (CVPixelBufferGetBaseAddressOfPlane(from, 1)! + y * CVPixelBufferGetBytesPerRowOfPlane(from, 1)).assumingMemoryBound(to: UInt16.self)
+                for x in 0 ..< 64 { (one[x], two[2 * x], two[2 * x + 1]) = (stored[0], stored[1], stored[2]) }
+            }
+            CVPixelBufferUnlockBaseAddress(from, [])
+            grid.apply(from, to: to)
+            CVPixelBufferLockBaseAddress(to, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(to, .readOnly) }
+            func value(_ plane: Int, _ x: Int) -> Double { Double((CVPixelBufferGetBaseAddressOfPlane(to, plane)! + 20 * CVPixelBufferGetBytesPerRowOfPlane(to, plane)).assumingMemoryBound(to: UInt16.self)[x] >> 6) }
+            let wanted = ColorTable.color(color, .pq), light = 0.2126 * wanted.x + 0.7152 * wanted.y + 0.0722 * wanted.z
+            // What's stored has steps as well, and strong colours change a lot from one to the next.
+            XCTAssertEqual(value(0, 30), 64 + 876 * light, accuracy: 4, "\(color)")
+            XCTAssertEqual(value(1, 30), 512 + 896 * (wanted.z - light) / 1.8556, accuracy: 4, "\(color)")
+            XCTAssertEqual(value(1, 31), 512 + 896 * (wanted.x - light) / 1.5748, accuracy: 4, "\(color)")
+        }
+    }
+
+    // MARK: Who does the work
+
+    private func job(_ url: URL, _ name: String, seconds: Double, size: DownloadSize = .sd) throws -> Converter.Job {
+        let original = MediaSource(id: "f", container: "mp4", size: 900_000_000, runTimeTicks: Int64(seconds * ticksPerSecond), mediaStreams: [
+            MediaStream(index: 0, type: "Video", codec: "h264", width: 1280, height: 720, bitDepth: 8, averageFrameRate: 24, videoRange: "SDR"), MediaStream(index: 1, type: "Audio", codec: "aac", channels: 1)])
+        let conversion = try XCTUnwrap(Conversion(size, of: original))
+        return .init(url: url, conversion: conversion, track: conversion.track(in: original), file: folder.appending(path: name), seconds: seconds)
+    }
+
+    /// The same film in both kinds of file is taken apart into the same pictures and sound.
+    func testMP4AndMatroskaAreTakenApartAlike() async throws {
+        let film = try await video(seconds: 6), url = folder.appending(path: "original.mp4"), other = folder.appending(path: "original.mkv")
+        XCTAssertFalse(film.isEmpty)
+        let first = try Film.open(FilmSource(url), sound: 1)
+        XCTAssertTrue(first is MP4File)
+        var parts: [FilmPart] = []
+        while let part = try first.next() { parts.append(part) }
+        let pictures = parts.filter(\.isPicture)
+        XCTAssertEqual(pictures.count, 144)
+        XCTAssertEqual(pictures.map(\.time).sorted(), (0 ..< 144).map { $0 * 3750 })
+        XCTAssertTrue(try XCTUnwrap(pictures.first).isKey)
+        XCTAssertGreaterThan(parts.count - pictures.count, 270)
+
+        try Matroska.write(pictures, format: first.format, sound: parts.filter { !$0.isPicture }, head: XCTUnwrap(first.soundHead), to: other)
+        let second = try Film.open(FilmSource(other), sound: 1)
+        XCTAssertTrue(second is MatroskaFile)
+        var again: [FilmPart] = []
+        while let part = try second.next() { again.append(part) }
+        XCTAssertEqual(again.filter(\.isPicture).map(\.data), pictures.map(\.data))
+        XCTAssertEqual(again.filter(\.isPicture).map(\.isKey), pictures.map(\.isKey))
+        // Its times are whole milliseconds.
+        XCTAssertLessThanOrEqual(zip(again.filter(\.isPicture), pictures).map { abs($0.time - $1.time) }.max() ?? 100, 45)
+        XCTAssertEqual(again.count, parts.count)
+        XCTAssertEqual(CMVideoFormatDescriptionGetDimensions(second.format).width, 1280)
+        // The file says more about its colours than its pictures do.
+        XCTAssertEqual(CMFormatDescriptionGetExtension(second.format, extensionKey: kCMFormatDescriptionExtension_MasteringDisplayColorVolume) as? Data, Matroska.screen)
+
+        for film in [first, second] {
+            try film.move(to: 90000 * 4 + 1234)
+            let next = try XCTUnwrap(sequence(state: film, next: { try? $0.next() }).first(where: \.isPicture))
+            XCTAssertTrue(next.isKey)
+            XCTAssertLessThanOrEqual(next.time, 90000 * 4 + 1234)
+        }
+    }
+
+    /// The same film as MP4 and as MKV, in the tests' folder.
+    private func both(seconds: Int, later: Int64 = 0, without early: Int64 = 0, soundFirst: Bool = false) async throws -> (mp4: URL, mkv: URL) {
+        _ = try await video(seconds: seconds)
+        let url = folder.appending(path: "original.mp4"), other = folder.appending(path: "original.mkv"), film = try Film.open(FilmSource(url), sound: 1)
+        var parts: [FilmPart] = []
+        while var part = try film.next() { part.time += later; parts.append(part) }
+        try Matroska.write(parts.filter { $0.isPicture && $0.time >= early }, format: film.format, sound: parts.filter { !$0.isPicture }, head: XCTUnwrap(film.soundHead), soundFirst: soundFirst, to: other)
+        return (url, other)
+    }
+
+    /// Whatever is in a file, the app has to live through it. It would open the same one again at the next start.
+    func testDamagedFilesDoNoHarm() async throws {
+        let files = try await both(seconds: 3), url = folder.appending(path: "damaged")
+        var state: UInt64 = 7
+        func random(_ limit: Int) -> Int { state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407; return Int(state >> 33) % limit }
+        var whole = 0, broken = 0
+        for file in [files.mp4, files.mkv] {
+            let good = try Data(contentsOf: file)
+            // What an MP4 says about itself is at its end here, and an MKV has it at the start.
+            let index = good.range(of: Data("moov".utf8))?.lowerBound ?? 0, length = file == files.mp4 ? good.count - index : 1500
+            for round in 0 ..< 400 {
+                var data = good
+                for _ in 0 ... random(4) {
+                    let place = round % 4 == 0 ? random(good.count - 8) : index + random(length - 8), worst: [UInt8] = [0xFF, 0x7F, 0x80, 0, 1]
+                    for part in 0 ..< [1, 2, 4, 8][random(4)] { data[place + part] = round % 2 == 0 ? worst[random(5)] : UInt8(random(256)) }
+                }
+                try data.write(to: url)
+                do {
+                    let film = try Film.open(FilmSource(url), sound: 1)
+                    try film.move(to: film.origin + FilmPart.second * 2)
+                    var count = 0
+                    while try film.next() != nil { count += 1; if count > 5000 { break } }
+                    whole += 1
+                } catch is FilmError { broken += 1 }
+            }
+        }
+        XCTAssertGreaterThan(whole, 50)
+        XCTAssertGreaterThan(broken, 50)
+    }
+
+    /// Files that play in another order than they're stored in, which only mpv knows about.
+    func testOddFilesAreLeftToMpv() async throws {
+        let good = try Data(contentsOf: try await both(seconds: 8).mp4), url = folder.appending(path: "odd.mp4")
+        /// Changes the numbers of one table of a track, counted from the end of its name.
+        func change(_ name: String, track: Int, _ at: Int, to value: UInt32) throws -> Data {
+            var data = good, from = good.startIndex
+            for _ in 0 ... track { from = try XCTUnwrap(data.range(of: Data(name.utf8), in: from ..< data.endIndex)).upperBound }
+            withUnsafeBytes(of: value.bigEndian) { data.replaceSubrange((from + at) ..< (from + at + 4), with: $0) }
+            return data
+        }
+        func problem(_ data: Data) throws -> String {
+            try data.write(to: url)
+            do { _ = try Film.open(FilmSource(url), sound: 1); return "" } catch let FilmError.unsupported(reason) { return reason }
+        }
+        let sound = try XCTUnwrap(good.range(of: Data("soun".utf8))).lowerBound, picture = try XCTUnwrap(good.range(of: Data("vide".utf8))).lowerBound, track = sound > picture ? 1 : 0
+        XCTAssertEqual(try problem(good), "")
+        XCTAssertEqual(try problem(change("stts", track: track, 12, to: 0xFFFF_FC17)), "Its times go back.")
+        XCTAssertEqual(try problem(change("stsc", track: track, 16, to: 2)), "It changes in the middle.")
+        XCTAssertEqual(try problem(change("stts", track: track, 12, to: 4096)), "Its pictures and its sound are far apart.")
+        // How long the first part is that's played.
+        XCTAssertEqual(try problem(change("elst", track: 1 - track, 8, to: 600)), "Parts of it are left out.")
+        // Filmed upright with a phone and copied to the other kind of file, which has its own way to say so.
+        try good.write(to: url)
+        let film = try Film.open(FilmSource(url), sound: 1), other = folder.appending(path: "turned.mkv")
+        var parts: [FilmPart] = []
+        while let part = try film.next() { parts.append(part) }
+        for (turned, reason) in [(-90.0, "It's shown turned."), (0, "")] {
+            try Matroska.write(parts.filter(\.isPicture), format: film.format, sound: parts.filter { !$0.isPicture }, head: XCTUnwrap(film.soundHead), turned: turned, to: other)
+            XCTAssertEqual(try problem(Data(contentsOf: other)), reason)
+        }
+    }
+
+    /// Damage in the middle of a film looked like its end, and half of it counted as the whole.
+    func testADamagedPlaceIsNotTheEnd() async throws {
+        try needsAnEncoder()
+        let url = try await both(seconds: 40).mkv
+        var data = try Data(contentsOf: url), places: [Int] = [], from = data.startIndex
+        while let next = data.range(of: Data([0x1F, 0x43, 0xB6, 0x75, 0x01]), in: from ..< data.endIndex) { places.append(next.lowerBound); from = next.upperBound }
+        XCTAssertGreaterThan(places.count, 4)
+        // One of the pictures says that it's longer than all that's left.
+        let middle = places[places.count / 2], block = try XCTUnwrap(data.range(of: Data([0xA3, 0x01]), in: middle ..< data.endIndex)).lowerBound
+        data.replaceSubrange((block + 1) ..< (block + 9), with: [0x01, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF] as [UInt8])
+        try data.write(to: url)
+        let job = try job(url, "damaged.ts", seconds: 40), end = await Converter().run(job) { _ in }
+        XCTAssertEqual(end, .finished)
+        XCTAssertGreaterThan(try XCTUnwrap(TransportFile.ends(job.file).video), 38)
+        XCTAssertGreaterThan(try pictures(job.file).count, 800)
+    }
+
+    /// A film that was cut from a longer one can keep its times. mpv counts from its start, and what one of the two began the other goes on with.
+    func testAFilmThatDoesNotBeginAtZero() async throws {
+        try needsAnEncoder()
+        let url = try await both(seconds: 12, later: 10 * FilmPart.second).mkv, one = try job(url, "hardware.ts", seconds: 12), other = try job(url, "mpv.ts", seconds: 12)
+        XCTAssertEqual(try Film.open(FilmSource(url), sound: 1).origin, 10 * FilmPart.second)
+        try await FilmConverter(one, from: 0, adding: nil).run()
+        let end = await Converter(usesHardware: false).run(other) { _ in }
+        XCTAssertEqual(end, .finished)
+        let made = try pictures(one.file), wanted = try pictures(other.file)
+        XCTAssertEqual(made.count, 288)
+        // mpv leaves out the second picture of this file. Everything else is there at the same time.
+        let missing = made.filter { time in !wanted.contains { abs($0 - time) < 0.002 } }, others = wanted.filter { time in !made.contains { abs($0 - time) < 0.002 } }
+        XCTAssertLessThan(missing.count, 2, "\(missing)")
+        XCTAssertTrue(missing.allSatisfy { $0 < 1.1 }, "\(missing)")
+        XCTAssertEqual(others, [])
+        XCTAssertEqual(try XCTUnwrap(TransportFile.ends(one.file).audio), try XCTUnwrap(TransportFile.ends(other.file).audio), accuracy: 0.1)
+    }
+
+    /// With a lot of sound before the first picture, nobody found out that there are pictures, and it began anew each time.
+    func testAFilmWhosePicturesComeLaterGoesOn() async throws {
+        try needsAnEncoder()
+        let url = try await both(seconds: 24, without: 3 * FilmPart.second, soundFirst: true).mkv, job = try job(url, "later.ts", seconds: 24)
+        try await FilmConverter(job, from: 0, adding: nil).run()
+        XCTAssertEqual(try Film.open(FilmSource(url), sound: 1).origin, 0)
+        let made = try Data(contentsOf: job.file), tracks = TransportFile.tracks(in: made)
+        XCTAssertNotNil(tracks.video)
+        let first = try XCTUnwrap(try TransportFile.cut(job.file)), size = try Data(contentsOf: job.file).count
+        XCTAssertGreaterThan(first, 14)
+        // A server that's gone for a while is asked again and again. That mustn't take a few seconds each time.
+        for _ in 0 ..< 3 { XCTAssertEqual(try TransportFile.cut(job.file), first) }
+        XCTAssertEqual(try Data(contentsOf: job.file).count, size)
+        // The same when it breaks off again before there are new pictures and the sound to go with them.
+        for track in [tracks.video, tracks.audio] {
+            let part = (0 ..< made.count / TransportFile.size).filter { TransportFile.Packet(made, $0)?.track == track }.suffix(400).reduce(Data()) { $0 + made[$1 * TransportFile.size ..< ($1 + 1) * TransportFile.size] }
+            let file = try FileHandle(forWritingTo: job.file)
+            try file.seekToEnd()
+            try file.write(contentsOf: part)
+            try file.close()
+            XCTAssertEqual(try TransportFile.cut(job.file), first)
+            XCTAssertEqual(try Data(contentsOf: job.file).count, size)
+        }
+        var starts: [Double] = []
+        let end = await Converter().run(job) { starts.append($0) }
+        XCTAssertEqual(end, .finished)
+        XCTAssertEqual(try XCTUnwrap(starts.first), first)
+        // The pictures before the first whole one can't be shown.
+        let film = try Film.open(FilmSource(url), sound: 1)
+        var wanted: [FilmPart] = []
+        while let part = try film.next() { if part.isPicture, part.isKey || !wanted.isEmpty { wanted.append(part) } }
+        XCTAssertGreaterThan(wanted.count, 24 * 20)
+        XCTAssertEqual(try pictures(job.file).count, wanted.count)
+    }
+
+    /// It's stopped before it has begun, such as when the server's address changes in that moment.
+    func testStoppedBeforeItBegins() throws {
+        let source = FilmSource(URL(string: "http://127.0.0.1:9/film")!)
+        source.stop()
+        XCTAssertThrowsError(try source.open()) { XCTAssertEqual($0 as? FilmError, .stopped) }
+    }
+
+    func testTheHardwareTakesBothKindsOfFile() async throws {
+        try needsAnEncoder()
+        _ = try await video(seconds: 6)
+        let url = folder.appending(path: "original.mp4"), other = folder.appending(path: "original.mkv"), film = try Film.open(FilmSource(url), sound: 1)
+        var parts: [FilmPart] = []
+        while let part = try film.next() { parts.append(part) }
+        try Matroska.write(parts.filter(\.isPicture), format: film.format, sound: parts.filter { !$0.isPicture }, head: XCTUnwrap(film.soundHead), to: other)
+        for url in [url, other] {
+            let job = try job(url, url.pathExtension + ".ts", seconds: 6)
+            // Not the converter, which would quietly go on with mpv.
+            try await FilmConverter(job, from: 0, adding: nil).run()
+            XCTAssertEqual(try pictures(job.file).count, 144)
+            let ends = TransportFile.ends(job.file)
+            XCTAssertEqual(try XCTUnwrap(ends.video), 6 - 1 / 24, accuracy: 0.01)
+            XCTAssertEqual(try XCTUnwrap(ends.audio), 6, accuracy: 0.1)
+        }
+    }
+
+    /// Some servers only send a file from the start to the end. mpv can do with that.
+    func testMpvTakesWhatTheHardwareCannot() async throws {
+        try needsAnEncoder()
+        let film = try await video(seconds: 6), server = try FakeServer { _ in .whole(film) }, job = try job(server.url.appending(path: "stream.mp4"), "whole.ts", seconds: 6)
+        do { try await FilmConverter(job, from: 0, adding: nil).run(); XCTFail("It has nothing to read from") } catch FilmError.unsupported {}
+        let end = await Converter().run(job) { _ in }
+        XCTAssertEqual(end, .finished)
+        XCTAssertEqual(try pictures(job.file).count, 144)
+    }
+
+    /// The film ends in the middle because the server is gone, and what's there stays.
+    func testALostConnectionLosesNothing() async throws {
+        try needsAnEncoder()
+        let film = try await video(seconds: 40, isIndexFirst: true), server = try server(film, seconds: 40), isGone = Flag(), stream = #"{"Id":"film","Name":"Film","Type":"Movie","RunTimeTicks":400000000,"MediaSources":[{"Id":"film","Container":"mp4","Size":900000000,"RunTimeTicks":400000000,\#(streams)}]}"#
+        let broken = try FakeServer { request in
+            if request.path.contains("/stream") { return isGone.isSet ? .status(503) : .cut(film, after: film.count * 2 / 3) }
+            return request.path.contains("/Images/") || request.path.contains("/Subtitles/") ? .status(404) : .json(stream)
+        }
+        let downloads = Downloads(folder: folder.appending(path: "downloads"))
+        downloads.account = "one"
+        downloads.waits = [0.1, 0.1]
+        downloads.isAway = true
+        downloads.add([Item(id: "film", type: "Movie")], size: .sd, client: client(broken))
+        let hasAsked = await eventually(within: 30) { broken.requests(to: "/Videos/film/stream.mp4").count > 2 }
+        XCTAssertTrue(hasAsked)
+        let hasBegun = await eventually(within: 30) { downloads.conversions?.share ?? 0 > 0 }
+        XCTAssertTrue(hasBegun)
+        isGone.isSet = true
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertNil(downloads.entries.first?.failed, "nobody looks, so it goes on trying")
+        XCTAssertTrue(downloads.hasToConvert)
+        XCTAssertTrue(downloads.pauses.isEmpty)
+        XCTAssertLessThan(try XCTUnwrap(downloads.conversions).share, 1)
+        // Home again, or the server is back at another address.
+        downloads.connect(client(server))
+        let isDone = await eventually(within: 60) { downloads.file(for: "film") != nil }
+        XCTAssertTrue(isDone, downloads.entries.first?.failed ?? "")
+        XCTAssertEqual(try pictures(XCTUnwrap(downloads.file(for: "film"))).count, 960)
+        XCTAssertEqual(downloads.conversions?.hasFailed, false)
+    }
+
+    func testWhatIsDoneAboutOneThatBrokeOff() {
+        func next(_ tried: Int, away: Bool = false, taken: Bool = false) -> Downloads.Next { Downloads.next(tried: tried, isAway: away, isTakenAway: taken, waits: [2, 10, 30]) }
+        // The connection: it waits longer each time, and only gives up when someone can see it.
+        XCTAssertEqual((0 ... 3).map { next($0) }, [.again(after: 2), .again(after: 10), .again(after: 30), .ends])
+        XCTAssertEqual((0 ... 4).map { next($0, away: true) }, [.again(after: 2), .again(after: 10), .again(after: 30), .again(after: 30), .again(after: 30)])
+        // The hardware: at once, because leaving the app only breaks what was going on. If the system keeps it, the rest waits.
+        XCTAssertEqual((0 ... 3).map { next($0, away: true, taken: true) }, [.again(after: 0), .again(after: 2), .again(after: 10), .rests])
+        XCTAssertEqual(next(3, taken: true), .ends)
     }
 
     private let streams = #""MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":1280,"Height":720,"AverageFrameRate":24},{"Index":1,"Type":"Audio","Codec":"aac","Channels":1},{"Index":2,"Type":"Subtitle","Codec":"subrip","IsTextSubtitleStream":true}]"#
@@ -327,6 +635,7 @@ final class ConvertTests: XCTestCase {
         // Seconds on a quiet machine, and more than 90 of them when the one that runs the checks is busy.
         let isDone = await eventually(within: 300) { downloads.file(for: "film") != nil }
         XCTAssertTrue(isDone, downloads.entries.first?.failed ?? "")
+        XCTAssertGreaterThan(downloads.steps, 1, "that it gets on is what keeps the system's permission")
         let file = try XCTUnwrap(downloads.file(for: "film"))
         let entry = try XCTUnwrap(downloads.entry(for: "film"))
         XCTAssertEqual(entry.kept?.video?.height, 480)
@@ -404,7 +713,7 @@ final class ConvertTests: XCTestCase {
         XCTAssertEqual((0 ..< made.count / 188).compactMap { TransportFile.Packet(made, $0)?.track }, [257, 256])
     }
 
-    /// Trying again has to end at some point. An app that isn't on the screen waits until it's back instead.
+    /// Trying again has to end at some point, and it doesn't count as failed when it only waits for the server.
     func testWhatKeepsBreakingOffIsLeftAlone() async throws {
         let server = try FakeServer { [streams] request in
             if request.path.contains("/stream") { return .status(503) }
@@ -417,13 +726,80 @@ final class ConvertTests: XCTestCase {
         let hasFailed = await eventually(within: 30) { downloads.entries.first?.failed != nil }
         XCTAssertTrue(hasFailed)
         XCTAssertEqual(downloads.entries.first?.isInterrupted, true)
-
-        downloads.isAway = true
-        downloads.retry(try XCTUnwrap(downloads.entries.first), client: client(server))
-        let isPaused = await eventually(within: 30) { downloads.pauses.contains(.away) }
-        XCTAssertTrue(isPaused)
-        XCTAssertNil(downloads.entries.first?.failed)
+        XCTAssertEqual(downloads.steps, 0, "it never got any further")
+        XCTAssertFalse(downloads.hasToConvert)
+        XCTAssertTrue(downloads.hasHardWork, "it's still to be made once the server is back")
+        XCTAssertEqual(downloads.overview?.failed, 0)
         XCTAssertEqual(downloads.overview?.isPaused, true)
+        XCTAssertEqual(downloads.overview?.isOver, false)
         XCTAssertNil(downloads.overview?.left)
+        XCTAssertEqual(downloads.conversions?.hasFailed, false)
+    }
+}
+
+/// Something that's set from one place and read from another.
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { get { lock.withLock { value } } set { lock.withLock { value = newValue } } }
+}
+
+/// Writes a film as MKV, as far as the tests need it.
+enum Matroska {
+    private static func element(_ id: UInt32, _ data: Data) -> Data {
+        let name = withUnsafeBytes(of: id.bigEndian) { Data($0.drop { $0 == 0 }) }
+        return name + withUnsafeBytes(of: (UInt64(data.count) | 1 << 56).bigEndian) { Data($0) } + data
+    }
+    private static func number(_ id: UInt32, _ value: Int64) -> Data { element(id, withUnsafeBytes(of: value.bigEndian) { Data($0) }) }
+    private static func real(_ id: UInt32, _ value: Double) -> Data { element(id, withUnsafeBytes(of: value.bitPattern.bigEndian) { Data($0) }) }
+
+    /// The screen a film in HDR is usually made on, as a video has it: green, blue, red and white, and then how bright and how dark.
+    static let screen: Data = {
+        let colors: [UInt16] = [13250, 34500, 7500, 3000, 34000, 16000, 15635, 16450], light: [UInt32] = [10_000_000, 50]
+        return Data(colors.flatMap { withUnsafeBytes(of: $0.bigEndian, Array.init) } + light.flatMap { withUnsafeBytes(of: $0.bigEndian, Array.init) })
+    }()
+
+    static func write(_ pictures: [FilmPart], format: CMVideoFormatDescription, sound: [FilmPart], head: Data, soundFirst: Bool = false, turned: Double? = nil, to url: URL) throws {
+        let atoms = try XCTUnwrap(CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any]), setup = try XCTUnwrap(atoms["avcC"] as? Data)
+        let screen: [Double] = [0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.329, 1000, 0.005]
+        let places = Data(screen.enumerated().flatMap { real(0x55D1 + UInt32($0.offset), $0.element) })
+        var details = number(0xB0, 1280) + number(0xBA, 720) + element(0x55B0, number(0x55B1, 1) + number(0x55BA, 1) + number(0x55BB, 1) + element(0x55D0, places))
+        if let turned { details += element(0x7670, real(0x7675, turned)) }
+        let picture = element(0xAE, number(0xD7, 2) + number(0x73C5, 2) + number(0x83, 1) + element(0x86, Data("V_MPEG4/ISO/AVC".utf8)) + element(0x63A2, setup) + element(0xE0, details))
+        // What was made for mpv has the sound's own track in it.
+        let own = try XCTUnwrap(head.range(of: Data([0x16, 0x54, 0xAE, 0x6B]))).upperBound + 8
+        let info = element(0x1549_A966, number(0x2AD7B1, 1_000_000)), tracks = element(0x1654_AE6B, head[own...] + picture)
+        var cues = Data(), body = info + tracks
+        let keys = pictures.indices.filter { pictures[$0].isKey }
+        func start(_ part: FilmPart, _ track: UInt8, _ ticks: Int64) -> Data { Data([track]) + withUnsafeBytes(of: Int16((part.time + 45) / 90 - ticks).bigEndian) { Data($0) } + Data([part.isPicture && !part.isKey ? 0 : 0x80]) }
+        /// It comes in a cluster of its own, where it's after the block's first four bytes.
+        func block(_ part: FilmPart, _ ticks: Int64) throws -> Data {
+            let block = try XCTUnwrap(MatroskaFile.parts(XCTUnwrap(MatroskaFile.parts(part.data).first).data).first { $0.id == 0xA3 }).data
+            return element(0xA3, start(part, 0x81, ticks) + block.dropFirst(4))
+        }
+        // The film begins with it, and the pictures come later.
+        let first = keys.first.map { pictures[$0].time } ?? 0
+        if soundFirst { body += element(0x1F43_B675, try sound.filter { $0.time < first }.reduce(number(0xE7, 0)) { try $0 + block($1, 0) }) }
+        for (number, key) in keys.enumerated() {
+            let isLast = number + 1 == keys.count, group = pictures[key ..< (isLast ? pictures.count : keys[number + 1])], from = pictures[key].time, until = isLast ? .max : pictures[keys[number + 1]].time, ticks = (from + 45) / 90
+            cues += element(0xBB, self.number(0xB3, ticks) + element(0xB7, self.number(0xF7, 2) + self.number(0xF1, Int64(body.count))))
+            var cluster = self.number(0xE7, ticks)
+            for picture in group { cluster += element(0xA3, start(picture, 0x82, ticks) + picture.data) }
+            for part in sound where part.time < until && (part.time >= from || number == 0 && !soundFirst) { cluster += try block(part, ticks) }
+            body += element(0x1F43_B675, cluster)
+        }
+        // The list of places comes at the end, as most programs write it. The start has to say where.
+        func seek(_ place: Int) -> Data { element(0x114D_9B74, element(0x4DBB, element(0x53AB, Data([0x1C, 0x53, 0xBB, 0x6B])) + number(0x53AC, Int64(place)))) }
+        let shift = seek(0).count
+        let start = element(0x1A45_DFA3, number(0x4286, 1) + element(0x4282, Data("matroska".utf8)))
+        try (start + element(0x1853_8067, seek(shift + body.count) + body + element(0x1C53_BB6B, moved(cues, by: Int64(shift))))).write(to: url)
+    }
+
+    /// The places in the list count from the start of the segment, which has more in front in the end.
+    private static func moved(_ cues: Data, by shift: Int64) -> Data {
+        MatroskaFile.parts(cues).reduce(Data()) { all, cue in
+            let parts = MatroskaFile.parts(cue.data), time = parts[0].data.number(0, 8), place = MatroskaFile.parts(parts[1].data)[1].data.number(0, 8)
+            return all + element(0xBB, number(0xB3, time) + element(0xB7, number(0xF7, 2) + number(0xF1, place + shift)))
+        }
     }
 }

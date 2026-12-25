@@ -97,7 +97,7 @@ struct Conversion: Equatable, Sendable {
             filters.append("scale=in_primaries=bt709:in_transfer=bt709:out_primaries=bt709:out_transfer=bt709:out_color_matrix=bt709:out_range=tv")
         } else if isScaled { filters.append(scale) }
         filters.append("format=\(isDeep ? "p010" : "nv12")")
-        var video = "b=\(videoBits),g=\(Int((pictures * 4).rounded())),bf=0,allow_sw=1"
+        var video = "b=\(videoBits),g=\(keyDistance),bf=0,allow_sw=1"
         if isDeep { video += ",profile=main10" }
         if range != .standard { video += ",color_primaries=bt2020,color_trc=\(range == .hlg ? "arib-std-b67" : "smpte2084"),colorspace=bt2020nc" }
         if dropped != nil { video += ",color_primaries=bt709,color_trc=bt709,colorspace=bt709" }
@@ -108,6 +108,22 @@ struct Conversion: Equatable, Sendable {
             "ovc": "hevc_videotoolbox", "ovcopts": video,
             "oac": "aac", "oacopts": "b=\(soundBits)", "audio-channels": isSurround ? "5.1,stereo" : "stereo", "audio-samplerate": "48000",
         ]
+    }
+
+    /// A picture that can be shown by itself comes every four seconds.
+    var keyDistance: Int { Int((pictures * 4).rounded()) }
+
+    /// The same for the sound alone, when the video hardware makes the pictures. `origin` is where the original's times begin.
+    func soundOptions(from start: Double, origin: Double) -> [String: String] {
+        var options = options(track: 1, from: 0)
+        for name in ["start", "vf", "ovc", "ovcopts"] { options[name] = nil }
+        options["vid"] = "no"
+        options["ofopts"] = "mpegts_copyts=1,output_ts_offset=\(TransportFile.offset - origin),mpegts_flags=+initial_discontinuity"
+        // It comes with its own times, and begins a little early for the decoder to get going.
+        options["rebase-start-time"] = "no"
+        options["cache"] = "no"
+        options["af"] = "lavfi=[atrim=start=\(start + origin)]"
+        return options
     }
 
     /// Which of the original's sounds it is, counting from one like mpv.

@@ -15,6 +15,8 @@ enum TransportFile {
     /// Cuts off the end that can't be used, and gives the place in the original to go on from. Without one, it has to start over.
     static func cut(_ url: URL) throws -> Double? {
         let data = try Data(contentsOf: url, options: .alwaysMapped)
+        // Cut again although nothing was added, it would lose a few seconds each time.
+        if let last = mark(of: url), last.size == data.count { return last.time }
         let tracks = tracks(in: data), count = data.count / size
         guard tracks.video != nil else { return nil }
         var starts: [Start] = [], heard: Double? = tracks.audio == nil ? .infinity : nil, key: Start?
@@ -27,6 +29,13 @@ enum TransportFile {
             if !start.isVideo, heard == nil { heard = time }
             if key == nil, start.isVideo, start.isKey, let heard, time <= heard { key = start }
             if let key, tracks.audio == nil || (!start.isVideo && place < key.place && time <= key.time - 1.5 * block) { break }
+        }
+        // Too little was added since to go on from any of it. Where it was cut last is still good.
+        if let last = mark(of: url), last.size < data.count, key.map({ $0.time - offset < last.time }) ?? true {
+            let file = try FileHandle(forUpdating: url)
+            defer { try? file.close() }
+            try file.truncate(atOffset: UInt64(last.size))
+            return last.time
         }
         guard let key, key.time - offset > 1 else { return nil }
         let limit = key.time - 1.5 * block
@@ -46,7 +55,20 @@ enum TransportFile {
         try file.truncate(atOffset: UInt64(from * size))
         try file.seekToEnd()
         try file.write(contentsOf: kept)
+        let text = "\(from * size + kept.count) \(key.time - offset)"
+        setxattr(url.path, name, text, text.utf8.count, 0, 0)
         return key.time - offset
+    }
+
+    private static let name = "dev.moulik.Bloom.cut"
+    /// How long the file was after it was cut last, and where it goes on from there.
+    private static func mark(of url: URL) -> (size: Int, time: Double)? {
+        var bytes = [UInt8](repeating: 0, count: 64)
+        let count = getxattr(url.path, name, &bytes, bytes.count, 0, 0)
+        guard count > 0 else { return nil }
+        let parts = String(decoding: bytes[..<count], as: UTF8.self).split(separator: " ")
+        guard parts.count == 2, let size = Int(parts[0]), let time = Double(parts[1]) else { return nil }
+        return (size, time)
     }
 
     /// How far the pictures and the sound go.

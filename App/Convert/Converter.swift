@@ -11,19 +11,34 @@ final class Converter {
         var track: Int?
         var file: URL
         var seconds: Double
+        /// How long to wait before each new try when the connection breaks.
+        var waits: [Double] = [2, 10, 30]
     }
 
     enum End: Equatable, Sendable {
         case finished, stopped
         /// Something that can pass, such as the connection.
         case brokeOff(String)
+        /// The system took the video hardware away, and may give it back.
+        case takenAway
         case failed(String)
     }
 
-    private var current: MPVConverter?
-    private var isStopped = false
+    private var current: (() -> Void)?
+    private var holding: ((Bool) -> Void)?
+    private var isStopped = false, isHeld = false
+    /// The video hardware makes them many times faster. mpv takes over for what it can't read.
+    private var usesHardware = true
 
-    func stop() { isStopped = true; current?.stop() }
+    init(usesHardware: Bool = true) { self.usesHardware = usesHardware }
+
+    func stop() { isStopped = true; current?() }
+
+    /// Leaves the connection to something else for a while. mpv can't wait, so it stops and goes on from there later.
+    func hold(_ isOn: Bool) {
+        isHeld = isOn
+        if let holding { holding(isOn) } else if isOn { stop() }
+    }
 
     /// Goes on from what's already in the file. Progress is in seconds of the video.
     func run(_ job: Job, progress: @escaping (Double) -> Void) async -> End {
@@ -37,6 +52,13 @@ final class Converter {
             }.value
             guard !isStopped else { return .stopped }
             progress(start)
+            if usesHardware {
+                if let end = await hardware(job, from: start, progress) { return end }
+                usesHardware = false
+                continue
+            }
+            // mpv would take the connection right away.
+            if isHeld { return .stopped }
             var table: URL?
             if let range = job.conversion.dropped {
                 do { table = try await Task.detached(priority: .utility) { try ColorTable.file(for: range) }.value } catch { return .failed(error.localizedDescription) }
@@ -45,7 +67,7 @@ final class Converter {
             let writer: TransportWriter
             do { writer = try TransportWriter(job.file, adding: start > 0 ? TransportFile.tracks(of: job.file) : nil) } catch { return .failed(error.localizedDescription) }
             let converter = MPVConverter(url: job.url, headers: job.headers, options: job.conversion.options(track: job.track, from: start, table: table), output: writer.input)
-            current = converter
+            current = converter.stop
             let ticks = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(400))
@@ -64,16 +86,55 @@ final class Converter {
             case .stopped: return .stopped
             case let .failed(reason):
                 NSLog("Bloom: converting broke off at %.1f s: %@", writer.time, reason)
-                return start == 0 && writer.time == 0 && before == nil && !Self.isPassing(reason) ? .failed("This video can't be converted.") : .brokeOff("The connection broke.")
+                if Self.isPassing(reason) { return .brokeOff("The connection broke.") }
+                // It worked until here, so it isn't the video.
+                return start == 0 && writer.time == 0 && before == nil ? .failed("This video can't be converted.") : .takenAway
             case .finished: break
             }
             let ends = await Task.detached(priority: .utility) { TransportFile.ends(job.file) }.value
             guard let video = ends.video else { return .failed("This video can't be converted.") }
             // A connection that breaks looks like the end. If it ends in the same place again, the file really is that short.
-            if video >= job.seconds - max(5, job.seconds * 0.01) || before.map({ video < $0 + 2 }) == true { return .finished }
+            if Self.isWhole(video, job) || before.map({ video < $0 + 2 }) == true { return .finished }
             before = video
         }
     }
+
+    /// The same with the video hardware. Nothing when mpv should go on instead.
+    private func hardware(_ job: Job, from start: Double, _ progress: @escaping (Double) -> Void) async -> End? {
+        do {
+            let converter = try FilmConverter(job, from: start, adding: start > 0 ? TransportFile.tracks(of: job.file) : nil)
+            current = converter.stop
+            holding = converter.hold
+            defer { current = nil; holding = nil }
+            if isStopped { converter.stop() }
+            if isHeld { converter.hold(true) }
+            let ticks = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(400))
+                    if Task.isCancelled { return }
+                    if converter.time > start { progress(converter.time) }
+                    if converter.isFull { converter.stop() }
+                }
+            }
+            defer { ticks.cancel() }
+            do { try await converter.run() } catch where converter.isFull {} catch FilmError.stopped { return .stopped }
+            if converter.isFull { return .failed("There isn't enough space.") }
+            // Damage in the middle looks like the end. mpv finds what comes after it, or that there's nothing.
+            guard Self.isWhole(converter.time, job) else { throw FilmError.unsupported("It ends at \(Int(converter.time)) s.") }
+            return .finished
+        } catch FilmError.takenAway {
+            return .takenAway
+        } catch let FilmError.connection(reason) {
+            NSLog("Bloom: converting broke off: %@", reason)
+            return .brokeOff("The connection broke.")
+        } catch {
+            NSLog("Bloom: mpv goes on with converting: %@", "\(error)")
+            return nil
+        }
+    }
+
+    /// Films often end a little before the server says.
+    private static func isWhole(_ time: Double, _ job: Job) -> Bool { time >= job.seconds - max(5, job.seconds * 0.01) }
 
     /// Whether what went wrong has to do with reaching the server.
     private static func isPassing(_ reason: String) -> Bool {
