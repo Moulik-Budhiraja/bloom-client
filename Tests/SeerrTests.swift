@@ -584,7 +584,10 @@ import XCTest
         requests.cancel(requests.open)
         let isAsked = await eventually { server.requests(to: "/api/v1/movie/1").count > asked }
         XCTAssertTrue(isAsked)
-        requests.use(JellyfinClient(base: server.url, token: "t2", userID: "someone", version: "10.10.0"), account: Account(serverID: "seerr", serverName: "Other", serverURL: server.url, serverVersion: "10.10.0", userID: "someone", userName: "Other"))
+        // A rebuilt test app cannot read another run's saved session without a Keychain prompt.
+        let second = Account(serverID: "seerr", serverName: "Other", serverURL: server.url, serverVersion: "10.10.0", userID: UUID().uuidString, userName: "Other")
+        defer { Keychain.write(nil, "seerr/" + second.id) }
+        requests.use(JellyfinClient(base: server.url, token: "t2", userID: second.userID, version: "10.10.0"), account: second)
         let isSent = await eventually { !server.requests(to: "/api/v1/request/5").isEmpty }
         XCTAssertTrue(isSent, "What was asked for is still taken back")
         XCTAssertTrue(server.requests(to: "/api/v1/media/3/file").isEmpty, "The other library says nothing about this film")
