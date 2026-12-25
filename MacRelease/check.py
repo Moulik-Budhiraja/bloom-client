@@ -33,8 +33,22 @@ with zipfile.ZipFile(archive) as package:
         sys.exit("Unexpected dependencies in the Mac player.")
     notices = package.read("Libmpv.xcframework/SOURCE_NOTICES.txt")
     original = package.read("Libmpv.xcframework/macos-arm64/Libmpv.framework/Versions/A/Libmpv")
-if (bundle / "Contents/Resources/Licenses/Libmpv.txt").read_bytes() != notices:
+resources = bundle / "Contents/Resources"
+licenses = resources / "Licenses"
+if (licenses / "Libmpv.txt").read_bytes() != notices:
     sys.exit("Missing or outdated playback licenses.")
+for name in ("AVFoundation.md", "codecs.txt", "graphics.txt", "subtitles.txt", "tls.txt"):
+    source = root / "MacRelease/Player/Licenses" / name
+    if not source.stat().st_size or (licenses / name).read_bytes() != source.read_bytes():
+        sys.exit(f"Missing or outdated license file: {name}")
+for name in ("MPVUI.txt", "Sparkle.txt", "lgpl.patch", "rebuild.sh"):
+    if not (licenses / name).stat().st_size:
+        sys.exit(f"Missing playback or update information: {name}")
+if (resources / "Fonts/InstrumentSans-OFL.txt").read_bytes() != (root / "App/Fonts/InstrumentSans-OFL.txt").read_bytes():
+    sys.exit("Missing or outdated Instrument Sans license.")
+for page in (resources / "Credits.html", licenses / "Playback.md"):
+    if "https://files.moulik.dev/raw/gzyX9td" not in page.read_text():
+        sys.exit(f"Missing playback source link in {page.name}.")
 player = bundle / "Contents/Frameworks/Libmpv.framework/Libmpv"
 binary = player.read_bytes()
 # Stripping and signing change the bytes but preserve the Mach-O UUID.

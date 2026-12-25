@@ -2,6 +2,8 @@
 
 The Mac app loads a separate Libmpv framework at runtime. It uses mpv and FFmpeg with GPL features disabled. The Mac build omits Samba, which FFmpeg requires GPLv3 to use. Bloom connects to Jellyfin over HTTP or HTTPS.
 
+[Download the playback source code](https://files.moulik.dev/raw/gzyX9td) for this framework, including the library sources, patches, build instructions and licenses. The SHA-256 digest of the ZIP is `8e2bd4f802e0529f1121dd6e964e738245f6acd0d9b51a93fe9bd718f6ec3ee2`.
+
 ## Rebuild the library
 
 On an Apple silicon Mac with Xcode 26.2, Homebrew Python 3.11, shaderc 2026.5 and NASM 3.02, run the following from this directory.
