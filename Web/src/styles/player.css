@@ -123,7 +123,7 @@
 .up-next::before { content: ""; position: absolute; left: 50%; top: 50%; width: 900px; height: 620px; transform: translate(-50%, -50%); background: radial-gradient(closest-side, rgba(0, 0, 0, .6), transparent); pointer-events: none; z-index: -1 }
 .up-next .about { width: 280px }
 .up-next .about span { display: block; margin-bottom: 6px; font-size: 17px; font-weight: 550; font-variant-numeric: tabular-nums; color: var(--soft-on-art); text-shadow: 0 1px 6px rgba(0, 0, 0, .8) }
-.up-next .about b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; font-size: var(--heading); font-weight: 640; line-height: 1.25; text-shadow: 0 1px 6px rgba(0, 0, 0, .8) }
+.up-next .about b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; font-size: var(--heading); font-weight: 640; line-height: 1.25; filter: drop-shadow(0 1px 3px rgba(0, 0, 0, .8)) }
 .up-next .answers { display: flex; align-items: center; gap: 6px; margin-top: 14px }
 .up-next .still { position: relative; width: 248px; height: 139.5px; border-radius: var(--radius); overflow: hidden; background: #212121 }
 .up-next.line { align-items: center; gap: 16px }
