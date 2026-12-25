@@ -56,6 +56,7 @@ final class AirPlayEngine {
 
     func load(item: Item, at start: Double) async {
         preparedItem = item.id
+        position = start
         await open(item, at: start, playing: true)
     }
 
@@ -78,7 +79,7 @@ final class AirPlayEngine {
         }
         player.replaceCurrentItem(with: media)
         await player.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-        if playing { player.play() } else { player.pause() }
+        if playing { play() } else { player.pause() }
     }
 
     private func routeChanged() {
@@ -94,7 +95,7 @@ final class AirPlayEngine {
                 }
             }
             seek(to: start)
-            player.play()
+            play()
         } else if !player.isExternalPlaybackActive, isActive {
             let end = position, paused = isPaused
             isActive = false
@@ -105,12 +106,18 @@ final class AirPlayEngine {
     }
 
     private func statusChanged() {
-        isPaused = player.timeControlStatus == .paused
-        isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        let pauses = player.timeControlStatus == .paused, buffers = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        guard pauses != isPaused || buffers != isBuffering else { return }
+        isPaused = pauses
+        isBuffering = buffers
         if isActive { manager?.report() }
     }
 
-    func play() { player.play() }
+    func play() {
+        player.play()
+        // The player only says so a moment later, and until then this would count as paused.
+        statusChanged()
+    }
     func pause() { player.pause() }
     func setSpeed(_ speed: Double) { player.defaultRate = Float(speed); if !isPaused { player.rate = Float(speed) } }
     func setVolume(_ volume: Double) { player.volume = Float(volume) }

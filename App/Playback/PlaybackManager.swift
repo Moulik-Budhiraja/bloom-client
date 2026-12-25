@@ -104,7 +104,8 @@ final class PlaybackManager {
     @ObservationIgnored private var seeks = 0
     /// Where the stream broke off before its end, so a file that really is short is only tried again once.
     @ObservationIgnored private var brokeOffAt: Double?
-    @ObservationIgnored private var activity: NSObjectProtocol?
+    /// What the system is asked to keep awake.
+    @ObservationIgnored private var activity: (options: ProcessInfo.ActivityOptions, token: NSObjectProtocol)?
     @ObservationIgnored private var userTracks: UserTracks?
     @ObservationIgnored private var isAtHome = true
     /// On a mobile connection, or one that's meant to be used sparingly.
@@ -413,6 +414,7 @@ final class PlaybackManager {
             if showsPlayer { showsPlayer = false }
             if isInPictureInPicture { player?.pictureInPicture.stop() }
         } else if !isInPictureInPicture { showsPlayer = true }
+        updateAwake()
 
         do {
             // What was looked up ahead of time still holds, as long as nothing in particular is asked for.
@@ -482,6 +484,8 @@ final class PlaybackManager {
 
             if airPlay.isActive {
                 await airPlay.load(item: item ?? target, at: start)
+                guard generation == loadGeneration else { return }
+                isPreparing = false
             } else {
                 let configuration = configuration(for: chosen, client: client)
                 // It's already open at the right place, and shows its first picture.
@@ -496,7 +500,7 @@ final class PlaybackManager {
                 Stopwatch.note(opened == nil ? "opening" : "was open")
                 if opened != nil {
                     player.setProperty("demuxer-max-bytes", to: "\(configuration.cache.maximumBytes)")
-                    keepAwake(true)
+                    keepAwake()
                     #if os(iOS)
                     player.setProperty("ao", to: Self.speaker)
                     #endif
@@ -513,7 +517,7 @@ final class PlaybackManager {
             ready?.full = nil
             dropReadiness()
             startTicking()
-            keepAwake(true)
+            keepAwake()
             nowPlaying.itemChanged()
             loadExtras(client, target: target, full: full, generation: generation)
         } catch is CancellationError {
@@ -881,7 +885,7 @@ final class PlaybackManager {
             applyTracksIfReady()
         case .pauseChanged:
             if reportedStart { report() }
-            keepAwake(!player.isPaused)
+            keepAwake()
             nowPlaying.stateChanged()
             if player.isPaused { fillPreviews() }
         case .seekCompleted:
@@ -936,6 +940,7 @@ final class PlaybackManager {
         error = text
         if showsStaleFrame { player?.stop() }
         if !showsPlayer { message = text }
+        updateAwake()
     }
 
     // MARK: Controls
@@ -1127,7 +1132,7 @@ final class PlaybackManager {
         fit = .fit
         if !preferences.rememberSpeed { speed = 1 }
         setSleepTimer(nil)
-        keepAwake(false)
+        keepAwake()
         nowPlaying.clear()
     }
 
@@ -1283,6 +1288,7 @@ final class PlaybackManager {
     }
 
     private func tick() {
+        updateAwake()
         // A server that can't convert something may only ever answer with errors, which the player keeps skipping past.
         if isActive, isPreparing, error == nil, !airPlay.isActive, let openedAt, Date().timeIntervalSince(openedAt) > 60 {
             self.openedAt = nil
@@ -1553,18 +1559,34 @@ final class PlaybackManager {
         try? await client.post("/Sessions/Playing/Stopped", body: report)
     }
 
-    private func keepAwake(_ on: Bool) {
-        if let activity { ProcessInfo.processInfo.endActivity(activity) }
-        activity = nil
+    /// Whether something plays or is about to. Whoever fell asleep won't answer a question or an error, so those don't count.
+    private var needsAwake: Bool {
+        // An album that can't be opened doesn't end the video in the small window.
+        guard isActive, !asksStillWatching, error == nil || !showsPlayer && [.playing, .buffering, .seeking].contains(player?.state) else { return false }
+        // Without a source the next one is still being looked up, while the last one may have just said that it's paused.
+        if isPreparing || source == nil || sync.goesOn { return true }
+        return !isPaused && (airPlay.isActive || player?.state != .ended)
+    }
+
+    private func keepAwake() {
         #if !os(macOS)
-        UIApplication.shared.isIdleTimerDisabled = on && !isAudio
-        AudioSession.set(active: on || isActive, video: !isAudio)
+        AudioSession.set(active: isActive, video: !isAudio)
         #endif
-        guard on else { return }
-        activity = ProcessInfo.processInfo.beginActivity(
-            options: isAudio ? .userInitiatedAllowingIdleSystemSleep.union(.idleSystemSleepDisabled) : [.userInitiated, .idleDisplaySleepDisabled],
-            reason: "Playing media"
-        )
+        updateAwake()
+    }
+
+    /// Also called twice a second, so that nothing that stops playback has to remember to let go.
+    private func updateAwake() {
+        // With music, or the video on another screen, this one may go dark.
+        let needsScreen = needsAwake && !isAudio && !airPlay.isActive
+        let options: ProcessInfo.ActivityOptions? = needsScreen ? [.userInitiated, .idleDisplaySleepDisabled]
+            : needsAwake ? .userInitiatedAllowingIdleSystemSleep.union(.idleSystemSleepDisabled) : nil
+        guard options != activity?.options else { return }
+        if let activity { ProcessInfo.processInfo.endActivity(activity.token) }
+        activity = options.map { ($0, ProcessInfo.processInfo.beginActivity(options: $0, reason: "Playing media")) }
+        #if !os(macOS)
+        UIApplication.shared.isIdleTimerDisabled = needsScreen
+        #endif
     }
 }
 
