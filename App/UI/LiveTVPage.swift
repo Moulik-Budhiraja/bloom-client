@@ -101,9 +101,13 @@ struct GuideView: View {
     @State private var selected: Item?
     @State private var failure: String?
     @State private var isLoaded = false
+    /// Stands in for VoiceOver being on or off, which a test can't change.
+    private let isReadAloud: Bool?
     /// The hours it goes over, and the size of a minute and of a line.
     fileprivate static let hours = 12.0, minute: CGFloat = 6, width: CGFloat = hours * 60 * minute, rowHeight: CGFloat = 74, gap: CGFloat = 6
     private var side: CGFloat { metrics.isCompact ? 84 : 190 }
+
+    init(isReadAloud: Bool? = nil) { self.isReadAloud = isReadAloud }
 
     static func halfHour(_ date: Date) -> Date { Date(timeIntervalSinceReferenceDate: (date.timeIntervalSinceReferenceDate / 1800).rounded(.down) * 1800) }
 
@@ -129,7 +133,7 @@ struct GuideView: View {
                     ScrollView(.horizontal) {
                         VStack(alignment: .leading, spacing: Self.gap) {
                             times
-                            GuideLines(channels: channels, programs: programs, start: start, selected: $selected).environment(\.guideNow, now)
+                            GuideLines(channels: channels, programs: programs, start: start, isReadAloud: isReadAloud, selected: $selected).environment(\.guideNow, now)
                         }
                         .overlay(alignment: .topLeading) { nowMark }
                         .padding(.trailing, metrics.margin)
@@ -190,10 +194,11 @@ extension EnvironmentValues {
 
 /// The programmes of all channels, of which only those in view and just around it are made. A lazy stack would make every one, because it's in two scroll views, one in the other.
 private struct GuideLines: View {
-    @Environment(\.accessibilityVoiceOverEnabled) private var isReadAloud
+    @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
     let channels: [Item]
     let programs: [String: [Item]]
     let start: Date
+    let isReadAloud: Bool?
     @Binding var selected: Item?
     /// What's in view, in whole lines and in tenths of half an hour.
     @State private var seen = CGRect.zero
@@ -202,7 +207,7 @@ private struct GuideLines: View {
 
     var body: some View {
         // VoiceOver goes from one programme to the next without scrolling, so it needs all of them.
-        let area = isReadAloud ? CGRect(x: 0, y: 0, width: GuideView.width, height: CGFloat(channels.count) * Self.line) : seen
+        let area = isReadAloud ?? isVoiceOverOn ? CGRect(x: 0, y: 0, width: GuideView.width, height: CGFloat(channels.count) * Self.line) : seen
         let shown = (Int(area.minY / Self.line) - 1 ..< Int(area.maxY / Self.line) + 2).clamped(to: channels.indices)
         VStack(alignment: .leading, spacing: GuideView.gap) {
             ForEach(shown, id: \.self) { row in
@@ -235,11 +240,11 @@ private struct GuideLine: View {
             let place = GuidePlace(program: program, on: on, off: off, start: start)
             return place.right > 0 && place.left < GuideView.width ? place : nil
         }
-        // The next one on each side is there however far away it is, because a keyboard can only go to one that's there.
-        let last = places.last { $0.right <= from }?.id, next = places.first { $0.left >= to }?.id
+        // A keyboard can only go to a programme that's there. So the next one on each side is, however far away it is, and so are the line's first and last, which it goes to from the lines above and below.
+        let reachable: [String?] = [places.first?.id, places.last { $0.right <= from }?.id, places.first { $0.left >= to }?.id, places.last?.id]
         ZStack(alignment: .topLeading) {
             Color.clear
-            ForEach(places.filter { $0.right > from && $0.left < to || $0.id == last || $0.id == next }) { place in
+            ForEach(places.filter { $0.right > from && $0.left < to || reachable.contains($0.id) }) { place in
                 let width = max(8, place.right - place.left - 4)
                 GuideCell(place: place, width: width, selected: $selected).frame(width: width).offset(x: place.left)
             }

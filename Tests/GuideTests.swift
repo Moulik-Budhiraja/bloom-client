@@ -5,6 +5,8 @@ import XCTest
 
 /// The TV guide of a server with many channels, where making every programme froze the app.
 @MainActor final class GuideTests: XCTestCase {
+    /// A new one each time, because the next build would stop at a question about what a run that was cut off left in the keychain.
+    private let user = UUID().uuidString
     private var window: NSWindow!
     private lazy var start = GuideView.halfHour(.now)
 
@@ -14,7 +16,7 @@ import XCTest
     override func setUp() async throws { readAloud(true) }
     override func tearDown() async throws { window?.contentView = nil; window = nil; readAloud(false) }
 
-    /// A server whose channel 5 has nothing on, channel 6 one film that began before the guide and ends after it, channel 7 a minute of news, and channel 8 a film of six hours with something before and after it. The others have 24 half hours, "3.0" to "3.23".
+    /// A server whose channel 5 has nothing on, channel 6 one film that began before the guide and ends after it, channel 7 a minute of news, and channel 8 a film of six hours with one thing before it and two after it. The others have 24 half hours, "3.0" to "3.23".
     private func server(_ channels: @escaping @Sendable () -> Range<Int>) throws -> FakeServer {
         try FakeServer { [start] request in
             func program(_ channel: Int, _ name: String, _ from: Double, _ to: Double) -> String {
@@ -31,7 +33,7 @@ import XCTest
                     case 5: [String]()
                     case 6: [program(6, "6.0", -90, 900)]
                     case 7: [program(7, "7.0", 30, 31)]
-                    case 8: [program(8, "8.0", 0, 30), program(8, "8.1", 30, 400), program(8, "8.2", 400, 460)]
+                    case 8: [program(8, "8.0", 0, 30), program(8, "8.1", 30, 400), program(8, "8.2", 400, 460), program(8, "8.3", 690, 720)]
                     default: (0 ..< 24).map { program(channel, "\(channel).\($0)", Double($0) * 30, Double($0) * 30 + 30) }
                     }
                 }
@@ -41,16 +43,16 @@ import XCTest
         }
     }
 
-    private func open(_ server: FakeServer, _ name: String = #function) throws -> AppModel {
+    private func open(_ server: FakeServer, isReadAloud: Bool? = nil, _ name: String = #function) throws -> AppModel {
         let defaults = UserDefaults(suiteName: "tests.guide." + name)!
         defaults.removePersistentDomain(forName: "tests.guide." + name)
         let model = AppModel(defaults: defaults)
-        let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"u","Name":"Test"}}"#.utf8))
+        let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"\#(user)","Name":"Test"}}"#.utf8))
         model.accounts.add(result, info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"guide","Version":"10.10.7"}"#.utf8)), url: server.url)
         addTeardownBlock { @MainActor in if let account = model.accounts.current { model.accounts.signOut(account) } }
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: GuideView().environment(model))
+        window.contentView = NSHostingView(rootView: GuideView(isReadAloud: isReadAloud).environment(model))
         return model
     }
 
@@ -84,7 +86,7 @@ import XCTest
         return count > 20 ? nil : "only \(count) programmes beside their channel"
     }
     private func checkPlaces(line: UInt = #line) async {
-        _ = await eventually(within: 3) { self.misplaced == nil }
+        _ = await eventually { self.misplaced == nil }
         XCTAssertNil(misplaced, line: line)
     }
 
@@ -117,8 +119,10 @@ import XCTest
         for channel in 0 ..< 5 { for slot in 0 ..< 5 { XCTAssertTrue(first.contains("\(channel).\(slot)"), "\(channel).\(slot)") } }
         XCTAssertTrue(first.contains("6.0"))
         XCTAssertTrue(first.contains("7.0"))
-        // Hours away, but the next one for a keyboard, which can only go to what's there.
+        // Hours away, but a keyboard goes to the next one and from a line to the end of the one above, and only to what's there.
         XCTAssertTrue(first.contains("8.2"))
+        XCTAssertTrue(first.contains("0.23"))
+        XCTAssertFalse(first.contains("0.22"))
         await checkPlaces()
 
         let across = try XCTUnwrap(hours), down = try XCTUnwrap(across.superview?.enclosingScrollView)
@@ -129,17 +133,27 @@ import XCTest
         XCTAssertFalse(shown.contains("0.0"))
         await checkPlaces()
         scroll(across, x: across.documentView!.frame.width - across.contentView.bounds.width)
-        let late = await eventually { self.shown.contains("199.23") }
+        let late = await eventually { self.shown.contains("199.22") }
         XCTAssertTrue(late)
-        XCTAssertFalse(shown.contains("199.0"))
+        // A keyboard goes from the end of a line to the start of the next one.
+        XCTAssertTrue(shown.contains("199.0"))
+        XCTAssertFalse(shown.contains("199.1"))
         XCTAssertLessThan(shown.count, 200)
         await checkPlaces()
         scroll(down)
         // It began long before what's in view, and ends after it.
-        let long = await eventually { self.shown.contains("6.0") && self.shown.contains("0.23") }
+        let long = await eventually { self.shown.contains("6.0") && self.shown.contains("0.22") }
         XCTAssertTrue(long)
         XCTAssertTrue(shown.contains("8.2"))
-        XCTAssertFalse(shown.contains("8.0"))
+        XCTAssertFalse(shown.contains("8.1"))
+    }
+
+    func testVoiceOverHasEveryProgramme() async throws {
+        let server = try server { 0 ..< 20 }
+        _ = try open(server, isReadAloud: true)
+        let all = await eventually { self.shown.count == 16 * 24 + 6 }
+        XCTAssertTrue(all, "\(shown.count) without scrolling")
+        await checkPlaces()
     }
 
     func testAWindowWiderThanTheGuide() async throws {
@@ -149,7 +163,7 @@ import XCTest
         XCTAssertTrue(isThere)
         let across = try XCTUnwrap(hours)
         scroll(across, x: across.documentView!.frame.width - across.contentView.bounds.width)
-        let late = await eventually { self.shown.contains("0.23") && !self.shown.contains("0.0") }
+        let late = await eventually { self.shown.contains("0.22") && !self.shown.contains("0.1") }
         XCTAssertTrue(late)
         window.setContentSize(NSSize(width: 5000, height: 800))
         let all = await eventually { self.shown.filter { $0.hasPrefix("0.") }.count == 24 }
