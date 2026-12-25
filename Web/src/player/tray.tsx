@@ -147,7 +147,7 @@ function More() {
   return (
     <div class="tray-text">
       <Lines>
-        {!isLive && <Line title="Speed"><SpeedOptions /></Line>}
+        {playback.canChangeSpeed.value && <Line title="Speed"><SpeedOptions /></Line>}
         <Line title="Quality">{QUALITIES.map(([name, bits]) => <TextOption key={name} title={name} isOn={playback.bitrateLimit.value === bits} role="radio" onClick={() => playback.setBitrate(bits)} />)}</Line>
         {sources.length > 1 && <Line title="Version">{sources.map((one, i) => <TextOption key={one.Id} title={names[i]} isOn={playback.source.value?.Id === one.Id} role="radio" onClick={() => { if (playback.source.value?.Id !== one.Id) playback.reload(one.Id) }} />)}</Line>}
         <Line title="Picture">{FITS.map(([fit, name]) => <TextOption key={fit} title={name} isOn={playback.fit.value === fit} role="radio" onClick={() => { playback.fit.value = fit }} />)}</Line>

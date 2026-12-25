@@ -61,7 +61,7 @@ export function skip(seconds: number) {
 }
 function louder(by: number) { playback.setVolume(settings.value.volume + by); flash(`Volume ${Math.round(settings.value.volume)}%`) }
 export const speedText = (speed: number) => `${speed.toLocaleString('en', { maximumFractionDigits: 2 })}×`
-function faster(by: number) { playback.setSpeed(playback.speed.value + by); flash(speedText(playback.speed.value)) }
+function faster(by: number) { if (!playback.canChangeSpeed.value) return; playback.setSpeed(playback.speed.value + by); flash(speedText(playback.speed.value)) }
 function resize(by: number) { resizeSubtitles(by); flash(`Subtitles ${Math.round(settings.value.subtitleSize)}%`) }
 let lastSubtitle: number | null = null
 function toggleSubtitles() {

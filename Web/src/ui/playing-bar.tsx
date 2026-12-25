@@ -32,10 +32,8 @@ export function PlayingBar() {
   )
 }
 
-/** Whether to offer Play. Between two songs nothing plays either, but nobody has paused it. */
-export const isHalted = () => playback.isPaused.value && (!playback.isPreparing.value || playback.isHeld.value)
 export const isAudiobook = () => playback.entry.value?.item.Type === 'AudioBook'
-export const togglePlay = () => (isHalted() ? playback.resume() : playback.pause())
+export const togglePlay = () => (playback.isHalted.value ? playback.resume() : playback.pause())
 
 /** Where the song is, which changes several times a second. */
 export function SongScrubber() {
@@ -45,7 +43,7 @@ export function SongScrubber() {
 }
 
 function MusicBar({ item }: { item: Item }) {
-  const compact = isCompact.value, owner = client.value, { skipBack, skipForward, volume, muted } = settings.value, isBook = isAudiobook(), halted = isHalted()
+  const compact = isCompact.value, owner = client.value, { skipBack, skipForward, volume, muted } = settings.value, isBook = isAudiobook(), halted = playback.isHalted.value
   return (
     <>
       <a class="playing-song" href={hashOf({ page: 'playing' })} title="Now playing" draggable={false} onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey) return; event.preventDefault(); go({ page: 'playing' }) }}>

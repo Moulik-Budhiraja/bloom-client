@@ -31,13 +31,12 @@ if (session) {
     handle('seekbackward', isOn && !isSong ? ({ seekOffset }) => playback.skip(-(seekOffset ?? skipBack)) : null)
     handle('seekto', isOn && !playback.isLive.value ? ({ seekTime }) => { if (seekTime != null) playback.seek(seekTime) } : null)
   })
-  // Between two songs nothing plays either, but nobody has paused it.
-  effect(() => { session.playbackState = !playback.isActive.value ? 'none' : playback.isPaused.value && !playback.isPreparing.value ? 'paused' : 'playing' })
+  effect(() => { session.playbackState = !playback.isActive.value ? 'none' : playback.isHalted.value ? 'paused' : 'playing' })
 
   /** What the system was told last. It counts on from there by itself. */
   let told: { at: number; place: number; rate: number; duration: number; isPaused: boolean } | null = null
   effect(() => {
-    const place = playback.position.value, duration = playback.duration.value, rate = playback.speed.value, isPaused = playback.isPaused.value
+    const place = playback.position.value, duration = playback.duration.value, rate = playback.pace.value, isPaused = playback.isPaused.value
     if (!playback.isActive.value || playback.isLive.value || !(duration > 0)) { if (told) { told = null; session.setPositionState?.() } return }
     const expected = told && told.place + (told.isPaused ? 0 : (performance.now() - told.at) / 1000 * told.rate)
     if (told && told.rate === rate && told.duration === duration && told.isPaused === isPaused && Math.abs(expected! - place) < 1.5) return
