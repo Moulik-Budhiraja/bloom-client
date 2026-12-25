@@ -2,7 +2,7 @@ import Foundation
 
 /// How downloads are going, in the same words on their page, on the Lock Screen and on the system's own card.
 enum DownloadWords {
-    static let waiting = "Waiting", afterVideo = "Goes on after the video"
+    static let waiting = "Waiting", afterVideo = "Goes on after the video", forServer = "Waiting for the server"
 
     /// What's made smaller only has a size once it's done.
     static func size(_ bytes: Int64, isAbout: Bool) -> String { isAbout ? "about " + Format.aboutBytes(bytes) : Format.bytes(bytes) }
@@ -19,6 +19,7 @@ extension Downloads.Overview {
         }
         return switch waits {
         case .app, .server: "Open Bloom to continue"
+        case .answer: DownloadWords.forServer
         case .video: DownloadWords.afterVideo
         case nil: nil
         }
@@ -26,7 +27,7 @@ extension Downloads.Overview {
 
     /// How it's going at this moment.
     var progress: String {
-        if waits == .server { return "Waiting for the server" }
+        if waits == .server { return DownloadWords.forServer }
         if let standing { return standing }
         guard hasBegun else { return DownloadWords.waiting }
         return words([count > 1 || bytes == 0 ? amount : DownloadWords.share(share, of: bytes, isAbout: isAbout), speed.map(Format.speed)])

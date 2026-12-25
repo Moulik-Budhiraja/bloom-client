@@ -73,7 +73,12 @@ final class FakeServer: @unchecked Sendable {
             let reply = answer(request)
             var wait = 0.0
             switch reply { case let .late(_, seconds), let .after(seconds, _): wait = seconds; default: break }
-            queue.asyncAfter(deadline: .now() + wait) { connection.send(content: self.response(reply, range: header("range")), completion: .contentProcessed { _ in if case .stuck = reply { return }; connection.cancel() }) }
+            queue.asyncAfter(deadline: .now() + wait) {
+                let all = self.response(reply, range: header("range"))
+                guard case .stuck = reply else { return connection.send(content: all, completion: .contentProcessed { _ in connection.cancel() }) }
+                // How far a download is only gets told when more comes in, so the last of it comes a moment later.
+                connection.send(content: all.dropLast(100), completion: .contentProcessed { _ in self.queue.asyncAfter(deadline: .now() + 0.3) { connection.send(content: all.suffix(100), completion: .contentProcessed { _ in }) } })
+            }
         }
     }
 

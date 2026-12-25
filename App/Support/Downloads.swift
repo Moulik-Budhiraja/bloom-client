@@ -232,7 +232,7 @@ final class Downloads {
             entry.failed = nil
             entry.isInterrupted = nil
             entry.batch = batch
-            if entry.size == nil, entry.fileName.isEmpty || !FileManager.default.fileExists(atPath: rest(of: entry).path) { entry.fileName = "" }
+            if entry.size == nil, !isPartlyThere(entry) { entry.fileName = "" }
             all.removeAll { $0.id == entry.id }
             all.append(entry)
             running[entry.id] = running[entry.id] ?? 0
@@ -271,6 +271,9 @@ final class Downloads {
             running[entry.id] = running[entry.id] ?? 0
             if isOriginal(entry) { waiting.append(entry.id) }
         }
+        // It connects twice in a row when the app starts. The ones it was just asking about would be last then.
+        let begun = Set(all.filter(isPartlyThere).map(\.id))
+        waiting = waiting.filter(begun.contains) + waiting.filter { !begun.contains($0) }
         save()
         startNext()
         prepare()
@@ -533,6 +536,7 @@ final class Downloads {
 
     /// What there is of a download that broke off, for the system to go on from.
     private func rest(of entry: Entry) -> URL { folder.appending(path: entry.fileName + ".rest") }
+    private func isPartlyThere(_ entry: Entry) -> Bool { !entry.fileName.isEmpty && FileManager.default.fileExists(atPath: rest(of: entry).path) }
 
     private func file(of entry: Entry, on client: JellyfinClient) -> URL { client.url("/Items/\(entry.item.id)/Download") }
 
@@ -564,7 +568,7 @@ final class Downloads {
         stopTrying(id)
         /// What's there, and who can be asked about it.
         func known() -> (entry: Entry, client: JellyfinClient)? {
-            guard let entry = all.first(where: { $0.id == id }), isOriginal(entry), FileManager.default.fileExists(atPath: rest(of: entry).path), let own = client(of: entry) else { return nil }
+            guard let entry = all.first(where: { $0.id == id }), isOriginal(entry), isPartlyThere(entry), let own = client(of: entry) else { return nil }
             return (entry, own)
         }
         // The app can be put to sleep again before it hears anything.
@@ -638,7 +642,7 @@ final class Downloads {
             guard let place = waiting.firstIndex(where: { id in
                 guard let entry = all.first(where: { $0.id == id }), client(of: entry) != nil else { return false }
                 // It takes them in this order, so what's partly there already comes first.
-                return !runsInBackground || asking.isEmpty || isHanded || id == ready || FileManager.default.fileExists(atPath: rest(of: entry).path)
+                return !runsInBackground || asking.isEmpty || isHanded || id == ready || isPartlyThere(entry)
             }) else { break }
             let id = waiting.remove(at: place)
             guard let entry = all.first(where: { $0.id == id }), let own = client(of: entry) else { continue }
@@ -838,9 +842,15 @@ final class Downloads {
         var speed: Double?
         /// The one whose pictures stand for all of them.
         var item: Item?
+        /// When they were added. A card that's about these says nothing about any others.
+        var batch = Date.distantPast
         /// None of it came in. Anything less isn't told as a failure.
         var hasFailed: Bool { isOver && failed > 0 && done == 0 }
-        enum Wait { case app, video, server }
+        enum Wait {
+            case app, video, server
+            /// The same, but the system asks the server again and again, without the app.
+            case answer
+        }
     }
 
     /// Whoever they belong to: the app may have been woken before anyone is signed in.
@@ -872,12 +882,21 @@ final class Downloads {
             done += entry.isComplete ? size : size * share(of: entry)
         }
         let onlyConverts = !rest.isEmpty && rest.allSatisfy { $0.size != nil }
-        let waits: Overview.Wait? = rest.isEmpty ? nil : rest.allSatisfy { $0.failed != nil } ? .server : !onlyConverts || pauses.isEmpty ? nil : pauses.contains(.away) ? .app : .video
+        let waits = rest.isEmpty ? nil : wait(of: rest.filter { !aside.contains($0.id) })
         let speed = rest.isEmpty || waits != nil ? nil : pace.perSecond(at: .now)
         return Overview(title: Self.name(all.map(\.item)), done: line.count - rest.count, count: all.count, failed: all.count - line.count, share: total > 0 ? done / total : 0,
                         left: sizes.isEmpty ? nil : speed.map { (total - done) / $0 }, isOver: rest.isEmpty, isVideo: all.allSatisfy { $0.item.isVideo },
                         onlyConverts: onlyConverts, waits: waits, bytes: sizes.count == line.count ? sizes.reduce(0, +) : 0, isAbout: rest.contains { $0.size != nil }, speed: speed,
-                        item: all.first { !$0.fileName.isEmpty }?.item)
+                        item: all.first { !$0.fileName.isEmpty }?.item, batch: all[0].batch ?? .distantPast)
+    }
+
+    /// What has to happen before any of these goes on.
+    private func wait(of line: [Entry]) -> Overview.Wait? {
+        // All that's left was set aside, which is only tried again on the screen.
+        if line.isEmpty { return .app }
+        if line.allSatisfy({ $0.failed != nil }) { return .server }
+        if line.allSatisfy({ $0.failed != nil || questions[$0.id] != nil }) { return .answer }
+        return line.contains { $0.size == nil } || pauses.isEmpty ? nil : pauses.contains(.away) ? .app : .video
     }
 
     /// What several titles are called together: the show or album they're all from, or how many there are.

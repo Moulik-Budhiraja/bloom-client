@@ -15,8 +15,8 @@ final class OutsideTests: XCTestCase {
     private final class Permission: BackgroundPermission {
         let isShown: Bool
         init(isShown: Bool = true) { self.isShown = isShown }
-        var shares: [Double] = [], subtitles: [String] = [], ended: Bool?, takeBack: (@MainActor () -> Void)?
-        func tell(_: String, _ subtitle: String, share: Double) { shares.append(share); subtitles.append(subtitle) }
+        var shares: [Double] = [], titles: [String] = [], subtitles: [String] = [], ended: Bool?, takeBack: (@MainActor () -> Void)?
+        func tell(_ title: String, _ subtitle: String, share: Double) { shares.append(share); titles.append(title); subtitles.append(subtitle) }
         func whenEnded(_ work: @escaping @MainActor () -> Void) { takeBack = work }
         func end(isSuccess: Bool) { XCTAssertNil(ended, "It can only be ended once"); ended = isSuccess }
     }
@@ -33,8 +33,8 @@ final class OutsideTests: XCTestCase {
             if request.path.contains("/other/stream") { return .status(503) }
             if request.path.contains("/stream") { return isBroken.isSet ? .data(Data(repeating: 1, count: 300_000)) : .status(503) }
             if request.path.contains("/Images/") { return .status(404) }
-            let id = request.path.hasSuffix("other") ? "other" : "film"
-            return .json(#"{"Id":"\#(id)","Name":"Film","Type":"Movie","RunTimeTicks":400000000,"MediaSources":[{"Id":"\#(id)","Container":"mkv","Size":900000000,"RunTimeTicks":400000000,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":1280,"Height":720,"AverageFrameRate":24}]}]}"#)
+            let id = ["other", "endless"].first { request.path.hasSuffix($0) } ?? "film", length = id == "endless" ? "40000000000000000" : "400000000"
+            return .json(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie","RunTimeTicks":\#(length),"MediaSources":[{"Id":"\#(id)","Container":"mkv","Size":900000000,"RunTimeTicks":\#(length),"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":1280,"Height":720,"AverageFrameRate":24}]}]}"#)
         }
     }
 
@@ -277,9 +277,43 @@ final class OutsideTests: XCTestCase {
         for id in ["film", "other"] { downloads.remove(item: id) }
     }
 
+    /// The phone runs out of space, or it's not known whether the film or the system is to blame. Nothing happens until the app is open.
+    func testWhatIsTriedAgainOnTheScreen() async throws {
+        isBroken.isSet = true
+        let (downloads, outside, system) = try await start(), permission = Permission()
+        system.given?(permission)
+        leave(outside)
+        let hasEnded = await eventually(within: 40) { permission.ended != nil }
+        XCTAssertTrue(hasEnded)
+        XCTAssertEqual(permission.ended, true)
+        XCTAssertEqual(permission.subtitles.last, "Open Bloom to continue")
+        XCTAssertEqual(downloads.overview?.waits, .app)
+        downloads.remove(item: "film")
+    }
+
+    /// One that failed earlier is still in the list, and another one is cancelled. The card said that the first had failed just now.
+    func testACancelledOneSaysNothingAboutOthers() async throws {
+        let (downloads, _, system) = try await start(), client = try XCTUnwrap(downloads.client)
+        downloads.remove(item: "film")
+        downloads.add([Item(id: "endless", type: "Movie")], size: .sd, client: client)
+        let hasFailed = await eventually { downloads.entries.first?.failed != nil }
+        XCTAssertTrue(hasFailed, "there's no room for it")
+        XCTAssertEqual(downloads.conversions?.hasFailed, true)
+        downloads.add([Item(id: "other", type: "Movie")], size: .sd, client: client)
+        let isGoing = await eventually { downloads.entries.last?.fileName.isEmpty == false }
+        XCTAssertTrue(isGoing)
+        let permission = Permission()
+        try XCTUnwrap(system.given)(permission)
+        downloads.remove(item: "other")
+        XCTAssertEqual(permission.ended, true)
+        XCTAssertEqual(Set(permission.titles), ["other"])
+        XCTAssertFalse(permission.subtitles.contains("Couldn't be downloaded"))
+        downloads.remove(item: "endless")
+    }
+
     /// Only what really can't be done is a failure.
     func testAFilmThatCannotBeMade() async throws {
-        let (downloads, _, system) = try await start(), permission = Permission()
+        let (_, _, system) = try await start(), permission = Permission()
         system.given?(permission)
         isBroken.isSet = true
         let hasEnded = await eventually(within: 30) { permission.ended != nil }
