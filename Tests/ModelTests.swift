@@ -401,6 +401,7 @@ final class SettingsTests: XCTestCase {
         var settings = Settings()
         settings.cardSize = 130; settings.textSize = 90; settings.showsNames = false; settings.showsWatchedMarks = false; settings.showsLogos = false
         settings.controlsSeconds = 6; settings.slidesLevels = false; settings.holdSpeed = 3; settings.subtitleOpacity = 70; settings.subtitleSize = 40
+        settings.lastLibrary = ["one": "films"]; settings.lastTab = ["one/music": "Artists", "one/tv": "Guide"]
         XCTAssertEqual(try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(settings)), settings)
     }
 

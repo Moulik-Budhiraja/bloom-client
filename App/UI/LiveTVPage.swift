@@ -6,8 +6,16 @@ struct LiveTVPage: View {
     let library: Item
     private enum Tab: String, CaseIterable { case now = "On now", guide = "Guide", recordings = "Recordings", scheduled = "Scheduled" }
     @State private var tab = Tab.now
+    private var place: String { (model.accounts.current?.id ?? "") + "/" + library.id }
 
     var body: some View {
+        // Not a Group, which would appear again with every change from one part to another.
+        VStack(spacing: 0) { page }
+            .onAppear { tab = model.preferences.lastTab[place].flatMap(Tab.init) ?? tab }
+            .onChange(of: tab) { model.preferences.lastTab[place] = tab.rawValue }
+    }
+
+    @ViewBuilder private var page: some View {
         let header = AdaptiveStack(alignment: .firstTextBaseline, spacing: metrics.isCompact ? 4 : 18) {
             PlaceTitle(library.title)
             TabLine(tab: $tab).padding(.leading, metrics.isCompact ? -11 : 0)
