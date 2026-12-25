@@ -69,6 +69,12 @@ const isFilm = computed(() => isActive.value && !isMusic.value)
 /** Whether the server keeps where it stopped. It doesn't for songs, and a channel only goes on. */
 const hasPlace = () => !isLive.value && (!isMusic.value || entry.value?.item.Type === 'AudioBook')
 const isLive = computed(() => (entry.value ? isChannel(entry.value.item) : false))
+/** A channel can't run ahead of itself, and a group watches at the usual speed: the server counts on that, and others would be left behind. */
+const canChangeSpeed = computed(() => !isLive.value && !sync.isShared.value)
+/** How fast it really plays. What someone chose is there again once they're on their own. */
+const pace = computed(() => (canChangeSpeed.value ? speed.value : 1))
+/** Whether to offer Play. Between two songs nothing plays either, but nobody has paused it. */
+const isHalted = computed(() => isPaused.value && (!isPreparing.value || isHeld.value))
 /** A recording that's still being made, which gets longer while it plays. */
 const isGrowing = computed(() => !isLive.value && source.value?.IsInfiniteStream === true)
 /** How long the browser says it is, for what the server has no length for. */
@@ -493,17 +499,15 @@ let soon = 0
 function reportSoon() { clearTimeout(soon); soon = window.setTimeout(report, 400) }
 
 function applyRate() {
-  const rate = isLive.value ? 1 : speed.value
-  engine.element.defaultPlaybackRate = rate
-  engine.element.playbackRate = rate
+  engine.element.defaultPlaybackRate = pace.value
+  engine.element.playbackRate = pace.value
 }
 function setSpeed(value: number) {
   speed.value = Math.min(4, Math.max(0.25, Math.round(value * 100) / 100))
   if (settings.value.rememberSpeed) change({ speed: speed.value })
-  applyRate()
 }
 /** While a finger is held on the picture. */
-function rush(rate: number | null) { engine.element.playbackRate = rate ?? (isLive.value ? 1 : speed.value) }
+function rush(rate: number | null) { engine.element.playbackRate = rate ?? pace.value }
 
 // MARK: Controls
 
@@ -1019,18 +1023,20 @@ if (typeof document !== 'undefined') {
   addEventListener('pagehide', lastWords)
   // The screen stays on while a video plays.
   let lock: WakeLockSentinel | null = null
-  const hold = async () => {
+  const stayAwake = async () => {
     const wants = isFilm.value && !isPaused.value && !document.hidden
     if (wants && !lock) { try { lock = await navigator.wakeLock?.request('screen') ?? null; lock?.addEventListener('release', () => { lock = null }) } catch { /* It isn't allowed when power is low. */ } } else if (!wants && lock) { lock.release().catch(() => {}); lock = null }
   }
-  effect(() => { isFilm.value; isPaused.value; hold() })
-  document.addEventListener('visibilitychange', hold)
+  effect(() => { isFilm.value; isPaused.value; stayAwake() })
+  document.addEventListener('visibilitychange', stayAwake)
   if (settings.value.rememberSpeed) speed.value = settings.value.speed
+  // SyncPlay needs this file and is needed by it, so it's only there a moment later.
+  queueMicrotask(() => effect(applyRate))
 }
 
 export const playback = {
-  queue, index, entry, item, source, method, error, isPreparing, isHeld, hasStarted, hasPicture, isPaused, isWaiting, position, loadedTo, duration, segments, lyrics, chapters,
-  audioIndex, subtitleIndex, secondSubtitleIndex, audioDelay, subtitleDelay, speed, repeat, isShuffled, bitrateLimit, fit, sleepTimer, asksStillWatching, dismissedUpNext, currentSegment, showsUpNext, showsPlayer, isSmall, isFullScreen, isBlocked, message,
+  queue, index, entry, item, source, method, error, isPreparing, isHalted, hasStarted, hasPicture, isPaused, isWaiting, position, loadedTo, duration, segments, lyrics, chapters,
+  audioIndex, subtitleIndex, secondSubtitleIndex, audioDelay, subtitleDelay, speed, canChangeSpeed, pace, repeat, isShuffled, bitrateLimit, fit, sleepTimer, asksStillWatching, dismissedUpNext, currentSegment, showsUpNext, showsPlayer, isSmall, isFullScreen, isBlocked, message,
   isActive, isAudio: isMusic, isVideo: isFilm, isLive, program, programProgress, next: goNext, nextEntry: next, hasNext, hasPrevious,
   /** Between choosing something and seeing it, and whenever it runs dry. */
   isBuffering: computed(() => isPreparing.value || isWaiting.value),

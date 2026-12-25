@@ -20,7 +20,7 @@ import { openAt } from '../ui/menu'
 import { metrics } from '../ui/metrics'
 import { Cover, useArt } from '../ui/picture'
 import { Choices, IconButton, TextOption } from '../ui/pieces'
-import { isAudiobook, isHalted, SongScrubber, togglePlay } from '../ui/playing-bar'
+import { isAudiobook, SongScrubber, togglePlay } from '../ui/playing-bar'
 import { SortableList } from '../ui/sortable'
 import { ArtistLink } from './artist'
 
@@ -89,7 +89,7 @@ function Behind({ item }: { item: Item }) {
 }
 
 function Controls({ item }: { item: Item }) {
-  const { skipBack, skipForward } = settings.value, isBook = isAudiobook(), halted = isHalted(), artist = item.ArtistItems?.[0] ?? item.AlbumArtists?.[0], repeat = playback.repeat.value, isShuffled = playback.isShuffled.value, line = artistLine(item)
+  const { skipBack, skipForward } = settings.value, isBook = isAudiobook(), halted = playback.isHalted.value, artist = item.ArtistItems?.[0] ?? item.AlbumArtists?.[0], repeat = playback.repeat.value, isShuffled = playback.isShuffled.value, line = artistLine(item)
   const play = <IconButton icon={halted ? 'play' : 'pause'} label={halted ? 'Play' : 'Pause'} size={50} box={66} onClick={togglePlay} />
   return (
     <section class="playing-controls" aria-label="Now playing">
@@ -137,7 +137,7 @@ function Side({ tab, tabs, onTab }: { tab: Tab; tabs?: Tab[]; onTab?: (tab: Tab)
       case 'Chapters': return <Chapters />
       case 'Options': return (
         <div class="playing-options">
-          <Option title="Speed"><Choices label="Speed" options={SPEEDS} value={playback.speed.value} onChange={playback.setSpeed} /></Option>
+          {playback.canChangeSpeed.value && <Option title="Speed"><Choices label="Speed" options={SPEEDS} value={playback.speed.value} onChange={playback.setSpeed} /></Option>}
           <Option title="Sleep timer"><Choices label="Sleep timer" options={TIMERS} value={sleep === null ? 0 : sleep === 'end' ? -1 : sleep.minutes} onChange={(minutes) => playback.setSleepTimer(timerFor(minutes))} /></Option>
         </div>
       )

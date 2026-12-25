@@ -720,6 +720,23 @@ test('after the connection was cut, someone is back in their group without the f
   assert.deepEqual([sync.isActive.value, playback.isActive.value, video.paused], [false, true, false])
   assert.ok(playback.message.value)
 })
+test('a group watches at the usual speed, and what someone chose is there again afterwards', async () => {
+  server([film('one')])
+  playback.setSpeed(2)
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => asks('one').length)
+  await wait(20)
+  video.arrives()
+  assert.deepEqual([video.playbackRate, playback.canChangeSpeed.value, playback.speed.value], [1, false, 2])
+  // It goes on alone, and then someone is let in while they're watching.
+  sync.reset()
+  assert.deepEqual([video.playbackRate, playback.canChangeSpeed.value], [2, true])
+  joined()
+  group('NewPlaylist', ['one'])
+  await wait(20)
+  assert.equal(video.playbackRate, 1)
+})
 test("someone who closed the video isn't brought back to it by a new connection", async () => {
   server([film('one')])
   joined()

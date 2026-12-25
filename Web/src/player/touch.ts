@@ -45,7 +45,7 @@ export function followFingers(surface: HTMLElement) {
     isTap = false
     if (controls.isLocked.value) { navigator.vibrate?.(15); return controls.unlock() }
     const speed = settings.value.holdSpeed
-    if (isAsking() || controls.tray.value || playback.isPaused.value || playback.isLive.value || playback.speed.value >= speed) return
+    if (isAsking() || controls.tray.value || playback.isPaused.value || !playback.canChangeSpeed.value || playback.speed.value >= speed) return
     rushes = true
     playback.rush(speed)
     controls.hide()
