@@ -130,7 +130,7 @@ const load = async (info: QueueInfo, start: number) => playback.replaceQueue(awa
 async function itemsOf(info: QueueInfo): Promise<Item[]> {
   const ids = info.Playlist.map((one) => one.ItemId.replaceAll('-', '')), known = new Map(playback.queue.value.map((one) => [one.item.Id, one.item]))
   const missing = [...new Set(ids.filter((id) => !known.has(id)))]
-  for (let i = 0; i < missing.length; i += 80) for (const item of (await client.value?.items({ ids: missing.slice(i, i + 80).join() }).catch(() => null))?.Items ?? []) known.set(item.Id, item)
+  await client.value?.byId(missing, known).catch(() => {})
   return ids.map((id) => known.get(id) ?? { Id: id })
 }
 
@@ -168,7 +168,12 @@ async function obey(command: Command) {
 
 // MARK: Requests
 
-const setQueue = (ids: string[], at: number, position: number) => send('SetNewQueue', { PlayingQueue: ids, PlayingItemPosition: at, StartPositionTicks: Math.round(position * TICKS) })
+/** How much of a long list a group gets. The server looks at each item for everyone in it, and that takes seconds for a thousand. */
+export const NEAR = { before: 50, after: 250 }
+function setQueue(ids: string[], at: number, position: number) {
+  const from = Math.max(0, at - NEAR.before)
+  return send('SetNewQueue', { PlayingQueue: ids.slice(from, at + NEAR.after), PlayingItemPosition: at - from, StartPositionTicks: Math.round(position * TICKS) })
+}
 const stateOf = (isPlaying: boolean) => ({ When: new Date(serverTime()).toISOString(), PositionTicks: Math.round(playback.now() * TICKS), IsPlaying: isPlaying, PlaylistItemId: currentEntry() })
 
 /**

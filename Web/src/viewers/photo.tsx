@@ -38,7 +38,7 @@ export function PhotoViewer() {
     if (!isPlaying) return
     const timer = setTimeout(() => (index < items.length - 1 ? goTo(index + 1) : goTo(0, 0.4)), 5000)
     return () => clearTimeout(timer)
-  }, [isPlaying, index])
+  }, [isPlaying, index, items])
 
   const address = (one: Item, width = 3840) => owner && owner.imageUrl(one.Id, 'Primary', one.ImageTags?.Primary, width)
   // The next one is fetched ahead, once this one is here.

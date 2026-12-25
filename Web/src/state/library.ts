@@ -55,7 +55,7 @@ async function fetchShuffled(asked: LibraryQuery, from: Client, start: number, l
   orders.set(key, order)
   order.catch(() => orders.delete(key))
   const ids = await order, wanted = ids.slice(start, start + limit)
-  const found = wanted.length ? (await from.items({ ids: wanted.join() })).Items : [], known = new Map(found.map((one) => [one.Id, one]))
+  const known = await from.byId(wanted)
   // Something that was deleted since keeps its place, so that nothing else moves.
   return { Items: wanted.map((id) => known.get(id) ?? { Id: id }), TotalRecordCount: ids.length }
 }

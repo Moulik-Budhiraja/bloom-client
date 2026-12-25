@@ -4,7 +4,8 @@ import { TICKS, type Item, type MediaSource, type MediaStream, type UserData } f
 const VIDEOS = new Set(['Movie', 'Episode', 'Video', 'MusicVideo', 'Trailer', 'Recording'])
 const PLAYABLE_FOLDERS = new Set(['Series', 'Season', 'BoxSet', 'Playlist', 'MusicAlbum', 'MusicArtist', 'MusicGenre', 'Genre', 'PhotoAlbum'])
 
-export const isAudio = (item: Item) => item.Type === 'Audio' || item.Type === 'AudioBook' || item.MediaType === 'Audio'
+/** A playlist says what's in it, but isn't something to listen to itself. */
+export const isAudio = (item: Item) => item.Type === 'Audio' || item.Type === 'AudioBook' || (item.MediaType === 'Audio' && item.IsFolder !== true && item.Type !== 'Playlist')
 export const isBook = (item: Item) => item.Type === 'Book' || item.MediaType === 'Book'
 export const isPhoto = (item: Item) => item.Type === 'Photo' || item.MediaType === 'Photo'
 export const isChannel = (item: Item) => item.Type === 'TvChannel' || item.Type === 'LiveTvChannel'

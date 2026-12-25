@@ -140,14 +140,16 @@ async function play(chosen: Item, { from, source: version, shuffled = false }: P
 }
 
 /** Plays a list as it stands, such as the songs of an album. */
-async function playList(items: Item[], at = 0, { from, shuffled = false }: PlayOptions = {}) {
+async function playList(items: Item[], at = 0, { from, shuffled = false, rest }: PlayOptions & { /** The whole list, when these are only a part of it. */ rest?: Promise<Item[]> } = {}) {
   if (!items[at]) return
   engine.unlock()
   error.value = null
   const mine = ++generation
   if (isSmall.value && !isAudio(items[at])) leaveSmall()
   const list = !shuffled ? items : at === 0 ? shuffle(items) : [items[at], ...shuffle(items.filter((_, i) => i !== at))]
-  try { await begin(list, shuffled ? 0 : at, { position: from }, shuffled, shuffled ? items : undefined) } catch (problem) { if (mine === generation) failBefore((problem as Error).message) }
+  const started = begin(list, shuffled ? 0 : at, { position: from }, shuffled, shuffled ? items : undefined), here = lists
+  rest?.then((all) => { if (here === lists) widen(items, all) }, () => { if (here === lists) message.value = "The rest of the list couldn't be loaded" })
+  try { await started } catch (problem) { if (mine === generation) failBefore((problem as Error).message) }
 }
 
 /** Shows the player at once, while the server is still asked. */
@@ -162,7 +164,10 @@ function prepare(chosen: Item) {
   })
 }
 
+/** Goes up with every new list, and when what comes next is cleared. */
+let lists = 0
 async function begin(items: Item[], at: number, options: LoadOptions, shuffled: boolean, inOrder?: Item[]) {
+  lists++
   reportStop()
   const entries = items.map((one) => entryOf(one)), film = items[at]
   original = inOrder ? inOrder.flatMap((one) => entries.find((other) => other.item.Id === one.Id) ?? []) : entries
@@ -600,6 +605,7 @@ function reload(version?: string) {
 function stop() {
   sync.stepAway()
   generation++
+  lists++
   reportStop()
   clearInterval(beat)
   if (isSmall.value) leaveSmall()
@@ -658,6 +664,7 @@ function move(from: number, to: number) {
   batch(() => { queue.value = list; index.value = Math.max(0, list.indexOf(current!)) })
 }
 function clearUpcoming() {
+  lists++
   if (sync.isShared.value) return sync.requestRemoval(queue.value.map((_, at) => at).slice(index.value + 1))
   const kept = queue.value.slice(0, index.value + 1), gone = new Set(queue.value.slice(index.value + 1))
   queue.value = kept
@@ -665,14 +672,27 @@ function clearUpcoming() {
 }
 /** Changes what comes before and after without touching what's playing. */
 function updateQueue(items: Item[], at: number) {
-  const current = entry.value, keeps = !!current && current.item.Id === items[at]?.Id, rest = queue.value.filter((one) => !keeps || one !== current)
+  const current = entry.value, keeps = !!current && current.item.Id === items[at]?.Id, before = new Map<string, QueueEntry[]>()
+  for (const one of queue.value) if (!keeps || one !== current) before.set(one.item.Id, [...before.get(one.item.Id) ?? [], one])
   // What was there before stays the same entry, so that the list on the screen moves and isn't made anew.
-  const entryFor = (item: Item) => { const place = rest.findIndex((one) => one.item.Id === item.Id); return place < 0 ? entryOf(item) : rest.splice(place, 1)[0] }
+  const entryFor = (item: Item) => before.get(item.Id)?.shift() ?? entryOf(item)
   batch(() => { queue.value = items.map((one, i) => (i === at && keeps ? current : entryFor(one))); index.value = at })
   original = queue.value
 }
+/** Puts the rest of a list around the part that was played from, whatever has been done to the queue since. */
+function widen(part: Item[], all: Item[]) {
+  const first = all.findIndex((one) => one.Id === part[0].Id), last = all.findIndex((one) => one.Id === part[part.length - 1].Id)
+  if (first < 0 || last < first) return
+  const before = all.slice(0, first).map((one) => entryOf(one)), after = all.slice(last + 1).map((one) => entryOf(one))
+  batch(() => {
+    if (isShuffled.value) queue.value = [...queue.value.slice(0, index.value + 1), ...shuffle([...queue.value.slice(index.value + 1), ...before, ...after])]
+    else { queue.value = [...before, ...queue.value, ...after]; index.value += before.length }
+  })
+  original = [...before, ...original, ...after]
+}
 /** Takes over a queue from the others who are watching. */
 async function replaceQueue(items: Item[], at: number, place: number, staysPaused: boolean) {
+  lists++
   const isSame = entry.value?.item.Id === items[at]?.Id && engine.isOpen
   // What was on says where it stopped while it's still the current one.
   if (!isSame) reportStop()
