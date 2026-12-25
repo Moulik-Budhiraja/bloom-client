@@ -71,11 +71,14 @@ final class PreviewImages {
         }
     }
 
-    /// Gets pictures ready before anyone asks for them. Those that have to be taken out of the file wait until there's room for it.
-    func fill(around time: Double, while hasRoom: @escaping @MainActor () -> Bool) {
+    /// Whether the pictures are taken out of the file here, which is a lot more work than fetching the server's.
+    var areGrabbed: Bool { if case .grabbed = kind { true } else { false } }
+
+    /// Gets pictures ready before anyone asks for them, whenever there's room for it.
+    func fill(around place: @escaping @MainActor () -> Double, while hasRoom: @escaping @MainActor () -> Bool) {
         switch kind {
         case let .grabbed(shelf): shelf.fill(while: hasRoom)
-        case let .tiles(shelf): shelf.fill(around: time)
+        case let .tiles(shelf): shelf.fill(around: place, while: hasRoom)
         default: break
         }
     }
@@ -142,8 +145,8 @@ final class PreviewImages {
     }
 }
 
-/// The server's own previews: sheets of a hundred small pictures, a megabyte each. All of them are fetched once a film plays, because a
-/// finger goes through a whole film in a second. A tiny version of each stays decoded, which shows at once while the sheet itself is.
+/// The server's own previews: sheets of a hundred small pictures, a megabyte each. All of them are fetched once a film has a head start,
+/// because a finger goes through a whole film in a second. A tiny version of each stays decoded, which shows at once while the sheet itself is.
 @MainActor
 final class TileShelf {
     private let info: Trickplay
@@ -156,6 +159,8 @@ final class TileShelf {
     private var arriving: [Int: Task<Void, Never>] = [:]
     private var decoding: [Int: Task<CGImage?, Never>] = [:]
     private var failed: [Int: Date] = [:]
+    /// The sheet somebody looked at last.
+    private var asked: (sheet: Int, at: Date)?
     private var fillTask: Task<Void, Never>?
 
     init(_ info: Trickplay, fetch: @escaping @Sendable (Int) async -> Data?) {
@@ -209,18 +214,32 @@ final class TileShelf {
     }
 
     /// Fetches every sheet, the closest to a place first.
-    func fill(around time: Double) {
+    /// Each waits until there's room, because the film comes over the same line. That can take minutes, so the place is looked up every time.
+    func fill(around place: @escaping @MainActor () -> Double, while hasRoom: @escaping @MainActor () -> Bool) {
         guard fillTask == nil else { return }
-        let here = spot(time).sheet
         fillTask = Task { [weak self, count] in
-            for sheet in (0 ..< count).sorted(by: { abs($0 - here) < abs($1 - here) }) {
-                guard !Task.isCancelled, let work = self?.arrival(of: sheet) else { continue }
+            var left = Array(0 ..< count)
+            while !left.isEmpty {
+                while !Task.isCancelled, !hasRoom() { try? await Task.sleep(for: .seconds(1)) }
+                guard !Task.isCancelled, let here = self?.spot(place()).sheet, let next = left.min(by: { abs($0 - here) < abs($1 - here) }) else { return }
+                left.removeAll { $0 == next }
+                guard let work = self?.arrival(of: next) else { continue }
                 await work.value
             }
         }
     }
 
-    private func have(_ sheet: Int) async { await arrival(of: sheet)?.value }
+    /// A hand passes many sheets within a second. They come one after the other, and those it has left by then not at all, so that the one it
+    /// stays at has the line to itself. One that hangs holds up the others for three seconds at most.
+    private func have(_ sheet: Int) async {
+        while packed[sheet] == nil, arriving[sheet] == nil, let asked, arriving[asked.sheet] != nil, asked.at.timeIntervalSinceNow > -3 {
+            try? await Task.sleep(for: .milliseconds(20))
+            if Task.isCancelled { return }
+        }
+        guard let work = arrival(of: sheet) else { return }
+        asked = (sheet, .now)
+        await work.value
+    }
 
     /// Nothing when it's here, or when it couldn't be had a moment ago.
     private func arrival(of sheet: Int) -> Task<Void, Never>? {

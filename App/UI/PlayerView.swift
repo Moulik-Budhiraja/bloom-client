@@ -632,7 +632,8 @@ struct Timeline: View {
     private func loadPreview() async {
         guard let time = hoverTime, let previews = model.playback.previews else { return preview = nil }
         let asked = ContinuousClock.now
-        if let near = previews.nearest(to: time) { preview = near }
+        // Nothing is better than the picture of another place. One that's in memory comes right below, before anything is drawn.
+        preview = previews.nearest(to: time)
         if let image = await previews.image(at: time), !Task.isCancelled { preview = image; Stopwatch.note("preview of \(Int(time)) took \(Int(asked.duration(to: .now) / .milliseconds(1))) ms") }
     }
 

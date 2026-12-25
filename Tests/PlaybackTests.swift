@@ -422,29 +422,35 @@ final class PreviewTests: XCTestCase {
         let lock = NSLock()
         var asked: [Int] = []
         var isBroken = false
+        /// The ones that don't get an answer for now.
+        var held: Set<Int> = []
     }
 
     private func shelf(_ sheets: Sheets, count: Int = 8) -> TileShelf {
         TileShelf(Trickplay(width: 320, height: 180, tileWidth: 2, tileHeight: 2, thumbnailCount: count, interval: 10000)) { sheet in
             let isBroken = sheets.lock.withLock { sheets.asked.append(sheet); return sheets.isBroken }
-            if isBroken { return nil }
-            let context = CGContext(data: nil, width: 640, height: 360, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
-            for place in 0 ..< 4 {
-                let color = [(1.0, 0.0, 0.0), (0, 1, 0), (0, 0, 1), (1, 1, 1)][sheet % 2 == 0 ? place : 3 - place]
-                context.setFillColor(red: color.0, green: color.1, blue: color.2, alpha: 1)
-                context.fill(CGRect(x: place % 2 * 320, y: place < 2 ? 180 : 0, width: 320, height: 180))
-            }
-            let data = NSMutableData(), file = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil)!
-            CGImageDestinationAddImage(file, context.makeImage()!, nil)
-            CGImageDestinationFinalize(file)
-            return data as Data
+            while sheets.lock.withLock({ sheets.held.contains(sheet) }), !Task.isCancelled { try? await Task.sleep(for: .milliseconds(10)) }
+            return isBroken ? nil : Self.sheet(sheet)
         }
+    }
+
+    nonisolated private static func sheet(_ sheet: Int) -> Data {
+        let context = CGContext(data: nil, width: 640, height: 360, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        for place in 0 ..< 4 {
+            let color = [(1.0, 0.0, 0.0), (0, 1, 0), (0, 0, 1), (1, 1, 1)][sheet % 2 == 0 ? place : 3 - place]
+            context.setFillColor(red: color.0, green: color.1, blue: color.2, alpha: 1)
+            context.fill(CGRect(x: place % 2 * 320, y: place < 2 ? 180 : 0, width: 320, height: 180))
+        }
+        let data = NSMutableData(), file = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil)!
+        CGImageDestinationAddImage(file, context.makeImage()!, nil)
+        CGImageDestinationFinalize(file)
+        return data as Data
     }
 
     func testTheServersPicturesAreThereBeforeAnyoneAsks() async throws {
         let sheets = Sheets(), shelf = shelf(sheets, count: 14)
         XCTAssertNil(shelf.nearest(to: 5))
-        shelf.fill(around: 125)
+        shelf.fill(around: { 125 }) { true }
         let isFull = await eventually { shelf.nearest(to: 5) != nil }
         XCTAssertTrue(isFull)
         // The sheet around the place that's playing comes first.
@@ -463,6 +469,193 @@ final class PreviewTests: XCTestCase {
             XCTAssertEqual(shelf.nearest(to: time)?.width, 320)
         }
         XCTAssertEqual(sheets.asked.count, 4)
+    }
+
+    /// Every sheet takes something away from a film whose line is hardly faster than the film.
+    func testSheetsWaitForAHeadStart() async throws {
+        let sheets = Sheets(), shelf = shelf(sheets, count: 14)
+        var hasRoom = false, looks = 0
+        shelf.fill(around: { 5 }) { looks += 1; return hasRoom }
+        let waits = await eventually { looks > 1 }
+        XCTAssertTrue(waits)
+        XCTAssertEqual(sheets.asked, [])
+        // Whoever looks at a place gets its picture all the same, and nothing else comes along with it.
+        let image = await shelf.image(at: 95)
+        XCTAssertEqual(color(try XCTUnwrap(image)), [0, 1, 0])
+        XCTAssertEqual(sheets.asked, [2])
+        hasRoom = true
+        let isFull = await eventually { stride(from: 5.0, to: 140, by: 40).allSatisfy { shelf.nearest(to: $0) != nil } }
+        XCTAssertTrue(isFull)
+        XCTAssertEqual(sheets.asked, [2, 0, 1, 3])
+    }
+
+    /// A head start that's used up in the middle has to come back first.
+    func testEachSheetWaitsForAHeadStart() async throws {
+        let sheets = Sheets(), shelf = shelf(sheets, count: 14)
+        var room = 2, looks = 0
+        shelf.fill(around: { 5 }) { looks += 1; return sheets.lock.withLock { sheets.asked.count } < room }
+        let hasTwo = await eventually { shelf.nearest(to: 45) != nil }
+        XCTAssertTrue(hasTwo)
+        let before = looks
+        let waits = await eventually { looks > before + 1 }
+        XCTAssertTrue(waits)
+        XCTAssertEqual(sheets.asked, [0, 1])
+        room = 4
+        let isFull = await eventually { shelf.nearest(to: 125) != nil }
+        XCTAssertTrue(isFull)
+        XCTAssertEqual(sheets.asked, [0, 1, 2, 3])
+    }
+
+    /// Someone jumps to another place while the sheets still wait for room.
+    func testTheSheetClosestToTheFilmComesFirstAfterAJump() async throws {
+        let sheets = Sheets(), shelf = shelf(sheets, count: 20)
+        var place = 5.0, hasRoom = false, looks = 0
+        // The film goes back to its start once the second sheet is asked for.
+        shelf.fill(around: { place }) { looks += 1; if sheets.lock.withLock({ sheets.asked.count }) == 2 { place = 5 }; return hasRoom }
+        let waits = await eventually { looks > 0 }
+        XCTAssertTrue(waits)
+        place = 125
+        hasRoom = true
+        let isFull = await eventually { stride(from: 5.0, to: 200, by: 40).allSatisfy { shelf.nearest(to: $0) != nil } }
+        XCTAssertTrue(isFull)
+        XCTAssertEqual(sheets.asked, [3, 2, 0, 1, 4])
+    }
+
+    func testTheFilmComesBeforePicturesOfIt() {
+        // A long film with a buffer of 400 MB, on a Mac.
+        func hasRoom(ahead: Double, left: Double = 5000, megabytes: Int64 = 60, comesByItself: Bool = false, areGrabbed: Bool = false, isTired: Bool = false, headStart: Double = 45) -> Bool {
+            PlaybackManager.hasRoom(ahead: ahead, left: left, bytes: megabytes << 20, limit: 400 << 20, comesByItself: comesByItself, areGrabbed: areGrabbed, isTired: isTired, headStart: headStart)
+        }
+        XCTAssertTrue(hasRoom(ahead: 45))
+        XCTAssertFalse(hasRoom(ahead: 44))
+        XCTAssertTrue(hasRoom(ahead: 20, headStart: 20))
+        XCTAssertFalse(hasRoom(ahead: 19, headStart: 20))
+        // Near the end there's less than that to come.
+        XCTAssertTrue(hasRoom(ahead: 26, left: 30))
+        XCTAssertFalse(hasRoom(ahead: 24, left: 30))
+        // 42 seconds at 80 Mbit/s are all that fits.
+        XCTAssertTrue(hasRoom(ahead: 42, megabytes: 399))
+        XCTAssertFalse(hasRoom(ahead: 30, megabytes: 300))
+        // With AirPlay the buffer here stands still while the TV goes on, and a download never needs one.
+        XCTAssertTrue(hasRoom(ahead: -600, comesByItself: true))
+        // Short of power, a phone still fetches what the server has, but takes nothing out of the file itself.
+        XCTAssertTrue(hasRoom(ahead: 45, isTired: true))
+        XCTAssertFalse(hasRoom(ahead: 44, isTired: true))
+        XCTAssertFalse(hasRoom(ahead: 45, areGrabbed: true, isTired: true))
+        XCTAssertFalse(hasRoom(ahead: 0, comesByItself: true, areGrabbed: true, isTired: true))
+        XCTAssertTrue(hasRoom(ahead: 45, areGrabbed: true))
+    }
+
+    /// The timeline takes the last picture away before it asks for the next, so one that's in memory has to come before anything else gets its turn.
+    func testAPictureInMemoryComesWithoutAGap() async throws {
+        let server = try FakeServer { request in request.path.contains("/Images/Chapter/") ? .data(Self.sheet(0)) : .status(404) }
+        var item = Item(id: UUID().uuidString, name: "film", type: "Movie")
+        item.chapters = [Chapter(startPositionTicks: 0, name: "one", imageTag: "a")]
+        let made = await PreviewImages.make(client: JellyfinClient(base: server.url, token: "t", userID: "user", version: "12.4.0"), item: item, source: MediaSource(id: "s"))
+        let previews = try XCTUnwrap(made), first = await previews.image(at: 5)
+        XCTAssertNotNil(first)
+        var wasLate = false
+        Task { wasLate = true }
+        let again = await previews.image(at: 6)
+        XCTAssertNotNil(again)
+        XCTAssertFalse(wasLate)
+    }
+
+    /// A finger goes over many sheets within a second, and only the place it stays at is worth the line.
+    func testSheetsThatAHandOnlyPassesAreLeftOut() async throws {
+        let sheets = Sheets(), shelf = shelf(sheets, count: 40)
+        sheets.held = [0]
+        var hand = Task { await shelf.image(at: 5) }
+        let asks = await eventually { sheets.lock.withLock { sheets.asked } == [0] }
+        XCTAssertTrue(asks)
+        for time in stride(from: 45.0, to: 400, by: 40) {
+            hand.cancel()
+            hand = Task { await shelf.image(at: time) }
+            for _ in 0 ..< 10 { await Task.yield() }
+        }
+        sheets.lock.withLock { sheets.held = [] }
+        let image = await hand.value
+        XCTAssertEqual(color(try XCTUnwrap(image)), [1, 1, 1])
+        XCTAssertEqual(sheets.asked, [0, 9])
+    }
+
+    func testASheetThatHangsDoesntHoldUpTheOthers() async throws {
+        let sheets = Sheets(), shelf = shelf(sheets)
+        sheets.held = [0]
+        let first = Task { await shelf.image(at: 5) }, asks = await eventually { sheets.lock.withLock { sheets.asked } == [0] }
+        XCTAssertTrue(asks)
+        first.cancel()
+        let second = Task { await shelf.image(at: 45) }, isThere = await eventually(within: 5) { shelf.nearest(to: 45) != nil }
+        XCTAssertTrue(isThere)
+        second.cancel()
+    }
+
+    /// The film is over before there was ever any room.
+    func testNobodyWaitsForRoomAfterTheFilm() async throws {
+        let sheets = Sheets()
+        var shelf: TileShelf? = shelf(sheets), looks = 0
+        shelf?.fill(around: { 5 }) { looks += 1; return false }
+        let waits = await eventually { looks > 0 }
+        XCTAssertTrue(waits)
+        weak var left = shelf
+        shelf = nil
+        XCTAssertNil(left)
+        let before = looks
+        try await Task.sleep(for: .seconds(1.5))
+        XCTAssertLessThanOrEqual(looks, before + 1)
+        XCTAssertEqual(sheets.asked, [])
+    }
+
+    /// Plays the film of 40 seconds from a pretend server that has four sheets for it, and sends no more of it than it's told to.
+    private func play(_ film: Data, endsAt end: Int) async throws -> (FakeServer, PlaybackManager) {
+        // The sheets of a film that was here before would come from the disk.
+        let id = UUID().uuidString
+        let server = try FakeServer { request in
+            if request.path.contains("/Trickplay/") { return .data(Self.sheet(Int(request.path.split(separator: "/").last!.prefix { $0.isNumber })!)) }
+            if request.path.hasSuffix("/PlaybackInfo") { return .json(#"{"MediaSources":[{"Id":"\#(id)","Container":"mp4","RunTimeTicks":400000000,"SupportsDirectPlay":true,"MediaStreams":[]}],"PlaySessionId":"s"}"#) }
+            // The list of what's in it comes last, and is sent whatever happens.
+            if request.path.contains("/stream") { return Int(request.range?.dropFirst(6).prefix { $0.isNumber } ?? "") ?? 0 < end ? .stuck(film, after: end) : .data(film) }
+            return .status(404)
+        }
+        let defaults = UserDefaults(suiteName: "tests")!
+        defaults.removePersistentDomain(forName: "tests")
+        let preferences = Preferences(defaults: defaults)
+        preferences.muted = true
+        let manager = PlaybackManager(preferences: preferences)
+        manager.use(JellyfinClient(base: server.url, token: "t", userID: "user", version: "12.4.0"))
+        var item = Item(id: id, name: "film", type: "Movie")
+        item.runTimeTicks = 400_000_000
+        item.trickplay = [id: ["320": Trickplay(width: 320, height: 180, tileWidth: 2, tileHeight: 2, thumbnailCount: 16, interval: 2500)]]
+        manager.play(item)
+        let opens = await eventually(within: 20) { manager.openedID == id }
+        XCTAssertTrue(opens)
+        // There's no window here, and without one the player leaves the picture out.
+        manager.player?.prepareWithoutView()
+        let hasPreviews = await eventually(within: 30) { manager.previews != nil }
+        XCTAssertTrue(hasPreviews)
+        return (server, manager)
+    }
+
+    private func sheets(_ server: FakeServer) -> [String] { server.requests.map(\.path).filter { $0.contains("/Trickplay/") }.map { String($0.split(separator: "/").last!) } }
+
+    func testAFilmComesBeforeItsSheets() async throws {
+        let url = try await TestFilm.file()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let film = try Data(contentsOf: url), (server, manager) = try await play(film, endsAt: film.count / 3)
+        defer { manager.stop() }
+        let image = await manager.previews?.image(at: 31)
+        XCTAssertEqual(color(try XCTUnwrap(image)), [1, 1, 1])
+        XCTAssertEqual(sheets(server), ["3.jpg"])
+    }
+
+    func testAFilmThatIsHereToItsEndGetsAllItsSheets() async throws {
+        let url = try await TestFilm.file()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let film = try Data(contentsOf: url), (server, manager) = try await play(film, endsAt: film.count)
+        defer { manager.stop() }
+        let isFull = await eventually(within: 20) { stride(from: 5.0, to: 40, by: 10).allSatisfy { manager.previews?.nearest(to: $0) != nil } }
+        XCTAssertTrue(isFull)
+        XCTAssertEqual(sheets(server), ["0.jpg", "1.jpg", "2.jpg", "3.jpg"])
     }
 
     func testASheetIsAskedForOnce() async throws {
