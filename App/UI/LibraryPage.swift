@@ -535,9 +535,19 @@ struct SearchPage: View {
         .onChange(of: isActive) { if isActive { model.remembered.refresh() } else { focused = false } }
         .task {
             guard let client = model.client else { return }
-            let request = PageRequest.suggestions(user: client.userID)
+            let request = PageRequest.suggestions(user: client.userID), all = PageRequest.titles(user: client.userID)
+            // The first letter is looked for in the titles from last time, so they don't wait for the server's suggestions.
+            // Without any, the server is asked for both at once. Otherwise new titles come second, because a long list would hold up the first search on a slow line.
+            @MainActor @Sendable func know() async { await titles.recall(all.key); if titles.value == nil { await titles.load(all, from: client) } }
+            async let known: Void = know()
             await suggestions.load(request.key, unlessYoungerThan: 60, stays: true) { try await request.fetch(client) }
-            await titles.load(.titles(user: client.userID), from: client)
+            await known
+            await titles.load(all, from: client)
+        }
+        // The titles came while someone was typing. What the server has found by then stays.
+        .onChange(of: titles.value == nil) {
+            guard !isBlank, results.isEmpty, searched != text else { return }
+            withAnimation(Motion.arrive) { results = Self.matches(text.trimmingCharacters(in: .whitespaces), in: titles.value ?? []) }
         }
         .task(id: text) { await search() }
     }
