@@ -159,7 +159,7 @@ struct RootView: View {
 #if os(iOS)
 /// What a phone may lie on its side for. When it's closed that way, it stays until the phone has turned upright under it, and then fades:
 /// the page would be seen sideways otherwise.
-private struct TurnedAway<Value, Content: View>: View {
+private struct TurnedAway<Value: Equatable, Content: View>: View {
     let value: Value?
     let isSideways: Bool
     @ViewBuilder let content: (Value) -> Content
@@ -169,6 +169,8 @@ private struct TurnedAway<Value, Content: View>: View {
 
     var body: some View {
         ZStack { if let shown = value ?? kept { content(shown).allowsHitTesting(value != nil).transition(.opacity) } }
+            // The one that's seen last stays, not the one it was opened with.
+            .onChange(of: value) { _, new in if isSideways, let new { kept = new } }
             .task(id: Place(isOpen: value != nil, isSideways: isSideways)) {
                 if let value { kept = isSideways ? value : nil; return }
                 guard kept != nil else { return }

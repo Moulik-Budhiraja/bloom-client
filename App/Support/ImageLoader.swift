@@ -68,7 +68,7 @@ actor ImageLoader {
 
     nonisolated static func cached(_ url: URL) -> CGImage? { memory.object(forKey: url as NSURL) ?? large.object(forKey: url as NSURL) }
 
-    private nonisolated static func keep(_ image: CGImage, _ url: URL) {
+    nonisolated static func keep(_ image: CGImage, _ url: URL) {
         let cost = image.bytesPerRow * image.height
         (cost > largeCost ? large : memory).setObject(image, forKey: url as NSURL, cost: cost)
     }
