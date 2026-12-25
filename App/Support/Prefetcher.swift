@@ -245,7 +245,7 @@ final class Prefetcher {
         }
     }
 
-    private var isAway = false
+    private(set) var isAway = false
     /// Nothing is kept open for an app that isn't on the screen.
     func away(_ on: Bool) {
         guard isAway != on else { return }
