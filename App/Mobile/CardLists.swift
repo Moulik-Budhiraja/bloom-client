@@ -84,7 +84,12 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
         return cell
     }
 
-    func collectionView(_: UICollectionView, willDisplay _: UICollectionViewCell, forItemAt path: IndexPath) { if path.section == section { titles.set(item(path.item), at: path.item) } }
+    func collectionView(_: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt path: IndexPath) {
+        guard path.section == section else { return }
+        titles.set(item(path.item), at: path.item)
+        // It may have been made ahead of time and changed since.
+        if let size { (cell as? CardCell)?.show(face(path.item), size, isOnArt: isOnArt) }
+    }
     func collectionView(_: UICollectionView, didEndDisplaying _: UICollectionViewCell, forItemAt path: IndexPath) { if path.section == section { titles.set(nil, at: path.item) } }
 
     // MARK: What's about to come into view
@@ -136,6 +141,11 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
     }
 
     func scrollViewDidScroll(_ view: UIScrollView) { scrolled?(view) }
+
+    /// A page at its top stays there when its cards change size. The system would keep the cards where they are and move what's over them out of view.
+    func collectionView(_ view: UICollectionView, targetContentOffsetForProposedContentOffset proposed: CGPoint) -> CGPoint {
+        section == 1 && view.contentOffset.y <= -view.contentInset.top ? view.contentOffset : proposed
+    }
 }
 
 /// What a card can show changes in these places, and everything that shows cards has to notice.
@@ -436,7 +446,12 @@ final class HeaderCell: UICollectionViewCell {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard window != nil, host.parent == nil else { return }
+        guard window != nil else {
+            // The page would keep the header of every grid it has shown.
+            host.willMove(toParent: nil)
+            return host.removeFromParent()
+        }
+        guard host.parent == nil else { return }
         var next: UIResponder? = superview
         while let known = next, !(known is UIViewController) { next = known.next }
         guard let page = next as? UIViewController else { return }
