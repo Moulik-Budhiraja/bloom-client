@@ -1,4 +1,5 @@
 // Pages made of lines, one of which has focus. Up and down go between lines, left and right along them.
+import { top } from './app.js'
 import { find, hashOf, load } from './art.js'
 import { reuse, soft } from './blur.js'
 import { arrive, decoded, move, together } from './motion.js'
@@ -45,7 +46,7 @@ export function picture(wanted, width, name, isSeen) {
   const show = (url) => {
     if (!url) return none()
     const image = h('img')
-    el.cancel = load(image, url, () => { el.isHere = true; if (isSeen && !isSeen()) image.classList.add('on', 'now'); else decoded(image, () => together(() => image.classList.add('on'))) }, () => { image.remove(); none() })
+    el.cancel = load(image, url, () => { el.isHere = true; if (isSeen && !isSeen()) image.classList.add('on', 'now'); else decoded(image, () => together(() => image.classList.add('on'))) }, () => { image.remove(); none() }, isSeen)
     if (blur) el.appendChild(image); else el.insertBefore(image, el.firstChild)
   }
   const url = find(wanted, width)
@@ -137,7 +138,9 @@ function makeCard(line, i, old) {
   el.style.height = `${height + captionHeight(line.hasText)}px`
   if (!item) { const blank = h('div', 'picture'); blank.style.height = `${height}px`; return add(el, [blank]) }
   const view = line.draw(item), keeps = old && old.view && JSON.stringify([old.view.picture, old.view.title]) === JSON.stringify([view.picture, view.title])
-  const pic = keeps ? old.firstChild : picture(view.picture, width, view.title, () => line.sees(line.items.findIndex((x) => x && x.Id === item.Id)))
+  // It may have moved since.
+  const isSeen = () => line.sees(line.items[i] === item ? i : line.items.findIndex((x) => x && x.Id === item.Id))
+  const pic = keeps ? old.firstChild : picture(view.picture, width, view.title, isSeen)
   if (keeps) Array.from(pic.children).forEach((x) => { if (/^(progress|seen)$/.test(x.className)) x.remove() })
   el.view = view
   pic.style.height = `${height}px`
@@ -166,6 +169,14 @@ function cardAt(line, i, old) {
   return old && old.size && line.sees(i) ? arrive(el) : el
 }
 const captionHeight = (hasText) => (hasText ? 202 : 88)
+/** Whether a row of pictures is on the screen once its page has stopped moving. It starts `from` under the top of its line, or else it's the only one there and ends with it. */
+function isOnScreen(line, from) {
+  const { page, size: { height } } = line
+  if (!page) return true
+  if (page !== top() || !page.el.parentNode) return false
+  const place = page.placeOf(line), y = place.top - page.y + (from == null ? place.height - captionHeight(line.hasText) - height : from)
+  return y < 1080 && y + height > 0
+}
 
 /** Draws the cards around the one with focus. While that one is there already the rest waits for the next frame, so that focus moves at once. */
 function renderAround(line) {
@@ -223,7 +234,7 @@ export class Row {
   /** Draws nothing more, and stops waiting for pictures. */
   release() { this.isOver = true; this.cards.forEach(giveUp) }
   get isReady() { return this.items.length > 0 }
-  sees(i) { const x = i * this.step - this.shift; return x > -this.step && x < 1920 }
+  sees(i) { const x = i * this.step - this.shift; return x > -this.step && x < 1920 && isOnScreen(this) }
   /** Puts an item at the start of what's seen. */
   startAt(i) { if (i > 0) { this.at = i; this.shift = this.step * i; this.place(true); this.render() } }
   render(old) {
@@ -283,7 +294,7 @@ export class Grid {
   }
   release() { this.isOver = true; clearTimeout(this.timer); this.timer = 0; this.cards.forEach(giveUp) }
   get isReady() { return this.count > 0 }
-  sees(i) { return Math.abs(Math.floor(i / this.columns) - Math.floor(this.at / this.columns)) < 2 }
+  sees(i) { return isOnScreen(this, Math.floor(i / this.columns) * this.pitch) }
   get columns() { return this.size.columns }
   get pitch() { return this.size.height + captionHeight() + 51 }
   /** `items` can have holes, which `need` fills. */
@@ -344,6 +355,8 @@ export class Grid {
       if (el.parentNode !== holder) holder.appendChild(el)
     }
     this.holders.forEach((el, n) => { if (n < from || n > to) { el.remove(); this.holders.delete(n) } })
+    // What's ten rows away is asked for already, so that it's here when a held button gets there.
+    if (this.need) for (const i of [Math.max(0, this.at - 10 * this.columns), Math.min(this.count - 1, this.at + 10 * this.columns)]) if (this.count && !this.items[i]) this.need(i)
     if (to < Math.min(last, row + 3) && !this.timer) this.timer = setTimeout(() => { this.timer = 0; this.drawn++; this.render() }, 100)
   }
   /** Where the focused row starts and ends, for the page to scroll to. */
@@ -388,6 +401,7 @@ export class Page {
     this.places = new Map()
   }
   add(line, before) {
+    line.page = this
     this.places.clear()
     const at = before ? this.lines.indexOf(before) : -1
     if (at >= 0) { this.lines.splice(at, 0, line); this.scroll.insertBefore(line.el, before.el); if (this.at >= at) this.at++ } else { this.lines.push(line); this.scroll.appendChild(line.el) }
@@ -428,12 +442,16 @@ export class Page {
   }
   /** Nothing more is drawn or fetched for it. */
   rest() { clearTimeout(this.waking); for (const line of this.lines) if (line.release) line.release() }
+  /** Where a line is. Asking makes the TV lay out the page, so it's asked once. */
+  placeOf(line) {
+    let place = this.places.get(line)
+    if (!place) this.places.set(line, place = { top: line.el.offsetTop, height: line.el.offsetHeight })
+    return place
+  }
   reveal() {
     const line = this.line
     if (!line || !this.el.parentNode) return
-    // Asking where something is makes the TV lay out the page, so it's asked once.
-    let place = this.places.get(line)
-    if (!place) this.places.set(line, place = { top: line.el.offsetTop, height: line.el.offsetHeight })
+    const place = this.placeOf(line)
     let top = place.top, bottom = top + place.height
     if (line.part) { const part = line.part; bottom = top + part.bottom; if (!part.isFirst) top += part.top }
     const stop = this.stops.filter((s) => s <= top && bottom - s <= 1080).pop()

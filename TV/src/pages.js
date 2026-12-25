@@ -49,22 +49,37 @@ function showOf(item) {
   return show
 }
 
+const PATIENCE = 3000
+/** Runs `work` once no card waits for its picture: what it asks for would get ahead of them. One that never comes doesn't hold it up for good. */
+function afterPictures(work) {
+  const from = Date.now(), look = () => { if (art.isLoading() && Date.now() - from < PATIENCE) stop = idle(look, 50); else work() }
+  let stop = idle(look, 0)
+  return () => stop()
+}
+
 /** Gets ready for a title that has focus, once it's clear that it isn't just being passed. */
 let cancelReady = () => {}
 export function pointedAt(item, next) {
   cancelReady()
   if (!item) return
-  const get = (one, isFirst) => {
-    if (!one || !['Movie', 'Series', 'Video'].includes(one.Type)) return
-    // The pictures under the first screen of the one with focus come once it's known what they are.
-    prepare(`title ${one.Id}`, (early) => titleData(one, early)).then((data) => { if (isFirst && data) prefetchDetails(data) })
+  const isTitle = (one) => one && ['Movie', 'Series', 'Video'].includes(one.Type)
+  const getData = async (one) => (isTitle(one) ? prepare(`title ${one.Id}`, (early) => titleData(one, early)) : null)
+  const getPictures = (one, isFirst) => {
+    if (!isTitle(one)) return
     art.prefetch(art.find(art.logo(one, 760), 500, isFirst))
     if (isFirst) art.prefetch(art.find(art.backdrop(one, 1920), 1920))
   }
   cancelReady = idle(() => {
-    get(item, true)
+    // Those of the cards go first anyway.
+    getPictures(item, true)
+    // OK may come any moment, so what it needs first doesn't wait.
+    if (item.Type === 'Series') getData(item)
     if (['Movie', 'Episode', 'Video'].includes(item.Type)) getReady(item)
-    cancelReady = idle(() => get(next), 500)
+    cancelReady = afterPictures(() => {
+      // The pictures under the first screen come once it's known what they are.
+      getData(item).then((data) => { if (data) prefetchDetails(data) })
+      cancelReady = idle(() => { getData(next); getPictures(next) }, 500)
+    })
   }, 180)
 }
 function prefetchDetails({ item, episodes, upNext }) {
