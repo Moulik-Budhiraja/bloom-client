@@ -4,7 +4,13 @@ import Security
 /// Access tokens and app passcodes, kept in the login keychain.
 enum Keychain {
     #if DEBUG
-    private static let service = "dev.moulik.Bloom.debug"
+    /// Every run of the tests has a place of its own, emptied at the end. macOS asks before a build may read what another one left there,
+    /// and the tests would stand still until someone answers.
+    static let service: String = {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil else { return "dev.moulik.Bloom.debug" }
+        atexit { while SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Keychain.service] as CFDictionary) == errSecSuccess {} }
+        return "dev.moulik.Bloom.debug.test." + UUID().uuidString
+    }()
     #else
     private static let service = "dev.moulik.Bloom"
     #endif
