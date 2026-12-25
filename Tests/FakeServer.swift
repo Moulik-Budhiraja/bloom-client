@@ -3,10 +3,14 @@ import Network
 
 /// A tiny HTTP server that answers like Jellyfin, for tests that need one.
 final class FakeServer: @unchecked Sendable {
-    struct Request: Sendable { let method: String; let path: String; let query: [String: String]; let body: Data; var range: String?; var authorization: String?
+    struct Request: Sendable { let method: String; let path: String; let query: [String: String]; let body: Data; var range: String?; var authorization: String?; var cookie: String?
         var json: [String: Any] { (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:] }
     }
     enum Reply: Sendable { case json(String), data(Data), status(Int)
+        /// JSON along with a cookie to keep.
+        case signed(String, cookie: String)
+        /// A refusal that says why.
+        case refusal(Int, String)
         /// JSON from a server that takes its time.
         case late(String, seconds: Double)
         /// Promises everything and goes away after so many bytes.
@@ -56,7 +60,7 @@ final class FakeServer: @unchecked Sendable {
             guard body.count >= Int(header("content-length") ?? "") ?? 0 else { return isDone ? connection.cancel() : read(connection, all) }
             let words = lines[0].split(separator: " "), parts = URLComponents(string: String(words[1]))
             let query = Dictionary((parts?.queryItems ?? []).map { ($0.name, $0.value ?? "") }) { $1 }
-            let request = Request(method: String(words[0]), path: parts?.path ?? "", query: query, body: Data(body), range: header("range"), authorization: header("authorization"))
+            let request = Request(method: String(words[0]), path: parts?.path ?? "", query: query, body: Data(body), range: header("range"), authorization: header("authorization"), cookie: header("cookie"))
             lock.withLock { self.seen.append(request) }
             let reply = answer(request)
             var wait = 0.0
@@ -71,6 +75,8 @@ final class FakeServer: @unchecked Sendable {
         }
         switch reply {
         case let .json(text), let .late(text, _): return make(200, "application/json", Data(text.utf8))
+        case let .signed(text, cookie): return make(200, "application/json", Data(text.utf8), "Set-Cookie: \(cookie); Path=/; HttpOnly\r\n")
+        case let .refusal(code, text): return make(code, "application/json", Data(text.utf8))
         case let .status(code): return make(code, "text/html", Data())
         case let .cut(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0

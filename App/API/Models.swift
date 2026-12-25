@@ -6,6 +6,7 @@ struct Item: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var name: String?
     var originalTitle: String?
+    var originalLanguage: String?
     var type: String?
     var collectionType: String?
     var mediaType: String?
@@ -35,6 +36,10 @@ struct Item: Codable, Identifiable, Hashable, Sendable {
     var dateCreated: String?
     var dateLastMediaAdded: String?
     var locationType: String?
+    /// Its numbers elsewhere, such as at TMDB.
+    var providerIds: [String: String]?
+    /// Only for what isn't on the server and came from Seerr.
+    var listing: Listing?
 
     var seriesName: String?
     var seriesId: String?
@@ -124,6 +129,18 @@ struct Item: Codable, Identifiable, Hashable, Sendable {
 
     /// People can list the same person twice, so playlists and queues need their own identity.
     var rowID: String { playlistItemId ?? id }
+}
+
+/// What Seerr knows of a title or person that Jellyfin's own fields have no place for.
+struct Listing: Codable, Hashable, Sendable {
+    /// Its number at TMDB.
+    var id: Int
+    var poster: String?
+    var backdrop: String?
+    var votes: Int?
+    var popularity: Double?
+    var genres: [Int]?
+    var language: String?
 }
 
 /// Lets `Item` contain another `Item`.
@@ -524,6 +541,15 @@ extension Item {
         case "MusicArtist", "Person": return ""
         default: return yearLine ?? ""
         }
+    }
+
+    /// Whether it's only known from Seerr, and there's nothing on the server to play.
+    var isListed: Bool { listing != nil }
+
+    /// What Seerr calls it. Only films and shows have one.
+    var titleID: TitleID? {
+        guard type == "Movie" || type == "Series", let number = listing?.id ?? providerIds?["Tmdb"].flatMap(Int.init) else { return nil }
+        return TitleID(isShow: type == "Series", id: number)
     }
 
     var programStart: Date? { startDate.flatMap(parseDate) }

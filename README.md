@@ -2,7 +2,7 @@
 
 A Jellyfin client for the Mac, iPhone, iPad, web browsers and Samsung TVs. The Mac and iOS apps are written in Swift and SwiftUI and play files with mpv through the system's own video output. The web version looks like the Mac app and plays files with the browser's own player. The TV app is a small web app that plays files with the TV's own player. All of them ask the server to convert a file only when they can't play it or you pick a lower quality.
 
-It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or later. It works with Jellyfin 10.8 and later, and I tested it against 10.8.10 and 12.4.0. The web version needs Jellyfin 10.9 or later, and I tested that one against 12.1.0.
+It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or later. It works with Jellyfin 10.8 and later, and I tested it against 10.8.10 and 12.4.0. The web version needs Jellyfin 10.9 or later, and I tested that one against 12.1.0. Requests need Seerr, which I tested at 3.4.1.
 
 ## What it does
 
@@ -12,14 +12,18 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Picture in picture, AirPlay, SyncPlay, and remote control in both directions
 - Downloads that play without a connection, show their speed, and carry on while the iPhone app is closed. The Lock Screen and the Dynamic Island show how far they are.
 - Smaller downloads from 480p to 4K, with an estimate of the space each one takes. The device makes them itself, so the server needs no transcoding. HDR stays HDR at 4K and 1440p, and smaller sizes are SDR.
+- Search in your library, or in every film and show there is when you have [Seerr](https://github.com/seerr-team/seerr) beside Jellyfin. Titles you don't have can be requested in the app, by season for shows, and it shows how far along each request is. The app finds Seerr by itself and signs in through Quick Connect.
+- Suggestions based on what you've watched, from your library and from what isn't in it. "More like this" on a title has both, and a plus on the cover marks what you don't have.
 - Recent searches, and a way to take something out of Continue watching or Next up without marking it as watched. Both are kept with your account on the server, so every device shows the same.
 - Several servers and accounts, Quick Connect, and a passcode for an account
 - More than one address for a server, such as one at home and one from outside. The app measures them when it opens and when the network changes, and uses the quickest one that takes your sign-in.
 - On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x
 
-The web version has everything here except several servers, more than one address, and downloads that play without a connection. Download saves the original file there. A browser plays fewer kinds of files than mpv, so the server repackages or converts more of them.
+The web version has everything here except requests, several servers, more than one address, and downloads that play without a connection. Download saves the original file there. A browser plays fewer kinds of files than mpv, so the server repackages or converts more of them.
 
 The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. Downloads, SyncPlay and playback speed aren't in it either.
+
+The web version and the TV app don't use Seerr, so they search only your library, and their suggestions are the server's own.
 
 ## Building
 
@@ -70,13 +74,13 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 
 ## Code
 
-- `App/API` talks to the server.
+- `App/API` talks to Jellyfin and Seerr.
 - `App/Playback` has the queue, the player and what the server is told about them.
 - `App/UI` has the pages, which the Mac, iPhone and iPad share.
 - `App/Mac` and `App/Mobile` have what only one of them needs: windows, menus and updates on the Mac, and the tab bar and touch controls on iOS.
 - `Activity` draws the downloads on the Lock Screen and in the Dynamic Island.
 - `App/Convert` makes smaller copies of videos while they download.
-- `App/Support` has accounts, settings, recent searches, downloads, the artwork cache and what is fetched ahead of time.
+- `App/Support` has accounts, settings, recent searches, requests, recommendations, downloads, the artwork cache and what is fetched ahead of time.
 - `Web/src` is the web version, and `Web/server` is what serves it. Its folders have the same parts as the apps: `api`, `player`, `pages`, `ui`, and `state` for accounts and settings. `Web/src/viewers` opens books, photos and trailers.
 - `TV/src` is the TV app, and `TV/install` signs it and puts it on a TV.
 - `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, and a way to take single pictures from a file.

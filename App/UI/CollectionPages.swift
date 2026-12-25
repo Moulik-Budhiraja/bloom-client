@@ -105,12 +105,15 @@ struct PersonPage: View {
     @Environment(\.metrics) private var metrics
     let initial: Item
     @State private var data: Loaded<Work>
+    /// What the library doesn't have, by the best known first.
+    @State private var others = Loaded<[Item]>()
 
     init(initial: Item) {
         self.initial = initial
         _data = State(initialValue: Loaded(PageRequest.person(initial.id, user: PageStore.shared.user).key))
     }
 
+    private struct Known: Equatable { let number: Int?; let isOn: Bool }
     struct Work: Codable, Equatable, Sendable { var item: Item; var movies: [Item]; var shows: [Item]; var episodes: [Item] }
 
     var body: some View {
@@ -118,7 +121,7 @@ struct PersonPage: View {
         PageScroll {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
                 AdaptiveStack(alignment: .top, spacing: metrics.gap * 1.6) {
-                    if let client = model.client, item.imageTags?["Primary"] != nil {
+                    if let client = model.client, item.imageTags?["Primary"] != nil || item.listing?.poster != nil {
                         let url = Artwork.poster(item, client: client, width: 900)
                         Picture(url: url, alignment: .top)
                             .frame(width: metrics.poster * 1.15, height: metrics.poster * 1.15 * 1.5).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
@@ -127,7 +130,7 @@ struct PersonPage: View {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 8) {
                             PageTitle(item.title).textSelection(.enabled)
-                            IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
+                            if !item.isListed { IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) } }
                         }
                         .frame(minHeight: metrics.title * 1.25)
                         let life = Self.life(item)
@@ -140,15 +143,24 @@ struct PersonPage: View {
                 }
                 .padding(.horizontal, metrics.margin)
                 if let work = data.value {
-                    if !work.movies.isEmpty { Row(data: work.movies, cellWidth: metrics.poster, label: { RowTitle("Movies") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
-                    if !work.shows.isEmpty { Row(data: work.shows, cellWidth: metrics.poster, label: { RowTitle("Shows") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
+                    let movies = work.movies.map(model.requests.resolve), shows = work.shows.map(model.requests.resolve)
+                    if !movies.isEmpty { Row(data: movies, cellWidth: metrics.poster, label: { RowTitle("Movies") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
+                    if !shows.isEmpty { Row(data: shows, cellWidth: metrics.poster, label: { RowTitle("Shows") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
                     if !work.episodes.isEmpty { Row(data: work.episodes, cellWidth: metrics.still, label: { RowTitle("Episodes") }) { .watch($0, width: metrics.still, model) } }
+                    let missing = model.requests.current(others.value ?? []).filter(\.isListed)
+                    if !missing.isEmpty { Row(data: missing, cellWidth: metrics.poster, label: { RowTitle("Not in your library") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .task(id: Known(number: data.value?.item.providerIds?["Tmdb"].flatMap(Int.init), isOn: model.requests.isOn)) {
+            guard !initial.isListed, let number = data.value?.item.providerIds?["Tmdb"].flatMap(Int.init), let seerr = model.requests.client else { return }
+            await model.requests.loadLibrary()
+            await others.load("work/\(number)", unlessYoungerThan: 86400) { Array(Requests.known(for: try await seerr.work(of: number)).prefix(60)) }
+        }
         .task(id: model.revision) {
             guard let client = model.client else { return }
+            if let listing = initial.listing { return await data.load(.listedPerson(listing.id, model.requests, user: client.userID), from: client) }
             await data.load(.person(initial.id, user: client.userID), from: client)
         }
     }

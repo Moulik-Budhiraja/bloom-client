@@ -11,6 +11,10 @@ struct DetailData: Codable, Equatable, Sendable {
     var trailer: Item?
     /// The episodes of the season it opens with.
     var episodes: [String: [Item]]?
+    /// The films it's one of, for one that isn't in the library.
+    var set: TitleRow?
+    /// When it can first be had at home.
+    var release: Date?
 
     /// The season to carry on with.
     var openingSeason: Item? {
@@ -200,6 +204,7 @@ struct DetailPage: View {
     @State private var showsDetails = false
     @State private var cover: CGImage?
     @State private var showsMore = false
+    @State private var related: [Item] = []
 
     init(initial: Item) {
         self.initial = initial
@@ -214,6 +219,8 @@ struct DetailPage: View {
     /// With no picture to look at, the title starts at the top.
     private var hasNothing: Bool { model.client.map { Artwork.hasNothing(item, client: $0) } ?? false }
     private var isShow: Bool { item.type == "Series" }
+    private var standing: Standing? { model.requests.standing(item) }
+    private struct Alike: Equatable { let id: TitleID?; let isOn, isReady: Bool }
 
     var body: some View {
         ZStack {
@@ -250,6 +257,14 @@ struct DetailPage: View {
         .task(id: model.revision) { await load(); Stopwatch.note("page up to date") }
         .task(id: season?.id) { await loadEpisodes() }
         .task(id: item.id) { await playTheme() }
+        .task(id: Alike(id: item.titleID, isOn: model.requests.isOn, isReady: parts > 2)) {
+            guard parts > 2, ["Movie", "Series"].contains(item.type ?? "") else { return }
+            if related.isEmpty { related = model.requests.knownRelated(to: item) }
+            let new = await model.requests.related(to: item)
+            if !Task.isCancelled, new != related { withAnimation(Motion.arrive) { related = new } }
+        }
+        // A request is only followed while someone looks at it.
+        .task(id: isActive && standing?.isOnItsWay == true) { if isActive, standing?.isOnItsWay == true { await model.requests.follow() } }
         .task(id: hasOnlyCover) {
             guard hasOnlyCover, let client = model.client, let url = Artwork.poster(item, client: client, width: 900), let image = await ImageLoader.shared.image(url) else { return }
             withAnimation(.easeOut(duration: 0.25)) { cover = image }
@@ -259,6 +274,7 @@ struct DetailPage: View {
             // Once the page itself is there.
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
+            guard !item.isListed else { return }
             if isActive, data.value != nil { model.prefetcher.open(playTarget) } else { model.prefetcher.close(playTarget) }
         }
     }
@@ -295,9 +311,11 @@ struct DetailPage: View {
             if let code = item.episodeCode { list.append(code) }
             if let date = item.premiereDate.flatMap(parseDate) { list.append(date.formatted(.dateTime.day().month(.wide).year())) }
         } else if let year = item.yearLine { list.append(year) }
-        if isShow, let count = data.value?.seasons.count, count > 1 { list.append("\(count) seasons") }
+        if isShow, let count = item.isListed ? item.childCount : data.value?.seasons.count, count > 1 { list.append("\(count) seasons") }
         if !isShow, !item.isBook, item.runtime > 0 { list.append(Format.runtime(item.runtime)) }
         if let rating = item.officialRating, !rating.isEmpty { list.append(rating) }
+        // Whether it's any good matters most for something that isn't there yet.
+        if item.isListed, let score = item.communityRating, score > 0 { list.append(score.formatted(.number.precision(.fractionLength(1)))) }
         return list
     }
 
@@ -315,7 +333,22 @@ struct DetailPage: View {
         return ticks > 0 && target.runtime > 0 ? "Resume, \(Format.left(target.runtime - Double(ticks) / ticksPerSecond))" : "Play"
     }
 
-    private var actions: some View {
+    /// Nobody can have it before this.
+    private var release: Date? { data.value?.release ?? item.premiereDate.flatMap(parseDate) }
+    private static let requestActions: Set<String> = ["Request", "Request…"]
+
+    @ViewBuilder private var actions: some View {
+        if item.isListed {
+            HStack(spacing: 6) {
+                RequestButton(item: item, release: release).padding(.trailing, 10)
+                trailerButton
+                ActionMenu(item: item, skips: Self.requestActions, onPage: true, size: 21)
+            }
+            .frame(height: 66)
+        } else { ownActions }
+    }
+
+    private var ownActions: some View {
         HStack(spacing: 6) {
             if !item.isMissing { SolidButton(title: playTitle, symbol: item.isBook ? "book.fill" : "play.fill") { model.play(playTarget) }.padding(.trailing, 10) }
             trailerButton
@@ -329,17 +362,19 @@ struct DetailPage: View {
     /// The main thing across the whole width, and everything else spread out under it.
     private var compactActions: some View {
         VStack(spacing: 6) {
-            if !item.isMissing { SolidButton(title: playTitle, symbol: item.isBook ? "book.fill" : "play.fill", isWide: true) { model.play(playTarget) } }
+            if item.isListed { RequestButton(item: item, release: release, isWide: true) } else if !item.isMissing { SolidButton(title: playTitle, symbol: item.isBook ? "book.fill" : "play.fill", isWide: true) { model.play(playTarget) } }
             HStack(spacing: 0) {
                 if !showsMore {
                     Group {
                         trailerButton
-                        marks
-                        downloadButton
+                        if !item.isListed {
+                            marks
+                            downloadButton
+                        }
                     }
                     .frame(maxWidth: .infinity)
                 }
-                ActionMenu(item: item, skips: ["Download", "Remove download"], onPage: true, size: 21, opened: $showsMore).frame(maxWidth: .infinity, alignment: showsMore ? .leading : .center)
+                ActionMenu(item: item, skips: Self.requestActions.union(["Download", "Remove download"]), onPage: true, size: 21, opened: $showsMore).frame(maxWidth: .infinity, alignment: showsMore ? .leading : .center)
             }
             .frame(height: 52)
         }
@@ -399,7 +434,16 @@ struct DetailPage: View {
             if parts > 3, let sets = data.value?.collections, !sets.isEmpty {
                 Row(data: sets, cellWidth: metrics.poster, label: { RowTitle("Collections") }) { Card(item: $0, shape: .poster, width: metrics.poster) }
             }
-            if parts > 3, let similar = data.value?.similar, !similar.isEmpty {
+            if parts > 3, let set = data.value?.set {
+                Row(data: set.items.map(model.requests.resolve), cellWidth: metrics.poster, label: { RowTitle(set.title) }) { part in
+                    Card(item: part, shape: .poster, width: metrics.poster, action: part.titleID == item.titleID ? {} : nil, isCurrent: part.titleID == item.titleID)
+                }
+            }
+            // The rest of its series has a row of its own when that's there.
+            let own = Set((data.value?.set?.items ?? []).compactMap(\.titleID)), alike = model.requests.current(related).filter { item in item.titleID.map { !own.contains($0) } ?? true }
+            if parts > 3, !alike.isEmpty {
+                Row(data: alike, cellWidth: metrics.poster, label: { RowTitle("More like this") }) { Card(item: $0, shape: .poster, width: metrics.poster) }
+            } else if parts > 3, let similar = data.value?.similar, !similar.isEmpty {
                 let shape = Artwork.shape(similar[0])
                 Row(data: similar, cellWidth: metrics.card(shape), label: { RowTitle("More like this") }) { Card(item: $0, shape: shape, width: metrics.card(shape)) }
             }
@@ -463,6 +507,10 @@ struct DetailPage: View {
 
     private func load() async {
         guard let client = model.client else { return }
+        if initial.isListed {
+            guard let title = initial.titleID else { return }
+            return await data.load(.listed(title, model.requests, user: client.userID), from: client)
+        }
         let request = PageRequest.detail(initial.id, user: client.userID, missing: model.user?.configuration?.displayMissingEpisodes == true)
         await data.recall(request.key)
         chooseSeason()
@@ -497,7 +545,7 @@ struct DetailPage: View {
     }
 
     private func playTheme() async {
-        guard model.preferences.showBackdropMusic, let client = model.client, !model.playback.isActive else { return }
+        guard !item.isListed, model.preferences.showBackdropMusic, let client = model.client, !model.playback.isActive else { return }
         guard let song = try? await client.themeMedia(item.id).themeSongsResult?.items.first, !Task.isCancelled else { return }
         model.themes.play(client.streamURL(song), volume: model.preferences.backdropMusicVolume / 100)
     }
@@ -551,7 +599,8 @@ struct TitleArt: View {
 extension Card {
     @MainActor static func person(_ credit: DetailPage.Credit, width: CGFloat) -> Card {
         var item = Item(id: credit.person.id ?? credit.id, name: credit.person.name, type: "Person")
-        if credit.person.id != nil, let tag = credit.person.primaryImageTag { item.imageTags = ["Primary": tag] }
+        if item.id.hasPrefix("tmdb/") { item.listing = Listing(id: Int(item.id.split(separator: "/").last ?? "") ?? 0, poster: credit.person.primaryImageTag) }
+        else if credit.person.id != nil, let tag = credit.person.primaryImageTag { item.imageTags = ["Primary": tag] }
         return Card(item: item, shape: .poster, width: width, subtitle: credit.roles.joined(separator: ", "), action: credit.person.id == nil ? {} : nil, isFromTop: true, isNamed: true, hasMenu: false)
     }
 
@@ -572,9 +621,11 @@ struct MediaDetails: View {
             if let genres = item.genreItems, !genres.isEmpty {
                 line("Genres") { WordList(words: genres.map { genre in (genre.name ?? "", { model.open(id: genre.id, name: genre.name, type: "Genre") }) }) }
             }
-            if let studios = item.studios?.filter({ $0.name?.isEmpty == false }), !studios.isEmpty {
+            else { text("Genres", item.genres?.joined(separator: ", ")) }
+            if let studios = item.studios?.filter({ $0.name?.isEmpty == false }), !studios.isEmpty, !item.isListed {
                 line("Studios") { WordList(words: studios.map { studio in (studio.name ?? "", { model.open(id: studio.id, name: studio.name, type: "Studio") }) }) }
             }
+            else { text(item.type == "Series" ? "Networks" : "Studios", item.studios?.compactMap(\.name).joined(separator: ", ")) }
             if let original = item.originalTitle, original != item.name { text("Original title", original) }
             text("Rating", item.communityRating.map { $0.formatted(.number.precision(.fractionLength(1))) })
             text("Critics", item.criticRating.map { "\(Int($0))%" })
@@ -593,6 +644,9 @@ struct MediaDetails: View {
             text("Tags", item.tags?.joined(separator: ", "))
             if let links = item.externalUrls, !links.isEmpty {
                 line("Links") { WordList(words: links.compactMap { link in link.url.flatMap(URL.init).map { url in (link.name ?? "", { Platform.open(url) }) } }) }
+            } else if let title = item.titleID, item.isListed {
+                let imdb = item.providerIds?["Imdb"].flatMap { URL(string: "https://www.imdb.com/title/\($0)") }
+                line("Links") { WordList(words: [("IMDb", imdb), ("TMDB", URL(string: "https://www.themoviedb.org\(title.path)"))].compactMap { name, url in url.map { url in (name, { Platform.open(url) }) } }) }
             }
         }
         .font(.ui(min(21, max(16, metrics.width * 0.012))))

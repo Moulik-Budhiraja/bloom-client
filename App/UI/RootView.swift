@@ -20,6 +20,7 @@ struct RootView: View {
                     browsing(metrics).id(model.accounts.current?.id)
                 }
                 SizesPanel()
+                SeasonsPanel()
                 NoticeLine()
             }
             .environment(\.metrics, metrics)
@@ -189,6 +190,7 @@ struct PageView: View {
             case .search: SearchPage()
             case .favorites: FavoritesPage()
             case .downloads: DownloadsPage()
+            case .requests: RequestsPage()
             case .settings: SettingsPage()
             case let .library(item): LibraryPage(library: item)
             case let .detail(item): DetailPage(initial: item)
