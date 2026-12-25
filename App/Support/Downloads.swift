@@ -9,7 +9,7 @@ import UIKit
 final class Downloads {
     static let shared = Downloads()
 
-    struct Entry: Codable, Identifiable, Sendable {
+    struct Entry: Codable, Identifiable, Equatable, Sendable {
         var item: Item
         var fileName: String
         var bytes: Int64 = 0
@@ -32,7 +32,8 @@ final class Downloads {
         var size: DownloadSize?
         /// Smaller copies made by 0.1.7 are in HDR at every size, and don't have this.
         var dropsHDR: Bool?
-        var id: String { (account ?? "") + "|" + item.id }
+        var id: String { Self.id(of: item.id, account) }
+        static func id(of item: String, _ account: String?) -> String { (account ?? "") + "|" + item }
         /// The version of the title that was downloaded.
         var source: MediaSource? { item.mediaSources?.first { $0.id == item.id } ?? item.mediaSources?.first }
         var conversion: Conversion? { size.flatMap { size in source.flatMap { Conversion(size, of: $0, keepsHDR: dropsHDR != true) } } }
@@ -71,7 +72,9 @@ final class Downloads {
     @ObservationIgnored private var retries: [String: Task<Void, Never>] = [:]
     /// Tests don't wait for real.
     @ObservationIgnored var waits: [Double] = [2, 10, 30, 60, 120]
-    @ObservationIgnored private var received: [String: Int64] = [:]
+    @ObservationIgnored private var received: [String: (bytes: Int64, total: Int64)] = [:]
+    /// The ones that show what has come in lately in a moment.
+    @ObservationIgnored private var showing = Set<String>()
     @ObservationIgnored private var pace = Pace()
     /// The same for each one on its own.
     @ObservationIgnored private var paces: [String: Pace] = [:]
@@ -92,6 +95,8 @@ final class Downloads {
     /// Whether it's known what the system is still doing.
     @ObservationIgnored private var isPickedUp: Bool
     @ObservationIgnored let folder: URL
+    /// What each one looks like in the file, and what it was like then.
+    @ObservationIgnored private var written: [String: (entry: Entry, data: Data)] = [:]
 
     init(folder: URL? = nil) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -152,14 +157,14 @@ final class Downloads {
     var totalBytes: Int64 { entries.filter(\.isComplete).reduce(0) { $0 + $1.bytes } }
 
     func entry(for item: String) -> Entry? { entries.first { $0.item.id == item } }
-    /// Whether it's on its way. Unlike how far it is, this only changes when it starts and ends.
-    func isComing(_ item: String) -> Bool { entry(for: item).map { coming.contains($0.id) } ?? false }
+    /// Whether it's on its way. Unlike how far it is, this only changes when it starts and ends. Every card asks, so it leaves the list alone.
+    func isComing(_ item: String) -> Bool { !coming.isEmpty && (coming.contains(Entry.id(of: item, account)) || coming.contains(Entry.id(of: item, nil))) }
     func progress(for item: String) -> Double? { entry(for: item).flatMap { running[$0.id] } }
 
     /// How many bytes come in each second, and the seconds that are left at that pace. Nothing while it stands still. It changes all the time, so whoever shows it asks again.
     func speed(of entry: Entry, at date: Date = .now) -> (bytes: Double, left: Double?)? {
         guard running[entry.id] != nil, let bytes = paces[entry.id]?.perSecond(at: date) else { return nil }
-        let left = Double(entry.bytes - (received[entry.id] ?? 0))
+        let left = Double(entry.bytes - (received[entry.id]?.bytes ?? 0))
         return (bytes, entry.bytes > 0 && left > 0 ? left / bytes : nil)
     }
 
@@ -503,14 +508,28 @@ final class Downloads {
     // MARK: Progress
 
     fileprivate func received(_ id: String, _ done: Int64, of total: Int64) {
-        guard let index = all.firstIndex(where: { $0.id == id }) else { return }
-        let size = total > 0 ? total : all[index].bytes
-        if total > 0, all[index].bytes != total { all[index].bytes = total }
-        let new = done - (received[id] ?? done)
+        let before = received[id]?.bytes
+        // One that was removed can still be heard of.
+        guard before != nil || all.contains(where: { $0.id == id }) else { return }
+        let new = done - (before ?? done)
         pace.add(new)
         paces[id, default: Pace()].add(new)
-        received[id] = done
+        received[id] = (done, total)
         attempts[id] = nil
+        // Pieces come hundreds of times a second, and showing one goes through the whole list. So it's done five times a second, and at once for the first bit and the end.
+        guard let before, before > 0, done != total else { return show(id) }
+        guard showing.insert(id).inserted else { return }
+        Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            showing.remove(id)
+            show(id)
+        }
+    }
+
+    private func show(_ id: String) {
+        guard let (done, total) = received[id], let index = all.firstIndex(where: { $0.id == id }) else { return }
+        let size = total > 0 ? total : all[index].bytes
+        if total > 0, all[index].bytes != total { all[index].bytes = total }
         let value = size > 0 ? min(1, Double(done) / Double(size)) : 0
         // The first bit counts however small it is, because until then it seems to wait.
         let shown = running[id] ?? 0
@@ -604,7 +623,10 @@ final class Downloads {
     /// Whoever they belong to: the app may have been woken before anyone is signed in.
     private var current: Date { all.compactMap(\.batch).max() ?? .distantPast }
 
-    var overview: Overview? { overview(of: all.filter { $0.batch == current }, pace) }
+    var overview: Overview? {
+        let newest = current
+        return overview(of: all.filter { $0.batch == newest }, pace)
+    }
 
     /// Only what this device makes smaller, which the system shows by itself.
     var conversions: Overview? {
@@ -664,9 +686,19 @@ final class Downloads {
         func perSecond(at date: Date) -> Double? { parts.last.flatMap { date.timeIntervalSince($0.date) < 6 ? perSecond : nil } }
     }
 
+    /// The whole list every time. The details of a film take 40 KB, so only what isn't the same as the last time is put into JSON again.
     private func save() {
-        guard let data = try? JSONEncoder().encode(all) else { return }
-        try? data.write(to: folder.appending(path: "downloads.json"), options: .atomic)
+        var list = Data("[".utf8), parts: [String: (entry: Entry, data: Data)] = [:]
+        for entry in all {
+            let old = written[entry.id]
+            guard let data = old?.entry == entry ? old?.data : try? JSONEncoder().encode(entry) else { return }
+            if !parts.isEmpty { list.append(UInt8(ascii: ",")) }
+            list.append(data)
+            parts[entry.id] = (entry, data)
+        }
+        written = parts
+        list.append(UInt8(ascii: "]"))
+        try? list.write(to: folder.appending(path: "downloads.json"), options: .atomic)
     }
 
     @MainActor private final class Watcher: NSObject, URLSessionDownloadDelegate {

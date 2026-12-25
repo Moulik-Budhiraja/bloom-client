@@ -257,6 +257,199 @@ final class DownloadTests: XCTestCase {
         XCTAssertNil(try downloads.speed(of: XCTUnwrap(downloads.entry(for: "e1"))))
     }
 
+    /// A film that comes in 400 pieces, one every few milliseconds. The system tells of every 64 KB or so.
+    private func slowServer(_ body: Data, saysLength: Bool = true, stopsAfter: Int? = nil) throws -> FakeServer {
+        try FakeServer { request in
+            guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":\#(body.count)}]}"#) }
+            return .pieces(body, of: body.count / 400, every: stopsAfter == nil ? 0.004 : 0.015, saysLength: saysLength, stopsAfter: stopsAfter)
+        }
+    }
+
+    /// Everything that's told goes through the whole list, so it isn't told for every piece. The first bit and the end always are.
+    func testPiecesAreToldAFewTimesASecond() async throws {
+        let body = Data((0 ..< 16_000_000).map { UInt8(truncatingIfNeeded: $0 / 7) }), server = try slowServer(body), downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        var told = 0, steps: [Double] = []
+        downloads.onChange = {
+            told += 1
+            if let share = downloads.progress(for: "e1"), share > 0, share != steps.last { steps.append(share) }
+        }
+        let start = Date()
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        let done = await ready(downloads, ["e1"])
+        XCTAssertTrue(done)
+        XCTAssertLessThan(Double(told), 15 + 5 * Date().timeIntervalSince(start), "400 pieces came in")
+        XCTAssertLessThan(try XCTUnwrap(steps.first), 0.2, "the first bit shows at once")
+        XCTAssertEqual(steps.last, 1, "the end is told")
+        XCTAssertGreaterThan(steps.count, 3)
+        XCTAssertEqual(steps, steps.sorted())
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e1"))), body)
+    }
+
+    /// Some servers don't say how long a file is. What's known about the title does.
+    func testADownloadOfUnknownLengthMoves() async throws {
+        let body = Data(count: 16_000_000), server = try slowServer(body, saysLength: false), downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        var steps: [Double] = []
+        downloads.onChange = { if let share = downloads.progress(for: "e1"), share > 0, share != steps.last { steps.append(share) } }
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        let done = await ready(downloads, ["e1"])
+        XCTAssertTrue(done)
+        XCTAssertLessThan(try XCTUnwrap(steps.first), 0.2)
+        XCTAssertGreaterThan(steps.count, 3)
+        XCTAssertEqual(downloads.totalBytes, 16_000_000)
+    }
+
+    /// The pace and what's left go by every piece, also by those that weren't told.
+    func testEveryPieceCounts() async throws {
+        let body = Data(count: 32_000_000), server = try slowServer(body, stopsAfter: 200), downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        let start = Date()
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        func speed() -> (bytes: Double, left: Double?)? { downloads.entry(for: "e1").flatMap { downloads.speed(of: $0) } }
+        // Half of it is still to come once the server stops.
+        let isHalf = await eventually(within: 30) { speed().flatMap { now in now.left.map { abs($0 * now.bytes - 16_000_000) < 1 } } ?? false }
+        XCTAssertTrue(isHalf)
+        XCTAssertGreaterThan(try XCTUnwrap(speed()).bytes, 0.5 * 16_000_000 / Date().timeIntervalSince(start))
+        let shows = await eventually(within: 1) { abs((downloads.progress(for: "e1") ?? 0) - 0.5) < 0.006 }
+        XCTAssertTrue(shows, "nothing more comes in, and what did is shown")
+        downloads.remove(item: "e1")
+    }
+
+    func testRemovingWhileItComesIn() async throws {
+        let body = Data(count: 16_000_000), server = try slowServer(body), downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        for _ in 0 ..< 2 {
+            downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+            let hasBegun = await eventually { (downloads.progress(for: "e1") ?? 0) > 0 }
+            XCTAssertTrue(hasBegun)
+            XCTAssertTrue(downloads.isComing("e1"))
+            downloads.remove(item: "e1")
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertFalse(downloads.isComing("e1"))
+            XCTAssertNil(downloads.overview)
+            XCTAssertEqual(try saved(), [])
+        }
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        let done = await ready(downloads, ["e1"])
+        XCTAssertTrue(done)
+        XCTAssertEqual(downloads.totalBytes, 16_000_000)
+    }
+
+    /// All cards on the screen ask, so they aren't asked again because of anything else.
+    func testCardsAskAgainOnlyWhenOneStartsOrEnds() async throws {
+        let server = try server(), downloads = Downloads(folder: folder), client = client(server, "11111111")
+        downloads.add([Item(id: "e0")], client: client)
+        downloads.account = "one"
+        XCTAssertTrue(downloads.isComing("e0"), "one from before there were accounts is everyone's")
+        downloads.remove(item: "e0")
+        XCTAssertFalse(downloads.isComing("e0"))
+        downloads.add([Item(id: "e1"), Item(id: "e2")], client: client)
+        XCTAssertTrue(downloads.isComing("e2"))
+        downloads.account = "two"
+        XCTAssertFalse(downloads.isComing("e2"))
+        downloads.account = "one"
+        let done = await ready(downloads, ["e1", "e2"])
+        XCTAssertTrue(done)
+        XCTAssertFalse(downloads.isComing("e2"))
+
+        let asked = Mutex(0)
+        withObservationTracking { _ = downloads.isComing("e2") } onChange: { asked.withLock { $0 += 1 } }
+        downloads.keepPlace(25, of: "e1", isFinished: false)
+        XCTAssertEqual(asked.withLock { $0 }, 0)
+        downloads.add([Item(id: "e3")], client: client)
+        XCTAssertEqual(asked.withLock { $0 }, 1)
+        XCTAssertTrue(downloads.isComing("e3"))
+        downloads.remove(item: "e3")
+    }
+
+    // MARK: The list in the file
+
+    /// What the app would find if it were opened now.
+    private func saved() throws -> [Downloads.Entry] { try JSONDecoder().decode([Downloads.Entry].self, from: Data(contentsOf: folder.appending(path: "downloads.json"))) }
+
+    /// Only what's different is put into JSON again, and nothing may be missed.
+    func testTheFileHoldsEveryChange() async throws {
+        let server = try server(lastPlayed: "2020-01-01T00:00:00Z"), downloads = Downloads(folder: folder), one = client(server, "11111111")
+        func check(_ line: UInt = #line) throws {
+            var all: [String: Downloads.Entry] = [:]
+            for account in ["one", "two"] { downloads.account = account; for entry in downloads.entries { all[entry.id] = entry } }
+            downloads.account = "one"
+            let saved = try saved()
+            XCTAssertEqual(Dictionary(uniqueKeysWithValues: saved.map { ($0.id, $0) }), all, line: line)
+        }
+        downloads.account = "two"
+        downloads.add([Item(id: "e1"), Item(id: "e2")], client: client(server, "22222222"))
+        try check()
+        downloads.account = "two"
+        _ = await ready(downloads, ["e1", "e2"])
+        downloads.account = "one"
+        downloads.add([Item(id: "e1"), Item(id: "e2"), Item(id: "e3")], client: one)
+        _ = await ready(downloads, ["e1", "e2", "e3"])
+        let hasAll = await eventually { downloads.entries.allSatisfy { $0.lacksExtras != true } }
+        XCTAssertTrue(hasAll)
+        try check()
+        for second in 1 ... 3 {
+            downloads.keepPlace(Double(second), of: "e\(second)", isFinished: second == 2)
+            try check()
+            XCTAssertEqual(try saved().filter { $0.place != nil }.count, second)
+        }
+        await downloads.sendPlaces(to: one)
+        try check()
+        XCTAssertTrue(try saved().allSatisfy { $0.place == nil })
+        downloads.remove(item: "e2")
+        try check()
+        XCTAssertEqual(try saved().count, 4)
+        // The same title again, in the state it was in at first.
+        downloads.add([Item(id: "e2")], client: one)
+        try check()
+        _ = await ready(downloads, ["e2"])
+        try check()
+    }
+
+    /// Older versions write the list in one go. Each reads what the other wrote.
+    func testTheFileStaysAsItWas() throws {
+        let old: [Downloads.Entry] = (1 ... 3).map { number in
+            var item = Item(id: "e\(number)", name: "Épisode \"\(number)\" / 你好", type: "Episode"), entry: Downloads.Entry
+            item.communityRating = 7.3
+            item.people = [Person(id: "p", name: "Ada", type: "Actor")]
+            entry = Downloads.Entry(item: item, fileName: "11111111-e\(number).mkv", bytes: 5_000_000_000, isComplete: true, account: "one", subtitles: [2: "a.srt", 11: "b.srt"], batch: .now)
+            entry.size = number == 3 ? .hd : nil
+            return entry
+        }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appending(path: "downloads.json")
+        try JSONEncoder().encode(old).write(to: file)
+        let downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        XCTAssertEqual(downloads.entries, old)
+        func check() throws { XCTAssertEqual(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? NSArray, try JSONSerialization.jsonObject(with: JSONEncoder().encode(downloads.entries)) as? NSArray) }
+        downloads.keepPlace(12.5, of: "e2", isFinished: false)
+        try check()
+        XCTAssertNotNil(try saved()[1].place)
+        for entry in old { downloads.remove(entry); try check() }
+        XCTAssertEqual(try saved(), [])
+    }
+
+    /// With a full disk the old list stays, and the next time there's room everything is in it.
+    func testWhatCouldNotBeWrittenIsMadeUpFor() async throws {
+        let server = try server(), downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        downloads.add([Item(id: "e1"), Item(id: "e2")], client: client(server, "11111111"))
+        _ = await ready(downloads, ["e1", "e2"])
+        _ = await eventually { downloads.entries.allSatisfy { $0.lacksExtras != true } }
+        let file = folder.appending(path: "downloads.json")
+        // Nothing can be put in the place of a folder that holds something.
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file.appending(path: "full"), withIntermediateDirectories: true)
+        downloads.keepPlace(25, of: "e1", isFinished: false)
+        XCTAssertThrowsError(try saved())
+        try FileManager.default.removeItem(at: file)
+        downloads.keepPlace(30, of: "e2", isFinished: false)
+        XCTAssertEqual(try saved(), downloads.entries)
+        XCTAssertEqual(try saved().compactMap { $0.place?.seconds }, [25, 30])
+    }
+
     #if os(iOS)
     /// The bar runs by itself, so it's only corrected when it's wrong.
     func testTheLockScreenIsToldOnlyWhatItNeeds() {

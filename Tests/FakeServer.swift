@@ -23,6 +23,8 @@ final class FakeServer: @unchecked Sendable {
         case file(Data, breaksAt: Int?)
         /// The same, but nothing more comes after so many bytes and the connection stays.
         case stuck(Data, after: Int)
+        /// A file in small pieces, one after the other. The server can leave out how long it is, or stop after some of them with the connection still there.
+        case pieces(Data, of: Int, every: Double, saysLength: Bool = true, stopsAfter: Int? = nil)
     }
 
     private let listener: NWListener
@@ -67,10 +69,24 @@ final class FakeServer: @unchecked Sendable {
             let request = Request(method: String(words[0]), path: parts?.path ?? "", query: query, body: Data(body), range: header("range"), authorization: header("authorization"), cookie: header("cookie"))
             lock.withLock { self.seen.append(request) }
             let reply = answer(request)
+            if case let .pieces(data, size, wait, saysLength, stop) = reply {
+                let length = saysLength ? "Content-Length: \(data.count)\r\n" : ""
+                connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\n\(length)Connection: close\r\n\r\n".utf8), completion: .idempotent)
+                return send(data, from: 0, size, every: wait, stopsAfter: stop, on: connection)
+            }
             var wait = 0.0
             switch reply { case let .late(_, seconds), let .after(seconds, _): wait = seconds; default: break }
             queue.asyncAfter(deadline: .now() + wait) { connection.send(content: self.response(reply, range: header("range")), completion: .contentProcessed { _ in if case .stuck = reply { return }; connection.cancel() }) }
         }
+    }
+
+    private func send(_ data: Data, from start: Int, _ size: Int, every wait: Double, stopsAfter stop: Int?, on connection: NWConnection) {
+        guard start < data.count else { return connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() }) }
+        guard start / size < stop ?? .max else { return }
+        connection.send(content: data[start ..< min(start + size, data.count)], completion: .contentProcessed { [weak self] error in
+            guard let self, error == nil else { return connection.cancel() }
+            queue.asyncAfter(deadline: .now() + wait) { self.send(data, from: start + size, size, every: wait, stopsAfter: stop, on: connection) }
+        })
     }
 
     private func response(_ reply: Reply, range: String?) -> Data {
@@ -88,6 +104,7 @@ final class FakeServer: @unchecked Sendable {
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             guard start < limit else { return make(503, "text/html", Data()) }
             return Data("HTTP/1.1 206 X\r\nContent-Type: application/octet-stream\r\nContent-Length: \(data.count - start)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n\r\n".utf8) + data[start ..< limit]
+        case let .pieces(data, _, _, _, _): return response(.file(data, breaksAt: nil), range: range)
         case let .stuck(data, limit): return response(.file(data, breaksAt: limit), range: range)
         case let .file(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
