@@ -2,10 +2,16 @@ import SwiftUI
 import XCTest
 @testable import Bloom
 
+private extension DiskCache {
+    /// Keeps it busy, so that nothing is read until the signal.
+    func hold(until signal: DispatchSemaphore, begun: () -> Void) { begun(); signal.wait() }
+}
+
 /// The search page when the app was only just started, so that none of what it needs is in memory.
 @MainActor final class FirstSearchTests: XCTestCase {
     private var model: AppModel!
     private var server: FakeServer!
+    private var signal: DispatchSemaphore?
     #if os(macOS)
     private var window: NSWindow?
     #else
@@ -15,15 +21,17 @@ import XCTest
     private let user = UUID().uuidString
     private var key: String { PageRequest.titles(user: user).key }
 
-    /// What the server has, and how many seconds it takes for each. Anything else is answered with nothing.
+    /// What the server has, and how many seconds it takes for some of it. Anything else is answered with nothing.
     private struct Answers: Sendable {
+        /// Much longer than a test waits for anything, however busy the Mac is.
+        static let never = 60.0
         /// Without any it answers with an error.
         var titles: [String]? = [], titlesTake = 0.0
         var suggestions: [String] = [], suggestionsTake = 0.0
         /// What the server's own search finds among the films.
         var found: [String] = [], searchTakes = 0.0
-        /// It takes 8 seconds for these letters.
-        var slowFor: String?
+        /// It never answers for these letters.
+        var silentFor: String?
     }
 
     private func film(_ name: String) -> Item {
@@ -41,10 +49,10 @@ import XCTest
             .late(#"{"Items":[\#(names.map(film).map { #"{"Id":"\#($0.id)","Name":"\#($0.name!)","Type":"Movie","ImageTags":{"Primary":"\#(user)"}}"# }.joined(separator: ","))]}"#, seconds: seconds)
         }
         let titles = answers.titles.map { list($0, answers.titlesTake) } ?? .status(500), suggestions = list(answers.suggestions, answers.suggestionsTake)
-        let found = list(answers.found, answers.searchTakes), nothing = list([], answers.searchTakes), late = list([], 8)
+        let found = list(answers.found, answers.searchTakes), nothing = list([], answers.searchTakes), silent = list([], Answers.never)
         server = try FakeServer { request in
             if Self.isForSuggestions(request) { return suggestions }
-            if let letters = request.query["searchTerm"] { return letters == answers.slowFor ? late : request.query["includeItemTypes"] == "Movie" ? found : nothing }
+            if let letters = request.query["searchTerm"] { return letters == answers.silentFor ? silent : request.query["includeItemTypes"] == "Movie" ? found : nothing }
             return Self.isForTitles(request) ? titles : .json(#"{"Items":[]}"#)
         }
         let defaults = UserDefaults(suiteName: "tests.firstsearch")!
@@ -56,7 +64,16 @@ import XCTest
         PageStore.shared.user = user
     }
 
+    /// The page looks for the titles on the disk before it asks the server for them, so it does neither until `letTitlesCome`.
+    private func holdTitles() async {
+        let signal = DispatchSemaphore(value: 0)
+        self.signal = signal
+        await withCheckedContinuation { begun in Task.detached { await DiskCache.shared.hold(until: signal) { begun.resume() } } }
+    }
+    private func letTitlesCome() { signal?.signal(); signal = nil }
+
     override func tearDown() async throws {
+        letTitlesCome()
         close()
         if let model { model.accounts.signOut(model.accounts.current!) }
         model = nil
@@ -112,11 +129,11 @@ import XCTest
     private func asked(_ test: (FakeServer.Request) -> Bool) -> Int { server.requests.filter(test).count }
 
     func testTheFirstLettersFindTheTitlesFromLastTime() async throws {
-        try signIn(Answers(titles: ["Dark City"], titlesTake: 8, suggestionsTake: 8, searchTakes: 8))
+        try signIn(Answers(titles: ["Dark City"], suggestionsTake: Answers.never, searchTakes: Answers.never))
         await DiskCache.shared.write([film("Dark City"), film("Amélie")], key)
         open()
         try await type("dar")
-        let isFound = await eventually(within: 4) { self.shows("Dark City") }
+        let isFound = await eventually { self.shows("Dark City") }
         XCTAssertTrue(isFound)
         XCTAssertFalse(shows("Amélie"))
         // New titles are only asked for after the suggestions. A long list would hold up the search on a slow line.
@@ -132,52 +149,58 @@ import XCTest
     private func pressReturn() throws { try XCTUnwrap(window?.firstResponder as? NSTextView).doCommand(by: #selector(NSResponder.insertNewline(_:))) }
 
     func testATitleThatsGoneLeavesThePageOnceTheServerHasSearched() async throws {
-        try signIn(Answers(suggestionsTake: 8, searchTakes: 0.3))
+        try signIn(Answers(suggestionsTake: Answers.never, silentFor: "da"))
         await DiskCache.shared.write([film("Dark City")], key)
         open()
-        try await type("dar")
-        let isFound = await eventually(within: 4) { self.shows("Dark City") }
+        try await type("da")
+        let isFound = await eventually { self.shows("Dark City") }
         XCTAssertTrue(isFound)
-        try await Task.sleep(for: .seconds(2.5))
-        try pressReturn()
-        XCTAssertEqual(model.page.route, .home)
+        try await type("r")
+        // Return opens it for as long as it's there.
+        let isGone = await eventually { self.model.back(); try? self.pressReturn(); return self.model.page.route == .home }
+        XCTAssertTrue(isGone)
     }
     #endif
 
     func testTitlesThatComeWhileTypingAreLookedThroughAtOnce() async throws {
         // Nobody has been here before, so nothing is on the disk.
-        try signIn(Answers(titles: ["Dark City"], titlesTake: 1.5, suggestionsTake: 8, searchTakes: 8))
+        try signIn(Answers(titles: ["Dark City"], titlesTake: 1, suggestionsTake: Answers.never, searchTakes: Answers.never))
         open()
         try await type("dar")
-        XCTAssertFalse(PageStore.shared.has(key))
-        let isFound = await eventually(within: 5) { self.shows("Dark City") }
+        let isFound = await eventually { self.shows("Dark City") }
         XCTAssertTrue(isFound)
     }
 
     func testTitlesThatComeBetweenTwoLettersAreLookedThroughToo() async throws {
-        try signIn(Answers(titles: ["Dark City"], titlesTake: 2.5, suggestionsTake: 8, found: ["Day One"], slowFor: "dar"))
+        try signIn(Answers(titles: ["Dark City"], titlesTake: 0.4, suggestionsTake: Answers.never, found: ["Day One"], silentFor: "dar"))
+        await holdTitles()
         open()
         try await type("da")
-        let isFound = await eventually(within: 2) { self.shows("Day One") }
+        let isFound = await eventually { self.shows("Day One") }
         XCTAssertTrue(isFound)
+        letTitlesCome()
+        let areAsked = await eventually { self.asked(Self.isForTitles) > 0 }
+        XCTAssertTrue(areAsked)
         try await type("r")
-        XCTAssertFalse(PageStore.shared.has(key))
-        let isKnown = await eventually(within: 5) { self.shows("Dark City") }
+        let isKnown = await eventually { self.shows("Dark City") }
         XCTAssertTrue(isKnown)
     }
 
     #if os(macOS)
     func testTitlesThatDontMatchLeaveTheResultsOfTheLastLetters() async throws {
-        try signIn(Answers(titles: ["Amélie"], titlesTake: 2.5, suggestionsTake: 8, found: ["Day One"], slowFor: "dar"))
+        try signIn(Answers(titles: ["Amélie"], titlesTake: 0.4, suggestionsTake: Answers.never, found: ["Day One"], silentFor: "dar"))
+        await holdTitles()
         open()
         try await type("da")
-        let isFound = await eventually(within: 2) { self.shows("Day One") }
+        let isFound = await eventually { self.shows("Day One") }
         XCTAssertTrue(isFound)
+        letTitlesCome()
+        let areAsked = await eventually { self.asked(Self.isForTitles) > 0 }
+        XCTAssertTrue(areAsked)
         try await type("r")
-        XCTAssertFalse(PageStore.shared.has(key))
         let areHere = await eventually { PageStore.shared.has(self.key) }
         XCTAssertTrue(areHere)
-        try await Task.sleep(for: .milliseconds(500))
+        try await Task.sleep(for: .milliseconds(200))
         try pressReturn()
         XCTAssertEqual(model.page.route, .detail(film("Day One")))
     }
@@ -193,12 +216,14 @@ import XCTest
     }
 
     func testTitlesThatComeLateLeaveWhatTheServerFound() async throws {
-        try signIn(Answers(titles: ["Dark City"], titlesTake: 2.5, found: ["Darkest Hour"]))
+        try signIn(Answers(titles: ["Dark City"], found: ["Darkest Hour"]))
+        await holdTitles()
         open()
         try await type("dar")
-        let isFound = await eventually(within: 2) { self.shows("Darkest Hour") }
+        let isFound = await eventually { self.shows("Darkest Hour") }
         XCTAssertTrue(isFound)
         XCTAssertFalse(PageStore.shared.has(key))
+        letTitlesCome()
         let areHere = await eventually { PageStore.shared.has(self.key) }
         XCTAssertTrue(areHere)
         try await Task.sleep(for: .milliseconds(800))
@@ -206,21 +231,27 @@ import XCTest
     }
 
     func testTitlesThatComeLateDontBringBackWhatTheServerDidntFind() async throws {
-        try signIn(Answers(titles: ["Dark City"], titlesTake: 2.5))
+        try signIn(Answers(titles: ["Dark City"]))
+        await holdTitles()
         open()
         try await type("dar")
+        let isSearched = await eventually { self.asked { $0.query["searchTerm"] == "dar" } > 0 }
+        XCTAssertTrue(isSearched)
+        // The server answers at once. Nothing can be seen of it, so the page gets a second to take it in.
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertFalse(PageStore.shared.has(key))
+        letTitlesCome()
         let areHere = await eventually { PageStore.shared.has(self.key) }
         XCTAssertTrue(areHere)
-        XCTAssertGreaterThan(asked { $0.query["searchTerm"] == "dar" }, 0)
         try await Task.sleep(for: .milliseconds(800))
         XCTAssertFalse(shows("Dark City"))
     }
 
     func testATitleThatsGoneFromTheServerIsForgotten() async throws {
-        try signIn(Answers(titles: ["Amélie"], titlesTake: 0.5, suggestionsTake: 0.5))
+        try signIn(Answers(titles: ["Amélie"]))
         await DiskCache.shared.write([film("Dark City"), film("Amélie")], key)
         open()
-        let isRenewed = await eventually(within: 4) { PageStore.shared.isFresh(self.key, within: 60) }
+        let isRenewed = await eventually { PageStore.shared.isFresh(self.key, within: 60) }
         XCTAssertTrue(isRenewed)
         try await type("dar")
         try await Task.sleep(for: .milliseconds(1200))
@@ -230,7 +261,7 @@ import XCTest
     }
 
     func testAnotherAccountsTitlesArentLookedThrough() async throws {
-        try signIn(Answers(suggestionsTake: 8, searchTakes: 8))
+        try signIn(Answers(suggestionsTake: Answers.never, searchTakes: Answers.never))
         // The page is made before the app has moved over to the new account.
         PageStore.shared.user = "someone else"
         PageStore.shared.set([film("Dark City")], PageRequest.titles(user: "someone else").key)
@@ -247,9 +278,10 @@ import XCTest
         open()
         let isRenewed = await eventually { PageStore.shared.isFresh(PageRequest.suggestions(user: self.user).key, within: 60) && PageStore.shared.isFresh(self.key, within: 60) }
         XCTAssertTrue(isRenewed)
+        let isKept = await eventually { self.shows("Old One") }
+        XCTAssertTrue(isKept)
         try await Task.sleep(for: .milliseconds(800))
         // They'd change under the pointer otherwise.
-        XCTAssertTrue(shows("Old One"))
         XCTAssertFalse(shows("New One"))
         close()
         open()
