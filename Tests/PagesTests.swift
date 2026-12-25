@@ -124,6 +124,57 @@ import XCTest
         XCTAssertEqual(pages.subviews.filter { !$0.isHidden }.count, 1, state)
         XCTAssertEqual(pages.subviews.count, 2, state)
     }
+
+    // MARK: Pulled by a finger
+
+    /// What covers the pages, with the view that watches for it being pulled down.
+    private var covers: [(pull: PullRecognizer, view: UIView)] {
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(all) }
+        return all(window).compactMap { view in Mirror(reflecting: view).children.compactMap { $0.value as? PullRecognizer }.first.map { ($0, view) } }
+    }
+
+    /// One that fades out is brought back by SwiftUI, just as it was: pulled off the screen.
+    func testWhatIsOpenedRightAfterAPullIsSeen() async throws {
+        try await open()
+        let photos = PhotoShow(items: [alien, ripley], index: 0), book = Item(id: "book", name: "Alien", type: "Book")
+        for (name, isOpen, open) in [("photo", { self.model.photo != nil }, { self.model.photo = photos }), ("book", { self.model.book != nil }, { self.model.book = book })] as [(String, () -> Bool, () -> Void)] {
+            open()
+            // It can only be pulled when it's where it belongs.
+            let isThere = await eventually { covers.contains { $0.pull.mayPull() } }
+            XCTAssertTrue(isThere, name)
+            let cover = try XCTUnwrap(covers.first)
+            Finger(on: cover.pull, cover.view, "follow").pull(0, 600)
+            let isClosed = await eventually { !isOpen() }
+            XCTAssertTrue(isClosed, name)
+            open()
+            try await Task.sleep(for: .milliseconds(900))
+            XCTAssertTrue(isOpen(), name)
+            XCTAssertTrue(covers.contains { $0.pull.mayPull() }, "The \(name) that's opened next is off the screen")
+            (model.photo, model.book) = (nil, nil)
+            let isGone = await eventually { covers.isEmpty }
+            XCTAssertTrue(isGone, name)
+        }
+    }
+
+    /// On an iPad a page that's pulled to the right darkens nothing, and one that's pulled down does.
+    func testPullingAPageDownLeavesNoShadeForTheNext() async throws {
+        model = try signIn()
+        model.useTabs(false)
+        let controls = PlayerControls(), controller = PagesController(model: model, controls: controls)
+        controller.update(PagesView(model: model, controls: controls, metrics: Metrics(width: 402, height: 874), isCovered: false, isHidden: false))
+        try show(controller)
+        pages = controller.view
+        try await settle()
+        model.open(.nowPlaying)
+        try await settle()
+        let finger = Finger(on: try XCTUnwrap(controller.view.gestureRecognizers?.compactMap { $0 as? PullRecognizer }.first), controller, "pull")
+        finger.pull(0, 60)
+        try await settle()
+        check("let go of early")
+        finger.pull(100, 0, letsGo: false)
+        XCTAssertEqual(pages.subviews.last?.transform.tx, 100, state)
+        XCTAssertEqual(try XCTUnwrap(pages.subviews.first { type(of: $0) == UIView.self }).alpha, 0)
+    }
 }
 #else
 import SwiftUI

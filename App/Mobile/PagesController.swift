@@ -262,6 +262,8 @@ final class PagesController: UIViewController {
         under = nil
         pulled = nil
         dim.removeFromSuperview()
+        // On an iPad nothing gets dark when a page is pulled to the right.
+        dim.alpha = 0
         for sheet in sheets.values {
             let isFront = sheet.page.id == front
             sheet.view.transform = .identity
