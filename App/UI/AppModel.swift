@@ -165,12 +165,18 @@ final class AppModel {
                 startedWith = account
             }
         }
+        ConvertingOutside.shared.reconnect = { [weak self] in await self?.goOnWithDownloads() }
+        ConvertingOutside.shared.film = { [weak self] in (self?.playback.isVideo ?? false, self?.playback.playsOutside ?? false) }
         #endif
+        Downloads.shared.knows = { [weak self] in self?.accounts.client(for: $0) }
+        // One that waits for the app to come back needs nothing until then, and the system would leave the downloads alone for as long.
+        playback.askForConnection = { [weak self] in Downloads.shared.hold($0 && (!Downloads.shared.isAway || self?.playback.playsOutside == true)) }
         Stopwatch.launch("model made")
     }
 
     /// Back from the background, where the connection was cut and time passed.
     func returned() {
+        accounts.wake()
         guard client != nil else { return }
         // What the server said meanwhile wasn't heard.
         counted = [:]
@@ -193,6 +199,10 @@ final class AppModel {
                 await refreshAddress()
                 guard !Task.isCancelled else { return }
                 requests.use(client, account: accounts.current)
+                #if os(iOS)
+                // No page is shown that would follow the server to its other address.
+                if Downloads.shared.isAway { connectDownloads() }
+                #endif
                 playback.use(client)
                 prefetcher.again()
                 if isOffline { libraryChanged() }
@@ -205,6 +215,23 @@ final class AppModel {
 
     /// An address that said nothing may only have been slow, as when the server or the Wi-Fi is still waking up. So once it's been left, it's asked again this many seconds later, counted anew when the network changes in between. That's all, or it would go on for as long as someone is away.
     @ObservationIgnored var secondLook = 4.0
+
+    #if os(iOS)
+    /// The system gave the app some time while nobody looks at it, maybe somewhere else than where it was left.
+    private func goOnWithDownloads() async {
+        accounts.wake()
+        await refreshAddress()
+        connectDownloads()
+        await Downloads.shared.pickedUp()
+    }
+
+    private func connectDownloads() {
+        // One behind a passcode isn't opened for this.
+        guard let account = (accounts.current ?? accounts.locked)?.id, let client = accounts.client(for: account) else { return }
+        if Downloads.shared.account == nil { Downloads.shared.account = account }
+        Downloads.shared.connect(client)
+    }
+    #endif
 
     /// Moves to the server's quickest address, and says so when one turned out to be another server.
     func refreshAddress() async {

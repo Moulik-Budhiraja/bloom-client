@@ -54,6 +54,8 @@ final class DownloadCardTests: XCTestCase {
         XCTAssertEqual(song.standing, "Downloaded")
         XCTAssertEqual(song.summary, "Downloaded")
         XCTAssertNil(one(0.4).standing)
+        // One of them that can't be made doesn't make the others a failure.
+        XCTAssertEqual([season(done: 11, failed: 1, isOver: true), season(done: 0, failed: 12, isOver: true), season(done: 0, failed: 1)].map(\.hasFailed), [false, true, false])
     }
 
     /// What goes on later says what it waits for, and never that it failed.
