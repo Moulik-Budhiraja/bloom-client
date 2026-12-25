@@ -59,11 +59,15 @@ const message = signal<string | null>(null)
 const minute = signal(Date.now())
 /** The browser wants a click before it makes a sound. */
 const isBlocked = signal(false)
+/** Someone paused it before it was open, so it opens and stands still. */
+const isHeld = signal(false)
 
 const entry = computed(() => queue.value[index.value] ?? null)
 const isActive = computed(() => entry.value !== null)
 const isMusic = computed(() => !!entry.value && isAudio(entry.value.item))
 const isFilm = computed(() => isActive.value && !isMusic.value)
+/** Whether the server keeps where it stopped. It doesn't for songs, and a channel only goes on. */
+const hasPlace = () => !isLive.value && (!isMusic.value || entry.value?.item.Type === 'AudioBook')
 const isLive = computed(() => (entry.value ? isChannel(entry.value.item) : false))
 /** A recording that's still being made, which gets longer while it plays. */
 const isGrowing = computed(() => !isLive.value && source.value?.IsInfiniteStream === true)
@@ -134,6 +138,7 @@ async function play(chosen: Item, { from, source: version, shuffled = false }: P
   if (!owner) return
   engine.unlock()
   error.value = null
+  isHeld.value = false
   const mine = ++generation
   if (isVideo(chosen) || isChannel(chosen) || ['Series', 'Season'].includes(chosen.Type ?? '')) prepare(chosen)
   try {
@@ -149,6 +154,7 @@ async function playList(items: Item[], at = 0, { from, shuffled = false, rest }:
   if (!items[at]) return
   engine.unlock()
   error.value = null
+  isHeld.value = false
   const mine = ++generation
   if (isSmall.value && !isAudio(items[at])) leaveSmall()
   const list = !shuffled ? items : at === 0 ? shuffle(items) : [items[at], ...shuffle(items.filter((_, i) => i !== at))]
@@ -206,6 +212,8 @@ async function load(at: number, options: LoadOptions = {}) {
   if (changes) engine.pause()
   openedAt = 0
   if (!keepsFallback) { fallback = 0; wasReopened = false; lostAt = null }
+  // A group says itself when it goes on.
+  if (staysPaused && !sync.isShared.value) isHeld.value = true
   batch(() => {
     index.value = at
     isPreparing.value = true
@@ -284,17 +292,20 @@ async function load(at: number, options: LoadOptions = {}) {
     held = { owner, session, stream: found.RequiresClosing ? found.LiveStreamId ?? null : null, encodes: how !== 'DirectPlay' }
     if (before) release({ ...before, stream: before.stream === held.stream ? null : before.stream })
     taken = null
-    hasReported = isForgotten = false
+    opensPaused = staysPaused || isHeld.value
+    // Opened again while it's paused, after a computer woke up for one, it's still something that was watched long ago.
+    isForgotten = !changes && opensPaused && hasPlace() && (isForgotten || (hasReported && isStale()))
+    hasReported = false
     lastPosition = from
     openedId = target.Id
     openedAt = Date.now()
     isRecovering = false
-    opensPaused = staysPaused
     position.value = from
     goesOnAt = isGrowing.value && from > 0 ? from : null
     applySound()
-    await engine.open({ url, isStream: how !== 'DirectPlay', start: from, isPaused: staysPaused, isLive: isLive.value }, isSong)
+    await engine.open({ url, isStream: how !== 'DirectPlay', start: from, isPaused: opensPaused, isLive: isLive.value }, isSong)
     if (mine !== generation) return
+    if (isHeld.value) { opensPaused = true; engine.pause() }
     applyRate()
     startBeating()
     loadExtras(owner, target, mine)
@@ -302,7 +313,7 @@ async function load(at: number, options: LoadOptions = {}) {
     if (mine !== generation) return
     fail((problem as Error).message, awaySince != null)
     // Nobody looks at the screen while music plays, so it goes on by itself once the server is back. Hours later that would only be a fright.
-    if (!isSong || sync.isShared.value || !(problem instanceof ServerError) || problem.kind !== 'unreachable') return
+    if (!isSong || isHeld.value || sync.isShared.value || !(problem instanceof ServerError) || problem.kind !== 'unreachable') return
     const since = awaySince ?? Date.now()
     retry = window.setTimeout(() => { if (mine === generation && Date.now() - since < 300_000) load(index.value, { ...options, keepsFallback: true, awaySince: since }) }, patience.seconds * 1000)
   } finally { if (taken) release({ owner, session: null, stream: taken, encodes: false }) }
@@ -494,7 +505,12 @@ function rush(rate: number | null) { engine.element.playbackRate = rate ?? (isLi
 // MARK: Controls
 
 function toggle() { if (isPaused.value || asksStillWatching.value) resume(); else pause() }
-function pause() { clearTimeout(retry); if (sync.isShared.value) sync.requestPause(); else engine.pause() }
+function pause() { if (sync.isShared.value) sync.requestPause(); else hold() }
+function hold() {
+  clearTimeout(retry)
+  isHeld.value = isPreparing.value
+  engine.pause()
+}
 function resume() {
   const wasBlocked = isBlocked.value
   engine.unlock()
@@ -509,7 +525,10 @@ function resume() {
   applyPlay()
 }
 function applyPlay() {
+  isHeld.value = opensPaused = false
   if (error.value != null) return reload()
+  // Until something new is open, that's still what was on before. It begins by itself.
+  if (openedId !== item.value?.Id) return
   if (engine.isEnded) { load(index.value, { position: 0 }); return }
   engine.play()
 }
@@ -525,6 +544,8 @@ function applySeek(target: number) {
   goesOnAt = null
   lastPosition = target
   position.value = target
+  // Whoever chooses a place is here again, and wants that one.
+  if (isForgotten) reportStart()
   // Going back to before a segment should offer or skip it again.
   for (const one of segments.value) if (start(one) > target) skipped.delete(one.Id ?? '')
   engine.seek(target)
@@ -560,6 +581,7 @@ function advance(to: number, isAutomatic = false) {
   const target = queue.value[to]
   if (!target) return
   if (!isAutomatic) autoplayed = 0
+  isHeld.value = false
   reportStop()
   load(to, { position: isAutomatic || isAudio(target.item) ? 0 : undefined })
 }
@@ -634,7 +656,7 @@ function stop() {
   clearTimeout(sleepClock)
   batch(() => {
     queue.value = []; index.value = 0; item.value = null; source.value = null; segments.value = []; lyrics.value = null; currentSegment.value = null; showsUpNext.value = false
-    hasStarted.value = false; hasPicture.value = false; isPreparing.value = false; isWaiting.value = false; isPaused.value = true; error.value = null; asksStillWatching.value = false
+    hasStarted.value = false; hasPicture.value = false; isPreparing.value = false; isHeld.value = false; isWaiting.value = false; isPaused.value = true; error.value = null; asksStillWatching.value = false
     showsPlayer.value = false; bitrateLimit.value = null; fit.value = 'fit'; sleepTimer.value = null; repeat.value = 'RepeatNone'; position.value = 0; loadedTo.value = 0
     if (!settings.value.rememberSpeed) speed.value = 1
   })
@@ -731,7 +753,7 @@ async function replaceQueue(items: Item[], at: number, place: number, staysPause
 function setSleepTimer(timer: SleepTimer) {
   clearTimeout(sleepClock)
   sleepTimer.value = timer
-  if (timer && timer !== 'end') sleepClock = window.setTimeout(() => { sleepTimer.value = null; clearTimeout(retry); engine.pause() }, Math.max(0, timer.at - Date.now()))
+  if (timer && timer !== 'end') sleepClock = window.setTimeout(() => { sleepTimer.value = null; hold() }, Math.max(0, timer.at - Date.now()))
 }
 
 // MARK: Moving on
@@ -741,17 +763,18 @@ engine.on.ready = () => {
   if (!engine.isPaused) return
   isPreparing.value = false
   // Nothing begins to play here, and the server still has to know what's open and where.
-  if (opensPaused) reportStart()
+  if (opensPaused && !isForgotten) reportStart()
 }
 engine.on.playing = () => {
   isPaused.value = engine.isPaused
   if (engine.isPaused || engine.isWaiting) return
   isPreparing.value = false
   isBlocked.value = false
+  isHeld.value = false
   if (!hasReported) reportStart(); else report()
 }
 engine.on.paused = () => { isPaused.value = true; if (!engine.isEnded && hasReported) report() }
-engine.on.moved = () => { tick(); if (isForgotten) reportStart(); else report() }
+engine.on.moved = () => { tick(); report() }
 engine.on.waiting = () => { isWaiting.value = engine.isWaiting }
 engine.on.blocked = () => { isPreparing.value = false; isBlocked.value = true; isPaused.value = true }
 engine.on.failed = (reason, isGone) => recover(reason, isGone)
@@ -763,7 +786,7 @@ engine.on.small = (isOn) => {
 }
 
 /** Asks for the same thing again, just as it was. */
-const reopen = (place: number) => { letGo(); return load(index.value, { position: isLive.value ? undefined : place, source: source.value?.Id, audio: audioIndex.value ?? undefined, subtitle: subtitleIndex.value ?? -1, keepsFallback: true }) }
+const reopen = (place: number, staysPaused = isPaused.value && (hasStarted.value || opensPaused)) => { letGo(); return load(index.value, { isPaused: staysPaused, position: isLive.value ? undefined : place, source: source.value?.Id, audio: audioIndex.value ?? undefined, subtitle: subtitleIndex.value ?? -1, keepsFallback: true }) }
 
 /** Asks the server for something easier, and then for the easiest there is, before giving up. */
 function recover(reason: string, isGone = false) {
@@ -792,7 +815,8 @@ function finished() {
     // The browser gives up on a server that stays away and calls it the end. It mustn't count as watched.
     if (brokeOffAt == null || reached >= brokeOffAt + 30) {
       brokeOffAt = reached
-      reopen(Math.max(0, reached - 2))
+      // The browser stops at what it takes for the end, but nobody paused it.
+      reopen(Math.max(0, reached - 2), false)
       return
     }
     // Songs with a wrong length are common, and the next one can play.
@@ -843,11 +867,10 @@ function tick() {
   if (goesOnAt != null && measured.value > goesOnAt + 1) applySeek(goesOnAt)
   if (engine.watch() && !error.value) return void reopen(Math.max(lastPosition, time))
   if (hasReported) {
-    const silence = Date.now() - lastReport
-    // The server takes something for closed when it hears nothing about it for five minutes. A channel would be gone then.
-    if (!engine.isPaused || isLive.value) { if (silence >= (engine.isPaused ? 60_000 : 10_000)) report() }
+    // The server takes something for closed when it hears nothing about it for five minutes. A channel would be gone then, and music couldn't be started again with a remote control.
+    if (!engine.isPaused || !hasPlace()) { if (Date.now() - lastReport >= (engine.isPaused ? 60_000 : 10_000)) report() }
     // Every report also saves the place, and someone may have gone on watching elsewhere while it's paused here.
-    else if (silence > 300_000) { hasReported = false; isForgotten = true }
+    else if (isStale()) { hasReported = false; isForgotten = true }
   }
   if (engine.isPaused || sync.isShared.value) return
   const passing = segments.value.find((one) => time >= start(one) && time < end(one) - 1 && !skipped.has(one.Id ?? '') && settings.value.segmentActions[one.Type ?? ''] === 'skip')
@@ -874,6 +897,8 @@ async function refreshProgram() {
 }
 
 // MARK: Telling the server
+
+const isStale = () => Date.now() - lastReport > 300_000
 
 function makeReport(isWhole: boolean) {
   const current = entry.value, playing = source.value
@@ -992,7 +1017,7 @@ if (typeof document !== 'undefined') {
 }
 
 export const playback = {
-  queue, index, entry, item, source, method, error, isPreparing, hasStarted, hasPicture, isPaused, isWaiting, position, loadedTo, duration, segments, lyrics, chapters,
+  queue, index, entry, item, source, method, error, isPreparing, isHeld, hasStarted, hasPicture, isPaused, isWaiting, position, loadedTo, duration, segments, lyrics, chapters,
   audioIndex, subtitleIndex, secondSubtitleIndex, audioDelay, subtitleDelay, speed, repeat, isShuffled, bitrateLimit, fit, sleepTimer, asksStillWatching, dismissedUpNext, currentSegment, showsUpNext, showsPlayer, isSmall, isFullScreen, isBlocked, message,
   isActive, isAudio: isMusic, isVideo: isFilm, isLive, program, programProgress, next: goNext, nextEntry: next, hasNext, hasPrevious,
   /** Between choosing something and seeing it, and whenever it runs dry. */

@@ -33,7 +33,7 @@ export function PlayingBar() {
 }
 
 /** Whether to offer Play. Between two songs nothing plays either, but nobody has paused it. */
-export const isHalted = () => playback.isPaused.value && !playback.isPreparing.value
+export const isHalted = () => playback.isPaused.value && (!playback.isPreparing.value || playback.isHeld.value)
 export const isAudiobook = () => playback.entry.value?.item.Type === 'AudioBook'
 export const togglePlay = () => (isHalted() ? playback.resume() : playback.pause())
 

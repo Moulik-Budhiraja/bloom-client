@@ -1,6 +1,7 @@
 // Where someone is. Every page has an address after the #, so the browser's own Back and Forward, reloading and links all work.
 import { batch, computed, signal } from '@preact/signals'
 import type { Item } from '../api/types'
+import { session } from './storage'
 
 export type Route =
   | { page: 'home' | 'search' | 'favorites' | 'settings' | 'playing' }
@@ -78,13 +79,15 @@ export function startRouter() {
   history.scrollRestoration = 'manual'
   const entry = state()
   era = entry?.era ?? 0
+  // An address that was only just asked for is for whoever comes in, and not one of the last person's pages.
+  if (!entry) session.remove('bloom.pages')
   const route = parse(location.hash), first = make(route, entry?.at ?? 0, entry?.key), layer = entry?.layer ?? 0
   history.replaceState(entryFor(first, layer), '', hashOf(route))
   pages.value = [first]
   at.value = first.at
   addEventListener('popstate', arrive)
   // What lay over the page is gone after a reload, and Back shouldn't stop at it.
-  if (layer) history.go(-layer)
+  if (layer) { waiting.push(() => {}); history.go(-layer) }
 }
 
 function arrive() {
@@ -148,9 +151,10 @@ export function restart(next: Route = { page: 'home' }) {
   closeLayers(0)
   known.clear()
   batch(() => { pages.value = []; show(made) })
-  if (!depth) return write()
+  // Right after a reload the browser may still be on its way back from what lay over the page.
+  if (!depth && !waiting.length) return write()
   waiting.push(write)
-  history.go(-depth)
+  if (depth) history.go(-depth)
 }
 
 // MARK: Layers

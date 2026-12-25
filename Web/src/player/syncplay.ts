@@ -28,6 +28,8 @@ let hasToLoad = false
 let isReturning = false
 /** Goes up with each new list that the group gets. */
 let newLists = 0
+/** Goes up each time the server lets this device into a group, and with each list that this device gives one. */
+let joins = 0, offers = 0
 /** Goes up with each command, so that one that's overtaken stops. */
 let turn = 0, clock = 0, watcher = 0
 
@@ -104,6 +106,7 @@ function handle({ type, data }: Message) {
   switch (data?.Type) {
     case 'GroupJoined':
       isReturning = false
+      joins++
       groupId = about?.GroupId ?? null
       groupName.value = about?.GroupName ?? 'Group'
       participants.value = about?.Participants ?? []
@@ -219,9 +222,19 @@ export const patience = { seconds: 10 }
  * False when there turned out to be no group anymore.
  */
 async function setQueue(ids: string[], at: number, position: number): Promise<boolean> {
-  const from = Math.max(0, at - NEAR.before), before = newLists
-  await client.value!.syncPlay('SetNewQueue', { PlayingQueue: ids.slice(from, at + NEAR.after), PlayingItemPosition: at - from, StartPositionTicks: Math.round(position * TICKS) })
-  for (const end = Date.now() + patience.seconds * 1000; isActive.value && Date.now() < end; await wait(100)) if (newLists !== before) return true
+  const mine = ++offers, from = Math.max(0, at - NEAR.before)
+  let before = 0, sentIn = 0, end = 0
+  const offer = async () => {
+    before = newLists
+    sentIn = joins
+    await client.value!.syncPlay('SetNewQueue', { PlayingQueue: ids.slice(from, at + NEAR.after), PlayingItemPosition: at - from, StartPositionTicks: Math.round(position * TICKS) })
+    end = Date.now() + patience.seconds * 1000
+  }
+  for (await offer(); isActive.value && Date.now() < end; await wait(100)) {
+    if (mine !== offers) return true
+    // The connection was cut, and it was sent before this device was back in. The list that came with that is the one from before.
+    if (joins !== sentIn) await offer(); else if (newLists !== before) return true
+  }
   if (isActive.value) throw new Error("The group can't play this. Someone in it may not have access.")
   return false
 }

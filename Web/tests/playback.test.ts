@@ -432,9 +432,10 @@ const pauseAt = async (one: Item, length: number, place: number) => {
   playback.playList([one])
   await until(() => asks(one.Id).length)
   await wait(20)
-  video.arrives(length)
+  const media = engine.element as unknown as Media
+  media.arrives(length)
   await until(() => sentTo('/Sessions/Playing').length)
-  video.currentTime = place
+  media.currentTime = place
   await wait(300)
   playback.pause()
   await wait(300)
@@ -449,6 +450,87 @@ test("the server still hears about a channel that's paused, or it would close it
   ahead += 61_000
   await until(() => progress() > before)
   assert.equal(sentTo('/Sessions/Playing/Progress').at(-1)!.body.IsPaused, true)
+})
+test("paused music can still be started from another device, and a book's place is left alone", async () => {
+  const song = { ...film('one'), Type: 'Audio' } as Item, book = { ...film('two'), Type: 'AudioBook' } as Item
+  server([song, book])
+  for (const [one, isHeard] of [[song, true], [book, false]] as const) {
+    asked.length = 0
+    await pauseAt(one, 600, 100)
+    const before = progress()
+    for (let i = 0; i < 3; i++) { ahead += 150_000; await wait(280) }
+    assert.equal(progress() > before + 2, isHeard, one.Type)
+    playback.stop()
+  }
+})
+test("a paused film that has to be opened again stays paused, and doesn't bring back its old place either", async () => {
+  server([film('one')])
+  await pauseAt(film('one'), 600, 100)
+  // The computer slept, and its connection broke.
+  ahead += 8 * 3_600_000
+  engine.on.failed('gone', true)
+  await until(() => asks('one').length === 2)
+  await wait(20)
+  video.arrives()
+  await wait(300)
+  assert.deepEqual([video.paused, playback.isPaused.value, playback.now(), sentTo('/Sessions/Playing').length], [true, true, 100, 1])
+  playback.resume()
+  video.tell('playing')
+  await wait(20)
+  assert.deepEqual([video.paused, sentTo('/Sessions/Playing').map((one) => one.body.PositionTicks / TICKS)], [false, [0, 100]])
+  // Someone who only just paused it is still here, and the server hears about what's open now.
+  video.currentTime = 200
+  await wait(300)
+  playback.pause()
+  await wait(20)
+  engine.on.failed('gone', true)
+  await until(() => asks('one').length === 3)
+  await wait(20)
+  video.arrives()
+  await wait(20)
+  assert.deepEqual([video.paused, sentTo('/Sessions/Playing').map((one) => one.body.PositionTicks / TICKS)], [true, [0, 100, 200]])
+})
+test('something that is paused before it is open stays paused', async () => {
+  const songs = ['one', 'two'].map((Id) => ({ ...film(Id), Type: 'Audio' }) as Item), sound = engine.audio as unknown as Media
+  let isAway = false
+  server(songs, () => (isAway ? new Response(null, { status: 502 }) : undefined))
+  retrying.seconds = 0.05
+  const opens = async (at: number) => { await until(() => playback.source.value?.Id === songs[at].Id); await wait(20); sound.arrives(); await wait(20) }
+  try {
+    slowness = 100
+    playback.playList(songs)
+    await wait(20)
+    playback.pause()
+    await opens(0)
+    assert.deepEqual([sound.paused, playback.isPreparing.value], [true, false])
+    playback.resume()
+    assert.equal(sound.paused, false)
+    // Someone who changes their mind in the meantime hears it.
+    playback.next()
+    await wait(20)
+    playback.pause()
+    playback.resume()
+    await opens(1)
+    assert.equal(sound.paused, false)
+    // The same while the server is away: at the first try, and at a later one.
+    for (const stop of [playback.pause, () => playback.setSleepTimer({ at: Date.now(), minutes: 0 })]) for (const tries of [0, 2]) {
+      isAway = true
+      const before = asks('one').length
+      playback.jump(playback.queue.value[0].key)
+      await until(() => asks('one').length > before + tries || (!tries && playback.isPreparing.value))
+      await until(() => playback.isPreparing.value)
+      stop()
+      await wait(20)
+      const known = asks('one').length
+      isAway = false
+      await wait(400)
+      assert.ok(asks('one').length <= known + 1, 'it asked again')
+      assert.equal(sound.paused, true)
+      playback.stop()
+      playback.playList(songs, 1)
+      await opens(1)
+    }
+  } finally { retrying.seconds = 5 }
 })
 test("a paused film doesn't bring its old place back over what was watched elsewhere since", async () => {
   server([film('one')])
@@ -632,6 +714,26 @@ test("what's asked before someone is back in their group doesn't end it", async 
   sync.leave()
   await late
   assert.equal(sentTo('/SyncPlay/Join').length, 1)
+})
+test("what someone picks just before they're back in their group is played in it", async () => {
+  // Back after a moment, back a little later, and picked while there was no connection to hear anything over.
+  for (const [time, isTold] of [[20, true], [400, true], [400, false]] as const) {
+    playback.stop()
+    sync.reset()
+    server([film('one')])
+    joined()
+    const back = sync.reconnect(wait(time)), playing = playback.play(film('one'))
+    await until(() => sentTo('/SyncPlay/SetNewQueue').length)
+    if (isTold) sync.handle({ type: 'SyncPlayGroupUpdate', data: { Type: 'NotInGroup', Data: '' } } as never)
+    await back
+    joined()
+    group('NewPlaylist', [])
+    await until(() => sentTo('/SyncPlay/SetNewQueue').length === 2)
+    group('NewPlaylist', ['one'])
+    await playing
+    await until(() => asks('one').length)
+    assert.deepEqual([sync.isShared.value, playback.entry.value?.item.Id, playback.message.value], [true, 'one', null])
+  }
 })
 test("someone's own music has nothing to do with a group that has nothing on", async () => {
   const song = { ...film('one'), Type: 'Audio' } as Item
