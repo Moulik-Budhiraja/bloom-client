@@ -36,10 +36,10 @@ import XCTest
 
     /// Every test has addresses of its own, so none finds what another left behind.
     private let folder = UUID().uuidString
-    private func show(_ server: FakeServer, _ name: String = "whole", first: String? = "small", isSettled: Bool, isCovered: Bool = false, isTurned: Bool = false, on model: ArtModel? = nil) {
+    private func show(_ server: FakeServer, _ name: String = "whole", first: String? = "small", hash: String? = nil, isSettled: Bool, isCovered: Bool = false, isTurned: Bool = false, on model: ArtModel? = nil) {
         let url = server.url.appending(path: folder)
         let drawing = ArtDrawing(screen: isTurned ? CGSize(width: 130, height: 60) : CGSize(width: 60, height: 130), art: isTurned ? CGSize(width: 130, height: 60) : CGSize(width: 60, height: 91), isTall: !isTurned)
-        (model ?? self.model).show(url.appending(path: name), first: first.map { url.appending(path: $0) }, hash: nil, drawing: drawing, isCovered: isCovered, isSettled: isSettled) { [weak self] in self?.failed.append($0) }
+        (model ?? self.model).show(url.appending(path: name), first: first.map { url.appending(path: $0) }, hash: hash, drawing: drawing, isCovered: isCovered, isSettled: isSettled) { [weak self] in self?.failed.append($0) }
     }
 
     private func isShown(_ width: Int) async -> Bool { await eventually(within: 5) { self.model.art?.width == width && self.model.steps.count == ArtDrawing.steps.count } }
@@ -120,6 +120,25 @@ import XCTest
         XCTAssertEqual(asked(server), ["small", "whole"])
     }
 
+    /// The upright cut has only the dark middle of this picture, and the frost of the turned page has its bright sides.
+    func testTurningTheDeviceMakesNothingFromTheOldCut() async throws {
+        let context = CGContext(data: nil, width: 960, height: 540, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        for x in [0, 710] { context.fill(CGRect(x: x, y: 0, width: 250, height: 540)) }
+        let sides = UIImage(cgImage: context.makeImage()!).pngData()!
+        let server = try FakeServer { _ in .data(sides) }
+        show(server, isSettled: true)
+        let isSharp = await isShown(whole)
+        XCTAssertTrue(isSharp)
+        // Neither picture is in memory any more.
+        ImageLoader.forget()
+        show(server, isSettled: true, isTurned: true)
+        let isTurned = await isShown(Int(130 * UIScreen.main.scale))
+        XCTAssertTrue(isTurned)
+        let step = try XCTUnwrap(model.steps[0])
+        XCTAssertGreaterThan(step.brightness(in: CGRect(x: 0, y: 0, width: 0.1, height: 1)), step.brightness(in: CGRect(x: 0.45, y: 0, width: 0.1, height: 1)) + 0.1)
+    }
+
     func testAnotherPictureUnderTheSamePageTakesOverCompletely() async throws {
         let server = try server()
         show(server, isSettled: true)
@@ -144,14 +163,27 @@ import XCTest
         gate.signal()
         let hasTried = await eventually { self.asked(server) == ["small", "whole"] }
         XCTAssertTrue(hasTried)
-        try await Task.sleep(for: .milliseconds(200))
+        // Another page goes over it, which isn't a reason to try again.
+        for _ in 0 ..< 5 { show(server, isSettled: false); try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(asked(server), ["small", "whole"])
         XCTAssertEqual(model.art?.width, small)
-        XCTAssertEqual(failed, [])
         // The page comes to the front again once the server is well.
         isBroken.withLock { $0 = false }
-        show(server, isSettled: true)
-        let isSharp = await isShown(whole)
+        let isSharp = await eventually(within: 5) { self.show(server, isSettled: true); return self.model.art?.width == self.whole }
         XCTAssertTrue(isSharp)
+        XCTAssertEqual(failed, [])
+    }
+
+    /// The blurred preview alone isn't worth keeping a page lit for.
+    func testAPageWithOnlyAPreviewSaysSoOnce() async throws {
+        let server = try server { _ in true }
+        show(server, hash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj", isSettled: true)
+        XCTAssertTrue(model.isPreview)
+        let hasFailed = await eventually { self.failed.count == 1 }
+        XCTAssertTrue(hasFailed)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(failed.count, 1)
+        XCTAssertEqual(asked(server), ["small", "whole"])
     }
 
     func testTheWholePictureComesWhenTheSmallOneFails() async throws {
@@ -167,30 +199,6 @@ import XCTest
         XCTAssertEqual(failed, [])
     }
 
-    /// On the page itself, where the art is taken away once the server turns out not to have it.
-    func testThePageStaysLitWhenOnlyTheSmallPictureFails() async throws {
-        let whole = Self.picture(1920, 0.5)
-        let server = try FakeServer { request in
-            guard request.path.contains("/Images/") else { return .json("{}") }
-            return request.query["maxWidth"] == "3840" ? .data(whole) : .status(500)
-        }
-        let app = AppModel(defaults: UserDefaults(suiteName: "tests.art")!)
-        app.accounts.add(try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"me","Name":"Test"}}"#.utf8)),
-                         info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"art","Version":"12.4.0"}"#.utf8)), url: server.url, others: [])
-        defer { app.accounts.signOut(app.accounts.current!) }
-        var item = Item(id: folder, name: "Film", type: "Movie")
-        item.backdropImageTags = ["tag"]
-        let window = UIWindow(windowScene: try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first))
-        defer { window.isHidden = true }
-        window.rootViewController = UIHostingController(rootView: Backdrop(item: item, frost: Frost(), art: model).environment(app).environment(\.metrics, Metrics(width: 300, height: 600)))
-        window.isHidden = false
-        let isThere = await eventually(within: 5) { self.model.steps.count == ArtDrawing.steps.count }
-        XCTAssertTrue(isThere)
-        try await Task.sleep(for: .milliseconds(200))
-        func isLit(_ view: UIView) -> Bool { view is ArtStage || view.subviews.contains(where: isLit) }
-        XCTAssertTrue(isLit(window))
-    }
-
     func testAPageWithoutEitherPictureSaysSo() async throws {
         let server = try server(holds: true) { _ in true }
         show(server, isSettled: false)
@@ -201,6 +209,87 @@ import XCTest
         let hasFailed = await eventually { self.failed.count == 1 }
         XCTAssertTrue(hasFailed)
         XCTAssertNil(model.art)
+    }
+
+    // MARK: On the page itself
+
+    @MainActor @Observable fileprivate final class Place {
+        var isSettled = true
+        var isActive = true
+    }
+    private struct Hosted: View {
+        let place: Place, item: Item, art: ArtModel
+        var body: some View { Backdrop(item: item, frost: Frost(), art: art).environment(\.isSettledPage, place.isSettled).environment(\.isActivePage, place.isActive) }
+    }
+
+    /// Shows the art of a film in a window, as its page does, for as long as the test runs.
+    private func open(_ place: Place, holds: Bool = false, failsSmall: Bool = false) throws -> (server: FakeServer, app: AppModel, window: UIWindow) {
+        let small = Self.picture(960, 1), whole = Self.picture(1920, 1), gate = gate
+        let server = try FakeServer { request in
+            guard request.path.contains("/Images/") else { return .json("{}") }
+            guard request.query["maxWidth"] == "960" else { return .data(whole) }
+            if holds { gate.wait() }
+            return failsSmall ? .status(500) : .data(small)
+        }
+        let app = AppModel(defaults: UserDefaults(suiteName: "tests.art")!)
+        app.accounts.add(try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"me","Name":"Test"}}"#.utf8)),
+                         info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"art","Version":"12.4.0"}"#.utf8)), url: server.url, others: [])
+        var item = Item(id: folder, name: "Film", type: "Movie")
+        item.backdropImageTags = ["tag"]
+        let window = UIWindow(windowScene: try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first))
+        window.rootViewController = UIHostingController(rootView: Hosted(place: place, item: item, art: model).environment(app).environment(\.metrics, Metrics(width: 300, height: 600)))
+        window.isHidden = false
+        addTeardownBlock { @MainActor in
+            window.isHidden = true
+            if let account = app.accounts.current { app.accounts.signOut(account) }
+        }
+        return (server, app, window)
+    }
+
+    private func widths(_ server: FakeServer) -> [String] { server.requests.filter { $0.path.contains("/Images/") }.compactMap { $0.query["maxWidth"] } }
+    private func isLit(_ view: UIView) -> Bool { view is ArtStage || view.subviews.contains(where: isLit) }
+
+    func testAPageThatComesToRestBeforeItsSmallPictureIsInGetsTheWholeOne() async throws {
+        let place = Place()
+        place.isSettled = false
+        let page = try open(place, holds: true)
+        let isAsked = await eventually { self.widths(page.server) == ["960"] }
+        XCTAssertTrue(isAsked)
+        place.isSettled = true
+        try await Task.sleep(for: .milliseconds(200))
+        gate.signal()
+        let hasBoth = await eventually { self.widths(page.server) == ["960", "3840"] }
+        XCTAssertTrue(hasBoth)
+        let isSharp = await eventually(within: 5) { (self.model.art?.height ?? 0) > 540 }
+        XCTAssertTrue(isSharp)
+    }
+
+    /// Under a film or another title, which need the connection for themselves.
+    private func expectNothingBigUnderAnotherPage(failsSmall: Bool) async throws {
+        let place = Place()
+        place.isActive = false
+        let page = try open(place, failsSmall: failsSmall)
+        let isAsked = await eventually { self.widths(page.server).contains("960") }
+        XCTAssertTrue(isAsked)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertFalse(widths(page.server).contains("3840"))
+        place.isActive = true
+        let isSharp = await eventually(within: 5) { (self.model.art?.height ?? 0) > 540 }
+        XCTAssertTrue(isSharp)
+        XCTAssertEqual(widths(page.server).filter { $0 == "3840" }.count, 1)
+    }
+
+    func testAPageUnderAnotherAsksForNothingBig() async throws { try await expectNothingBigUnderAnotherPage(failsSmall: false) }
+    func testAPageUnderAnotherAsksForNothingBigWithoutTheSmallPicture() async throws { try await expectNothingBigUnderAnotherPage(failsSmall: true) }
+
+    func testThePageStaysLitWhenOnlyTheSmallPictureFails() async throws {
+        let page = try open(Place(), failsSmall: true)
+        let isThere = await eventually(within: 5) { self.model.steps.count == ArtDrawing.steps.count }
+        XCTAssertTrue(isThere)
+        // The clock and the arrow get their shade from the whole one then.
+        let isShaded = await eventually(within: 5) { page.app.hasBrightArt }
+        XCTAssertTrue(isShaded)
+        XCTAssertTrue(isLit(page.window))
     }
 }
 #endif

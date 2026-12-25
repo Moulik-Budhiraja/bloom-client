@@ -168,7 +168,7 @@ final class ArtModel {
     private(set) var drawing: ArtDrawing?
     private var url: URL?
     private var task: Task<Void, Never>?
-    /// Whether the page has come to rest. That often happens while the small picture is still on its way, so the task looks here once it's in.
+    /// Whether the page is in front and has come to rest. That often happens while the small picture is still on its way, so the task looks here once it's in.
     private var isSettled = false
 
     /// Shows whatever is here already in the page's first frame, and the rest as it comes.
@@ -179,14 +179,13 @@ final class ArtModel {
         if !isSame {
             task?.cancel()
             task = nil
-            let isOther = self.url != url
             self.url = url
             self.drawing = drawing
             steps = []
             if let ready = ImageLoader.cached(url) ?? first.flatMap(ImageLoader.cached) { begin(ready, isPreview: false) }
             else if let hash, let blurred = BlurHash.image(hash) { begin(blurred, isPreview: true) }
-            // What's on the screen stays there until the new one is in, but it's not of this title.
-            else if isOther { art = nil }
+            // What's on the screen stays there until the new one is in, but it's of another title or cut to another shape, so nothing is made from it.
+            else { art = nil }
         }
         guard task == nil else { return }
         let scale = UIScreen.main.scale
