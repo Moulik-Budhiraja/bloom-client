@@ -154,9 +154,9 @@ let loading = 0, fetching = 0, making = false, isBusy = () => false
 /** Asking for a picture takes the TV a moment, so there's none of that while a page opens or a button is held. Until then there are the blurs. */
 export function pause(why, is) { if (is) pauses.add(why); else if (pauses.delete(why) && !pauses.size) next() }
 
-/** Loads a picture into `image`. What it returns gives up on it, for a card that has left the screen. */
-export function load(image, url, done, failed) {
-  const job = { image, url }
+/** Loads a picture into `image`. What it returns gives up on it, for a card that has left the screen. `isSeen` says whether it would be on it. */
+export function load(image, url, done, failed, isSeen = () => true) {
+  const job = { image, url, isSeen }
   const end = (then) => () => { if (job.isOver) return; job.isOver = true; if (job.isRunning) loading--; then(); next() }
   image.onload = end(() => { remember(url); done() })
   image.onerror = end(failed)
@@ -176,13 +176,17 @@ function remember(url) { if (loaded.size > 3000) loaded.clear(); loaded.add(url)
 function next() {
   if (pauses.size) return
   while (loading < TOGETHER && wanted.length) {
-    const job = wanted.shift()
+    // What's on the screen goes first. The rows above it are still drawn, and after a held button they were here before it.
+    const job = wanted.splice(Math.max(0, wanted.findIndex((x) => x.isSeen())), 1)[0]
     job.isRunning = true
     loading++
     job.image.src = job.url
   }
   fetchNext()
 }
+
+/** Whether a card still waits for its picture. */
+export const isLoading = () => loading > 0 || wanted.length > 0
 
 export function prefetch(url) {
   if (!url) return
