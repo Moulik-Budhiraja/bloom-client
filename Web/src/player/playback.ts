@@ -90,6 +90,8 @@ const hasNext = computed(() => !!next.value || repeat.value === 'RepeatAll'), ha
 let session: string | null = null, original: QueueEntry[] = []
 /** Whose account it was opened with. Someone else may be in front by the time it's closed. */
 let opener: Client | null = null
+/** Whose account the last thing was asked for with, whether or not it's open yet. */
+let asker: Client | null = null
 /** What the server does for what's on until it's told to stop. */
 interface Held { owner: Client; session: string | null; /** A channel, which everyone who watches it shares. */ stream: string | null; encodes: boolean }
 let held: Held | null = null
@@ -208,6 +210,7 @@ async function load(at: number, options: LoadOptions = {}) {
   clearTimeout(retry)
   const owner = client.value, target = queue.value[at]?.item
   if (!owner || !target) return
+  asker = owner
   const mine = ++generation, changes = at !== index.value || openedId !== target.Id || !source.value, isSong = isAudio(target)
   if (changes) engine.pause()
   openedAt = 0
@@ -671,6 +674,15 @@ function leave() {
   locate()
   return told
 }
+/** The same person signed in anew, which ended the sign-in that everything here was asked for with. The address of what's playing has it in it too, so that's opened again. */
+function renew() {
+  const owner = client.value
+  if (!owner || asker?.token === owner.token) return
+  asker = opener = owner
+  if (held) held.owner = owner
+  // What's over, or didn't work, only begins again when someone wants it to.
+  if (error.value == null && !asksStillWatching.value && !engine.isEnded) reload()
+}
 /** Finds out whether this browser is on the server's own network. A phone is carried in and out of it. */
 function locate() { client.value?.isAtHome().then((isIt) => { isAtHome = isIt }, () => {}) }
 
@@ -1024,7 +1036,7 @@ export const playback = {
   isBuffering: computed(() => isPreparing.value || isWaiting.value),
   /** Has to run in the touch itself, when something plays only after asking the server for it. */
   unlock: () => engine.unlock(),
-  isGrowing, now, play, playList, playNext, addToQueue, remove, move, jump, clearUpcoming, updateQueue, applyOrder, replaceQueue, load, reload, stop, leave, locate, pause, resume, toggle, applyPause: () => engine.pause(), applyPlay, applySeek, seek, skip, step, previous, goPrevious, nextChapter, previousChapter,
+  isGrowing, now, play, playList, playNext, addToQueue, remove, move, jump, clearUpcoming, updateQueue, applyOrder, replaceQueue, load, reload, stop, leave, renew, locate, pause, resume, toggle, applyPause: () => engine.pause(), applyPlay, applySeek, seek, skip, step, previous, goPrevious, nextChapter, previousChapter,
   skipSegment, setSpeed, rush, setVolume, setMuted, setRepeat, cycleRepeat, toggleShuffle, setBitrate, setSleepTimer, keepWatching, selectAudio, selectSubtitle, burnSubtitle, setAudioDelay, refreshStreams, applySound,
   setSubtitleDelay: (seconds: number) => { subtitleDelay.value = Math.round(seconds * 10) / 10 },
   isBurnt: () => burnt,
