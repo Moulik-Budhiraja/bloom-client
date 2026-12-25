@@ -122,7 +122,8 @@ extension PageRequest where Value == DetailData {
             var result = previous ?? DetailData(item: item)
             result.item = item
             let show = item.type == "Series" ? item.id : item.type == "Episode" ? item.seriesId : nil
-            async let similar = item.type == "Episode" ? [] : try? client.similar(to: item)
+            // Films and shows have a better list, which the page gets by itself.
+            async let similar = ["Episode", "Movie", "Series"].contains(item.type ?? "") ? [] : try? client.similar(to: item)
             async let extras = (item.specialFeatureCount ?? 0) > 0 ? try? client.extras(id) : []
             async let trailers = (item.localTrailerCount ?? 0) > 0 ? try? client.trailers(id) : []
             async let sets = item.type == "Movie" || item.type == "Series" ? try? client.collections(containing: id) : []
@@ -135,6 +136,26 @@ extension PageRequest where Value == DetailData {
             result.extras = await extras ?? result.extras
             result.trailer = await trailers?.first
             result.collections = await sets ?? result.collections
+            return result
+        }
+    }
+}
+
+extension PageRequest where Value == DetailData {
+    /// The page of a title that only Seerr knows.
+    static func listed(_ title: TitleID, _ requests: Requests, user: String) -> Self {
+        .init(key: "detail/" + user + Item.listedID(title.kind, title.id)) { _ in
+            guard let seerr = await requests.client else { throw SeerrError.unreachable }
+            let details = try await seerr.details(title)
+            var known = details.listed(isShow: title.isShow)
+            known.mediaInfo = details.mediaInfo
+            var result = DetailData(item: Item(details, isShow: title.isShow))
+            if title.isShow { result.item.childCount = details.seasons(withSpecials: false).count } else { result.release = details.homeRelease() }
+            if let set = details.collection, let id = set.id, let name = set.name, let parts = try? await seerr.parts(of: id), parts.count > 1 {
+                result.set = TitleRow(title: name, items: parts.compactMap { Item($0) })
+                await requests.learn(parts)
+            }
+            await requests.learn([known])
             return result
         }
     }
@@ -172,6 +193,19 @@ extension PageRequest where Value == PersonPage.Work {
     }
 }
 
+extension PageRequest where Value == PersonPage.Work {
+    /// Someone from the cast of a title that isn't in the library.
+    static func listedPerson(_ number: Int, _ requests: Requests, user: String) -> Self {
+        .init(key: "person/" + user + Item.listedID("person", number)) { _ in
+            guard let seerr = await requests.client else { throw SeerrError.unreachable }
+            async let person = seerr.person(number)
+            async let work = seerr.work(of: number)
+            let known = try await Requests.known(for: work)
+            return try await Value(item: Item(person), movies: known.filter { $0.type == "Movie" }, shows: known.filter { $0.type == "Series" }, episodes: [])
+        }
+    }
+}
+
 extension PageRequest where Value == ArtistPage.Music {
     static func artist(_ initial: Item, user: String) -> Self {
         .init(key: "artist/" + user + initial.id) { client in
@@ -185,11 +219,14 @@ extension PageRequest where Value == ArtistPage.Music {
 }
 
 extension PageRequest where Value == [Item] {
-    static func suggestions(user: String) -> Self { .init(key: "suggestions/" + user) { try await $0.suggestions(types: "Movie,Series") } }
-
-    /// Every film, show and collection, for searching without waiting.
+    /// Every film, show and collection, for searching without waiting, for knowing what's there already and for working out what someone might like.
     static func titles(user: String) -> Self {
-        .init(key: "titles/" + user) { try await $0.items(["includeItemTypes": "Movie,Series,BoxSet", "recursive": "true", "sortBy": "SortName", "limit": "4000", "enableTotalRecordCount": "false", "fields": "PrimaryImageAspectRatio,OriginalTitle"]).items }
+        .init(key: "catalog/" + user) { try await $0.items(["includeItemTypes": "Movie,Series,BoxSet", "recursive": "true", "sortBy": "SortName", "limit": "4000", "enableTotalRecordCount": "false", "fields": "PrimaryImageAspectRatio,OriginalTitle,ProviderIds,Genres,Tags,Studios,DateCreated"]).items }
+    }
+
+    /// What was played, the latest first.
+    static func history(user: String) -> Self {
+        .init(key: "history/" + user) { try await $0.items(["includeItemTypes": "Movie,Episode", "recursive": "true", "isPlayed": "true", "sortBy": "DatePlayed", "sortOrder": "Descending", "limit": "300", "enableTotalRecordCount": "false", "fields": "", "enableImages": "false"]).items }
     }
 }
 

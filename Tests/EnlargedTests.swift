@@ -90,5 +90,7 @@ final class EnlargedTests: XCTestCase {
         XCTAssertEqual(Artwork.best(client.imageURL("1", .primary, tag: "a", width: 90, height: 60)), client.imageURL("1", .primary, tag: "a"))
         let file = URL(fileURLWithPath: "/tmp/cover.jpg")
         XCTAssertEqual(Artwork.best(file), file)
+        // People and titles that aren't in the library have theirs from TMDB.
+        XCTAssertEqual(Artwork.best(URL(string: "https://image.tmdb.org/t/p/w780/face.jpg")!).absoluteString, "https://image.tmdb.org/t/p/original/face.jpg")
     }
 }

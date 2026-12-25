@@ -162,13 +162,6 @@ extension JellyfinClient {
             : try await get("/Users/\(userID)/Items/\(id)")
     }
 
-    func suggestions(types: String, limit: Int = 30) async throws -> [Item] {
-        var query: Query = ["type": types, "limit": "\(limit)"]
-        if isModern { query["userId"] = userID }
-        let result: ItemsResult = try await get(isModern ? "/Items/Suggestions" : "/Users/\(userID)/Suggestions", query)
-        return result.items
-    }
-
     func similar(to item: Item, limit: Int = 16) async throws -> [Item] {
         let result: ItemsResult = try await get("/Items/\(item.id)/Similar", [
             "userId": userID, "limit": "\(limit)", "fields": Self.gridFields,

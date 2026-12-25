@@ -100,7 +100,8 @@ final class Prefetcher {
         if pages { for item in items where Self.hasPage(item) { add("page/" + item.id, .further) { [weak self] in await self?.preparePage(item, .later) } } }
     }
 
-    private static func hasPage(_ item: Item) -> Bool { ["Movie", "Series", "Episode", "BoxSet", "Person", "MusicAlbum", "Playlist", "MusicArtist"].contains(item.type ?? "") }
+    /// What only Seerr knows is looked up when someone shows interest in it. There are too many to ask about all that are on the screen.
+    private static func hasPage(_ item: Item) -> Bool { !item.isListed && ["Movie", "Series", "Episode", "BoxSet", "Person", "MusicAlbum", "Playlist", "MusicArtist"].contains(item.type ?? "") }
 
     private func page(_ item: Item, _ user: String) -> DetailData? { PageStore.shared.value(PageRequest.detail(item.id, user: user).key) }
 
@@ -108,14 +109,17 @@ final class Prefetcher {
     private func preparePage(_ item: Item, _ urgency: ImageLoader.Urgency) async {
         guard let client else { return }
         let user = client.userID
+        if item.isListed, item.titleID == nil { return }
         switch item.type {
         case "BoxSet": await have(.collection(item.id, user: user), client)
         case "Person": await have(.person(item.id, user: user), client)
         case "MusicAlbum", "Playlist": await have(.album(item, user: user), client)
         case "MusicArtist": await have(.artist(item, user: user), client)
         default:
-            let request = PageRequest.detail(item.id, user: user, missing: model?.user?.configuration?.displayMissingEpisodes == true)
-            await have(request, client)
+            if item.isListed, let title = item.titleID {
+                guard let requests = model?.requests, requests.isOn else { return }
+                await have(.listed(title, requests, user: user), client)
+            } else { await have(.detail(item.id, user: user, missing: model?.user?.configuration?.displayMissingEpisodes == true), client) }
             guard !isSaving else { return }
             let full = page(item, user)?.item ?? item
             let art = Artwork.page(full, client: client, showsLogo: model?.preferences.showsLogos ?? true)
@@ -176,6 +180,7 @@ final class Prefetcher {
 
     /// What Play would start for a title. For a show that's an episode, which its page knows.
     private func playTarget(_ item: Item) -> Item? {
+        guard !item.isListed else { return nil }
         guard item.type == "Series" else { return item.isVideo ? item : nil }
         return client.flatMap { page(item, $0.userID)?.upNext }
     }
@@ -278,9 +283,7 @@ final class Prefetcher {
             }
         }
         add("search", .places) { [weak self] in
-            guard let self, let client = self.client else { return }
-            await self.have(.suggestions(user: client.userID), client)
-            await self.have(.titles(user: client.userID), client)
+            await self?.model?.requests.prepare()
         }
     }
 }

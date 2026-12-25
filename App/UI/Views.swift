@@ -85,12 +85,15 @@ struct Card {
     /// A poster says what it is by itself, and a missing one has the name in its place. Everything else needs its name.
     @MainActor func showsName(_ model: AppModel) -> Bool { isNamed || model.preferences.showsNames || (shape ?? Artwork.shape(item)) != .poster || overview != nil }
     @MainActor func isSelected(_ model: AppModel) -> Bool { model.selection.contains { $0.id == item.id } }
+    /// Nothing can be done to several titles at once when they aren't there.
+    var canSelect: Bool { hasMenu && !item.isListed }
+    @MainActor func mark(_ model: AppModel) -> CardMark? { item.isListed ? CardMark(model.requests.standing(item)) : nil }
     @MainActor func isMarkedWatched(_ model: AppModel) -> Bool { model.preferences.showsWatchedMarks && model.isPlayed(item) && !item.isAudio && item.type != "MusicAlbum" && item.type != "MusicArtist" }
     @MainActor func url(_ model: AppModel, _ metrics: Metrics) -> URL? { model.client.flatMap { Artwork.url(item, shape ?? Artwork.shape(item), client: $0, width: Artwork.pixels(width ?? metrics.poster)) } }
     @MainActor func menuItems(_ model: AppModel) -> [Item] { isSelected(model) && model.selection.count > 1 ? model.selection : [item] }
 
     @MainActor func tap(picture: Bool, _ model: AppModel) {
-        if hasMenu, Platform.isSelecting || !model.selection.isEmpty { return model.toggleSelection(item) }
+        if hasMenu, Platform.isSelecting || !model.selection.isEmpty { return canSelect ? model.toggleSelection(item) : () }
         opened?()
         if picture, let action { return action() }
         if picture, plays { return model.play(item) }
@@ -123,7 +126,7 @@ struct CardView: View {
                 .overlay(alignment: .bottomLeading) { if let progress = model.progress(item), !item.isAudio { ProgressLine(value: progress).padding(12) } }
                 .overlay(alignment: .topTrailing) { badge }
                 .overlay(alignment: .topLeading) {
-                    if !model.selection.isEmpty, card.hasMenu {
+                    if !model.selection.isEmpty, card.canSelect {
                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle").font(.system(size: 25, weight: .medium))
                             .symbolRenderingMode(.palette).foregroundStyle(isSelected ? Theme.darkInk : Color.white, Theme.ink)
                             .background(Circle().fill(Color.black.opacity(isSelected ? 0 : 0.35))).shadow(color: .black.opacity(0.5), radius: 4)
@@ -162,7 +165,7 @@ struct CardView: View {
         .onHover { hovering = $0; model.prefetcher.point(at: item, $0) }
         .onAppear { model.prefetcher.shown(item) }
         .onDisappear { model.prefetcher.hidden(item) }
-        .contextMenu { if card.hasMenu { ItemMenu(items: card.menuItems(model), canSelect: true, plays: card.plays && !card.isCurrent, extra: card.extra) } }
+        .contextMenu { if card.hasMenu { ItemMenu(items: card.menuItems(model), canSelect: card.canSelect, plays: card.plays && !card.isCurrent, extra: card.extra) } }
         .draggable(item.title)
     }
 
@@ -177,7 +180,9 @@ struct CardView: View {
     }
 
     @ViewBuilder private var badge: some View {
-        if card.isRecording {
+        if let mark = card.mark(model) {
+            MarkBadge(mark: mark).padding(9)
+        } else if card.isRecording {
             Circle().fill(Theme.recording).frame(width: 12, height: 12).padding(12).accessibilityLabel("Set to record")
         } else if card.isMarkedWatched(model) {
             Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.darkInk)

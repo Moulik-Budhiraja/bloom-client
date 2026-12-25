@@ -3,7 +3,7 @@ import Network
 import SwiftUI
 
 enum Route: Hashable {
-    case home, search, favorites, downloads, settings
+    case home, search, favorites, downloads, requests, settings
     case library(Item)
     case detail(Item)
     case collection(Item)
@@ -51,6 +51,7 @@ final class AppModel {
     let playback: PlaybackManager
     let devices: Devices
     let remembered: Remembered
+    let requests: Requests
 
     var libraries: [Item] = []
     private(set) var stack: [Page] = [Page(route: .home)]
@@ -133,9 +134,11 @@ final class AppModel {
         playback = PlaybackManager(preferences: preferences)
         devices = Devices()
         remembered = Remembered(defaults: defaults)
+        requests = Requests(defaults: defaults)
         playback.onStart = { [weak self] in self?.started($0) }
         playback.onLibraryChange = { [weak self] in self?.libraryChanged() }
         devices.model = self
+        requests.model = self
         ImageLoader.screen = Platform.longestSide
         network.pathUpdateHandler = { [weak self] path in
             let isMetered = path.isExpensive || path.isConstrained
@@ -174,6 +177,7 @@ final class AppModel {
             guard !Task.isCancelled else { return }
             await refreshAddress()
             guard !Task.isCancelled else { return }
+            requests.use(client, account: accounts.current)
             playback.use(client)
             prefetcher.again()
             if isOffline { libraryChanged() }
@@ -216,6 +220,7 @@ final class AppModel {
         socket = nil
         playback.use(client)
         remembered.use(client, account: accounts.current?.id)
+        requests.use(client, account: accounts.current)
         if let id = accounts.current?.id, id == openAccount {
             await loadAccount()
             if !Task.isCancelled { revision += 1 }
@@ -307,6 +312,7 @@ final class AppModel {
         guard page.route != route else { return }
         sizes = nil
         enlarged = nil
+        requests.seasons = nil
         Stopwatch.begin("open")
         // Before the page goes, or the keyboard comes back along with it.
         if !Platform.isMac { Platform.endEditing() }
@@ -318,6 +324,7 @@ final class AppModel {
     func back() {
         if let enlarged, !enlarged.isLeaving { return shrink() }
         if sizes != nil { return closeSizes() }
+        if requests.seasons != nil { return requests.closeSeasons() }
         if !selection.isEmpty { return selection = [] }
         guard canGoBack else { return }
         hasBrightArt = false
@@ -445,6 +452,9 @@ final class AppModel {
     }
 
     func open(_ item: Item) {
+        // What came from Seerr may have arrived in the meantime.
+        let item = requests.resolve(item)
+        if case let .there(id?) = requests.standing(item) { return open(id: id, name: item.title, type: item.type ?? "Movie") }
         switch item.type {
         case "MusicAlbum", "Playlist": open(.album(item))
         case "MusicArtist": open(.artist(item))
@@ -670,6 +680,8 @@ final class AppModel {
     /// A card that plays when it's pressed (`plays`) has no other sure way to its page than its name.
     /// - Parameter extra: what only makes sense where the item is shown. It goes above the longer list of things that are always there.
     func actions(for item: Item, onPage: Bool = false, plays: Bool = false, extra: [ItemAction] = []) -> [ItemAction] {
+        let item = requests.resolve(item)
+        if item.isListed { return listedActions(for: item) + extra }
         var list: [ItemAction] = []
         let isMedia = item.isVideo || item.isAudio || item.isPlayableFolder
         if !onPage, isMedia || item.isChannel || item.isBook {
@@ -700,6 +712,9 @@ final class AppModel {
             if !item.isAudio, item.type != "MusicAlbum", item.type != "MusicArtist", item.type != "Playlist" {
                 list.append(ItemAction(title: item.isBook ? (played ? "Mark as unread" : "Mark as read") : played ? "Mark as unwatched" : "Mark as watched") { self.setPlayed(!played, item) })
             }
+        }
+        if item.type == "Series", requests.isOn, let known = item.titleID == nil ? requests.copies[item.id] : item, known.titleID != nil {
+            list.append(ItemAction(title: "Request more seasons…") { self.requests.request(known) })
         }
         list += extra
         if !onPage {

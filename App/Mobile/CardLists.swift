@@ -138,7 +138,7 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
         let items = card.menuItems(model)
         guard items.count == 1 else { return UIMenu(children: model.selectionActions.map(entry)) }
         var groups = [UIMenu(options: .displayInline, children: model.actions(for: items[0], plays: card.plays && !card.isCurrent, extra: card.extra).map(entry))]
-        if model.selection.isEmpty { groups.append(UIMenu(options: .displayInline, children: [UIAction(title: "Select") { _ in model.toggleSelection(items[0]) }])) }
+        if model.selection.isEmpty, card.canSelect { groups.append(UIMenu(options: .displayInline, children: [UIAction(title: "Select") { _ in model.toggleSelection(items[0]) }])) }
         return UIMenu(children: groups)
     }
 
@@ -148,6 +148,8 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
 /// What a card can show changes in these places, and everything that shows cards has to notice.
 @MainActor private func watchCards(_ model: AppModel) {
     _ = model.userData
+    _ = model.requests.standings
+    _ = model.requests.library
     _ = model.selection
     _ = model.preferences.showsNames
     _ = model.preferences.showsWatchedMarks
