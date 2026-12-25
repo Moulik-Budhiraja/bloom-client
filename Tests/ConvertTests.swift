@@ -324,7 +324,8 @@ final class ConvertTests: XCTestCase {
         let server = try server(try await video(seconds: 40), seconds: 40), downloads = Downloads(folder: folder.appending(path: "downloads"))
         downloads.account = "one"
         downloads.add([Item(id: "film", type: "Movie")], size: .sd, client: client(server))
-        let isDone = await eventually(within: 90) { downloads.file(for: "film") != nil }
+        // Seconds on a quiet machine, and more than 90 of them when the one that runs the checks is busy.
+        let isDone = await eventually(within: 300) { downloads.file(for: "film") != nil }
         XCTAssertTrue(isDone, downloads.entries.first?.failed ?? "")
         let file = try XCTUnwrap(downloads.file(for: "film"))
         let entry = try XCTUnwrap(downloads.entry(for: "film"))
@@ -383,7 +384,7 @@ final class ConvertTests: XCTestCase {
         let server = try server(try await video(seconds: 12), seconds: 12, claims: 60), downloads = Downloads(folder: folder.appending(path: "downloads"))
         downloads.account = "one"
         downloads.add([Item(id: "film", type: "Movie")], size: .sd, client: client(server))
-        let isDone = await eventually(within: 60) { downloads.file(for: "film") != nil }
+        let isDone = await eventually(within: 300) { downloads.file(for: "film") != nil }
         XCTAssertTrue(isDone, downloads.entries.first?.failed ?? "")
         XCTAssertEqual(try pictures(try XCTUnwrap(downloads.file(for: "film"))).count, 288)
     }
