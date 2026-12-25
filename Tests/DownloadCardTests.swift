@@ -97,10 +97,12 @@ final class DownloadCardTests: XCTestCase {
         XCTAssertEqual(state.detail(isOld: false), "38% of 4.2 GB · 4.6 MB/s")
         XCTAssertEqual(try XCTUnwrap(state.ends).timeIntervalSince(now), 700, accuracy: 0.01)
         // Nobody corrected it, so the speed may be long out of date.
-        XCTAssertEqual(state.detail(isOld: true, at: now + 40), "4.2 GB")
-        XCTAssertEqual(state.detail(isOld: true, at: now + 702), "Still downloading")
-        let content = DownloadActivity.content(state)
-        XCTAssertEqual(try XCTUnwrap(content.staleDate).timeIntervalSinceNow, 30, accuracy: 1)
+        XCTAssertEqual(state.detail(isOld: true), "4.2 GB")
+        XCTAssertEqual(try XCTUnwrap(DownloadActivity.content(state, now: now).staleDate).timeIntervalSince(now), 30, accuracy: 0.01)
+        // It should have been over before the numbers are too old.
+        let last = DownloadActivity.state(one(0.98, left: 12, speed: 4_600_000), now: now)
+        XCTAssertEqual(last.detail(isOld: true), "Still downloading")
+        XCTAssertEqual(try XCTUnwrap(DownloadActivity.content(last, now: now).staleDate).timeIntervalSince(now), 14, accuracy: 0.01)
     }
 
     /// Nothing that changes, apart from what goes on by itself.
@@ -110,8 +112,8 @@ final class DownloadCardTests: XCTestCase {
             XCTAssertNil(state.now)
             for word in ["MB/s", "%", "3 of"] { XCTAssertFalse(state.detail(isOld: false).contains(word)) }
             XCTAssertEqual(try XCTUnwrap(DownloadActivity.content(state).staleDate).timeIntervalSince(now), 702, accuracy: 0.01)
-            XCTAssertFalse(state.isLate(isOld: false, at: now + 800), "Only the system knows that nobody said anything")
-            XCTAssertEqual(state.detail(isOld: true, at: now + 702), "Still downloading")
+            XCTAssertFalse(state.isLate(isOld: false), "Only the system knows that nobody said anything")
+            XCTAssertEqual(state.detail(isOld: true), "Still downloading")
         }
     }
 
@@ -122,7 +124,7 @@ final class DownloadCardTests: XCTestCase {
         XCTAssertEqual(state.phase, .waiting)
         XCTAssertEqual(state.share, 0.38)
         XCTAssertNil(DownloadActivity.content(state).staleDate)
-        XCTAssertEqual(state.detail(isOld: true, at: now + 9000), "Open Bloom to continue")
+        XCTAssertEqual(state.detail(isOld: true), "Open Bloom to continue")
         waiting.waits = .server
         XCTAssertEqual(DownloadActivity.state(waiting, now: now).detail(isOld: false), "Waiting for the server")
         XCTAssertEqual(DownloadActivity.state(waiting, isAwake: false, now: now).detail(isOld: false), "Open Bloom to continue")
@@ -141,7 +143,7 @@ final class DownloadCardTests: XCTestCase {
         XCTAssertFalse(isWorthIt(state(0.525, 95, 4_700_000, after: 5), isSeen: false))
         XCTAssertTrue(isWorthIt(state(0.525, 95, 4_700_000, after: 5), isSeen: true))
         // The same numbers have to be said again before they're taken for old.
-        XCTAssertFalse(isWorthIt(state(0.505, 96, 4_600_000, after: 5).with(first.now), isSeen: true))
+        XCTAssertFalse(isWorthIt(state(0.525, 95, 4_600_000, after: 5).with(first.now), isSeen: true))
         XCTAssertTrue(isWorthIt(state(0.55, 84, 4_600_000, after: 16).with(first.now), isSeen: true, age: 16))
         // It came to a standstill, or the app falls asleep.
         XCTAssertTrue(isWorthIt(state(0.5, nil, nil, after: 5), isSeen: true))

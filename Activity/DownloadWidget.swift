@@ -23,6 +23,7 @@ struct DownloadWidget: Widget {
                         if !isLate { Bar(state: state).padding(.top, 10) }
                     }
                     .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 4)
                     .padding(.bottom, 4)
                     .accessibilityElement(children: .combine)
@@ -44,30 +45,34 @@ private let ink = Color(red: 236 / 255, green: 234 / 255, blue: 230 / 255)
 
 private func text(_ size: CGFloat, _ weight: Font.Weight) -> Font { .custom("Instrument Sans", fixedSize: size).weight(weight) }
 
-/// One of the title's pictures, no bigger than it's shown.
-private func picture(_ name: String?, _ width: CGFloat) -> Image? {
+/// One of the title's pictures, no bigger than it's shown: this wide, and only as much from its top as there's room for.
+/// The system leaves out any with many more pixels than its place on the screen has.
+private func picture(_ name: String?, _ width: CGFloat, _ height: CGFloat? = nil, scale: CGFloat) -> Image? {
     guard let data = name.flatMap(DownloadPictures.read), let source = CGImageSourceCreateWithData(data as CFData, nil),
-          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: width * 3] as CFDictionary) else { return nil }
-    return Image(decorative: image, scale: 3)
+          let size = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any], let wide = size[kCGImagePropertyPixelWidth] as? CGFloat, let high = size[kCGImagePropertyPixelHeight] as? CGFloat,
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: width * scale * max(1, high / wide)] as CFDictionary) else { return nil }
+    let shown = height.flatMap { image.cropping(to: CGRect(x: 0, y: 0, width: image.width, height: Int(CGFloat(image.width) * $0 / width))) }
+    return Image(decorative: shown ?? image, scale: scale)
 }
 
 /// On the Lock Screen, and in StandBy, where it fills the whole screen: the title over its own picture, and how far it is.
 private struct Card: View {
     @Environment(\.isActivityFullscreen) private var isWhole
     @Environment(\.isLuminanceReduced) private var isDim
+    @Environment(\.displayScale) private var scale
     let state: DownloadStatus.ContentState
     let isOld: Bool
 
     var body: some View {
-        let art = picture(state.art, 408), isLate = state.isLate(isOld: isOld)
+        let art = picture(state.art, 424, isWhole ? 190 : 148, scale: scale), isLate = state.isLate(isOld: isOld)
         VStack(alignment: .leading, spacing: 0) {
             if art != nil { Spacer(minLength: 0) }
             name
             if state.share != nil, !isLate { Bar(state: state).padding(.top, 12) }
             HStack(spacing: 12) {
-                Text(state.detail(isOld: isOld)).font(text(15, .medium)).foregroundStyle(ink.opacity(0.8))
+                Text(state.detail(isOld: isOld)).font(text(15, .medium)).foregroundStyle(ink.opacity(0.8)).minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
-                TimeLeft(state: state, isLate: isLate)
+                TimeLeft(state: state, isLate: isLate).layoutPriority(1)
             }
             .lineLimit(1)
             .padding(.top, 8)
@@ -90,23 +95,41 @@ private struct Card: View {
     private var shade: [Gradient.Stop] { [(0, 0.08), (0.22, 0.14), (0.5, 0.46), (0.76, 0.8), (1, 0.9)].map { .init(color: .black.opacity($0.1), location: $0.0) } }
 
     @ViewBuilder private var name: some View {
-        if let logo = picture(state.logo, 200) { logo.resizable().aspectRatio(contentMode: .fit).frame(maxWidth: 190, maxHeight: 44, alignment: .bottomLeading).accessibilityLabel(state.title) }
+        if let logo = picture(state.logo, 190, scale: scale) { logo.resizable().aspectRatio(contentMode: .fit).frame(maxWidth: 190, maxHeight: 44, alignment: .bottomLeading).accessibilityLabel(state.title) }
         else { Text(state.title).font(text(26, .semibold)).tracking(-0.8).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.7) }
     }
 }
 
 /// Goes down by itself while the app is asleep.
 private struct TimeLeft: View {
+    @Environment(\.isLuminanceReduced) private var isDim
     let state: DownloadStatus.ContentState
     let isLate: Bool
 
     var body: some View {
         if let ends = state.ends, !isLate {
-            // The last minute counts as one. Some kinds of English have "12 mins", and the app says "12 min".
-            Text("\(Text(.dateRange(endingAt: ends + 59), format: .components(style: .abbreviated, fields: [.hour, .minute]))) left")
-                .environment(\.locale, Locale(identifier: "en"))
-                .font(text(15, .semibold)).monospacedDigit().foregroundStyle(ink).lineLimit(1)
+            Group {
+                // The dimmed screen has dashes for any time that goes down.
+                if isDim { Text("Done at \(ends.formatted(date: .omitted, time: .shortened))") }
+                else {
+                    // A time that goes down takes all the room there is, so it gets what it needs at most.
+                    Text(widest(ends)).hidden().overlay {
+                        // The last minute counts as one. Some kinds of English have "12 mins", and the app says "12 min".
+                        Text("\(Text(.dateRange(endingAt: ends + 59), format: .components(style: .abbreviated, fields: [.hour, .minute]))) left")
+                            .environment(\.locale, Locale(identifier: "en"))
+                            .multilineTextAlignment(.trailing)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .padding(.leading, -4)
+                    }
+                }
+            }
+            .font(text(15, .semibold)).monospacedDigit().foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.8)
         }
+    }
+
+    private func widest(_ ends: Date) -> String {
+        let minutes = Int(max(0, ends.timeIntervalSinceNow) + 59) / 60
+        return minutes < 60 ? "\(minutes) min left" : "\(minutes / 60) hr, 59 min left"
     }
 }
 
@@ -121,11 +144,12 @@ private struct Bar: View {
 }
 
 private struct Thumbnail: View {
+    @Environment(\.displayScale) private var scale
     let state: DownloadStatus.ContentState
     let width: CGFloat, height: CGFloat, radius: CGFloat
 
     var body: some View {
-        if let art = picture(state.art, width) {
+        if let art = picture(state.art, width, height, scale: scale) {
             Color.black.overlay(alignment: .top) { art.resizable().aspectRatio(contentMode: .fill) }
                 .frame(width: width, height: height).clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         } else { Image("Mark").resizable().frame(width: height, height: height).clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous)) }
