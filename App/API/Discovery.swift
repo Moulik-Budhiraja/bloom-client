@@ -91,20 +91,24 @@ enum Discovery {
         return result
     }
 
-    /// Asks every address at once and settles on the earliest in the list that answers. One that answers late or never holds the others up for a moment at most.
     static func reach(_ urls: [URL], patience: Double = 1.5, accepts: @escaping @Sendable (PublicInfo) -> Bool = { _ in true }) async throws -> (info: PublicInfo, url: URL) {
-        enum Event: Sendable { case answer(Int, PublicInfo), failure(Int, any Error), patienceOver }
-        return try await withThrowingTaskGroup(of: Event.self) { group in
+        try await first(of: urls, patience: patience) { url in
+            let info = try await JellyfinClient.publicInfo(at: url)
+            guard accepts(info) else { throw JellyfinError.notJellyfin }
+            return info
+        }
+    }
+
+    private enum Reply<Answer: Sendable>: Sendable { case answer(Int, Answer), failure(Int, any Error), patienceOver }
+
+    /// Asks every address at once and settles on the earliest in the list that answers. One that answers late or never holds the others up for a moment at most.
+    static func first<Answer: Sendable>(of urls: [URL], patience: Double = 1.5, ask: @escaping @Sendable (URL) async throws -> Answer) async throws -> (info: Answer, url: URL) {
+        return try await withThrowingTaskGroup(of: Reply<Answer>.self) { group in
             defer { group.cancelAll() }
             for (index, url) in urls.enumerated() {
-                group.addTask {
-                    do {
-                        let info = try await JellyfinClient.publicInfo(at: url)
-                        return accepts(info) ? .answer(index, info) : .failure(index, JellyfinError.notJellyfin)
-                    } catch { return .failure(index, error) }
-                }
+                group.addTask { do { return .answer(index, try await ask(url)) } catch { return .failure(index, error) } }
             }
-            var waiting = Set(urls.indices), best: (index: Int, info: PublicInfo)?, problem: (any Error)?
+            var waiting = Set(urls.indices), best: (index: Int, info: Answer)?, problem: (any Error)?
             while let event = try await group.next() {
                 switch event {
                 case .answer(let index, let info):
@@ -114,7 +118,7 @@ enum Discovery {
                 case .failure(let index, let error):
                     waiting.remove(index)
                     // The most telling reason: something else answered, or the system stood in the way.
-                    let rank: (any Error) -> Int = { switch $0 as? JellyfinError { case .blocked: 2; case .notJellyfin: 1; default: 0 } }
+                    let rank: (any Error) -> Int = { switch $0 as? JellyfinError { case .blocked: 2; case .notJellyfin: 1; default: $0 as? SeerrError == .notSeerr ? 1 : 0 } }
                     if problem.map({ rank(error) > rank($0) }) ?? true { problem = error }
                 case .patienceOver:
                     if let best { return (best.info, urls[best.index]) }

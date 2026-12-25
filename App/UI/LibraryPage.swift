@@ -174,6 +174,7 @@ struct LibraryPage: View {
 
     private struct Key: Hashable { var id: String; var options: String; var tab: String; var revision: Int; var ready: Bool }
     private var account: String { model.accounts.current?.id ?? "" }
+    private var tabKey: String { account + "/" + library.id }
     private var loadKey: Key { Key(id: library.id, options: "\(options.query.sorted { $0.key < $1.key })", tab: tab.rawValue, revision: model.revision, ready: isReady) }
 
     var body: some View {
@@ -194,6 +195,7 @@ struct LibraryPage: View {
                 .padding(.top, metrics.bar).padding(.bottom, metrics.isCompact ? model.footerHeight : 0)
             }
         }
+        .onAppear { if isMusic { tab = model.preferences.lastTab[tabKey].flatMap(MusicTab.init) ?? tab } }
         .task(id: library.id) {
             options = model.preferences.libraryOptions(key ?? library.id, account: account) ?? .usual(for: library)
             showNewest()
@@ -201,9 +203,14 @@ struct LibraryPage: View {
             await loadFilters()
         }
         .onChange(of: model.newestFirst) { if isReady { showNewest() } }
+        .unfolds(showsFilters) { toggleFilters() }
         .task(id: loadKey) { await load() }
         .onChange(of: options) { _, new in if isReady, new != passing { model.preferences.setLibraryOptions(new, key ?? library.id, account: account) } }
-        .onChange(of: tab) { _, _ in Task { await loadFilters() } }
+        .onChange(of: tab) { _, new in
+            guard isReady else { return }
+            model.preferences.lastTab[tabKey] = new.rawValue
+            Task { await loadFilters() }
+        }
     }
 
     private func showNewest() {
@@ -483,67 +490,111 @@ struct FilterPanel: View {
 // MARK: - Search
 
 struct SearchPage: View {
+    typealias Group = (title: String, items: [Item])
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     @Environment(\.isActivePage) private var isActive
     @State private var text = ""
-    @State private var results: [(title: String, items: [Item])] = []
-    @State private var suggestions = Loaded<[Item]>(PageRequest.suggestions(user: PageStore.shared.user).key)
+    @State private var scope = SearchScope.library
+    @State private var results: [Group] = []
+    /// What was found in either of them, for going back and forth.
+    @State private var kept: [SearchScope: (words: String, results: [Group])] = [:]
     /// Every film and show, so that the first results are there while the server is still searching.
     @State private var titles = Loaded<[Item]>(PageRequest.titles(user: PageStore.shared.user).key)
-    @State private var searched = ""
+    @State private var searched: Search?
+    @State private var failure: String?
     @FocusState private var focused: Bool
-    private var isBlank: Bool { text.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var words: String { text.trimmingCharacters(in: .whitespaces) }
+    private struct Search: Equatable { let words: String; let scope: SearchScope; let isOn: Bool }
+    private var wanted: Search { Search(words: words, scope: scope, isOn: scope == .library || model.requests.isOn) }
 
     var body: some View {
         PageScroll {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
-                HStack(spacing: 0) {
-                    TextField("", text: $text, prompt: Text("Search").foregroundStyle(Theme.ink.opacity(0.32)))
-                        .textFieldStyle(.plain).font(.ui(min(64, max(34, metrics.width * 0.036)), 620)).foregroundStyle(Theme.ink).tint(Theme.ink)
-                        .focused($focused)
-                        .autocorrectionDisabled().submitLabel(.search)
-                        .onSubmit(submit)
-                    if !Platform.isMac, !text.isEmpty { IconButton("xmark", "Clear", size: 18) { text = ""; focused = true }.padding(.trailing, -10) }
+                VStack(alignment: .leading, spacing: metrics.isCompact ? 4 : 8) {
+                    field
+                    HStack(spacing: 0) { ForEach(SearchScope.allCases, id: \.self) { option in TextOption(title: option.rawValue, isOn: scope == option, size: metrics.heading, dim: 0.5) { choose(option) } } }.padding(.leading, metrics.margin - 11)
                 }
-                .frame(minHeight: 44).padding(.horizontal, metrics.margin)
                 // On a phone it takes the line where the other places have their title.
                 .padding(.top, model.usesTabs ? -62 : 0)
-                if isBlank {
-                    let recent = model.remembered.memory.recent.prefix(metrics.isCompact ? 8 : Memory.mostRecent)
-                    if !recent.isEmpty { RecentList(entries: Array(recent)) { text = $0 }.padding(.horizontal, metrics.margin).transition(.opacity) }
-                    if let suggestions = suggestions.value, !suggestions.isEmpty {
-                        if !recent.isEmpty { RowTitle("Suggested").padding(.horizontal, metrics.margin).padding(.bottom, 18 - metrics.rowSpacing) }
-                        CardGrid(width: metrics.poster, ids: suggestions.map(\.id)) { index in Card(item: suggestions[index], shape: .poster, opened: { note(suggestions[index]) }) }.padding(.horizontal, metrics.margin)
-                    }
-                } else {
-                    ForEach(results, id: \.title) { group in
-                        let shape: Artwork.Shape = group.title == "Episodes" || group.title == "Videos" || group.title == "On TV" ? .wide : ["Albums", "Artists", "Songs", "Playlists", "Channels"].contains(group.title) ? .square : .poster
-                        let width = group.title == "People" ? metrics.person : metrics.card(shape)
-                        Row(data: group.items, cellWidth: width, label: { RowTitle(group.title) }) { item in
-                            item.isProgram ? .program(item, width: width, model) : Card(item: item, shape: shape, width: width, plays: item.type == "Episode" || item.isChannel, context: { item.isAudio ? [item] : [] }, opened: { note(item) })
-                        }
-                    }
-                    if results.isEmpty, searched == text { EmptyMessage(text: "Nothing found for “\(text)”.").padding(.horizontal, metrics.margin) }
-                }
+                if !words.isEmpty, wanted.isOn { found } else if scope == .everything { EverythingRows().transition(.opacity) } else { library.transition(.opacity) }
             }
-            .animation(Motion.arrive, value: isBlank)
+            .animation(Motion.arrive, value: words.isEmpty)
         }
         .task(id: isActive) { if isActive, !model.usesTabs { try? await Task.sleep(for: .milliseconds(150)); focused = true } }
         .onChange(of: model.topRequests) { if isActive, model.usesTabs { focused = true } }
-        // Otherwise the keyboard comes back up along with the page.
-        .onChange(of: isActive) { if isActive { model.remembered.refresh() } else { focused = false } }
+        .onChange(of: isActive, initial: true) {
+            model.requests.look(isActive)
+            // Otherwise the keyboard comes back up along with the page.
+            if isActive { model.remembered.refresh() } else { focused = false }
+        }
+        .onDisappear { model.requests.look(false) }
         .task {
             guard let client = model.client else { return }
-            let request = PageRequest.suggestions(user: client.userID)
-            await suggestions.load(request.key, unlessYoungerThan: 60, stays: true) { try await request.fetch(client) }
             await titles.load(.titles(user: client.userID), from: client)
         }
-        .task(id: text) { await search() }
+        .task(id: "\(model.revision) \(isActive)") { if isActive { await model.requests.prepare() } }
+        .task(id: isActive && scope == .everything && !model.requests.open.isEmpty) { if isActive, scope == .everything, !model.requests.open.isEmpty { await model.requests.follow() } }
+        .task(id: wanted) { await search() }
+    }
+
+    private var field: some View {
+        HStack(spacing: 0) {
+            TextField("", text: $text, prompt: Text("Search").foregroundStyle(Theme.ink.opacity(0.32)))
+                .textFieldStyle(.plain).font(.ui(min(64, max(34, metrics.width * 0.036)), 620)).foregroundStyle(Theme.ink).tint(Theme.ink)
+                .focused($focused)
+                .autocorrectionDisabled().submitLabel(.search)
+                .onSubmit(submit)
+            if !Platform.isMac, !text.isEmpty { IconButton("xmark", "Clear", size: 18) { text = ""; focused = true }.padding(.trailing, -10) }
+        }
+        .frame(minHeight: 44).padding(.horizontal, metrics.margin)
+    }
+
+    // MARK: Before anything is typed
+
+    private var library: some View {
+        VStack(alignment: .leading, spacing: metrics.rowSpacing) {
+            let recent = model.remembered.memory.recent.prefix(metrics.isCompact ? 8 : Memory.mostRecent), suggested = model.requests.current(model.requests.suggested)
+            if !recent.isEmpty { RecentList(entries: Array(recent)) { text = $0 }.padding(.horizontal, metrics.margin).transition(.opacity) }
+            if !suggested.isEmpty {
+                VStack(alignment: .leading, spacing: 18) {
+                    RowTitle("Suggested")
+                    CardGrid(width: metrics.poster, ids: suggested.map(\.id)) { index in Card(item: suggested[index], shape: .poster, opened: { note(suggested[index]) }) }
+                }
+                .padding(.horizontal, metrics.margin)
+            }
+        }
+    }
+
+    // MARK: Results
+
+    @ViewBuilder private var found: some View {
+        ForEach(results, id: \.title) { group in
+            let shape: Artwork.Shape = group.title == "Episodes" || group.title == "Videos" || group.title == "On TV" ? .wide : ["Albums", "Artists", "Songs", "Playlists", "Channels"].contains(group.title) ? .square : .poster
+            let isPeople = group.title == "People", width = isPeople ? metrics.person : metrics.card(shape)
+            Row(data: group.items.map(model.requests.resolve), cellWidth: width, label: { RowTitle(group.title) }) { item in
+                item.isProgram ? .program(item, width: width, model) : Card(item: item, shape: shape, width: width, plays: item.type == "Episode" || item.isChannel, context: { item.isAudio ? [item] : [] }, opened: { note(item) }, isFromTop: isPeople, isNamed: isPeople, hasMenu: !(isPeople && item.isListed))
+            }
+        }
+        if results.isEmpty, searched == wanted {
+            // Not having it is the reason to look further.
+            if let failure { EmptyMessage(text: failure).padding(.horizontal, metrics.margin) }
+            else if scope == .library { EmptyMessage(text: "“\(words)” isn't in your library.", button: "Search everything") { choose(.everything) }.padding(.horizontal, metrics.margin) }
+            else { EmptyMessage(text: "Nothing found for “\(words)”.").padding(.horizontal, metrics.margin) }
+        }
+    }
+
+    private func choose(_ new: SearchScope) {
+        guard new != scope else { return }
+        model.requests.look(isActive)
+        withAnimation(Motion.arrive) {
+            kept[scope] = (words, results)
+            scope = new
+            results = kept[new].flatMap { $0.words == words ? $0.results : nil } ?? []
+        }
     }
 
     private func submit() {
-        let words = text.trimmingCharacters(in: .whitespaces)
         if !Platform.isMac {
             focused = false
             if !words.isEmpty, !results.isEmpty { model.remembered.change { $0.add(.init(words: words)) } }
@@ -553,9 +604,10 @@ struct SearchPage: View {
         }
     }
 
-    /// Keeps what was opened, which says more than the words that led to it.
+    /// Keeps what was opened, which says more than the words that led to it. What isn't in the library can't be looked up by its ID later, so there the words have to do.
     private func note(_ item: Item) {
-        let words = text.trimmingCharacters(in: .whitespaces)
+        let item = model.requests.resolve(item), words = words
+        if item.isListed { if !words.isEmpty { model.remembered.change { $0.add(.init(words: words)) } }; return }
         model.remembered.change { $0.add(.init(item), replacing: words) }
     }
 
@@ -573,33 +625,57 @@ struct SearchPage: View {
     }
 
     private func search() async {
-        let term = text.trimmingCharacters(in: .whitespaces)
+        let search = wanted, term = search.words
         guard !term.isEmpty, let client = model.client else { return results = [] }
+        if search.scope == .everything { return await searchEverything(search) }
         let known = Self.matches(term, in: titles.value ?? [])
         if !known.isEmpty { withAnimation(Motion.arrive) { results = known } }
         try? await Task.sleep(for: .milliseconds(180))
         guard !Task.isCancelled else { return }
         let groups = [("Movies", "Movie"), ("Shows", "Series"), ("Episodes", "Episode"), ("Collections", "BoxSet"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"),
                       ("Songs", "Audio"), ("Playlists", "Playlist"), ("Books", "Book,AudioBook"), ("On TV", "LiveTvProgram"), ("Channels", "LiveTvChannel")]
-        let found = await withTaskGroup(of: (Int, String, [Item]).self) { group in
+        let answers = await withTaskGroup(of: (Int, String, [Item]?).self) { group in
             for (index, entry) in groups.enumerated() {
                 group.addTask {
                     let items = try? await client.items(["searchTerm": term, "includeItemTypes": entry.1, "recursive": "true", "limit": "24", "enableTotalRecordCount": "false", "minEndDate": entry.1 == "LiveTvProgram" ? isoString(.now) : nil, "sortBy": entry.1 == "LiveTvProgram" ? "StartDate" : nil, "fields": entry.1 == "LiveTvProgram" ? "ChannelInfo,PrimaryImageAspectRatio" : nil]).items
-                    return (index, entry.0, items ?? [])
+                    return (index, entry.0, items)
                 }
             }
-            group.addTask { (20, "People", (try? await client.people(search: term)) ?? []) }
-            group.addTask { (6, "Artists", (try? await client.artists(parent: nil, albumArtistsOnly: false, query: ["searchTerm": term, "limit": "12"]).items) ?? []) }
-            var all: [(Int, String, [Item])] = []
-            for await entry in group where !entry.2.isEmpty { all.append(entry) }
+            group.addTask { (20, "People", try? await client.people(search: term)) }
+            group.addTask { (6, "Artists", try? await client.artists(parent: nil, albumArtistsOnly: false, query: ["searchTerm": term, "limit": "12"]).items) }
+            var all: [(Int, String, [Item]?)] = []
+            for await entry in group { all.append(entry) }
             return all.sorted { $0.0 < $1.0 }
         }
         guard !Task.isCancelled else { return }
+        // What the app remembers of the library is all there is while the server can't be reached.
+        if answers.allSatisfy({ $0.2 == nil }) {
+            withAnimation(Motion.arrive) { results = known; failure = "Can't reach \(model.accounts.current?.serverName ?? "the server")."; searched = search }
+            return
+        }
+        let found = answers.compactMap { answer in answer.2.flatMap { $0.isEmpty ? nil : (answer.0, answer.1, $0) } }
         // A group with an exact match goes first.
         let exact = found.first { $0.2.contains { $0.title.localizedCaseInsensitiveCompare(term) == .orderedSame } }
         withAnimation(Motion.arrive) {
             results = ([exact].compactMap { $0 } + found.filter { $0.1 != exact?.1 }).map { ($0.1, $0.2) }
-            searched = text
+            failure = nil; searched = search
+        }
+    }
+
+    private func searchEverything(_ search: Search) async {
+        guard let seerr = model.requests.client, search.isOn else { return }
+        try? await Task.sleep(for: .milliseconds(180))
+        guard !Task.isCancelled else { return }
+        do {
+            async let ready: Void = model.requests.loadLibrary()
+            let found = try await seerr.everything(search.words)
+            await ready
+            guard !Task.isCancelled else { return }
+            model.requests.learn(found.found)
+            withAnimation(Motion.arrive) { failure = nil; results = found.groups; searched = search }
+        } catch {
+            guard !Task.isCancelled else { return }
+            withAnimation(Motion.arrive) { failure = error.localizedDescription; results = []; searched = search }
         }
     }
 }

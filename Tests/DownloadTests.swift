@@ -120,8 +120,10 @@ final class DownloadTests: XCTestCase {
         let home = try server(stuck: true), away = try server(stuck: false), downloads = Downloads(folder: folder)
         downloads.account = "one"
         downloads.add([Item(id: "e1")], client: client(home, "11111111"))
-        let hasBegun = await eventually { (downloads.progress(for: "e1") ?? 0) > 0.2 }
+        // How far it got isn't always told when nothing more comes. What the other address is asked for shows it.
+        let hasBegun = await eventually { home.requests(to: "/Items/e1/Download").count == 1 }
         XCTAssertTrue(hasBegun)
+        try await Task.sleep(for: .milliseconds(500))
         // The other address can have a path of its own.
         let other = JellyfinClient(base: away.url.appending(path: "jellyfin"), token: "t", userID: "11111111", version: "12.4.0")
         downloads.connect(other)

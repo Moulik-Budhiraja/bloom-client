@@ -26,6 +26,29 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(artist.subtitle, "1965")
     }
 
+    /// Each name in a song's line leads to its own page. When the lists don't agree with the line, all of it leads to the first artist.
+    func testArtistsOfASongLeadToTheirPages() throws {
+        func names(_ json: String) throws -> [String] { try decodeJSON(Item.self, from: Data(json.utf8)).linkedArtists.map { "\($0.name ?? "")=\($0.id ?? "")" } }
+        XCTAssertEqual(try names(#"{"Id":"1","Artists":["A","B"],"ArtistItems":[{"Name":"A","Id":"a"},{"Name":"B","Id":"b"}],"AlbumArtists":[{"Name":"C","Id":"c"}]}"#), ["A=a", "B=b"])
+        XCTAssertEqual(try names(#"{"Id":"1","AlbumArtist":"C","ArtistItems":[],"AlbumArtists":[{"Name":"C","Id":"c"}]}"#), ["C=c"])
+        XCTAssertEqual(try names(#"{"Id":"1","Artists":["A feat. B"],"ArtistItems":[{"Name":"A","Id":"a"},{"Name":"B","Id":"b"}]}"#), ["A feat. B=a"])
+        XCTAssertEqual(try names(#"{"Id":"1","Artists":["A"]}"#), [])
+        XCTAssertEqual(try names(#"{"Id":"1","ArtistItems":[{"Name":"A","Id":"a"}]}"#), [])
+    }
+
+    @MainActor func testAStudioShowsWhatItMade() {
+        let studio = GenrePage.query(Item(id: "s", name: "A24", type: "Studio"), in: nil), genre = GenrePage.query(Item(id: "g", name: "Drama", type: "Genre"), in: nil)
+        XCTAssertEqual(studio["studioIds"], "s")
+        XCTAssertNil(studio["genreIds"] ?? nil)
+        XCTAssertEqual(studio["includeItemTypes"], "Movie,Series")
+        XCTAssertEqual(genre["genreIds"], "g")
+        XCTAssertNil(genre["studioIds"] ?? nil)
+        XCTAssertEqual(GenrePage.query(Item(id: "m", name: "Jazz", type: "MusicGenre"), in: nil)["includeItemTypes"], "MusicAlbum")
+        let model = AppModel(defaults: UserDefaults(suiteName: "tests.studio")!)
+        model.open(id: "s", name: "A24", type: "Studio")
+        XCTAssertEqual(model.page.route, .genre(Item(id: "s", name: "A24", type: "Studio"), library: nil))
+    }
+
     func testEpisodeCodes() throws {
         XCTAssertEqual(try item(#"{"Id":"1","Type":"Episode","ParentIndexNumber":2,"IndexNumber":5}"#).episodeCode, "S2 E5")
         XCTAssertEqual(try item(#"{"Id":"1","Type":"Episode","ParentIndexNumber":2,"IndexNumber":5,"IndexNumberEnd":6}"#).episodeCode, "S2 E5–6")
@@ -378,6 +401,7 @@ final class SettingsTests: XCTestCase {
         var settings = Settings()
         settings.cardSize = 130; settings.textSize = 90; settings.showsNames = false; settings.showsWatchedMarks = false; settings.showsLogos = false
         settings.controlsSeconds = 6; settings.slidesLevels = false; settings.holdSpeed = 3; settings.subtitleOpacity = 70; settings.subtitleSize = 40
+        settings.lastLibrary = ["one": "films"]; settings.lastTab = ["one/music": "Artists", "one/tv": "Guide"]
         XCTAssertEqual(try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(settings)), settings)
     }
 

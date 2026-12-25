@@ -3,7 +3,7 @@ import Network
 import SwiftUI
 
 enum Route: Hashable {
-    case home, search, favorites, downloads, settings
+    case home, search, favorites, downloads, requests, settings
     case library(Item)
     case detail(Item)
     case collection(Item)
@@ -32,8 +32,6 @@ struct ItemAction: Identifiable {
     var id: String { title }
 }
 
-enum BarMenu: Equatable { case account, devices, together }
-
 /// A question or a message, shown as a line at the foot of the window.
 struct Notice: Identifiable {
     struct Answer: Identifiable { var title: String; var run: @MainActor () -> Void; var id: String { title } }
@@ -43,6 +41,8 @@ struct Notice: Identifiable {
     /// Asks for a line of text when set.
     var placeholder: String?
     var isSecret = false
+    /// Takes what was typed as it is, also spaces and nothing at all. An account doesn't have to have a password.
+    var isExact = false
     var submit: (@MainActor (String) -> Void)?
 }
 
@@ -53,6 +53,7 @@ final class AppModel {
     let playback: PlaybackManager
     let devices: Devices
     let remembered: Remembered
+    let requests: Requests
 
     var libraries: [Item] = []
     private(set) var stack: [Page] = [Page(route: .home)]
@@ -84,7 +85,6 @@ final class AppModel {
     /// The library that's about to be shown with its newest first.
     var newestFirst: String?
 
-    var barMenu: BarMenu?
     var notice: Notice?
     /// Set while someone picks how big a download may be.
     var sizes: SizeChoice?
@@ -95,6 +95,8 @@ final class AppModel {
     /// Whether anything of the window's own is in the corner of the bar.
     var isFullScreen = !Platform.isMac
     var photo: PhotoShow?
+    /// A picture that was clicked on its page, for as long as it's away from there.
+    var enlarged: Enlarged?
     var book: Item?
     /// The page or chapter that's open in the reader, and how many there are.
     var bookPlace = 0
@@ -105,6 +107,12 @@ final class AppModel {
     static func savedPlace(_ item: Item) -> Int { UserDefaults.standard.integer(forKey: "book/" + item.id) }
     /// A trailer that lives on the web.
     var trailer: URL?
+    #if os(macOS)
+    /// What's open on the page in front, the last one opened at the end.
+    @ObservationIgnored var unfolded: [Unfolded] = []
+    /// Something on the page in front, whose scroll view the keys move.
+    @ObservationIgnored weak var scrolled: NSView?
+    #endif
     @ObservationIgnored let themes = Themes()
     @ObservationIgnored private(set) lazy var prefetcher = Prefetcher(self)
     /// Items chosen with ⌘-click.
@@ -114,6 +122,7 @@ final class AppModel {
     @ObservationIgnored private var networkTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
+    @ObservationIgnored private var hasNewTitles = false
     @ObservationIgnored private var openAccount: String?
     /// The account whose home page was read while the app started.
     @ObservationIgnored private var startedWith: String?
@@ -128,9 +137,11 @@ final class AppModel {
         playback = PlaybackManager(preferences: preferences)
         devices = Devices()
         remembered = Remembered(defaults: defaults)
+        requests = Requests(defaults: defaults)
         playback.onStart = { [weak self] in self?.started($0) }
         playback.onLibraryChange = { [weak self] in self?.libraryChanged() }
         devices.model = self
+        requests.model = self
         ImageLoader.screen = Platform.longestSide
         network.pathUpdateHandler = { [weak self] path in
             let isMetered = path.isExpensive || path.isConstrained
@@ -169,6 +180,7 @@ final class AppModel {
             guard !Task.isCancelled else { return }
             await refreshAddress()
             guard !Task.isCancelled else { return }
+            requests.use(client, account: accounts.current)
             playback.use(client)
             prefetcher.again()
             if isOffline { libraryChanged() }
@@ -182,7 +194,7 @@ final class AppModel {
     }
 
     var client: JellyfinClient? { accounts.client }
-    var page: Page { stack[stack.count - 1] }
+    var page: Page { _ = moves; return stack[stack.count - 1] }
     var canGoBack: Bool { stack.count > 1 }
     /// The bar already says where you are on its own places, and an arrow there would push them all aside.
     var showsBack: Bool {
@@ -211,6 +223,7 @@ final class AppModel {
         socket = nil
         playback.use(client)
         remembered.use(client, account: accounts.current?.id)
+        requests.use(client, account: accounts.current)
         if let id = accounts.current?.id, id == openAccount {
             await loadAccount()
             if !Task.isCancelled { revision += 1 }
@@ -229,7 +242,7 @@ final class AppModel {
         }
         PageStore.shared.clear()
         prefetcher.reset()
-        devices.disconnect()
+        devices.forget()
         Downloads.shared.account = accounts.current?.id
         isOffline = false
         libraries = []
@@ -237,12 +250,13 @@ final class AppModel {
         collections = []
         userData = [:]
         withdrawn = []
-        selection = []
         user = nil
-        barMenu = nil
-        stack = [Page(route: .home)]
-        parked = [:]
-        tab = .home
+        move(nil) {
+            leavePage()
+            stack = [Page(route: .home)]
+            parked = [:]
+            tab = .home
+        }
         if let landing { self.landing = nil; jump(to: landing) }
         guard let account = accounts.current else { return }
         if let saved: [Item] = await DiskCache.shared.read("views/" + account.id) { withAnimation(Motion.arrive) { libraries = saved } }
@@ -250,18 +264,22 @@ final class AppModel {
     }
 
     private func loadAccount() async {
-        guard let client, let account = accounts.current else { return }
+        guard let client else { return }
         await loadLibraries()
         guard self.client === client else { return }
-        user = try? await client.me()
-        if let user {
-            var changed = account
-            changed.userName = user.name ?? account.userName
-            changed.userImageTag = user.primaryImageTag
-            if changed != accounts.current { accounts.update(changed) }
-        }
+        await loadUser()
+        guard self.client === client else { return }
         connect(client)
         await loadLists()
+    }
+
+    /// Whoever was there before stays when the server can't say.
+    private func loadUser() async {
+        guard let client, let found = try? await client.me(), self.client === client, var account = accounts.current else { return }
+        user = found
+        account.userName = found.name ?? account.userName
+        account.userImageTag = found.primaryImageTag
+        if account != accounts.current { accounts.update(account) }
     }
 
     func loadLibraries() async {
@@ -299,26 +317,54 @@ final class AppModel {
 
     // MARK: Moving around
 
+    /// Whether the page that's open now came with a movement, and wasn't just there.
+    @ObservationIgnored private(set) var movesPages = false
+
+    /// Counts what `animate` has done. Whoever asks for the page also looks at this, so the window always does.
+    private var moves = 0
+
+    /// When something has just changed without an animation, SwiftUI draws in the middle of the first change that comes with one. It still sees the value from before, and never
+    /// hears that there's a new one. So a number that nobody sees goes first, and everything after that is noticed.
+    private func animate(_ animation: Animation?, _ change: () -> Void) {
+        var transaction = Transaction(animation: animation)
+        transaction.disablesAnimations = animation == nil
+        withTransaction(transaction) { moves += 1; change() }
+    }
+
+    /// Changes which page is open, together with everything that changes along with it.
+    private func move(_ animation: Animation?, _ change: () -> Void) {
+        movesPages = animation != nil
+        animate(animation, change)
+    }
+
+    /// What belongs to the page that's being left.
+    private func leavePage() { enlarged = nil; selection = []; hasBrightArt = false }
+
     func open(_ route: Route) {
         guard page.route != route else { return }
-        sizes = nil
         Stopwatch.begin("open")
         // Before the page goes, or the keyboard comes back along with it.
         if !Platform.isMac { Platform.endEditing() }
-        barMenu = nil
-        selection = []
-        hasBrightArt = false
-        withAnimation(turning) { stack.append(Page(route: route)); barGlass = 0 }
+        move(turning) {
+            sizes = nil
+            requests.seasons = nil
+            leavePage()
+            barGlass = 0
+            stack.append(Page(route: route))
+        }
     }
 
     func back() {
+        if let enlarged, !enlarged.isLeaving { return shrink() }
         if sizes != nil { return closeSizes() }
-        if barMenu != nil { return closeBarMenu() }
+        if requests.seasons != nil { return requests.closeSeasons() }
         if !selection.isEmpty { return selection = [] }
         guard canGoBack else { return }
-        hasBrightArt = false
-        withAnimation(turning) { _ = stack.removeLast() }
+        move(turning) { leavePage(); stack.removeLast() }
     }
+
+    /// Sends the picture that's enlarged back into its place.
+    func shrink() { enlarged?.isLeaving = true }
 
     /// How pages change places: they slide on a phone and fade everywhere else.
     private var turning: Animation { usesTabs ? .spring(response: 0.3, dampingFraction: 1) : Motion.turn }
@@ -335,27 +381,26 @@ final class AppModel {
     /// The page has already been swiped away by hand.
     func finishSwipe() {
         guard canGoBack else { return }
-        hasBrightArt = false
-        var still = Transaction()
-        still.disablesAnimations = true
-        withTransaction(still) { _ = stack.removeLast() }
+        move(nil) { hasBrightArt = false; stack.removeLast() }
     }
 
     func select(_ new: Tab) {
-        barMenu = nil
-        selection = []
-        if new == tab {
-            if canGoBack { withAnimation(turning) { stack = [stack[0]] } } else { topRequests += 1 }
-            return
-        }
-        var still = Transaction()
-        still.disablesAnimations = true
-        withTransaction(still) {
-            hasBrightArt = false
-            parked[tab] = stack
-            stack = parked[new] ?? [Page(route: root(of: new))]
-            parked[new] = nil
-            tab = new
+        if new != tab { go(to: new) } else if canGoBack { goToRoot() } else { leavePage(); topRequests += 1 }
+    }
+
+    private func goToRoot() { move(turning) { leavePage(); stack = [stack[0]] } }
+
+    /// Changes to another place, with the pages that were open there or only the one that's given.
+    private func go(to new: Tab, _ only: Page? = nil) {
+        move(nil) {
+            leavePage()
+            if new != tab {
+                parked[tab] = stack
+                stack = parked[new] ?? [Page(route: root(of: new))]
+                parked[new] = nil
+                tab = new
+            }
+            if let only { stack = [only] }
         }
     }
 
@@ -373,6 +418,7 @@ final class AppModel {
     /// Moves between the layout with a bar of places at the bottom and the one with it at the top, without losing the page that's open.
     func useTabs(_ on: Bool) {
         guard usesTabs != on else { return }
+        movesPages = false
         if on {
             guard stack.count > 1 else { return usesTabs = true }
             tab = switch stack[1].route {
@@ -392,9 +438,12 @@ final class AppModel {
 
     /// The page about the current song has nothing to show once the music is over or a video took its place.
     func leaveNowPlaying() {
-        for (tab, pages) in parked { parked[tab] = pages.filter { $0.route != .nowPlaying } }
-        guard stack.contains(where: { $0.route == .nowPlaying }) else { return }
-        withAnimation(turning) { stack.removeAll { $0.route == .nowPlaying } }
+        func isIt(_ page: Page) -> Bool { page.route == .nowPlaying }
+        guard stack.contains(where: isIt) || parked.values.contains(where: { $0.contains(where: isIt) }) else { return }
+        move(turning) {
+            for tab in parked.keys { parked[tab]?.removeAll(where: isIt) }
+            stack.removeAll(where: isIt)
+        }
     }
 
     /// Opens a library with its newest first, where the row of what was just added goes on.
@@ -406,11 +455,9 @@ final class AppModel {
     /// Goes straight to one of the places in the bar.
     func jump(to route: Route) {
         Stopwatch.begin("jump")
-        barMenu = nil
-        selection = []
-        hasBrightArt = false
         if usesTabs { return jumpInTabs(to: route) }
-        withAnimation(Motion.turn) {
+        move(Motion.turn) {
+            leavePage()
             barGlass = 0
             stack = route == .home ? [Page(route: .home)] : [stack.first { $0.route == .home } ?? Page(route: .home), Page(route: route)]
         }
@@ -418,31 +465,30 @@ final class AppModel {
 
     private func jumpInTabs(to route: Route) {
         switch route {
-        case .home:
-            if tab != .home { select(.home) }
-            if canGoBack { withAnimation(turning) { stack = [stack[0]] } }
+        case .home: if tab != .home { go(to: .home, parked[.home]?.first) } else if canGoBack { goToRoot() } else { leavePage() }
         case .search: select(.search)
-        case .downloads: if tab != .downloads { select(.downloads) }
+        case .downloads: if tab != .downloads { go(to: .downloads) } else { leavePage() }
         case .library, .liveTV, .favorites:
-            if tab != .library { select(.library) }
-            guard stack[0].route != route || canGoBack else { return }
+            // The one that's open there already keeps its place.
+            let before = (tab == .library ? stack : parked[.library])?.first
+            go(to: .library, before?.route == route ? before : Page(route: route))
             switch route {
             case .library(let item), .liveTV(let item): preferences.lastLibrary[accounts.current?.id ?? ""] = item.id
             default: break
             }
-            var still = Transaction()
-            still.disablesAnimations = true
-            withTransaction(still) { stack = [stack[0].route == route ? stack[0] : Page(route: route)] }
         default: open(route)
         }
     }
 
     func open(_ item: Item) {
+        // What came from Seerr may have arrived in the meantime.
+        let item = requests.resolve(item)
+        if let id = requests.place(of: item) { return open(id: id, name: item.title, type: item.type ?? "Movie") }
         switch item.type {
         case "MusicAlbum", "Playlist": open(.album(item))
         case "MusicArtist": open(.artist(item))
         case "Person": open(.person(item))
-        case "Genre", "MusicGenre": open(.genre(item, library: nil))
+        case "Genre", "MusicGenre", "Studio": open(.genre(item, library: nil))
         case "BoxSet": open(.collection(item))
         case "CollectionFolder", "UserView", "Folder", "PhotoAlbum", "AggregateFolder", "ManualPlaylistsFolder":
             open(item.collectionType == "livetv" ? .liveTV(item) : .library(item))
@@ -460,12 +506,6 @@ final class AppModel {
         guard let id else { return }
         open(Item(id: id, name: name, type: type))
     }
-
-    func toggleBarMenu(_ menu: BarMenu) {
-        withAnimation(.easeOut(duration: 0.22)) { barMenu = barMenu == menu ? nil : menu }
-    }
-
-    func closeBarMenu() { withAnimation(.easeOut(duration: 0.18)) { barMenu = nil } }
 
     // MARK: Playing
 
@@ -625,7 +665,9 @@ final class AppModel {
     }
 
     /// Reloads open pages soon. Changes arrive in bursts, so wait for a quiet moment.
-    func libraryChanged() {
+    /// - Parameter titles: whether something came or went, and it isn't only about what someone has watched.
+    func libraryChanged(titles: Bool = false) {
+        if titles { hasNewTitles = true }
         reloadTask?.cancel()
         reloadTask = Task {
             try? await Task.sleep(for: .milliseconds(400))
@@ -633,7 +675,9 @@ final class AppModel {
             revision += 1
             // The first playlist or collection adds a library of its own.
             await loadLibraries()
+            if user == nil, !isOffline { await loadUser() }
             await loadLists()
+            if hasNewTitles { hasNewTitles = false; await requests.libraryChanged() }
         }
     }
 
@@ -650,18 +694,18 @@ final class AppModel {
         }
     }
 
-    func ask(_ text: String, placeholder: String, secret: Bool = false, submit: @escaping @MainActor (String) -> Void) {
-        present(Notice(text: text, placeholder: placeholder, isSecret: secret, submit: submit))
+    func ask(_ text: String, placeholder: String, secret: Bool = false, isExact: Bool = false, submit: @escaping @MainActor (String) -> Void) {
+        present(Notice(text: text, placeholder: placeholder, isSecret: secret, isExact: isExact, submit: submit))
     }
 
     private func present(_ new: Notice) {
         noticeTask?.cancel()
-        withAnimation(.easeOut(duration: 0.25)) { notice = new }
+        animate(.easeOut(duration: 0.25)) { notice = new }
     }
 
     func dismissNotice() {
         noticeTask?.cancel()
-        withAnimation(.easeOut(duration: 0.25)) { notice = nil }
+        animate(.easeOut(duration: 0.25)) { notice = nil }
     }
 
     // MARK: What can be done to an item
@@ -669,6 +713,8 @@ final class AppModel {
     /// A card that plays when it's pressed (`plays`) has no other sure way to its page than its name.
     /// - Parameter extra: what only makes sense where the item is shown. It goes above the longer list of things that are always there.
     func actions(for item: Item, onPage: Bool = false, plays: Bool = false, extra: [ItemAction] = []) -> [ItemAction] {
+        let item = requests.resolve(item)
+        if item.isListed { return listedActions(for: item) + extra }
         var list: [ItemAction] = []
         let isMedia = item.isVideo || item.isAudio || item.isPlayableFolder
         if !onPage, isMedia || item.isChannel || item.isBook {
@@ -699,6 +745,9 @@ final class AppModel {
             if !item.isAudio, item.type != "MusicAlbum", item.type != "MusicArtist", item.type != "Playlist" {
                 list.append(ItemAction(title: item.isBook ? (played ? "Mark as unread" : "Mark as read") : played ? "Mark as unwatched" : "Mark as watched") { self.setPlayed(!played, item) })
             }
+        }
+        if item.type == "Series", requests.isOn, let known = item.titleID == nil ? requests.copies[item.id] : item, known.titleID != nil {
+            list.append(ItemAction(title: "Request more seasons…") { self.requests.request(known) })
         }
         list += extra
         if !onPage {
@@ -757,7 +806,7 @@ final class AppModel {
             guard self.client === client else { return }
             guard let choice = SizeChoice(all, free: Downloads.shared.free) else { return start(all, size: nil) }
             dismissNotice()
-            withAnimation(.easeOut(duration: 0.25)) { sizes = choice }
+            animate(.easeOut(duration: 0.25)) { sizes = choice }
         }
     }
 
@@ -767,7 +816,7 @@ final class AppModel {
         start(choice.items, size: option.size)
     }
 
-    func closeSizes() { withAnimation(.easeOut(duration: 0.2)) { sizes = nil } }
+    func closeSizes() { animate(.easeOut(duration: 0.2)) { sizes = nil } }
 
     private func start(_ items: [Item], size: DownloadSize?) {
         guard let client else { return }
@@ -843,7 +892,7 @@ final class AppModel {
                     for item in items { do { try await self.client?.delete(item.id) } catch { failed += 1 } }
                     self.selection = []
                     if case let .detail(open) = self.page.route, items.contains(where: { $0.id == open.id }) { self.back() }
-                    self.libraryChanged()
+                    self.libraryChanged(titles: true)
                     self.show(failed == 0 ? "Deleted" : "The server didn't delete \(failed == items.count ? "that" : "\(failed) of them").")
                 }
             },
@@ -884,7 +933,7 @@ final class AppModel {
             if !playback.showsPlayer { libraryChanged() }
         case "LibraryChanged":
             Task { await loadLibraries() }
-            libraryChanged()
+            libraryChanged(titles: true)
         case "TimerCreated", "TimerCancelled", "SeriesTimerCreated", "SeriesTimerCancelled": libraryChanged()
         case "SyncPlayCommand", "SyncPlayGroupUpdate": playback.sync.handle(message)
         case "Play":
@@ -973,7 +1022,9 @@ final class Devices {
         }
     }
 
-    func disconnect() { choose(nil); available = [] }
+    func disconnect() { choose(nil) }
+    /// Another account has other devices.
+    func forget() { choose(nil); available = [] }
 
     func play(_ item: Item, from position: Double?, shuffled: Bool) {
         guard let client = model?.client else { return }

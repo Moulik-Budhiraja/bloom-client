@@ -314,6 +314,12 @@ private struct AccountSettings: View {
                     }
                     TextOption(title: "Add another…") { addAddress(account) }
                 }
+                SettingsLine("Seerr") {
+                    if model.requests.isOn, let url = model.requests.client?.base {
+                        TextOption(title: url.absoluteString, isOn: true) { model.open(.requests) }
+                        TextOption(title: "Disconnect") { model.requests.disconnect(); model.show("Seerr disconnected") }
+                    } else { TextOption(title: "Connect…") { model.connectSeerr() } }
+                }
             }
             SettingsBlock("You") {
                 line("Signed in as", account.userName)

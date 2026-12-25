@@ -13,7 +13,7 @@ struct PageScroll<Content: View>: View {
     #endif
 
     var body: some View {
-        ScrollView(.vertical) { content.padding(.top, metrics.bar + (metrics.isCompact ? 14 : 34)).padding(.bottom, model.footerHeight + (metrics.isCompact ? 34 : 70)) }
+        ScrollView(.vertical) { content.padding(.top, metrics.bar + (metrics.isCompact ? 14 : 34)).padding(.bottom, model.footerHeight + (metrics.isCompact ? 34 : 70)).scrollsWithKeys() }
             .scrollIndicators(.automatic)
             #if os(iOS)
             .scrollPosition($position)
@@ -85,12 +85,21 @@ struct Card {
     /// A poster says what it is by itself, and a missing one has the name in its place. Everything else needs its name.
     @MainActor func showsName(_ model: AppModel) -> Bool { isNamed || model.preferences.showsNames || (shape ?? Artwork.shape(item)) != .poster || overview != nil }
     @MainActor func isSelected(_ model: AppModel) -> Bool { model.selection.contains { $0.id == item.id } }
+    /// Nothing can be done to several titles at once when they aren't there.
+    var canSelect: Bool { hasMenu && !item.isListed }
+    @MainActor func mark(_ model: AppModel) -> CardMark? { item.isListed ? CardMark(model.requests.standing(item)) : nil }
+    /// What the mark and the line on its picture say.
+    @MainActor func state(_ model: AppModel) -> String {
+        if let mark = mark(model) { return mark.label }
+        if isMarkedWatched(model) { return "Watched" }
+        return item.isAudio ? "" : model.progress(item).map { "\(Int($0 * 100)) percent watched" } ?? ""
+    }
     @MainActor func isMarkedWatched(_ model: AppModel) -> Bool { model.preferences.showsWatchedMarks && model.isPlayed(item) && !item.isAudio && item.type != "MusicAlbum" && item.type != "MusicArtist" }
     @MainActor func url(_ model: AppModel, _ metrics: Metrics) -> URL? { model.client.flatMap { Artwork.url(item, shape ?? Artwork.shape(item), client: $0, width: Artwork.pixels(width ?? metrics.poster)) } }
     @MainActor func menuItems(_ model: AppModel) -> [Item] { isSelected(model) && model.selection.count > 1 ? model.selection : [item] }
 
     @MainActor func tap(picture: Bool, _ model: AppModel) {
-        if hasMenu, Platform.isSelecting || !model.selection.isEmpty { return model.toggleSelection(item) }
+        if hasMenu, Platform.isSelecting || !model.selection.isEmpty { return canSelect ? model.toggleSelection(item) : () }
         opened?()
         if picture, let action { return action() }
         if picture, plays { return model.play(item) }
@@ -123,7 +132,7 @@ struct CardView: View {
                 .overlay(alignment: .bottomLeading) { if let progress = model.progress(item), !item.isAudio { ProgressLine(value: progress).padding(12) } }
                 .overlay(alignment: .topTrailing) { badge }
                 .overlay(alignment: .topLeading) {
-                    if !model.selection.isEmpty, card.hasMenu {
+                    if !model.selection.isEmpty, card.canSelect {
                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle").font(.system(size: 25, weight: .medium))
                             .symbolRenderingMode(.palette).foregroundStyle(isSelected ? Theme.darkInk : Color.white, Theme.ink)
                             .background(Circle().fill(Color.black.opacity(isSelected ? 0 : 0.35))).shadow(color: .black.opacity(0.5), radius: 4)
@@ -140,6 +149,7 @@ struct CardView: View {
             }
             .buttonStyle(PlainPress(scale: 0.985) { if card.plays { model.prefetcher.press(item) } })
             .accessibilityLabel(card.name)
+            .accessibilityValue(card.state(model))
             .accessibilityHint(card.plays ? "Plays" : "Opens")
 
             if card.showsName(model) { Button { card.tap(picture: false, model) } label: {
@@ -162,7 +172,7 @@ struct CardView: View {
         .onHover { hovering = $0; model.prefetcher.point(at: item, $0) }
         .onAppear { model.prefetcher.shown(item) }
         .onDisappear { model.prefetcher.hidden(item) }
-        .contextMenu { if card.hasMenu { ItemMenu(items: card.menuItems(model), canSelect: true, plays: card.plays && !card.isCurrent, extra: card.extra) } }
+        .contextMenu { if card.hasMenu { ItemMenu(items: card.menuItems(model), canSelect: card.canSelect, plays: card.plays && !card.isCurrent, extra: card.extra) } }
         .draggable(item.title)
     }
 
@@ -177,7 +187,9 @@ struct CardView: View {
     }
 
     @ViewBuilder private var badge: some View {
-        if card.isRecording {
+        if let mark = card.mark(model) {
+            MarkBadge(mark: mark).padding(9)
+        } else if card.isRecording {
             Circle().fill(Theme.recording).frame(width: 12, height: 12).padding(12).accessibilityLabel("Set to record")
         } else if card.isMarkedWatched(model) {
             Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.darkInk)
@@ -193,6 +205,8 @@ struct CardView: View {
 struct ProgressLine: View {
     let value: Double
     var height: CGFloat = 4
+    /// What VoiceOver says has been done with that much of it.
+    var done = "watched"
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
@@ -202,7 +216,7 @@ struct ProgressLine: View {
         }
         .frame(height: height)
         .shadow(color: .black.opacity(0.5), radius: 5)
-        .accessibilityLabel("\(Int(value * 100)) percent watched")
+        .accessibilityLabel("\(Int(value * 100)) percent \(done)")
     }
 }
 
@@ -365,16 +379,19 @@ struct RowTitle: View {
 struct PageTitle: View {
     @Environment(\.metrics) private var metrics
     let text: String
-    init(_ text: String) { self.text = text }
-    var body: some View { Text(text).font(.ui(metrics.title, 640)).tracking(-0.6).foregroundStyle(Theme.ink).lineLimit(1).accessibilityAddTraits(.isHeader) }
+    let lines: Int
+    init(_ text: String, lines: Int = 3) { self.text = text; self.lines = lines }
+    var body: some View { Text(text).font(.ui(metrics.title, 640)).tracking(-0.6).foregroundStyle(Theme.ink).lineLimit(lines).accessibilityAddTraits(.isHeader) }
 }
 
 /// The title of one of the app's places, unless the bar already has it.
 struct PlaceTitle: View {
     @Environment(\.barHasTitle) private var barHasTitle
+    @Environment(\.metrics) private var metrics
     let text: String
     init(_ text: String) { self.text = text }
-    var body: some View { if !barHasTitle { PageTitle(text) } }
+    /// Beside its options there's only room for one line.
+    var body: some View { if !barHasTitle { PageTitle(text, lines: metrics.isCompact ? 3 : 1) } }
 }
 
 /// Side by side, or one under the other where there's only a phone's width.

@@ -31,22 +31,17 @@ private struct HostedPage: View {
 }
 
 /// Holds every open page as a view of its own. Turning from one to the next moves finished pictures of them, which the system does
-/// by itself at the screen's full rate, however busy the app is with what's on them.
+/// by itself at the screen's full rate, however busy the app is with what's on them. Which pages there are the controller sees for itself.
 struct PagesView: UIViewControllerRepresentable {
     let model: AppModel
     let controls: PlayerControls
-    let pages: [Page]
-    let front: Page.ID
-    let usesTabs: Bool
     let metrics: Metrics
     let isCovered: Bool
     /// Something fills the whole screen over the pages, so they needn't be drawn at all.
     let isHidden: Bool
 
     func makeUIViewController(context _: Context) -> PagesController { PagesController(model: model, controls: controls) }
-    func updateUIViewController(_ controller: PagesController, context: Context) {
-        controller.show(self, isAnimated: context.transaction.animation != nil && !context.transaction.disablesAnimations)
-    }
+    func updateUIViewController(_ controller: PagesController, context _: Context) { controller.update(self) }
 }
 
 final class PagesController: UIViewController, UIGestureRecognizerDelegate {
@@ -108,28 +103,45 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
 
     // MARK: Following the model
 
-    func show(_ wanted: PagesView, isAnimated: Bool) {
-        self.wanted = wanted
-        loadViewIfNeeded()
-        let known = Set(wanted.pages.map(\.id)), before = front.flatMap { sheets[$0] }
-        var isNew = false
-        for page in wanted.pages where sheets[page.id] == nil && page.id == wanted.front {
-            isNew = true
-            sheets[page.id] = make(page)
+    func update(_ new: PagesView) {
+        let isFirst = wanted == nil
+        wanted = new
+        if isFirst { follow() } else { show() }
+    }
+
+    /// SwiftUI can miss that another page has opened, when something else changes at the same time. Then that page would never be seen, so this doesn't wait to be told.
+    private func follow() {
+        withObservationTracking { _ = (model.pages, model.page, model.usesTabs, model.canGoBack) } onChange: { [weak self] in
+            // It says so right before the change.
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.follow() } }
         }
-        guard let now = sheets[wanted.front] else { return }
+        show()
+    }
+
+    private func show() {
+        guard let wanted else { return }
+        loadViewIfNeeded()
+        let pages = model.pages, page = model.page, usesTabs = model.usesTabs, isAnimated = model.movesPages
+        let known = Set(pages.map(\.id)), before = front.flatMap { sheets[$0] }
+        let isNew = sheets[page.id] == nil
+        let now = sheets[page.id] ?? make(page)
+        sheets[page.id] = now
         view.accessibilityElementsHidden = wanted.isCovered
         view.isHidden = wanted.isHidden
         for sheet in sheets.values {
             let place = sheet.place
-            if place.usesTabs != wanted.usesTabs { place.usesTabs = wanted.usesTabs }
+            if place.usesTabs != usesTabs { place.usesTabs = usesTabs }
             if place.metrics != wanted.metrics { place.metrics = wanted.metrics }
         }
         edge.isEnabled = model.canGoBack && !wanted.isCovered || edge.state == .changed
         let isTurning = before !== now
         let gone = sheets.values.filter { !known.contains($0.page.id) }
-        for sheet in gone { sheets[sheet.page.id] = nil }
-        front = wanted.front
+        for sheet in gone {
+            sheets[sheet.page.id] = nil
+            // It has nothing to say about the page that's open now while it's on its way out.
+            if sheet.place.isActive { sheet.place.isActive = false }
+        }
+        front = page.id
         for sheet in sheets.values {
             let isActive = sheet === now && !wanted.isCovered
             if sheet.place.isActive != isActive { sheet.place.isActive = isActive }
@@ -142,20 +154,20 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
         if isNew { fit(now); now.view.layoutIfNeeded() }
         let isBack = gone.contains { $0 === before }
         // From one tab or library to another nothing slides, because neither is over the other.
-        let fades = !isAnimated && wanted.usesTabs
+        let fades = !isAnimated && usesTabs
         guard isTurning, let before, view.window != nil, fades || isAnimated && (isNew || isBack) else {
             for sheet in gone where sheet !== now { remove(sheet) }
             return settle()
         }
         for sheet in gone where sheet !== before { remove(sheet) }
         if isBack { leaving = [before] }
-        turn(from: before, to: now, isBack: isBack && !fades, slides: wanted.usesTabs && !fades)
+        turn(from: before, to: now, isBack: isBack && !fades, slides: usesTabs && !fades)
     }
 
     private func make(_ page: Page) -> Sheet {
         let sheet = Sheet(page) { place in
+            place.usesTabs = model.usesTabs
             if let wanted {
-                place.usesTabs = wanted.usesTabs
                 place.metrics = wanted.metrics
                 place.isActive = !wanted.isCovered
             }
@@ -289,7 +301,7 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
 
     private func drag(_ top: Sheet, _ way: CGFloat) {
         guard let under else { return }
-        let slides = wanted?.usesTabs == true
+        let slides = model.usesTabs
         if slides {
             top.view.transform = CGAffineTransform(translationX: way * width, y: 0)
             under.view.transform = CGAffineTransform(translationX: (way - 1) * width * 0.28, y: 0)

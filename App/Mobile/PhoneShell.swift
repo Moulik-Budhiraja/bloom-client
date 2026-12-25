@@ -42,14 +42,10 @@ struct PhonePage: View {
                         IconButton("chevron.left", "Back", size: 20, box: 44) { model.back() }.padding(.leading, -13)
                     }
                     if isPlace { places }
-                    else if page.route == .home, let menu = isTop ? model.barMenu : nil {
-                        FadingLine { BarMenuLine(menu: menu) }.padding(.leading, menu == .account ? -11 : 0).transition(.opacity.combined(with: .offset(x: 14)))
+                    else {
+                        if let title { Text(title).font(.ui(isRoot ? 28 : 24, 650)).tracking(-0.4).foregroundStyle(Theme.ink).accessibilityAddTraits(.isHeader) }
                         Spacer(minLength: 0)
-                        IconButton("xmark", "Close", size: 17, box: 40) { model.closeBarMenu() }.padding(.trailing, -10)
-                    } else {
-                        if let title { Text(title).font(.ui(isRoot ? 28 : 24, 650)).tracking(-0.4).foregroundStyle(Theme.ink).transition(.opacity).accessibilityAddTraits(.isHeader) }
-                        Spacer(minLength: 0)
-                        if page.route == .home { BarIcons(showsSearch: false).transition(.opacity) }
+                        if page.route == .home { BarIcons(showsSearch: false) }
                     }
                 }
             }

@@ -135,7 +135,7 @@ struct WindowSetup: NSViewRepresentable {
                 center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.isFullScreen = false } },
                 center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.tallTitleBar(true) } },
             ]
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .swipe, .mouseMoved, .leftMouseDragged]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .swipe, .otherMouseDown, .mouseMoved, .leftMouseDragged]) { [weak self] event in
                 MainActor.assumeIsolated { self?.handle(event) == true } ? nil : event
             }
         }
@@ -175,13 +175,15 @@ struct WindowSetup: NSViewRepresentable {
                 if event.window === window, model.playback.showsPlayer { controls.wake() }
                 return false
             }
-            if event.type == .swipe {
-                guard event.deltaX > 0, !model.playback.showsPlayer else { return false }
-                model.back()
+            // A swipe across the trackpad, or the button for it on a mouse.
+            if event.type == .swipe || event.type == .otherMouseDown {
+                guard event.type == .swipe ? event.deltaX > 0 : event.buttonNumber == 3 && event.window === window, !model.playback.showsPlayer else { return false }
+                if !closeTop() { model.back() }
                 return true
             }
             guard event.window === window else { return false }
-            let isTyping = window?.firstResponder is NSText
+            // Text that was selected on a page is only there to be copied.
+            let isTyping = (window?.firstResponder as? NSText)?.isEditable == true
             let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
             if event.keyCode == 53 { return escape() }
             guard !isTyping, modifiers.isSubset(of: .shift) else { return false }
@@ -193,7 +195,26 @@ struct WindowSetup: NSViewRepresentable {
             case " ": if model.playback.isActive { model.playback.togglePlay(); return true }
             default: break
             }
-            return false
+            return scroll(event)
+        }
+
+        private let pageKeys = PageKeys()
+
+        private func scroll(_ event: NSEvent) -> Bool {
+            guard model.enlarged == nil, !event.modifierFlags.contains(.shift), let key = PageKey(event.keyCode), let scroll = model.scrolled?.enclosingScrollView else { return false }
+            // The arrows belong to what's chosen for those who get around with the keyboard.
+            if NSApp.isFullKeyboardAccessEnabled, key == .up || key == .down { return false }
+            return pageKeys.press(key, on: scroll, hidden: Theme.barHeight)
+        }
+
+        /// Closes what lies over the pages.
+        private func closeTop() -> Bool {
+            if model.trailer != nil { model.trailer = nil }
+            else if model.photo != nil { model.photo = nil }
+            else if let enlarged = model.enlarged, !enlarged.isLeaving { model.shrink() }
+            else if model.book != nil { model.book = nil }
+            else { return false }
+            return true
         }
 
         private func escape() -> Bool {
@@ -202,10 +223,9 @@ struct WindowSetup: NSViewRepresentable {
                 if controls.tray != nil { controls.close() } else if model.isFullScreen, !model.preferences.openFullScreen { window?.toggleFullScreen(nil) } else { model.closePlayer() }
                 return true
             }
-            if model.trailer != nil { model.trailer = nil; return true }
-            if model.photo != nil { model.photo = nil; return true }
-            if model.book != nil { model.book = nil; return true }
-            if model.barMenu != nil || model.sizes != nil || model.canGoBack || !model.selection.isEmpty { model.back(); return true }
+            if closeTop() { return true }
+            if model.sizes == nil, model.requests.seasons == nil, model.selection.isEmpty, let part = model.unfolded.last { part.close(); return true }
+            if model.sizes != nil || model.requests.seasons != nil || model.canGoBack || !model.selection.isEmpty { model.back(); return true }
             return false
         }
 

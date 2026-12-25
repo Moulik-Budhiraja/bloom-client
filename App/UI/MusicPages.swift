@@ -36,8 +36,8 @@ struct SongRow: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else { Text(item?.title ?? " ").fontWeight(.semibold).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
-                if showsArtist, !metrics.isCompact { Text(item?.artistLine ?? "").foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
-                if showsAlbum, metrics.width > 1000 { Text(item?.album ?? "").foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
+                if showsArtist, !metrics.isCompact { artist.foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
+                if showsAlbum, metrics.width > 1000 { album.foregroundStyle(Theme.soft).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }
                 let isFavorite = item.map(model.isFavorite) == true
                 if !metrics.isCompact || isFavorite { Image(systemName: "heart.fill").font(.system(size: 12)).foregroundStyle(Theme.soft).opacity(isFavorite ? 1 : 0).accessibilityLabel("Favorite").accessibilityHidden(!isFavorite) }
                 Text(item.map { Format.clock($0.runtime) } ?? "").monospacedDigit().foregroundStyle(Theme.soft).frame(width: metrics.isCompact ? 50 : 58, alignment: .trailing)
@@ -53,6 +53,36 @@ struct SongRow: View {
         .padding(.horizontal, -12)
         .onHover { hovering = $0 }
         .contextMenu { if let item { ItemMenu(items: [item], extra: extra) } }
+    }
+
+    // The names lead to their pages under a pointer. A finger would hit them by accident, and has them in the menu.
+    // Only the row that's pointed at has links, so a long list is no more work to scroll.
+
+    @ViewBuilder private var artist: some View {
+        if hovering, Platform.isMac, let item, item.isAudio { ArtistLinks(item: item) } else { Text(item?.artistLine ?? "") }
+    }
+
+    @ViewBuilder private var album: some View {
+        if hovering, Platform.isMac, let item, let id = item.albumId { WordLink(text: item.album ?? "") { model.open(id: id, name: item.album, type: "MusicAlbum") } } else { Text(item?.album ?? "") }
+    }
+}
+
+/// Who a song is by. Each name leads to its own page.
+struct ArtistLinks: View {
+    @Environment(AppModel.self) private var model
+    let item: Item
+
+    var body: some View {
+        let artists = item.linkedArtists
+        if artists.isEmpty { Text(item.artistLine) } else {
+            HStack(spacing: 0) {
+                ForEach(Array(artists.enumerated()), id: \.offset) { index, artist in
+                    WordLink(text: (artist.name ?? "") + (index < artists.count - 1 ? ", " : "")) { model.open(id: artist.id, name: artist.name, type: "MusicArtist") }
+                        // With too many for the line, the last ones give way.
+                        .layoutPriority(-Double(index))
+                }
+            }
+        }
     }
 }
 
@@ -78,13 +108,13 @@ struct AlbumPage: View {
         PageScroll {
             AdaptiveStack(alignment: .top, spacing: metrics.isCompact ? 20 : metrics.gap * 2) {
                 if metrics.isCompact || metrics.width > 820 {
-                    ZStack {
-                        Cover(item: item, url: model.client.flatMap { client in Artwork.poster(item, client: client, width: Artwork.pixels(art)) }, hash: Artwork.hash(item, .square))
-                    }
-                    .frame(width: art, height: art).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                    let url = model.client.flatMap { client in Artwork.poster(item, client: client, width: Artwork.pixels(art)) }
+                    ZStack { Cover(item: item, url: url, hash: Artwork.hash(item, .square)) }
+                        .frame(width: art, height: art).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                        .enlarges(item.title, url)
                 }
                 VStack(alignment: .leading, spacing: 0) {
-                    PageTitle(item.title)
+                    PageTitle(item.title).textSelection(.enabled)
                     HStack(spacing: 0) {
                         if let artist = item.albumArtists?.first ?? item.artistItems?.first {
                             WordLink(text: artist.name ?? "") { model.open(id: artist.id, name: artist.name, type: "MusicArtist") }.foregroundStyle(Theme.ink)
@@ -177,10 +207,11 @@ struct ArtistPage: View {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
                 AdaptiveStack(alignment: .center, spacing: metrics.gap * 1.6) {
                     if let client = model.client, item.imageTags?["Primary"] != nil {
-                        Picture(url: Artwork.poster(item, client: client, width: 600)).frame(width: metrics.poster * 1.1, height: metrics.poster * 1.1).clipShape(Circle())
+                        let url = Artwork.poster(item, client: client, width: 600), size = metrics.poster * 1.1
+                        Picture(url: url).frame(width: size, height: size).clipShape(Circle()).enlarges(item.title, url, radius: size / 2)
                     }
                     VStack(alignment: .leading, spacing: 18) {
-                        PageTitle(item.title)
+                        PageTitle(item.title).textSelection(.enabled)
                         HStack(spacing: 6) {
                             SolidButton(title: "Play", symbol: "play.fill") { model.play(item) }.padding(.trailing, 10)
                             IconButton("shuffle", "Shuffle", size: 19, box: 48) { model.play(item, shuffled: true) }
@@ -454,8 +485,10 @@ struct NowPlayingPage: View {
     }
 
     private func cover(_ item: Item, _ size: CGFloat) -> some View {
-        ZStack { Cover(item: item, url: model.playback.cover(of: item, width: 1280), hash: Artwork.hash(item, .square)) }
+        let url = model.playback.cover(of: item, width: 1280)
+        return ZStack { Cover(item: item, url: url, hash: Artwork.hash(item, .square)) }
             .frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+            .enlarges(item.album ?? item.title, url)
     }
 
     private func controls(_ item: Item) -> some View {
@@ -463,8 +496,9 @@ struct NowPlayingPage: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(item.title).font(.ui(metrics.heading * 1.1, 640)).foregroundStyle(Theme.ink).lineLimit(2)
-                    WordLink(text: item.artistLine) { if let artist = item.artistItems?.first ?? item.albumArtists?.first { model.open(id: artist.id, name: artist.name, type: "MusicArtist") } }
+                    Group { if let album = item.albumId { WordLink(text: item.title) { model.open(id: album, name: item.album, type: "MusicAlbum") } } else { Text(item.title) } }
+                        .font(.ui(metrics.heading * 1.1, 640)).foregroundStyle(Theme.ink).lineLimit(2).multilineTextAlignment(.leading)
+                    ArtistLinks(item: item)
                         .font(.ui(metrics.body * 1.1)).foregroundStyle(Theme.softOnArt).lineLimit(1)
                 }
                 Spacer()
