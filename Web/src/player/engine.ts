@@ -1,6 +1,7 @@
 // The browser's own player, fed with a file or with the server's stream.
 import type Hls from 'hls.js/light'
 import { abilities } from './profile'
+import { Pulse } from './pulse'
 
 declare const HLS_WORKER: string
 
@@ -22,6 +23,9 @@ export class Engine {
   private turn = 0
   private start = 0
   private repairs = 0
+  /** Where it was when it began to wait. */
+  private stoodAt = 0
+  private pulse = new Pulse()
 
   constructor() {
     this.video.playsInline = true
@@ -39,8 +43,9 @@ export class Engine {
       when('seeking', () => { this.isEnded = false; this.wait(true) })
       when('seeked', () => { this.wait(false); this.on.moved() })
       when('waiting', () => this.wait(true))
-      when('canplay', () => this.wait(false))
-      when('timeupdate', () => { if (!element.seeking && this.isWaiting && !element.paused && element.readyState > 2) this.wait(false) })
+      // Safari says that it can go on, and may still stand there for a while.
+      when('canplay', () => { if (element.paused) this.wait(false) })
+      when('timeupdate', () => { if (!element.seeking && this.isWaiting && !element.paused && element.readyState > 2 && element.currentTime !== this.stoodAt) this.wait(false) })
       when('ended', () => { this.isEnded = true; this.on.ended() })
       when('error', () => { if (!this.hls) this.on.failed(element.error?.message || 'The file can\'t be read.') })
     }
@@ -52,7 +57,14 @@ export class Engine {
   /** Browsers only let a page make sound once someone has touched it, and forget the touch while the server is asked. This has to run in the touch itself. */
   unlock() { for (const element of [this.video, this.audio]) if (!element.src && !element.currentSrc) element.load() }
 
-  private wait(isOn: boolean) { if (this.isWaiting !== isOn) { this.isWaiting = isOn; this.on.waiting() } }
+  private wait(isOn: boolean) { if (this.isWaiting === isOn) return; this.isWaiting = isOn; this.stoodAt = this.element.currentTime; this.on.waiting() }
+
+  /** Notices when it stands still without having said so. Answers whether it has been stuck for so long that it has to be opened again. */
+  watch() {
+    const state = this.pulse.look({ time: this.element.currentTime, loaded: this.loadedTo, isRunning: this.isOpen && !this.element.paused && !this.isEnded && !this.element.ended }, Date.now())
+    if (state !== 'moves') this.wait(true)
+    return state === 'stuck'
+  }
 
   async open({ url, isStream, start, isPaused, isLive }: Opening, isAudio: boolean) {
     const turn = ++this.turn
@@ -63,6 +75,7 @@ export class Engine {
     this.hasPicture = false
     this.start = start
     this.repairs = 0
+    this.pulse.reset(Date.now())
     this.wait(true)
     if (isStream && !abilities().playsHls) {
       const { default: Player } = await import('hls.js/light')
