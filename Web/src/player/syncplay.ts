@@ -24,6 +24,8 @@ const canRejoin = computed(() => isAway.value && lastQueue.value !== null)
 let playlist: string[] = [], offset = 0, lastCommand: Command | null = null, lastQueueUpdate = 0, waitsForReady = false
 /** What the group is on hasn't been opened here yet. It stays so when a newer list comes in before that. */
 let hasToLoad = false
+/** The connection was cut and there's a new one, but the server hasn't let this device back in yet. */
+let isReturning = false
 /** Goes up with each new list that the group gets. */
 let newLists = 0
 /** Goes up with each command, so that one that's overtaken stops. */
@@ -41,17 +43,23 @@ const join = (group: Pick<SyncGroup, 'GroupId'>) => client.value!.syncPlay('Join
 function leave() { send('Leave'); reset() }
 async function lookUp() { groups.value = await client.value?.syncGroups().catch(() => null) ?? groups.value }
 
-/** The server takes a device out of its group when the connection is cut. This brings it back in, at the point the others are at. */
-async function reconnect() {
-  if (!isActive.value || !groupId) return
+const say = (text: string) => { playback.message.value = text }
+
+/** The server takes a device out of its group when the connection is cut. This brings it back in, at the point the others are at, once the server knows what this device can do. */
+async function reconnect(announced?: Promise<unknown>) {
+  const id = groupId
+  if (!isActive.value || !id) return
   // They'd all have to wait for someone who isn't watching anymore.
-  if (isAway.value) return leave()
-  try { await join({ GroupId: groupId }) } catch { reset(); playback.message.value = "You're not watching together anymore." }
+  if (isAway.value) { leave(); return say("You're not watching together anymore.") }
+  isReturning = true
+  await announced
+  if (!isReturning || groupId !== id) return
+  try { await join({ GroupId: id }) } catch { if (groupId === id) { reset(); say("You're not watching together anymore.") } }
 }
 
-/** The video was closed here. Without this the server would hold everyone else up waiting for this device. */
+/** The group's video was closed here. Without this the server would hold everyone else up waiting for this device. */
 function stepAway() {
-  if (!isActive.value || isAway.value) return
+  if (!isShared.value) return
   isAway.value = true
   waitsForReady = false
   hasToLoad = false
@@ -82,7 +90,7 @@ function placeOf(command: Command) {
 
 function reset() {
   groupId = null; groupName.value = null; participants.value = []; isWaiting.value = false; isAway.value = false; lastQueue.value = null
-  playlist = []; lastCommand = null; lastQueueUpdate = 0; waitsForReady = false; hasToLoad = false
+  playlist = []; lastCommand = null; lastQueueUpdate = 0; waitsForReady = false; hasToLoad = false; isReturning = false
   turn++
   clearTimeout(clock)
   clearInterval(watcher)
@@ -95,19 +103,22 @@ function handle({ type, data }: Message) {
   const about = data?.Data
   switch (data?.Type) {
     case 'GroupJoined':
+      isReturning = false
       groupId = about?.GroupId ?? null
       groupName.value = about?.GroupName ?? 'Group'
       participants.value = about?.Participants ?? []
       startClock()
       watchBuffering()
       // Whoever starts a group brings along what they're already watching.
-      if (playback.isVideo.value && participants.value.length <= 1 && !lastQueue.value) setQueue(playback.queue.value.map((one) => one.item.Id), playback.index.value, playback.now()).catch((problem) => { playback.message.value = (problem as Error).message })
+      if (playback.isVideo.value && participants.value.length <= 1 && !lastQueue.value) setQueue(playback.queue.value.map((one) => one.item.Id), playback.index.value, playback.now()).catch((problem) => { say((problem as Error).message) })
       break
-    case 'UserJoined': if (about && !participants.value.includes(about)) { participants.value = [...participants.value, about]; playback.message.value = `${about} joined` } break
-    case 'UserLeft': if (about) { participants.value = participants.value.filter((one) => one !== about); playback.message.value = `${about} left` } break
-    case 'GroupDoesNotExist': if (isActive.value) playback.message.value = 'The group has ended.'; reset(); break
-    case 'GroupLeft': case 'NotInGroup': reset(); break
-    case 'LibraryAccessDenied': playback.message.value = "You don't have access to what this group is watching."; reset(); break
+    case 'UserJoined': if (about && !participants.value.includes(about)) { participants.value = [...participants.value, about]; say(`${about} joined`) } break
+    case 'UserLeft': if (about) { participants.value = participants.value.filter((one) => one !== about); say(`${about} left`) } break
+    case 'GroupDoesNotExist': if (isActive.value) say('The group has ended.'); reset(); break
+    case 'GroupLeft': reset(); break
+    // Anything that's asked between the new connection and coming back in gets this answer.
+    case 'NotInGroup': if (!isReturning) reset(); break
+    case 'LibraryAccessDenied': say("You don't have access to what this group is watching."); reset(); break
     case 'StateUpdate': isWaiting.value = about?.State === 'Waiting'; break
     case 'PlayQueue': if (about) follow(about); break
     default:

@@ -8,6 +8,8 @@ import { disk } from './storage'
 
 /** Goes up when the library or someone's progress changes, so open pages fetch what they show again. */
 export const revision = signal(0)
+/** Goes up when the connection was gone and is back. What couldn't be loaded in the meantime is worth another try. */
+export const returns = signal(0)
 
 /** What pages were last seen to hold, so that one opened again is complete in its first frame. */
 export const store = {

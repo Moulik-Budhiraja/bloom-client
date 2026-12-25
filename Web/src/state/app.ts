@@ -10,11 +10,11 @@ import { NEAR, sync } from '../player/syncplay'
 import { beforeSignOut, client, current, expire, openDashboard, returnToLast, showSignIn, update } from './accounts'
 import { settings } from './preferences'
 import type { PagedItems } from './paged'
-import { fetchAhead, revision, store } from './pages'
+import { fetchAhead, returns, revision, store } from './pages'
 import * as remembered from './remembered'
 import { showsMissing, suggestionsRequest, titlesRequest } from './requests'
 import { addLayer, back, dropLayer, leaveLayers, note, onTurn, open as openRoute, pageTitle, restart, routeOf, route, uncovered, type Route } from './router'
-import { disk } from './storage'
+import { disk, session } from './storage'
 
 export const libraries = signal<Item[]>([])
 export const playlists = signal<Item[]>([])
@@ -135,7 +135,7 @@ export function play(item: Item, options: PlayOptions = {}) {
   if (isLookedAt(item)) return look([item], item)
   if (devices.target.value) return devices.play(item, options)
   // There may be only pictures or books in it.
-  if ((item.Type === 'PhotoAlbum' || item.Type === 'BoxSet') && !options.shuffled) return void playFound(inside(item))
+  if ((item.Type === 'PhotoAlbum' || item.Type === 'BoxSet') && !options.shuffled) return void playFound(client.value ? contents(client.value, item) : undefined)
   playback.play(item, options)
 }
 const look = (items: Item[], chosen: Item) => (isPhoto(chosen) ? showPhoto(items, chosen) : openBook(chosen))
@@ -152,9 +152,9 @@ export function playAll(items: Item[], index?: number, shuffled = false) {
 export async function playFound(find: Promise<Item[]> | undefined, nothing = "There's nothing to play here.") {
   const mine = ++starts, owner = client.value
   playback.unlock()
-  const found = await find?.catch(() => null)
+  const found = await find?.catch((problem: Error) => problem)
   if (mine !== starts || owner !== client.value) return
-  if (found?.length) playAll(found); else show(nothing)
+  if (found instanceof Error) show(found.message); else if (found?.length) playAll(found); else show(nothing)
 }
 /** Plays the songs of a page's list from one of them on. All of them go into the queue, also those that were never scrolled to. */
 export async function playFrom(item: Item, list: PagedItems) {
@@ -259,9 +259,15 @@ export function actionsFor(item: Item, { onPage = false, plays = false, extra = 
   const sources = item.MediaSources ?? []
   if (sources.length > 1) list.push({ title: 'Versions', children: versionNames(sources).map((name, i) => ({ title: name, run: () => play(item, { source: sources[i].Id }) })) })
   if (isMedia) {
-    const owner = client.value, queueable = async () => { const all = (await inside(item)).filter((one) => !isLookedAt(one)); if (!all.length && isStill(owner)) show("There's nothing to play here."); return all }
-    if (playback.isActive.value) add('Play next', async () => playback.playNext(await queueable()))
-    add('Add to queue', async () => playback.addToQueue(await queueable()))
+    const queue = async (run: (items: Item[]) => void) => {
+      const owner = client.value, all = await inside([item]).catch((problem: Error) => problem)
+      if (!isStill(owner)) return
+      if (all instanceof Error) return show(all.message)
+      const list = all.filter((one) => !isLookedAt(one))
+      if (list.length) run(list); else show("There's nothing to play here.")
+    }
+    if (playback.isActive.value) add('Play next', () => queue(playback.playNext))
+    add('Add to queue', () => queue(playback.addToQueue))
   }
   if (['Audio', 'MusicAlbum', 'MusicArtist', 'MusicGenre'].includes(item.Type ?? '') || (item.Type === 'Playlist' && item.MediaType === 'Audio')) {
     add('Instant mix', () => playFound(client.value?.instantMix(item), "There's nothing to mix."))
@@ -302,17 +308,18 @@ export const selectionActions = computed((): Action[] => {
 const listChoices = (items: Item[]): Action[] => [...playlists.value.map((list) => ({ title: title(list), run: () => addTo(list, items) })), { title: 'New playlist…', run: () => newPlaylist(items) }]
 const setChoices = (items: Item[]): Action[] => [...collections.value.map((set) => ({ title: title(set), run: () => addTo(set, items) })), { title: 'New collection…', run: () => newCollection(items) }]
 
-/** What's in an item, or the item itself. */
-async function inside(item: Item): Promise<Item[]> {
+/** The items themselves, or what's in them. Something that can't be found is left out, unless there's nothing else. */
+async function inside(items: Item[]): Promise<Item[]> {
   const owner = client.value
   if (!owner) return []
-  if (!item.IsFolder && !isPlayableFolder(item)) return [item]
-  const found = await contents(owner, item).catch(() => [])
-  return isStill(owner) ? found : []
+  const found = await Promise.allSettled(items.map((item) => (item.IsFolder || isPlayableFolder(item) ? contents(owner, item) : [item])))
+  const all = found.flatMap((one) => (one.status === 'fulfilled' ? one.value : [])), lost = found.find((one) => one.status === 'rejected')
+  if (!all.length && lost) throw lost.reason
+  return all
 }
 
 /** Plays several things one after the other, with everything in each. */
-const playInside = (items: Item[]) => playFound(Promise.all(items.map(inside)).then((all) => all.flat()))
+const playInside = (items: Item[]) => playFound(inside(items))
 
 async function addTo(list: Item, items: Item[]) {
   const ids = items.map((item) => item.Id)
@@ -360,7 +367,10 @@ async function copyStream(item: Item) {
 export async function download(items: Item[]) {
   const owner = client.value
   if (!owner) return
-  const all = (await Promise.all(items.map(inside))).flat().filter((item) => item.LocationType !== 'Virtual')
+  const found = await inside(items).catch((problem: Error) => problem)
+  if (!isStill(owner)) return
+  if (found instanceof Error) return show(found.message)
+  const all = found.filter((item) => item.LocationType !== 'Virtual')
   if (!all.length) return show("There's nothing to download.")
   const start = async () => {
     show(all.length === 1 ? `Downloading ${title(all[0])}` : `Downloading ${all.length} files`)
@@ -409,9 +419,9 @@ export const devices = {
   },
   async play(item: Item, { from, shuffled }: PlayOptions) {
     const mine = starts, { build } = await import('../player/queue')
-    const made = await build(client.value!, item, shuffled).catch(() => null)
+    const made = await build(client.value!, item, shuffled).catch((problem: Error) => problem)
     if (mine !== starts) return
-    if (!made?.items.length) show("There's nothing to play here."); else this.send(made.items, made.start, from != null ? from * TICKS : dataOf(made.items[made.start])?.PlaybackPositionTicks ?? 0)
+    if (made instanceof Error) show(made.message); else if (!made.items.length) show("There's nothing to play here."); else this.send(made.items, made.start, from != null ? from * TICKS : dataOf(made.items[made.start])?.PlaybackPositionTicks ?? 0)
   },
   async send(items: Item[], index: number, ticks: number) {
     const target = this.target.value
@@ -440,27 +450,33 @@ export function libraryChanged() {
   clearTimeout(reload)
   reload = window.setTimeout(() => {
     store.expire()
-    batch(() => { if (hasMissed) userData.value = {}; hasMissed = false; revision.value++ })
-    refreshFolders()
+    revision.value++
+    refreshData()
     loadLibraries()
     loadLists()
     if (!user.value) loadUser()
   }, 400)
 }
-/** Whether a show has been watched depends on its episodes. The server tells when one of those changes, but not what that makes of the show. */
-async function refreshFolders() {
-  const owner = client.value, before = userData.value, ids = Object.keys(before).filter((id) => before[id].UnplayedItemCount != null)
+let hasMissed = false
+/** Whether a show has been watched depends on its episodes. The server tells when one of those changes, but not what that makes of the show. After a gap it can be anything that changed. */
+async function refreshData() {
+  const owner = client.value, isAll = hasMissed, before = userData.value, ids = Object.keys(before).filter((id) => isAll || before[id].UnplayedItemCount != null)
+  hasMissed = false
   if (!owner || !ids.length) return
   const found = await owner.byId(ids).catch(() => null)
-  if (!found || client.value !== owner) return
+  if (client.value !== owner) return
+  if (!found) { hasMissed ||= isAll; return }
   const all = { ...userData.value }
-  // What was changed here in the meantime is newer.
-  for (const id of ids) { const fresh = found.get(id)?.UserData; if (fresh && all[id] === before[id]) all[id] = fresh }
+  for (const id of ids) {
+    // What was changed here in the meantime is newer.
+    if (all[id] !== before[id]) continue
+    const fresh = found.get(id)?.UserData
+    if (fresh) all[id] = fresh; else if (isAll) delete all[id]
+  }
   userData.value = all
 }
-let hasMissed = false
-/** The connection was gone for a while. What's on the screen is from before, and what changed in the meantime was never heard of. */
-function catchUp() { hasMissed = true; libraryChanged(); remembered.refresh() }
+/** The connection was gone for a while, or this browser was. What's on the screen is from before, and what changed in the meantime was never heard of. */
+function catchUp() { hasMissed = true; returns.value++; libraryChanged(); remembered.refresh(); playback.locate() }
 
 async function loadLibraries() {
   const owner = client.value, account = current.value
@@ -517,9 +533,10 @@ async function connect() {
     // An Undo or a question from before would be about the wrong person's things. What only says something can stay.
     if (notice.value?.answers.length || notice.value?.submit) dismissNotice()
     batch(() => { devices.available.value = []; libraries.value = []; playlists.value = []; collections.value = []; userData.value = {}; withdrawn.value = []; selection.value = []; user.value = null; isOffline.value = false; knowsLibraries.value = false })
-    // The first page may have been asked for by its address.
-    if (openedFor !== null && account) restart()
-    if (account) openedFor = account.userId
+    // The first page may have been asked for by its address. After a reload, those before it can still be someone else's.
+    const whose = openedFor ?? session.get('bloom.pages')
+    if (account && whose !== null && whose !== account.userId) restart()
+    if (account) { openedFor = account.userId; session.set('bloom.pages', openedFor) }
   }
   remembered.refresh()
   if (!owner || !account) return
@@ -535,7 +552,7 @@ async function connect() {
   let isFirst = true
   socket.onConnect = () => {
     const announced = owner.announce().catch(() => {})
-    if (!isFirst) announced.then(() => { if (client.value === owner) sync.reconnect() })
+    if (!isFirst) sync.reconnect(announced)
     if (!isFirst || isOffline.value) catchUp()
     isFirst = false
   }

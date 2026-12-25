@@ -187,7 +187,7 @@ export class Client {
   searchSubtitles(id: string, language: string) { return this.get<RemoteSubtitle[]>(`/Items/${id}/RemoteSearch/Subtitles/${language}`) }
   downloadSubtitle(subtitle: string, id: string) { return this.post(`/Items/${id}/RemoteSearch/Subtitles/${encodeURIComponent(subtitle)}`) }
   /** Whether this browser is on the server's own network. */
-  isAtHome() { return this.get<{ IsLocal?: boolean; IsInNetwork?: boolean }>('/System/Endpoint').then((found) => !!(found.IsLocal || found.IsInNetwork), () => true) }
+  isAtHome() { return this.get<{ IsLocal?: boolean; IsInNetwork?: boolean }>('/System/Endpoint').then((found) => !!(found.IsLocal || found.IsInNetwork)) }
   /** Megabits per second, measured with one download from the server. */
   async measureSpeed(size = 4_000_000) {
     const start = performance.now(), data = await (await this.send('GET', '/Playback/BitrateTest', { size })).arrayBuffer()

@@ -1,11 +1,11 @@
-import { current, entries, serve, wait, type Asked } from './setup'
+import { current, entries, own, serve, tell, wait, type Asked } from './setup'
 import assert from 'node:assert/strict'
 import { after, test } from 'node:test'
 import type { Item } from '../src/api/types'
 import { playback } from '../src/player/playback'
 import { sync } from '../src/player/syncplay'
 import * as accounts from '../src/state/accounts'
-import { addAccount, ask, book, closePhoto, isPlayed, leaveSignIn, notice, photo, play, playAll, setPlayed, show as say, startApp, userData, withdrawing } from '../src/state/app'
+import { actionsFor, addAccount, ask, book, closePhoto, isFavorite, isPlayed, leaveSignIn, notice, photo, play, playAll, setFavorite, setPlayed, show as say, startApp, userData, withdrawing } from '../src/state/app'
 import { memoryOf, open, page, remember, route, startRouter } from '../src/state/router'
 
 class Line {
@@ -22,20 +22,28 @@ globalThis.WebSocket = Line as never
 const until = async (isSo: () => unknown) => { for (let i = 0; i < 500 && !isSo(); i++) await wait(10); assert.ok(isSo(), `it never came to ${isSo}`) }
 
 const show: Item = { Id: 'show', Type: 'Series', Name: 'Show', IsFolder: true, UserData: { Played: false, UnplayedItemCount: 2 } }
-let album: Item[] = [], asked: Asked[] = [], isRefusing = false
+let album: Item[] = [], asked: Asked[] = [], isRefusing = false, isAway = false
+const song: Item = { Id: 'heard', Type: 'Audio', UserData: { IsFavorite: false } }
 asked = serve(({ path, query, method }) => {
+  if (isAway) return new Response(null, { status: 503 })
   if (isRefusing && path.includes('/UserPlayedItems/')) return new Response(null, { status: 500 })
   if (path === '/Users/Me') return { Id: 'ada', Name: 'Ada', Policy: {} }
   if (method !== 'GET') return new Response(null, { status: 204 })
   if (path !== '/Items') return { Items: [] }
-  if (query.get('ids')) return { Items: [show].filter((one) => query.get('ids')!.split(',').includes(one.Id)) }
+  if (query.get('ids')) return { Items: [show, song].filter((one) => query.get('ids')!.split(',').includes(one.Id)) }
   return { Items: query.get('parentId') === 'album' ? album : [] }
 })
+// She was here before the page was loaded again.
+own.set('bloom.pages', 'ada')
+entries[0].hash = '#/favorites'
 startRouter()
 startApp()
 accounts.add({ User: { Id: 'ada', Name: 'Ada' }, AccessToken: 'token-a' } as never)
 after(() => { playback.stop(); accounts.showSignIn() })
 
+test('someone who loads the page again is still where they were', () => {
+  assert.deepEqual(route.value, { page: 'favorites' })
+})
 test("someone else's marks in another tab aren't this person's", async () => {
   await until(() => Line.all[0]?.readyState === 1)
   Line.all[0].say('UserDataChanged', { UserId: 'leo', UserDataList: [{ ItemId: 'film', Played: true }] })
@@ -74,6 +82,32 @@ test('pictures and books open in their viewers when Play is pressed for them', a
   playback.stop()
   playAll([novel])
   assert.equal(book.value?.Id, 'novel')
+})
+test("a server that's away isn't the same as nothing to play", async () => {
+  const said = async (run: () => void) => { say(''); run(); await until(() => notice.value?.text); return notice.value!.text }
+  const set: Item = { Id: 'set', Type: 'BoxSet', IsFolder: true }, act = (title: string) => () => { actionsFor(set).find((one) => one.title === title)!.run!() }
+  album = []
+  for (const run of [() => play(set), act('Add to queue')]) assert.equal(await said(run), "There's nothing to play here.")
+  isAway = true
+  try { for (const run of [() => play(set), act('Add to queue')]) assert.equal(await said(run), "Can't reach the server.") } finally { isAway = false }
+})
+test('what someone marked stays after a while without a connection', async () => {
+  await setFavorite(true, song)
+  // The server can't say yet, and then it does.
+  isAway = true
+  tell('online')
+  await wait(600)
+  assert.equal(isFavorite(song), true)
+  isAway = false
+  const saved: Item = { ...song }
+  song.UserData = { IsFavorite: true, PlayCount: 3 }
+  tell('online')
+  await until(() => userData.value.heard?.PlayCount === 3)
+  assert.equal(isFavorite(saved), true)
+  // Taken away on another device in the meantime.
+  song.UserData = { IsFavorite: false }
+  tell('online')
+  await until(() => !isFavorite(saved))
 })
 test('Back from "Add account" goes back one step', async () => {
   open({ page: 'favorites' })

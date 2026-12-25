@@ -87,7 +87,10 @@ export function open(account: Account) {
 /** Nobody is in front anymore, or someone else is. Coming back to an account with a passcode asks for it again. */
 function close(next?: Account) {
   if (current.value?.sealed && current.value.userId !== next?.userId) openTokens.write(current.value, null)
-  if (!next) { current.value = null; client.value = null; locked.value = null; expired.value = null }
+  if (next) return
+  // Whoever was here can be gone back to. Someone who was only asked for a passcode counts when nobody else was here before them.
+  last.value = (current.value ?? (before.value ? null : locked.value))?.userId ?? last.value
+  current.value = null; client.value = null; locked.value = null; expired.value = null
 }
 
 function activate(account: Account, token: string) {
@@ -121,13 +124,14 @@ export function followOtherTabs() {
     // The server ends a sign-in when the same person signs in here again, and there's a new one now.
     open(now)
   })
+  // A link that opens in a new tab belongs to whoever is in the tab it was in.
+  const claim = () => { if (current.value && !document.hidden) write('current', current.value.userId) }
+  addEventListener('focus', claim)
+  document.addEventListener('visibilitychange', claim)
 }
 
 /** The next visit still opens the last account, in case this was only a look. */
-export function showSignIn() {
-  last.value = (current.value ?? locked.value)?.userId ?? last.value
-  close()
-}
+export function showSignIn() { close() }
 export function returnToLast() { if (before.value) open(before.value) }
 /** Asks for the password of the current account again. */
 export function expire() {

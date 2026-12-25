@@ -6,9 +6,11 @@ let sound: HTMLAudioElement | null = null, playing: string | null = null
 const fading = new WeakMap<HTMLAudioElement, number>()
 function fade(element: HTMLAudioElement, to: number, done?: () => void) {
   clearInterval(fading.get(element))
+  // An iPhone keeps the volume where it is, so it's over after as many steps as it would have taken.
+  let left = Math.ceil(Math.abs(to - element.volume) / 0.04)
   const timer = window.setInterval(() => {
     const next = element.volume + Math.sign(to - element.volume) * 0.04
-    if (Math.abs(to - next) <= 0.04) { element.volume = to; clearInterval(timer); done?.() } else element.volume = Math.min(1, Math.max(0, next))
+    if (--left <= 0 || Math.abs(to - next) <= 0.04) { element.volume = to; clearInterval(timer); done?.() } else element.volume = Math.min(1, Math.max(0, next))
   }, 40)
   fading.set(element, timer)
 }

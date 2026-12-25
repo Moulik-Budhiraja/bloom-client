@@ -2,12 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
 import { hasBrightArt } from '../state/app'
-import { useIsActive } from '../state/pages'
+import { returns, useIsActive } from '../state/pages'
 import { behind, behindAtFirst, hashOf } from './art'
 import { blurUrl } from './blurhash'
 import { makeFrost, partAt, type Frost } from './frost'
 import { metrics } from './metrics'
-import { Picture, useArt } from './picture'
+import { Picture, useArt, useFailure } from './picture'
 
 const made = new Map<string, Frost>()
 
@@ -15,8 +15,8 @@ const made = new Map<string, Frost>()
  *  Swiftfin's Apple TV app treats its backdrops the same way. `amount` is written into the page's style, so that scrolling draws nothing else again. */
 export function Backdrop({ item, isCovered = false, isClear }: { item: Item; /** Covers all of the art from the start. */ isCovered?: boolean; /** Whether the art is still clear at the top. */ isClear: boolean }) {
   const owner = client.value, { width, height, isTall, margin } = metrics.value, isActive = useIsActive()
-  const { url } = useArt(owner && behind(item, owner)), { url: first } = useArt(owner && behindAtFirst(item, owner)), [missing, setMissing] = useState<string | null>(null), [frost, setFrost] = useState<Frost | null>(() => (first && made.get(first)) || null)
-  const has = !!url && url !== missing, hash = blurUrl(hashOf(item, 'wide'))
+  const { url } = useArt(owner && behind(item, owner)), { url: first } = useArt(owner && behindAtFirst(item, owner)), [isMissing, miss] = useFailure(url), [frost, setFrost] = useState<Frost | null>(() => (first && made.get(first)) || null)
+  const has = !!url && !isMissing, hash = blurUrl(hashOf(item, 'wide'))
   useEffect(() => {
     if (!first) return
     const known = made.get(first)
@@ -28,7 +28,7 @@ export function Backdrop({ item, isCovered = false, isClear }: { item: Item; /**
     // Safari can say that a picture is ready before there's anything to draw. The second time it's true.
     image.decode().then(() => image.decode()).then(() => { const fresh = makeFrost(image); if (fresh) { made.set(first, fresh); if (made.size > 40) made.delete(made.keys().next().value!) } if (!isOver) setFrost(fresh) }, () => {})
     return () => { isOver = true }
-  }, [first])
+  }, [first, returns.value])
   const frame = { width, height: isTall ? height * 0.7 : height }, image = useRef<{ width: number; height: number }>({ width: 1920, height: 1080 })
   useLayoutEffect(() => {
     if (!isActive) return
@@ -41,7 +41,7 @@ export function Backdrop({ item, isCovered = false, isClear }: { item: Item; /**
   return (
     <div class="backdrop" aria-hidden>
       {(frost?.url ?? hash) && <img class="layer frost" src={frost?.url ?? hash!} alt="" style={frost ? undefined : { filter: 'brightness(.42)' }} />}
-      {!isCovered && <div class="clear"><div class="focus"><Picture url={url} first={first} hash={hashOf(item, 'wide')} isEager onFailure={() => setMissing(url)} onReady={(one) => { image.current = { width: one.naturalWidth, height: one.naturalHeight } }} /></div></div>}
+      {!isCovered && <div class="clear"><div class="focus"><Picture url={url} first={first} hash={hashOf(item, 'wide')} isEager onFailure={miss} onReady={(one) => { image.current = { width: one.naturalWidth, height: one.naturalHeight } }} /></div></div>}
     </div>
   )
 }
