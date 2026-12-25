@@ -1,0 +1,72 @@
+/* Live TV */
+.live { display: flex; flex-direction: column; gap: 26px }
+.live-top { display: flex; align-items: baseline; gap: 18px; flex: none; padding-inline: var(--margin) }
+.live-top > .page-title { min-width: 3em }
+.compact .live-top { flex-direction: column; align-items: stretch; gap: 4px }
+.compact .live-top > .fading { margin: 0 calc(-1 * var(--margin)) 0 -11px }
+.scheduled { display: flex; flex-direction: column; gap: 34px; padding-inline: var(--margin) }
+.scheduled section { display: flex; flex-direction: column; gap: 10px }
+.scheduled ul { display: flex; flex-direction: column; gap: 10px }
+.scheduled li { display: flex; align-items: center; gap: 20px; height: 44px }
+.scheduled li > div { flex: 1; min-width: 0; display: flex; align-items: center; gap: 20px }
+.scheduled li b, .scheduled li div > span { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--soft) }
+.scheduled li b { font-size: 1.05em; font-weight: 600; color: var(--ink) }
+.compact .scheduled li { height: 58px }
+.compact .scheduled li > div { flex-direction: column; align-items: stretch; gap: 1px }
+.compact .scheduled li b, .compact .scheduled li div > span { flex: none }
+
+/* The guide */
+.guide-page { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 18px; padding-top: calc(var(--bar) + 34px) }
+.compact .guide-page { gap: 6px; padding-top: calc(var(--bar) + 14px) }
+.guide { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column }
+.guide-days { flex: none; padding: 0 calc(var(--margin) - 11px) 10px }
+.guide-scroll { position: relative; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; outline: none; scrollbar-color: rgba(var(--rgb), .3) transparent; -webkit-overflow-scrolling: touch }
+@media (pointer: fine) { .guide-scroll { scrollbar-width: thin } }
+.guide-times { position: sticky; top: 0; z-index: 3; display: flex; height: 32px; background: var(--background); font-size: 15px; font-weight: 550; line-height: 26px; font-variant-numeric: tabular-nums; color: var(--soft); white-space: nowrap }
+.guide-times > span { flex: none }
+.guide-corner { position: sticky; left: 0; z-index: 1; width: var(--edge); background: var(--background) }
+.guide-now { position: absolute; top: 24px; width: 3px; height: 8px; border-radius: 2px; background: var(--ink) }
+.guide-lines { position: relative }
+.guide-line { position: absolute; left: 0; right: 0; height: 74px }
+.guide-channel { position: sticky; left: 0; z-index: 2; display: flex; align-items: center; gap: 12px; width: var(--edge); height: 74px; padding: 0 12px 0 var(--margin); background: var(--background) }
+.guide-channel > span { transition: transform .15s ease-out }
+.guide-channel:active > span { transform: scale(.97) }
+.guide-channel:focus-visible { outline-offset: -3px }
+.guide-logo { position: relative; flex: none; display: grid; place-items: center; width: 48px; height: 40px; font-size: 18px }
+.guide-logo b { font-weight: 640 }
+.guide-logo .icon { position: absolute; visibility: hidden }
+.guide-name { min-width: 0; font-size: 16px; font-weight: 600; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere }
+.compact .guide-logo { width: 64px }
+.compact .guide-name { display: none }
+.guide-cell { position: absolute; top: 0; height: 74px; padding: 0 12px; border-radius: var(--radius); background: linear-gradient(rgba(255, 255, 255, .09), rgba(255, 255, 255, .09)) no-repeat rgba(255, 255, 255, .05); transition: background-color .15s ease-out }
+.guide-cell.on { background-color: rgba(255, 255, 255, .08) }
+.guide-cell:focus-visible { outline-offset: -2px; border-radius: var(--radius) }
+.guide-what { position: sticky; left: calc(var(--edge) + 12px); display: flex; flex-direction: column; gap: 2px; width: max-content; max-width: 100%; line-height: 1.25 }
+.guide-what > span, .guide-what b > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.guide-what > span { font-size: 15px; color: var(--soft) }
+.guide-what b { display: flex; align-items: center; gap: 7px; font-size: 16px; font-weight: 600 }
+.guide-what i { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--recording) }
+@media (hover: hover) {
+  .guide-channel:hover .icon { visibility: visible }
+  .guide-channel:hover .guide-logo > :not(.icon) { visibility: hidden }
+  .guide-cell:hover { background-color: rgba(255, 255, 255, .13) }
+}
+.guide-cell[aria-pressed=true] { background-color: rgba(255, 255, 255, .2) }
+
+/* The chosen program */
+.program-line { position: absolute; inset: auto 0 0; z-index: 4; display: flex; align-items: center; gap: 26px; padding: 46px var(--margin) calc(26px + var(--footer)); opacity: 0; transition: opacity .2s ease-out; --rise: 35% }
+.program-line.shown { opacity: 1 }
+.program-line::before { content: ""; position: absolute; inset: 0; z-index: -1; background: rgba(22, 23, 25, .72); -webkit-backdrop-filter: blur(26px) saturate(1.4); backdrop-filter: blur(26px) saturate(1.4); --mask: linear-gradient(transparent, rgba(0, 0, 0, .035) calc(var(--rise) * .167), rgba(0, 0, 0, .21) calc(var(--rise) * .333), rgba(0, 0, 0, .5) calc(var(--rise) * .5), rgba(0, 0, 0, .79) calc(var(--rise) * .667), rgba(0, 0, 0, .965) calc(var(--rise) * .833), #000 var(--rise)); -webkit-mask-image: var(--mask); mask-image: var(--mask) }
+.program-words { flex: 1; min-width: 0 }
+.program-words .row-title { font-weight: 640 }
+.program-words .one-line { margin-top: 5px; color: var(--soft-on-art); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.program-about { display: grid; grid-template-rows: 0fr; max-width: 900px; opacity: 0; transition: grid-template-rows var(--arrive), opacity var(--arrive) }
+.program-about.there { grid-template-rows: 1fr }
+.program-about.shown { opacity: 1 }
+.program-about p { min-height: 0; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; margin-top: 5px }
+.program-about:not(.there) p { margin-top: 0 }
+.program-actions { display: flex; align-items: center; flex: none }
+.compact .program-line { flex-direction: column; align-items: stretch; gap: 12px; padding-bottom: calc(40px + var(--footer)); --rise: 17% }
+.compact .program-words { flex: none }
+.compact .program-actions { margin-left: -11px }
+.compact .program-actions > .icon-button { margin-left: auto }

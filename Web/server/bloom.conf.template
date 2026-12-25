@@ -1,0 +1,61 @@
+# Serves Bloom at the front of a Jellyfin server. The proxy in front sends only /, /bloom/ and the first page of /web/ here, and everything else straight to Jellyfin.
+
+# Jellyfin's apps, televisions, other programs and scripts ask for / as well. They get the answer they always got. front.js finds the apps that look like a browser from here.
+map $http_accept $is_page { default 0; ~text/html 1; }
+map $http_user_agent $is_app { default 0; "~*jellyfin|QtWebEngine|Electron|; wv\)|Tizen|Web0S|webOS|SMART-TV|SmartTV|Xbox|PlayStation|CrKey|AFT[A-Z]|BRAVIA" 1; }
+map $is_page$is_app $goes_to_jellyfin { default 1; 10 0; }
+
+server {
+  listen 8080;
+  server_tokens off;
+  absolute_redirect off;
+  access_log off;
+  root /srv/web;
+  gzip_static on;
+  gzip_vary on;
+
+  location = / {
+    if ($goes_to_jellyfin) { return 302 /web/; }
+    rewrite ^ /index.html last;
+  }
+  location = /index.html {
+    internal;
+    add_header Cache-Control "no-cache" always;
+    add_header Vary "Accept, User-Agent, Accept-Encoding" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy same-origin always;
+    # Blob addresses are for subtitles and books, and pictures can come from other servers through links in descriptions.
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self' data: blob: ws: wss:; frame-src 'self' blob: https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'" always;
+  }
+
+  # Names with a hash in them never change what they are.
+  location ~ "^/bloom/.*-([A-Z0-9]{8}|[0-9]+\.[0-9.]+)(\.|/)" {
+    try_files $uri =404;
+    add_header Cache-Control "public, max-age=31536000, immutable";
+    add_header X-Content-Type-Options nosniff;
+  }
+  location /bloom/ {
+    try_files $uri =404;
+    add_header Cache-Control "no-cache";
+    add_header X-Content-Type-Options nosniff;
+  }
+
+  # Jellyfin's own first page, with a script that sends everyone but admins and apps to Bloom.
+  location ~ ^/web/(index\.html)?$ {
+    proxy_pass ${JELLYFIN};
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Accept-Encoding "";
+    # A browser may still have the page without the script.
+    proxy_set_header If-Modified-Since "";
+    proxy_set_header If-None-Match "";
+    proxy_hide_header Cache-Control;
+    proxy_hide_header ETag;
+    sub_filter "<head>" '<head><script src="/bloom/native.js"></script>';
+    sub_filter_once on;
+    add_header Cache-Control "no-cache" always;
+  }
+  location / { return 404; }
+}
+types { application/manifest+json webmanifest; }

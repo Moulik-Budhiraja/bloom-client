@@ -1,0 +1,149 @@
+/* The video and what lies over it */
+.player { position: absolute; inset: 0; z-index: 10; background: #000; overflow: hidden; --soft: var(--soft-on-art); touch-action: none; animation: arrive .2s ease-out }
+.player.quiet { cursor: none }
+.player.away { visibility: hidden }
+.player.leaving { animation: leave .25s ease-out forwards; pointer-events: none }
+.player .stage, .player .stage video, .player .surface, .player .shades, .player .first-art, .player .hud, .player .caption-layer, .player .drawn { position: absolute; inset: 0; width: 100%; height: 100% }
+.player .stage video { object-fit: contain; background: #000 }
+.fit-fill .stage video { object-fit: cover }
+.fit-stretch .stage video { object-fit: fill }
+.player .first-art { opacity: 0; transition: opacity var(--arrive); background: #000 }
+.player .first-art.on { opacity: 1 }
+.player .first-art::after { content: ""; position: absolute; inset: 0; background: rgba(0, 0, 0, .55) }
+.player .elsewhere { position: absolute; inset: 0; display: grid; place-items: center; font-size: var(--reading); font-weight: 560 }
+.player .shades { pointer-events: none; transition: opacity .2s ease-out }
+.quiet .shades { opacity: 0; transition-duration: .35s }
+.shades i { position: absolute; left: 0; right: 0 }
+.shades .above { top: 0; height: 160px; background: linear-gradient(var(--fade)); opacity: .62 }
+.shades .below { bottom: 0; height: 230px; background: linear-gradient(to top, var(--fade)); opacity: .8 }
+.shades .behind-tray { bottom: 0; background: linear-gradient(#000 0 0) bottom / 100% 55.2% no-repeat, linear-gradient(to top, var(--fade)) top / 100% 45% no-repeat; opacity: 0; transition: opacity .22s ease-out }
+.shades .behind-tray.on { opacity: .88 }
+
+.player .middle { position: absolute; inset: 0; display: grid; place-items: center; opacity: 0; pointer-events: none; transition: opacity var(--arrive); filter: drop-shadow(0 1px 6px rgba(0, 0, 0, .6)) }
+.player .middle.on { opacity: 1 }
+.player .start { display: grid; place-items: center; width: 120px; height: 120px; pointer-events: auto }
+.player .flash { position: absolute; inset: 0; margin: auto; width: 68%; display: flex; align-items: center; justify-content: center; font-size: calc(var(--heading) * 1.1); font-weight: 640; font-variant-numeric: tabular-nums; text-shadow: 0 1px 8px rgba(0, 0, 0, .8); pointer-events: none; opacity: 0; transition: opacity .3s ease-out }
+.player .flash.on { opacity: 1; transition: none }
+.player .flash.left { justify-content: flex-start }
+.player .flash.right { justify-content: flex-end }
+.player .question { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; padding: 0 var(--margin); background: rgba(0, 0, 0, .72); text-align: center; animation: arrive .2s ease-out }
+.player .question p { max-width: 640px; font-size: var(--reading); font-weight: 560; line-height: 1.35; overflow-wrap: anywhere }
+.player .question.large p { font-size: var(--title); font-weight: 640 }
+.player .question div { display: flex; align-items: center; gap: 10px }
+
+/* The controls */
+.player .hud { pointer-events: none; transition: opacity .2s ease-out }
+.quiet .hud { opacity: 0; transition-duration: .35s }
+.player .edges { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: space-between }
+.player:not(.quiet) .head, .player:not(.quiet) .foot, .player:not(.quiet) .transport .icon-button:not(.absent) { pointer-events: auto }
+.player .head { display: flex; align-items: center; gap: 6px; height: var(--bar); padding: var(--safe-top) calc(var(--margin) - 9px) 0 calc(var(--margin) - 12px) }
+.player h1 { display: flex; align-items: baseline; gap: 12px; flex: 1; min-width: 0; font-weight: 500; line-height: 1.25; text-shadow: var(--shade) }
+.player h1.narrow { flex-direction: column; gap: 0; align-items: stretch }
+.player h1 b, .player h1 span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.player h1 b { font-weight: 640; flex-shrink: 0; max-width: 100% }
+.player h1 span { color: rgba(var(--rgb), .72) }
+.player .together { flex: none; font-size: 16px; font-weight: 550; color: var(--soft-on-art); padding-right: 10px }
+.player .foot { position: relative; padding: 0 var(--margin) max(var(--safe-bottom), clamp(14px, 2.2vh, 34px)) }
+.player .buttons { display: flex; align-items: center; gap: 4px; margin-inline: -9px }
+.player .buttons .space { flex: 1 }
+.player-clock { flex: none; padding: 8px 9px 8px 12px; font-size: clamp(17px, 1.1vw, 22px); font-weight: 550; font-variant-numeric: tabular-nums; white-space: nowrap; color: rgba(var(--rgb), .9); text-shadow: var(--shade) }
+.touch .player-clock { padding-left: 9px }
+.player .transport { position: absolute; inset: 0; margin: auto; display: flex; align-items: center; justify-content: space-evenly; width: min(100% - 100px, 520px); height: 130px; transition: opacity .2s ease-out, visibility 0s .2s }
+.player .transport:not(.absent) { transition: opacity .2s ease-out }
+.player .transport .icon-button { opacity: 1; filter: drop-shadow(0 1px 6px rgba(0, 0, 0, .5)) }
+.player .transport .icon-button.absent { opacity: 0 }
+
+/* The timeline */
+.timeline { position: relative; display: flex; align-items: center; height: 34px; touch-action: none }
+.timeline:focus-visible { outline-offset: -4px }
+/* A finger needs more room than the line has. */
+.touch .timeline::before { content: ""; position: absolute; inset: -8px calc(-1 * var(--margin)) 0 }
+.timeline .track { position: relative; width: 100%; height: 5px; border-radius: 99px; background: rgba(255, 255, 255, .24); overflow: hidden; transition: height .16s ease-out }
+.timeline.active .track { height: 9px }
+.timeline i { position: absolute; top: 0; bottom: 0; left: 0; background: rgba(255, 255, 255, .2) }
+.timeline .played { background: var(--ink) }
+.timeline .chapter { width: 2px; margin-left: -1px; background: rgba(0, 0, 0, .6) }
+.timeline .peek { position: absolute; bottom: calc(100% + 2px); display: flex; flex-direction: column; align-items: center; pointer-events: none; text-align: center; text-shadow: 0 1px 6px rgba(0, 0, 0, .9); animation: arrive .12s ease-out }
+.timeline .peek canvas { display: block; margin-bottom: 7px; border-radius: var(--radius); box-shadow: 0 4px 30px rgba(0, 0, 0, .55) }
+.timeline .peek .name { max-width: 100%; font-size: 15px; font-weight: 550; color: var(--soft-on-art); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.timeline .peek .time { font-size: 17px; font-weight: 620; font-variant-numeric: tabular-nums }
+
+/* What opens above it */
+.tray { display: flex; justify-content: flex-end; max-height: calc(100dvh - var(--bar) - 118px - var(--safe-bottom)); padding-bottom: 10px; opacity: 0; transform: translateY(12px); transition: opacity .18s ease-out, transform .22s ease-out; text-shadow: var(--shade) }
+.tray.on { opacity: 1; transform: none }
+.touch .tray { justify-content: flex-start; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: none; touch-action: pan-y; margin-inline: calc(-1 * var(--margin)); padding-inline: var(--margin); -webkit-mask-image: linear-gradient(#000 calc(100% - 44px * var(--more, 0)), transparent); mask-image: linear-gradient(#000 calc(100% - 44px * var(--more, 0)), transparent) }
+.tray-text { width: fit-content; max-width: 62vw; min-width: 0 }
+.tray-text.wide { max-width: 70vw }
+.touch .tray-text { width: 100%; max-width: 100% }
+.tray .content { min-height: 44px; display: flex; align-items: center }
+.tray .content .fading { flex: 0 1 auto; touch-action: pan-x pan-y }
+.tray .turns { display: flex; flex-wrap: wrap; gap: 0 28px }
+.turn-to { display: inline-flex; align-items: center; gap: 6px; height: 44px; font-size: var(--menu); font-weight: 550; color: var(--soft-on-art); transition: color .15s ease-out }
+.turn-to .icon { stroke-width: 2.2; margin-inline: -2px }
+@media (hover: hover) { .turn-to:hover { color: var(--ink) } }
+.tray .sample { display: flex; justify-content: flex-end; height: auto; margin-bottom: 8px; white-space: nowrap }
+.tray .sample .caption { width: 0; display: flex; justify-content: flex-end; white-space: nowrap }
+.touch .tray .sample, .touch .tray .sample .caption { justify-content: flex-start }
+.tray .find { width: min(900px, 62vw) }
+.touch .tray .find { width: min(900px, 100%) }
+.find .languages { margin-left: -11px }
+.find .found { max-height: min(260px, 30vh); min-height: 42px; margin: 8px 0; overflow: hidden auto; scrollbar-width: none; touch-action: pan-y; font-size: var(--menu); font-weight: 550 }
+.find .found > p { padding: 9px 0; color: var(--soft-on-art) }
+.find .found > button { display: flex; align-items: center; gap: 14px; width: 100%; height: 42px }
+.find .found b { flex: 0 1 auto; min-width: 0; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.find .found span { flex: none; color: var(--soft-on-art) }
+.find .found .last { margin-left: auto }
+.browse { width: 100%; min-width: 0 }
+.browse .tabs-line { display: flex; margin: 0 0 12px -11px }
+.strip { margin-inline: calc(-1 * var(--margin)); overflow: auto hidden; scrollbar-width: none; overscroll-behavior-x: contain; touch-action: pan-x }
+.strip::-webkit-scrollbar { display: none }
+.strip > div { display: flex; align-items: flex-start; padding-block: 6px 12px }
+.tray-card { flex: none; display: flex; flex-direction: column; min-width: 0; font-size: 16px; font-weight: 600; line-height: 1.3; transition: transform .15s ease-out }
+.tray-card:active { transform: scale(.985) }
+.tray-card .frame { position: relative; display: block; width: 100%; margin-bottom: 9px; overflow: hidden; border-radius: var(--radius); background: #212121; transition: transform .32s cubic-bezier(.2, .9, .3, 1) }
+.tray-card .frame.logo { display: grid; place-items: center }
+.tray-card .frame.logo .layer { inset: 18px; width: calc(100% - 36px); height: calc(100% - 36px) }
+.tray-card .frame em { font-style: normal; font-size: 30px; font-weight: 640 }
+.tray-card .frame .progress { left: 9px; right: 9px; bottom: 9px }
+.tray-card.current .frame::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 2px var(--ink) }
+.tray-card b, .tray-card .line { width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600 }
+.tray-card.current b { font-weight: 680 }
+.tray-card .line { font-size: 15px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--soft-on-art); min-height: 1.3em }
+@media (hover: hover) { .tray-card:hover .frame { transform: scale(1.03) } }
+.browse .about { max-width: 980px; padding-bottom: 16px }
+.browse .about p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 8; line-clamp: 8; overflow: hidden; font-size: calc(var(--reading) * .86); font-weight: 480; line-height: 1.45 }
+.browse .about .cast { margin-top: 10px; font-size: calc(var(--body) * 1.05); -webkit-line-clamp: 2; line-clamp: 2; color: var(--soft-on-art) }
+
+/* What's offered over the picture. It's always clear of the timeline: reaching for the button brings the controls up, and it mustn't move away. */
+.offers { position: absolute; right: var(--margin); bottom: 150px; opacity: 0; transform: translateX(20px); transition: opacity .3s ease-out, transform .3s ease-out; z-index: 1 }
+.touch .offers { bottom: calc(100px + var(--safe-bottom)) }
+.offers.on { opacity: 1; transform: none }
+.offers.covered { opacity: 0 }
+.up-next { position: relative; display: flex; align-items: flex-end; gap: 20px }
+.up-next::before { content: ""; position: absolute; left: 50%; top: 50%; width: 900px; height: 620px; transform: translate(-50%, -50%); background: radial-gradient(closest-side, rgba(0, 0, 0, .6), transparent); pointer-events: none; z-index: -1 }
+.up-next .about { width: 280px }
+.up-next .about > span { display: block; margin-bottom: 6px; font-size: 17px; font-weight: 550; font-variant-numeric: tabular-nums; color: var(--soft-on-art); text-shadow: 0 1px 6px rgba(0, 0, 0, .8) }
+.up-next .about b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; font-size: var(--heading); font-weight: 640; line-height: 1.25; filter: drop-shadow(0 1px 3px rgba(0, 0, 0, .8)) }
+.up-next .answers { display: flex; align-items: center; gap: 6px; margin-top: 14px }
+.up-next .still { position: relative; width: 248px; height: 139.5px; border-radius: var(--radius); overflow: hidden; background: #212121 }
+.up-next.line { align-items: center; gap: 16px }
+.up-next.line .about { width: auto; text-align: right }
+.up-next.line .about > span { margin-bottom: 2px }
+.up-next.line .about b { display: block; font-size: 19px; white-space: nowrap; text-overflow: ellipsis; max-width: 40vw }
+.up-next.line .answers { margin: 0 -10px 0 0 }
+.up-next.line::before { width: 700px; height: 300px }
+
+/* Subtitles */
+.caption-layer { pointer-events: none; transition: opacity .12s ease-out }
+.caption-layer.away { opacity: 0 }
+.captions { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; padding-inline: var(--margin); text-align: center; transition: padding .3s ease-out }
+.captions.at-top { justify-content: flex-start }
+.captions.at-middle { justify-content: center }
+.caption { white-space: pre-line; width: fit-content; max-width: 100%; text-wrap: balance }
+
+/* Playback information */
+.player .stats { position: absolute; inset: 0; padding: calc(var(--bar) + 40px) var(--margin) 0; background: radial-gradient(circle at 8% 18%, rgba(0, 0, 0, .8) 60px, rgba(0, 0, 0, .5) 280px, transparent 520px); pointer-events: none; font-size: 16px; font-variant-numeric: tabular-nums; text-shadow: 0 1px 6px #000 }
+.player .stats dl { display: grid; grid-template-columns: max-content max-content; gap: 5px 22px }
+.player .stats dt { color: var(--soft-on-art) }
+.player .stats dd { font-weight: 600 }
+@media (max-height: 499px) { .player .stats { padding-top: calc(var(--bar) + 4px) } }
