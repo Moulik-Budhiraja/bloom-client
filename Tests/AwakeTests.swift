@@ -81,6 +81,13 @@ final class AwakeTests: XCTestCase {
         XCTAssertTrue(does, "\(id) should play")
     }
 
+    /// Plays "stuck-40" to where the server sends nothing more. From much later than 36 the player never gets as far as playing.
+    private func runsDry(line: UInt = #line) async {
+        manager.seek(to: 36)
+        let waits = await eventually(within: 15) { self.manager.isBuffering && self.manager.position > 39.5 }
+        XCTAssertTrue(waits, "Nothing comes after 40 seconds", line: line)
+    }
+
     /// Whoever fell asleep doesn't answer.
     func testTheScreenMayGoDarkAtTheQuestion() async throws {
         let server = try start()
@@ -182,9 +189,7 @@ final class AwakeTests: XCTestCase {
         let server = try start()
         manager.play([item("stuck-40")])
         await plays("stuck-40")
-        manager.seek(to: 38)
-        let waits = await eventually(within: 15) { self.manager.isBuffering && self.manager.position > 37 }
-        XCTAssertTrue(waits, "Nothing comes after 40 seconds")
+        await runsDry()
         let ends = Date().addingTimeInterval(5)
         await stays(.screen, "It waits for more of the film") { Date() > ends }
         XCTAssertTrue(manager.isBuffering)
@@ -204,9 +209,7 @@ final class AwakeTests: XCTestCase {
         try await Task.sleep(for: .seconds(1.5))
         XCTAssertFalse(manager.isPaused)
         XCTAssertEqual(kept, .screen)
-        manager.seek(to: 38)
-        let waits = await eventually(within: 15) { self.manager.isBuffering && self.manager.position > 37 }
-        XCTAssertTrue(waits, "Nothing comes after 40 seconds")
+        await runsDry()
         let ends = Date().addingTimeInterval(2)
         await stays(.screen, "It waits for more of the film") { Date() > ends }
         XCTAssertTrue(manager.isBuffering)
@@ -237,7 +240,15 @@ final class AwakeTests: XCTestCase {
         tell("PlayQueue", #"{"Reason":"\#(reason)","LastUpdate":"2026-01-01T00:00:0\#(index)Z","Playlist":[\#(list)],"PlayingItemIndex":\#(index),"StartPositionTicks":0}"#)
     }
 
-    /// What a server says to a group whose episodes follow each other. That it waits for everyone to open the next one isn't part of it.
+    /// The command to play takes effect a little after the server has said that the group plays.
+    private func groupPlays(_ message: String) async {
+        tell("StateUpdate", #"{"State":"Playing"}"#)
+        let starts = Date().addingTimeInterval(0.8)
+        await stays(.screen, message) { Date() > starts }
+        manager.applyPlay()
+    }
+
+    /// What a server says to a group whose episodes follow each other, and where someone joins in the middle. That it waits for everyone to open something isn't part of it.
     func testTheScreenStaysOnWhileAGroupGoesOn() async throws {
         let server = try start(), ids = ["episode-2", "episodeslow-4"]
         tell("GroupJoined", #"{"GroupName":"Friday","Participants":["a","b"]}"#)
@@ -248,8 +259,7 @@ final class AwakeTests: XCTestCase {
             XCTAssertTrue(manager.isPaused)
             let slowest = Date().addingTimeInterval(1.5)
             await stays(.screen, "Someone else is still opening \(id)") { Date() > slowest }
-            tell("StateUpdate", #"{"State":"Playing"}"#)
-            manager.applyPlay()
+            await groupPlays("\(id) is about to play")
             await stays(.screen, "\(id) plays") { self.manager.position > 0.3 }
             if index == 0 {
                 await stays(.screen, "\(id) plays to its end") { self.manager.player?.state == .ended }
@@ -257,6 +267,14 @@ final class AwakeTests: XCTestCase {
                 await stays(.screen, "The server has yet to name the next one") { Date() > named }
             }
         }
+        // Someone the group already knows, as after a lost connection.
+        tell("UserJoined", #""b""#)
+        manager.applyPause()
+        let joined = Date().addingTimeInterval(1.5)
+        await stays(.screen, "Someone who joined is still opening it") { Date() > joined }
+        XCTAssertTrue(manager.isPaused)
+        await groupPlays("It's about to go on for everyone")
+        await stays(.screen, "The group plays") { !self.manager.isPaused }
         tell("StateUpdate", #"{"State":"Paused"}"#)
         manager.applyPause()
         await becomes(.nothing, "Someone in the group paused")
