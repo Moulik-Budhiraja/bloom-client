@@ -194,7 +194,7 @@ final class AppModel {
     }
 
     var client: JellyfinClient? { accounts.client }
-    var page: Page { stack[stack.count - 1] }
+    var page: Page { _ = moves; return stack[stack.count - 1] }
     var canGoBack: Bool { stack.count > 1 }
     /// The bar already says where you are on its own places, and an arrow there would push them all aside.
     var showsBack: Bool {
@@ -250,11 +250,13 @@ final class AppModel {
         collections = []
         userData = [:]
         withdrawn = []
-        selection = []
         user = nil
-        stack = [Page(route: .home)]
-        parked = [:]
-        tab = .home
+        move(nil) {
+            leavePage()
+            stack = [Page(route: .home)]
+            parked = [:]
+            tab = .home
+        }
         if let landing { self.landing = nil; jump(to: landing) }
         guard let account = accounts.current else { return }
         if let saved: [Item] = await DiskCache.shared.read("views/" + account.id) { withAnimation(Motion.arrive) { libraries = saved } }
@@ -311,17 +313,41 @@ final class AppModel {
 
     // MARK: Moving around
 
+    /// Whether the page that's open now came with a movement, and wasn't just there.
+    @ObservationIgnored private(set) var movesPages = false
+
+    /// Counts what `animate` has done. Whoever asks for the page also looks at this, so the window always does.
+    private var moves = 0
+
+    /// When something has just changed without an animation, SwiftUI draws in the middle of the first change that comes with one. It still sees the value from before, and never
+    /// hears that there's a new one. So a number that nobody sees goes first, and everything after that is noticed.
+    private func animate(_ animation: Animation?, _ change: () -> Void) {
+        var transaction = Transaction(animation: animation)
+        transaction.disablesAnimations = animation == nil
+        withTransaction(transaction) { moves += 1; change() }
+    }
+
+    /// Changes which page is open, together with everything that changes along with it.
+    private func move(_ animation: Animation?, _ change: () -> Void) {
+        movesPages = animation != nil
+        animate(animation, change)
+    }
+
+    /// What belongs to the page that's being left.
+    private func leavePage() { enlarged = nil; selection = []; hasBrightArt = false }
+
     func open(_ route: Route) {
         guard page.route != route else { return }
-        sizes = nil
-        enlarged = nil
-        requests.seasons = nil
         Stopwatch.begin("open")
         // Before the page goes, or the keyboard comes back along with it.
         if !Platform.isMac { Platform.endEditing() }
-        selection = []
-        hasBrightArt = false
-        withAnimation(turning) { stack.append(Page(route: route)); barGlass = 0 }
+        move(turning) {
+            sizes = nil
+            requests.seasons = nil
+            leavePage()
+            barGlass = 0
+            stack.append(Page(route: route))
+        }
     }
 
     func back() {
@@ -330,9 +356,7 @@ final class AppModel {
         if requests.seasons != nil { return requests.closeSeasons() }
         if !selection.isEmpty { return selection = [] }
         guard canGoBack else { return }
-        hasBrightArt = false
-        enlarged = nil
-        withAnimation(turning) { _ = stack.removeLast() }
+        move(turning) { leavePage(); stack.removeLast() }
     }
 
     /// Sends the picture that's enlarged back into its place.
@@ -353,26 +377,26 @@ final class AppModel {
     /// The page has already been swiped away by hand.
     func finishSwipe() {
         guard canGoBack else { return }
-        hasBrightArt = false
-        var still = Transaction()
-        still.disablesAnimations = true
-        withTransaction(still) { _ = stack.removeLast() }
+        move(nil) { hasBrightArt = false; stack.removeLast() }
     }
 
     func select(_ new: Tab) {
-        selection = []
-        if new == tab {
-            if canGoBack { withAnimation(turning) { stack = [stack[0]] } } else { topRequests += 1 }
-            return
-        }
-        var still = Transaction()
-        still.disablesAnimations = true
-        withTransaction(still) {
-            hasBrightArt = false
-            parked[tab] = stack
-            stack = parked[new] ?? [Page(route: root(of: new))]
-            parked[new] = nil
-            tab = new
+        if new != tab { go(to: new) } else if canGoBack { goToRoot() } else { leavePage(); topRequests += 1 }
+    }
+
+    private func goToRoot() { move(turning) { leavePage(); stack = [stack[0]] } }
+
+    /// Changes to another place, with the pages that were open there or only the one that's given.
+    private func go(to new: Tab, _ only: Page? = nil) {
+        move(nil) {
+            leavePage()
+            if new != tab {
+                parked[tab] = stack
+                stack = parked[new] ?? [Page(route: root(of: new))]
+                parked[new] = nil
+                tab = new
+            }
+            if let only { stack = [only] }
         }
     }
 
@@ -390,6 +414,7 @@ final class AppModel {
     /// Moves between the layout with a bar of places at the bottom and the one with it at the top, without losing the page that's open.
     func useTabs(_ on: Bool) {
         guard usesTabs != on else { return }
+        movesPages = false
         if on {
             guard stack.count > 1 else { return usesTabs = true }
             tab = switch stack[1].route {
@@ -409,9 +434,12 @@ final class AppModel {
 
     /// The page about the current song has nothing to show once the music is over or a video took its place.
     func leaveNowPlaying() {
-        for (tab, pages) in parked { parked[tab] = pages.filter { $0.route != .nowPlaying } }
-        guard stack.contains(where: { $0.route == .nowPlaying }) else { return }
-        withAnimation(turning) { stack.removeAll { $0.route == .nowPlaying } }
+        func isIt(_ page: Page) -> Bool { page.route == .nowPlaying }
+        guard stack.contains(where: isIt) || parked.values.contains(where: { $0.contains(where: isIt) }) else { return }
+        move(turning) {
+            for tab in parked.keys { parked[tab]?.removeAll(where: isIt) }
+            stack.removeAll(where: isIt)
+        }
     }
 
     /// Opens a library with its newest first, where the row of what was just added goes on.
@@ -423,11 +451,9 @@ final class AppModel {
     /// Goes straight to one of the places in the bar.
     func jump(to route: Route) {
         Stopwatch.begin("jump")
-        enlarged = nil
-        selection = []
-        hasBrightArt = false
         if usesTabs { return jumpInTabs(to: route) }
-        withAnimation(Motion.turn) {
+        move(Motion.turn) {
+            leavePage()
             barGlass = 0
             stack = route == .home ? [Page(route: .home)] : [stack.first { $0.route == .home } ?? Page(route: .home), Page(route: route)]
         }
@@ -435,21 +461,17 @@ final class AppModel {
 
     private func jumpInTabs(to route: Route) {
         switch route {
-        case .home:
-            if tab != .home { select(.home) }
-            if canGoBack { withAnimation(turning) { stack = [stack[0]] } }
+        case .home: if tab != .home { go(to: .home, parked[.home]?.first) } else if canGoBack { goToRoot() } else { leavePage() }
         case .search: select(.search)
-        case .downloads: if tab != .downloads { select(.downloads) }
+        case .downloads: if tab != .downloads { go(to: .downloads) } else { leavePage() }
         case .library, .liveTV, .favorites:
-            if tab != .library { select(.library) }
-            guard stack[0].route != route || canGoBack else { return }
+            // The one that's open there already keeps its place.
+            let before = (tab == .library ? stack : parked[.library])?.first
+            go(to: .library, before?.route == route ? before : Page(route: route))
             switch route {
             case .library(let item), .liveTV(let item): preferences.lastLibrary[accounts.current?.id ?? ""] = item.id
             default: break
             }
-            var still = Transaction()
-            still.disablesAnimations = true
-            withTransaction(still) { stack = [stack[0].route == route ? stack[0] : Page(route: route)] }
         default: open(route)
         }
     }
@@ -673,12 +695,12 @@ final class AppModel {
 
     private func present(_ new: Notice) {
         noticeTask?.cancel()
-        withAnimation(.easeOut(duration: 0.25)) { notice = new }
+        animate(.easeOut(duration: 0.25)) { notice = new }
     }
 
     func dismissNotice() {
         noticeTask?.cancel()
-        withAnimation(.easeOut(duration: 0.25)) { notice = nil }
+        animate(.easeOut(duration: 0.25)) { notice = nil }
     }
 
     // MARK: What can be done to an item
@@ -779,7 +801,7 @@ final class AppModel {
             guard self.client === client else { return }
             guard let choice = SizeChoice(all, free: Downloads.shared.free) else { return start(all, size: nil) }
             dismissNotice()
-            withAnimation(.easeOut(duration: 0.25)) { sizes = choice }
+            animate(.easeOut(duration: 0.25)) { sizes = choice }
         }
     }
 
@@ -789,7 +811,7 @@ final class AppModel {
         start(choice.items, size: option.size)
     }
 
-    func closeSizes() { withAnimation(.easeOut(duration: 0.2)) { sizes = nil } }
+    func closeSizes() { animate(.easeOut(duration: 0.2)) { sizes = nil } }
 
     private func start(_ items: [Item], size: DownloadSize?) {
         guard let client else { return }

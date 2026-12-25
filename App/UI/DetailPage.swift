@@ -107,8 +107,9 @@ struct Backdrop: View {
                 // On the Mac the arrow turns black. On iOS a soft shade goes under everything, which can come sooner.
                 let limit = Platform.isMac ? 0.5 : 0.4
                 isBright = await Task.detached { parts.contains { image.brightness(in: $0) > limit } }.value
-                if isActive { model.hasBrightArt = isBright && isClear }
             }
+            // By the time that's known another page may be open, and only here does it show.
+            .onChange(of: isBright) { _, bright in if isActive { model.hasBrightArt = bright && isClear } }
             .onChange(of: isClear) { _, clear in if isActive { model.hasBrightArt = isBright && clear } }
             .onChange(of: isActive) { _, active in if active { model.hasBrightArt = isBright && isClear } }
         } else {
