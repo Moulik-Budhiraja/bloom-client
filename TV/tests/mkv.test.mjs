@@ -6,6 +6,8 @@ const { app } = await import('../src/app.js')
 const { Client } = await import('../src/api.js')
 const { FileSubtitles } = await import('../src/mkv.js')
 const { PGS } = await import('../src/pgs.js')
+const { Subtitles } = await import('../src/subtitles.js')
+globalThis.ImageData = function () {}
 
 // A small Matroska file, made here
 
@@ -26,12 +28,17 @@ function film(codec, blocks, encodings = []) {
   const cues = el(0x1c53bb6b, ...blocks.map((x, i) => { const cue = el(0xbb, el(0xb3, number(x.time, 4)), el(0xb7, el(0xf7, 3), el(0xf1, number(clusterAt, 4)), el(0xf0, number(relative, 4)))); relative += groups[i].length; return cue }))
   return bytes(el(0x1a45dfa3, el(0x4282, 'matroska')), el(0x18538067, seek(clusterAt + cluster.length), info, tracks, cluster, cues))
 }
-function serve(file) {
+/** `trouble` can answer a request in its place. */
+function serve(file, trouble = () => null) {
   const asked = []
   app.client = new Client({ base: 'http://server', token: 't', user: 'u', version: '10.8.10' })
-  globalThis.fetch = async (url, { headers }) => {
-    const [, from, to] = /bytes=(\d+)-(\d+)/.exec(headers.Range), part = file.slice(Number(from), Number(to) + 1)
-    asked.push(part.length)
+  globalThis.fetch = async (url, { headers, signal }) => {
+    const range = /bytes=(\d+)-(\d+)/.exec(headers.Range)
+    asked.push(range ? Number(range[2]) + 1 - range[1] : url)
+    const instead = trouble(signal, range ? Number(range[1]) : -1)
+    if (instead) return instead
+    if (!range) return { ok: true, text: async () => JSON.stringify({ TrackEvents: [{ StartPositionTicks: 1e7, EndPositionTicks: 3e7, Text: 'From the server' }] }) }
+    const [, from, to] = range, part = file.slice(Number(from), Number(to) + 1)
     return { status: 206, headers: { get: () => `bytes ${from}-${to}/${file.length}` }, arrayBuffer: async () => part.buffer.slice(part.byteOffset, part.byteOffset + part.length) }
   }
   return asked
@@ -88,4 +95,163 @@ test('a picture stays until the next one takes it away', async () => {
   assert.equal(subtitles.pictureAt(2).parts.length, 1)
   assert.equal(subtitles.pictureAt(2), subtitles.pictureAt(3))
   assert.equal(subtitles.pictureAt(5), null)
+})
+
+// When the line goes, and going back. The clock is moved by hand.
+
+/** Lets everything go on that has its answer. */
+const settle = () => new Promise((resolve) => setImmediate(resolve))
+const byHand = (t) => t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 })
+/** Lets time pass as the player does, which looks five times a second. */
+async function pass(t, seconds, look) { for (let i = 0; i < seconds * 5; i++) { look(i / 5); await settle(); t.mock.timers.tick(200); await settle() } }
+const TROUBLE = {
+  'is refused': () => { throw new TypeError('Failed to fetch') },
+  'breaks off': () => ({ status: 206, headers: { get: () => '' }, arrayBuffer: async () => { throw new TypeError('network error') } }),
+  'gets an error': () => ({ status: 503, headers: { get: () => '' } }),
+  'never has an answer': (signal) => new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(new Error('Stopped')))),
+}
+const everyTen = (minutes, data) => Array.from({ length: minutes * 6 }, (x, i) => ({ time: i * 10000 + 1000, duration: 4000, data: data(i) }))
+
+// That's what the server says while the disk with the films is away.
+const MISSING = () => ({ status: 404, headers: { get: () => null } }), WHOLE = () => ({ status: 200, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) })
+for (const [name, trouble] of Object.entries(Object.assign({ 'is told there’s no such file': MISSING }, TROUBLE))) test(`when every request ${name} for half a minute, the lines come after it`, async (t) => {
+  byHand(t)
+  let isGone = false
+  serve(film('S_TEXT/UTF8', everyTen(5, (i) => `Line ${i}`)), (signal) => (isGone ? trouble(signal) : null))
+  const subtitles = new FileSubtitles(session, { Index: 3 })
+  assert.equal(await subtitles.open(), true)
+  isGone = true
+  await pass(t, 30, (s) => subtitles.near(s))
+  assert.deepEqual(subtitles.lines, [])
+  isGone = false
+  await pass(t, 15, (s) => subtitles.near(30 + s))
+  assert.deepEqual(subtitles.lines.filter((x) => x.start > 32).slice(0, 8).map((x) => x.words), Array.from({ length: 8 }, (x, i) => `Line ${i + 4}`))
+})
+test('a request without an answer in time, or with the whole film for one, is stopped', async (t) => {
+  byHand(t)
+  // The TV has six connections to a server, so those that hang would keep everything else waiting.
+  for (const [trouble, isAtOnce] of [[TROUBLE['never has an answer']], [() => ({ status: 206, headers: { get: () => '' }, arrayBuffer: () => new Promise(() => {}) })], [WHOLE, true], [MISSING, true]]) {
+    const signals = []
+    serve(bytes(), (signal) => { signals.push(signal); return trouble(signal) })
+    new FileSubtitles(session, { Index: 3 }).open().catch(() => {})
+    await pass(t, 9, () => {})
+    assert.deepEqual(signals.map((x) => x.aborted), [!!isAtOnce])
+    await pass(t, 6, () => {})
+    assert.deepEqual(signals.map((x) => x.aborted), [true])
+  }
+})
+test('a line that’s broken in the file isn’t asked for again and again', async (t) => {
+  byHand(t)
+  const packed = el(0x6d80, el(0x6240, el(0x5034, el(0x4254, 0)))), asked = serve(film('S_TEXT/UTF8', [{ time: 1000, duration: 2000, data: 'Not packed' }], [packed])), subtitles = new FileSubtitles(session, { Index: 3 })
+  await subtitles.open()
+  asked.length = 0
+  await pass(t, 20, () => subtitles.near(1))
+  assert.deepEqual(asked, [64, 2048, 2048, 2048])
+})
+for (const minutes of [6, 60]) test(`going back ${minutes} minutes shows every line and picture, and what’s far away isn’t kept`, async (t) => {
+  byHand(t)
+  serve(film('S_TEXT/UTF8', everyTen(80, (i) => `Line ${i}`)))
+  const text = new FileSubtitles(session, { Index: 3 })
+  await text.open()
+  for (let at = 0; at <= 4000; at += 20) await pass(t, 0.6, () => text.near(at))
+  assert.ok(text.lines.length < 45)
+  const from = 4000 - minutes * 60, near = Math.floor(from / 10)
+  await pass(t, 5, () => text.near(from))
+  for (let i = near; i < near + 9; i++) assert.equal(text.lines.filter((x) => x.words === `Line ${i}`).length, 1)
+  // One page brings a picture and the next takes it away.
+  serve(film('S_HDMV/PGS', everyTen(80, (i) => (i % 2 ? gone : shown)).concat(everyTen(80, (i) => (i % 2 ? gone : shown)).map((x) => Object.assign({}, x, { time: x.time + 5000 }))).sort((a, b) => a.time - b.time)))
+  const pictures = new FileSubtitles(session, { Index: 3 }), look = (at) => { pictures.near(at); return pictures.pictureAt(at) }
+  await pictures.open()
+  let most = 0
+  for (let at = 0; at <= 4000; at += 20) { await pass(t, 0.6, () => look(at)); most = Math.max(most, pictures.pages.length) }
+  assert.ok(most <= 212, `${most} pages`)
+  await pass(t, 5, () => look(from))
+  for (let at = from; at < from + 80; at += 5) assert.equal(!!look(at + 2), Math.floor(at / 10) % 2 === 0, `picture at ${at + 2}`)
+})
+test('a picture that stays for minutes isn’t taken away when room is made', async (t) => {
+  byHand(t)
+  // Many pages ahead of one that was put up long ago.
+  serve(film('S_HDMV/PGS', [{ time: 1000, duration: 1, data: shown }].concat(Array.from({ length: 260 }, (x, i) => ({ time: 200000 + i * 300, duration: 1, data: gone })))))
+  const subtitles = new FileSubtitles(session, { Index: 3 })
+  await subtitles.open()
+  for (let at = 1; at < 199; at++) await pass(t, 0.4, () => { subtitles.near(at); assert.equal(!!subtitles.pictureAt(at), subtitles.pages.length > 0, `at ${at}`) })
+  assert.ok(subtitles.pages.length > 200)
+  assert.equal(subtitles.pictureAt(198).parts.length, 1)
+})
+
+const source = Object.assign({}, session.source, { Protocol: 'File' }), text = { Index: 3, Codec: 'subrip' }, pictures = { Index: 3, Codec: 'PGSSUB' }
+const screen = () => new Subtitles(document.createElement('div'), document.createElement('canvas'))
+for (const [name, trouble] of Object.entries(TROUBLE)) test(`subtitles are there soon after a start in which every request ${name}`, async (t) => {
+  byHand(t)
+  for (const [codec, stream, data] of [['S_TEXT/UTF8', text, () => 'Hello'], ['S_HDMV/PGS', pictures, () => shown]]) {
+    let isGone = true, given = 0
+    const asked = serve(film(codec, everyTen(2, data)), (signal) => (isGone ? trouble(signal) : null)), it = screen()
+    it.use({ item: session.item, source }, stream, () => { given++ })
+    await pass(t, 14, () => it.at(1))
+    isGone = false
+    await pass(t, 16, () => it.at(1))
+    assert.equal(given, 0)
+    assert.ok(it.file, codec)
+    assert.ok(codec === 'S_HDMV/PGS' ? it.file.pages.length : it.words === 'Hello')
+    assert.equal(asked.filter((x) => typeof x === 'string').length, 0, 'the server isn’t asked to read the film')
+  }
+})
+test('what can’t be read in the file is given up at once, and text comes from the server', async (t) => {
+  byHand(t)
+  const some = everyTen(2, () => 'x')
+  for (const [file, trouble] of [[film('S_TEXT/UTF8', []), null], [film('S_VOBSUB', some), null], [bytes(el(0x1a45dfa3, el(0x4282, 'matroska')), el(0x18538067, el(0x1f43b675, el(0xe7, 0)))), null], [film('S_TEXT/UTF8', some), WHOLE], [bytes('RIFF'), null]]) {
+    let given = 0, asked = serve(file, trouble || undefined)
+    screen().use({ item: session.item, source }, pictures, () => { given++ })
+    await settle()
+    assert.equal(given, 1)
+    asked = serve(file)
+    if (trouble) globalThis.fetch = ((answer) => async (url, options) => (options.headers.Range ? trouble() : answer(url, options)))(globalThis.fetch)
+    const it = screen()
+    it.use({ item: session.item, source }, text, () => { given++ })
+    await settle()
+    it.at(1)
+    assert.equal(it.words, 'From the server')
+    assert.equal(given, 1)
+  }
+})
+test('trouble that the server keeps having isn’t waited for all film long', async (t) => {
+  byHand(t)
+  let given = 0
+  const answer = () => { const real = globalThis.fetch; globalThis.fetch = async (url, options) => (options.headers.Range ? { status: 500, headers: { get: () => null } } : real(url, options)) }
+  serve(bytes()); answer()
+  const it = screen(), other = screen()
+  it.use({ item: session.item, source }, text, () => { given++ })
+  other.use({ item: session.item, source }, pictures, () => { given++ })
+  await pass(t, 10, () => it.at(1))
+  assert.deepEqual([it.words, given], ['', 0])
+  await pass(t, 10, () => it.at(1))
+  assert.deepEqual([it.words, given], ['From the server', 1])
+})
+test('nothing is asked for any more once the film is left or another track is on', async (t) => {
+  byHand(t)
+  let given = 0, isGone = true, opened = 0
+  const asked = serve(film('S_HDMV/PGS', everyTen(2, () => shown)), (signal, from) => { if (!from) opened++; return isGone ? TROUBLE['is refused']() : null }), it = screen(), use = (stream) => it.use({ item: session.item, source }, stream, () => { given++ })
+  use(pictures)
+  await pass(t, 3, () => it.at(1))
+  it.stop()
+  asked.length = 0
+  await pass(t, 30, () => {})
+  assert.deepEqual(asked, [])
+  use(pictures)
+  await pass(t, 3, () => it.at(1))
+  use(null)
+  asked.length = 0
+  await pass(t, 30, () => it.at(1))
+  assert.deepEqual(asked, [])
+  // Only the last of two is tried again.
+  use(pictures); use(text)
+  await settle()
+  const { turn } = it
+  isGone = false
+  opened = 0
+  await pass(t, 2, () => it.at(1))
+  assert.equal(it.turn, turn)
+  assert.ok(it.file)
+  assert.equal(opened, 1)
+  assert.equal(given, 0)
 })
