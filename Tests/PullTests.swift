@@ -102,6 +102,36 @@ import XCTest
         XCTAssertFalse(PullRecognizer.isFree(further.card, .down, in: further.page))
     }
 
+    private final class OpenRow: UICollectionViewCell {
+        var isOpen = true
+        override var configurationState: UICellConfigurationState {
+            var state = super.configurationState
+            state.isSwiped = isOpen
+            return state
+        }
+    }
+    private final class Rows: NSObject, UICollectionViewDataSource {
+        func collectionView(_: UICollectionView, numberOfItemsInSection _: Int) -> Int { 1 }
+        func collectionView(_ list: UICollectionView, cellForItemAt path: IndexPath) -> UICollectionViewCell { list.dequeueReusableCell(withReuseIdentifier: "row", for: path) }
+    }
+
+    /// The finger that puts back a row with its buttons out lands where the row was, on the list itself.
+    func testARowWithItsButtonsOutIsPutBack() throws {
+        let layout = UICollectionViewFlowLayout(), rows = Rows(), page = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        layout.itemSize = CGSize(width: 400, height: 50)
+        let list = UICollectionView(frame: page.bounds, collectionViewLayout: layout)
+        list.register(OpenRow.self, forCellWithReuseIdentifier: "row")
+        list.dataSource = rows
+        page.addSubview(list)
+        list.layoutIfNeeded()
+        let row = try XCTUnwrap(list.visibleCells.first as? OpenRow)
+        XCTAssertFalse(PullRecognizer.isFree(list, .right, in: page))
+        XCTAssertFalse(PullRecognizer.isFree(row, .right, in: page))
+        row.isOpen = false
+        XCTAssertTrue(PullRecognizer.isFree(list, .right, in: page))
+        XCTAssertTrue(PullRecognizer.isFree(row, .right, in: page))
+    }
+
     func testAFieldThatsTypedInKeepsItsCursor() throws {
         let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first), field = UITextField(frame: CGRect(x: 0, y: 200, width: 300, height: 44))
         window.addSubview(field)

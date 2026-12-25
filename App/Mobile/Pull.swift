@@ -89,9 +89,10 @@ final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate 
                 let before = way == .right ? scroll.contentOffset.x + scroll.adjustedContentInset.left : scroll.contentOffset.y + scroll.adjustedContentInset.top
                 if before > 1 { return false }
             }
-            // The cursor is moved in a field that's being typed in, and a row that shows its buttons is put back.
+            // The cursor is moved in a field that's being typed in.
             if view is UITextField || view is UITextView, view.isFirstResponder { return false }
-            if let cell = view as? UICollectionViewCell, cell.configurationState.isSwiped { return false }
+            // A row that shows its buttons is put back, and where it was there's nothing but the list under the finger.
+            if let list = view as? UICollectionView, list.visibleCells.contains(where: { $0.configurationState.isSwiped }) { return false }
             next = view.superview
         }
         return true
