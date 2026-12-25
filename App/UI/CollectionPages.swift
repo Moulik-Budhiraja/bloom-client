@@ -75,6 +75,7 @@ struct ActionMenu: View {
             IconButton("ellipsis", "More", size: size, box: 48, isOn: isOpen) { withAnimation(.easeOut(duration: 0.22)) { isOpen.toggle(); opened?.wrappedValue = isOpen; submenu = nil } }
             if isOpen, !opensLeft { line.transition(.opacity.combined(with: .offset(x: -14))) }
         }
+        .unfolds(isOpen) { close() }
     }
 
     private var line: some View {

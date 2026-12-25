@@ -134,11 +134,12 @@ private struct GuideView: View {
                     }
                     .scrollIndicators(.never)
                 }
-                .padding(.leading, metrics.margin).padding(.bottom, 80 + model.footerHeight)
+                .padding(.leading, metrics.margin).padding(.bottom, 80 + model.footerHeight).scrollsWithKeys()
             }
             .scrollIndicators(.never)
             .safeAreaInset(edge: .bottom, spacing: 0) { if let selected { ProgramLine(program: selected) { withAnimation(.easeOut(duration: 0.2)) { self.selected = nil } } } }
         }
+        .unfolds(selected != nil) { withAnimation(.easeOut(duration: 0.2)) { selected = nil } }
         .task(id: "\(start)\(model.revision)") { await load() }
         .task {
             while !Task.isCancelled {

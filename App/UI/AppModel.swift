@@ -107,6 +107,12 @@ final class AppModel {
     static func savedPlace(_ item: Item) -> Int { UserDefaults.standard.integer(forKey: "book/" + item.id) }
     /// A trailer that lives on the web.
     var trailer: URL?
+    #if os(macOS)
+    /// What's open on the page in front, the last one opened at the end.
+    @ObservationIgnored var unfolded: [Unfolded] = []
+    /// Something on the page in front, whose scroll view the keys move.
+    @ObservationIgnored weak var scrolled: NSView?
+    #endif
     @ObservationIgnored let themes = Themes()
     @ObservationIgnored private(set) lazy var prefetcher = Prefetcher(self)
     /// Items chosen with ⌘-click.
