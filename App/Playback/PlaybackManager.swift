@@ -730,7 +730,7 @@ final class PlaybackManager {
     /// What's been looked up, the newest last. At most one of them has its video open, because that takes memory.
     @ObservationIgnored private var ahead: [Readiness] = []
     /// A connection that nothing is read from is closed by the server sooner or later.
-    static let readyFor = 150.0
+    static var readyFor = 150.0
     /// What was looked up holds for longer, and a list says when someone's place has changed.
     private static let knownFor = 900.0
     private static let mostKnown = 8
@@ -792,7 +792,8 @@ final class PlaybackManager {
             player.setProperty("ao", to: "null")
             #endif
             // Only the first seconds, until it really plays.
-            player.setProperty("demuxer-max-bytes", to: "\(24 << 20)")
+            let few = Self.firstBytes(of: source)
+            player.setProperty("demuxer-max-bytes", to: "\(few)")
             player.setVolume(preferences.volume)
             player.setMuted(preferences.muted)
             player.prepareWithoutView()
@@ -801,7 +802,13 @@ final class PlaybackManager {
             Stopwatch.note("ahead: opening")
             ready.source = source.id
             ready.start = answer.start
-            try? await Task.sleep(for: .seconds(Self.readyFor))
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            // A line that hasn't brought half of them by now is hardly faster than the film, which would soon stop without a head start.
+            // That takes minutes to fetch again, so it's kept even when the connection may be gone. There's plenty to play until there's a new one.
+            let isSlow = player.currentBufferStatus.bytesAhead < few * 45 / 100
+            if isSlow { player.setProperty("demuxer-max-bytes", to: "\(Self.headStart)") }
+            try? await Task.sleep(for: .seconds((isSlow ? max(Self.readyFor, Self.knownFor - Date().timeIntervalSince(ready.made)) : Self.readyFor) - 3))
             if !Task.isCancelled { ready.close() }
         }
     }
@@ -855,6 +862,14 @@ final class PlaybackManager {
             renderingQuality: .init(preset: Platform.isMac ? .highQuality : (source.video?.width ?? 0) > 2000 ? .battery : .balanced),
             videoOutput: output
         )
+    }
+
+    /// The most that's fetched of a video before it plays.
+    private static let headStart: Int64 = 24 << 20
+    /// Twelve seconds of a video, because the player tries for eleven to get back to a server that went away. Most of what's opened ahead is never played.
+    private static func firstBytes(of source: MediaSource) -> Int64 {
+        guard let bitrate = source.bitrate, bitrate > 0 else { return headStart }
+        return min(headStart, Int64(bitrate) / 8 * 12)
     }
 
     /// How much of a video is kept in memory. The system closes an app that takes too much of a phone's.

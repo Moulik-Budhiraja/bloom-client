@@ -199,6 +199,120 @@ final class PlaybackTests: XCTestCase {
     }
     #endif
 
+    /// A film as big as a real one: 6 Mbit/s, so its first 12 seconds are 9 MB and all of its 60 are 46 MB.
+    private func bigFilm(wait: Double = 0, hangsUp: Double? = nil, bitrate: String = #""Bitrate":6144000,"#) throws -> FakeServer {
+        let film = silence(seconds: 60, rate: 384_000)
+        return try FakeServer { request in
+            if request.path.hasSuffix("/PlaybackInfo") { return .json(#"{"MediaSources":[{"Id":"movie-60","Container":"wav",\#(bitrate)"RunTimeTicks":600000000,"SupportsDirectPlay":true,"MediaStreams":[]}],"PlaySessionId":"s"}"#) }
+            if request.path.contains("/stream") { return .read(film, wait: wait, hangsUp: hangsUp) }
+            return request.path.hasSuffix("/movie-60") ? .json(#"{"Id":"movie-60","Name":"movie-60","Type":"Movie","RunTimeTicks":600000000}"#) : .status(404)
+        }
+    }
+
+    /// Waits until nothing more is read, and says how much that was.
+    private func settled(_ server: FakeServer) async throws -> Int {
+        var last = -1
+        while last != server.bytesRead || last == 0 { last = server.bytesRead; try await Task.sleep(for: .seconds(1.5)) }
+        return last
+    }
+
+    /// What's held of a film that may never be played is only its beginning. The rest comes once it plays.
+    func testAFilmThatIsReadyOnlyFetchesItsFirstSeconds() async throws {
+        let server = try bigFilm()
+        start(server)
+        manager.getReady(for: item("movie-60"), opens: true)
+        _ = await eventually { server.bytesRead > 0 }
+        let held = try await settled(server)
+        // What's under way in the connection comes on top.
+        XCTAssertGreaterThan(held, 8_000_000)
+        XCTAssertLessThan(held, 20_000_000)
+        manager.play(item("movie-60"))
+        let whole = await eventually { server.bytesRead > 40_000_000 && self.manager.position > 0 }
+        XCTAssertTrue(whole)
+        XCTAssertEqual(server.requests.filter { $0.path.contains("/stream") }.count, 1)
+    }
+
+    /// On a line that's hardly faster than the film, or for a film nobody knows the size of, a few seconds would run out.
+    func testAFilmThatComesInSlowlyGetsAHeadStart() async throws {
+        var server = try bigFilm(wait: 4)
+        start(server)
+        manager.getReady(for: item("movie-60"), opens: true)
+        _ = await eventually { server.bytesRead > 0 }
+        let slow = try await settled(server)
+        XCTAssertGreaterThan(slow, 24_000_000)
+        XCTAssertLessThan(slow, 40_000_000)
+        manager.dropReadiness()
+        server = try bigFilm(bitrate: "")
+        manager.use(JellyfinClient(base: server.url, token: "t", userID: "user", version: "12.4.0"))
+        manager.getReady(for: item("movie-60"), opens: true)
+        _ = await eventually { server.bytesRead > 0 }
+        let unknown = try await settled(server)
+        XCTAssertGreaterThan(unknown, 24_000_000)
+    }
+
+    /// What took long to fetch isn't fetched again after a few minutes, and everything else is let go.
+    func testOnlyAFilmThatComesInSlowlyStaysOpen() async throws {
+        PlaybackManager.readyFor = 6
+        defer { PlaybackManager.readyFor = 150 }
+        for (wait, stays) in [(0.0, false), (4, true)] {
+            let server = try bigFilm(wait: wait)
+            start(server)
+            manager.getReady(for: item("movie-60"), opens: true)
+            let opened = await eventually { self.manager.isReady(for: self.item("movie-60")).open }
+            XCTAssertTrue(opened)
+            try await Task.sleep(for: .seconds(8))
+            XCTAssertEqual(manager.isReady(for: item("movie-60")).open, stays)
+            // Asking again, as the page does, leaves it alone.
+            let before = server.requests.count
+            if stays { manager.getReady(for: item("movie-60"), opens: true); try await Task.sleep(for: .seconds(1)); XCTAssertEqual(server.requests.count, before) }
+            manager.dropReadiness()
+            XCTAssertFalse(manager.isReady(for: item("movie-60")).open)
+        }
+    }
+
+    /// The player tries for eleven seconds to get back to a server that went away, and what's held lasts for longer than that.
+    func testAFilmPlaysOnWhileTheServerIsAwayForAMoment() async throws {
+        let server = try bigFilm(hangsUp: 1)
+        start(server)
+        manager.getReady(for: item("movie-60"), opens: true)
+        let isGone = await eventually { server.hungUp > 0 }
+        XCTAssertTrue(isGone)
+        server.isAway = true
+        manager.play(item("movie-60"))
+        let plays = await eventually { self.manager.position > 0.1 }
+        XCTAssertTrue(plays)
+        let start = Date()
+        var last = manager.position, moved = start, longest = 0.0
+        while Date().timeIntervalSince(start) < 15 {
+            if Date().timeIntervalSince(start) > 9 { server.isAway = false }
+            try await Task.sleep(for: .milliseconds(50))
+            longest = max(longest, Date().timeIntervalSince(moved))
+            if manager.position > last { last = manager.position; moved = Date() }
+        }
+        XCTAssertLessThan(longest, 1.5)
+        XCTAssertGreaterThan(server.bytesRead, 20_000_000, "It should have carried on over a new connection")
+        XCTAssertNil(manager.error)
+    }
+
+    /// Some servers close a connection nobody reads from. The film starts from what's held and carries on over a new one.
+    func testAFilmWhoseConnectionIsGonePlaysAndSeeks() async throws {
+        let server = try bigFilm(hangsUp: 1)
+        start(server)
+        manager.getReady(for: item("movie-60"), opens: true)
+        let isGone = await eventually { server.hungUp > 0 }
+        XCTAssertTrue(isGone)
+        manager.play(item("movie-60"))
+        let plays = await eventually(within: 2) { self.manager.position > 0.3 }
+        XCTAssertTrue(plays)
+        let isBack = await eventually { server.requests.filter { $0.path.contains("/stream") }.count > 1 }
+        XCTAssertTrue(isBack)
+        // Past everything that was held.
+        manager.seek(to: 45)
+        let moved = await eventually { self.manager.position > 45.3 }
+        XCTAssertTrue(moved)
+        XCTAssertNil(manager.error)
+    }
+
     func testAskingForAnotherPlaceOpensTheFilmThere() async throws {
         let server = try server()
         start(server)

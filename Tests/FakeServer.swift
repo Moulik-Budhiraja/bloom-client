@@ -23,22 +23,30 @@ final class FakeServer: @unchecked Sendable {
         case file(Data, breaksAt: Int?)
         /// The same, but nothing more comes after so many bytes and the connection stays.
         case stuck(Data, after: Int)
+        /// A file that's sent as fast as it's read, after a wait. A connection nobody reads from for so many seconds is closed.
+        case read(Data, wait: Double, hangsUp: Double? = nil)
     }
 
     private let listener: NWListener
     private let queue = DispatchQueue(label: "fake server")
     private let lock = NSLock()
     private var seen: [Request] = []
+    private var taken = 0, closed = 0, gone = false
     private let answer: @Sendable (Request) -> Reply
 
     var requests: [Request] { lock.withLock { seen } }
     func requests(to path: String) -> [Request] { requests.filter { $0.path == path } }
+    /// How much of the files that are sent as they're read has gone out, and how many connections were closed because nobody read.
+    var bytesRead: Int { lock.withLock { taken } }
+    var hungUp: Int { lock.withLock { closed } }
+    /// Whether every new connection is closed without an answer.
+    var isAway: Bool { get { lock.withLock { gone } } set { lock.withLock { gone = newValue } } }
 
     init(_ answer: @escaping @Sendable (Request) -> Reply) throws {
         self.answer = answer
         listener = try NWListener(using: .tcp, on: .any)
         listener.newConnectionHandler = { [weak self] connection in
-            guard let self else { return }
+            guard let self, !isAway else { return connection.cancel() }
             connection.start(queue: queue)
             read(connection, Data())
         }
@@ -68,9 +76,28 @@ final class FakeServer: @unchecked Sendable {
             lock.withLock { self.seen.append(request) }
             let reply = answer(request)
             var wait = 0.0
-            switch reply { case let .late(_, seconds), let .after(seconds, _): wait = seconds; default: break }
+            switch reply {
+            case let .late(_, seconds), let .after(seconds, _): wait = seconds
+            case let .read(data, seconds, limit):
+                let all = response(.file(data, breaksAt: nil), range: header("range"))
+                return queue.asyncAfter(deadline: .now() + seconds) { self.feed(connection, all[...], limit) }
+            default: break
+            }
             queue.asyncAfter(deadline: .now() + wait) { connection.send(content: self.response(reply, range: header("range")), completion: .contentProcessed { _ in if case .stuck = reply { return }; connection.cancel() }) }
         }
+    }
+
+    private func feed(_ connection: NWConnection, _ rest: Data, _ limit: Double?) {
+        guard !rest.isEmpty else { return connection.cancel() }
+        let part = rest.prefix(1 << 16)
+        let late = DispatchWorkItem { [weak self] in self?.lock.withLock { self?.closed += 1 }; connection.forceCancel() }
+        if let limit { queue.asyncAfter(deadline: .now() + limit, execute: late) }
+        connection.send(content: part, completion: .contentProcessed { [weak self] error in
+            late.cancel()
+            guard let self, error == nil else { return connection.cancel() }
+            lock.withLock { self.taken += part.count }
+            feed(connection, rest.dropFirst(part.count), limit)
+        })
     }
 
     private func response(_ reply: Reply, range: String?) -> Data {
@@ -89,6 +116,7 @@ final class FakeServer: @unchecked Sendable {
             guard start < limit else { return make(503, "text/html", Data()) }
             return Data("HTTP/1.1 206 X\r\nContent-Type: application/octet-stream\r\nContent-Length: \(data.count - start)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n\r\n".utf8) + data[start ..< limit]
         case let .stuck(data, limit): return response(.file(data, breaksAt: limit), range: range)
+        case let .read(data, _, _): return response(.file(data, breaksAt: nil), range: range)
         case let .file(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             let head = range == nil ? "200 OK" : "206 X", part = range == nil ? "" : "Content-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n"
@@ -100,9 +128,9 @@ final class FakeServer: @unchecked Sendable {
     }
 }
 
-/// Silence as a WAV file.
-func silence(seconds: Int) -> Data {
-    let rate = 8000, size = rate * 2 * seconds
+/// Silence as a WAV file, which takes two bytes for each step.
+func silence(seconds: Int, rate: Int = 8000) -> Data {
+    let size = rate * 2 * seconds
     var data = Data("RIFF".utf8)
     func add<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
     add(UInt32(36 + size)); data.append(Data("WAVEfmt ".utf8)); add(UInt32(16)); add(UInt16(1)); add(UInt16(1))
