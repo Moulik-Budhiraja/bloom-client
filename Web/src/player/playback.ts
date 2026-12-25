@@ -1,0 +1,785 @@
+// Plays a queue of videos or music, and keeps the server informed.
+import { batch, computed, effect, signal } from '@preact/signals'
+import type { Client } from '../api/client'
+import { audioOf, date, isAudio, isChannel, isVideo, resumePosition, runtime, subtitlesOf } from '../api/item'
+import { TICKS, type Chapter, type Item, type Lyrics, type MediaSource, type MediaStream, type PlaybackInfo, type Segment } from '../api/types'
+import { client } from '../state/accounts'
+import { change, settings } from '../state/preferences'
+import { isIOS } from '../state/device'
+import { Engine } from './engine'
+import { abilities, canDraw, deviceProfile } from './profile'
+import { build, shuffled as shuffle } from './queue'
+import { sync } from './syncplay'
+
+export interface QueueEntry {
+  key: number
+  item: Item
+  /** Trailers and other clips played before a film, which don't belong in the list. */
+  isIntro?: boolean
+}
+export type Repeat = 'RepeatNone' | 'RepeatAll' | 'RepeatOne'
+export type Method = 'DirectPlay' | 'DirectStream' | 'Transcode'
+export type Fit = 'fit' | 'fill' | 'stretch'
+export type SleepTimer = { at: number; minutes: number } | 'end' | null
+interface LoadOptions { position?: number; source?: string; audio?: number; /** -1 for none */ subtitle?: number; isPaused?: boolean; keepsFallback?: boolean }
+interface PlayOptions { from?: number; source?: string; shuffled?: boolean }
+
+export const engine = new Engine()
+
+let keys = 0
+const entryOf = (item: Item, isIntro = false): QueueEntry => ({ key: ++keys, item, isIntro })
+
+// MARK: What the interface reads
+
+const queue = signal<QueueEntry[]>([]), index = signal(0)
+/** The current item with its chapters, streams and artwork. */
+const item = signal<Item | null>(null)
+const source = signal<MediaSource | null>(null), method = signal<Method>('DirectPlay')
+const error = signal<string | null>(null)
+/** True from choosing something until its first frame. */
+const isPreparing = signal(false), hasStarted = signal(false), hasPicture = signal(false)
+const isPaused = signal(true), isWaiting = signal(false)
+/** The place in seconds, a few times a second. `playback.now()` is exact. */
+const position = signal(0), loadedTo = signal(0)
+const segments = signal<Segment[]>([]), lyrics = signal<Lyrics | null>(null)
+const audioIndex = signal<number | null>(null), subtitleIndex = signal<number | null>(null), secondSubtitleIndex = signal<number | null>(null)
+const audioDelay = signal(0), subtitleDelay = signal(0)
+const speed = signal(1), repeat = signal<Repeat>('RepeatNone'), isShuffled = signal(false)
+const bitrateLimit = signal<number | null>(null), fit = signal<Fit>('fit'), sleepTimer = signal<SleepTimer>(null)
+const asksStillWatching = signal(false)
+/** Hides the card with the next episode for the current one. */
+const dismissedUpNext = signal(false)
+/** The intro, recap or credits that should offer a button to skip them. */
+const currentSegment = signal<Segment | null>(null)
+const showsUpNext = signal(false)
+/** Whether the video fills the window. It carries on in the browser's small window when it doesn't. */
+const showsPlayer = signal(false), isSmall = signal(false)
+const message = signal<string | null>(null)
+const minute = signal(Date.now())
+/** The browser wants a click before it makes a sound. */
+const isBlocked = signal(false)
+
+const entry = computed(() => queue.value[index.value] ?? null)
+const isActive = computed(() => entry.value !== null)
+const isMusic = computed(() => !!entry.value && isAudio(entry.value.item))
+const isFilm = computed(() => isActive.value && !isMusic.value)
+const isLive = computed(() => (entry.value ? isChannel(entry.value.item) : false) || source.value?.IsInfiniteStream === true)
+/** What a live channel is showing, and how far it's through that. */
+const program = computed(() => (isLive.value ? item.value?.CurrentProgram ?? null : null))
+const programProgress = computed(() => {
+  const start = date(program.value?.StartDate)?.getTime(), end = date(program.value?.EndDate)?.getTime()
+  return start && end && end > start ? Math.min(1, Math.max(0, (minute.value - start) / (end - start))) : 1
+})
+/** Another version of the same film can be longer or shorter than the item says. */
+const duration = computed(() => (source.value?.RunTimeTicks ? source.value.RunTimeTicks / TICKS : item.value ? runtime(item.value) : 0) || (Number.isFinite(engine.length) ? engine.length : 0))
+const chapters = computed<Chapter[]>(() => item.value?.Chapters ?? [])
+const next = computed(() => queue.value[index.value + 1] ?? null)
+const hasNext = computed(() => !!next.value || repeat.value === 'RepeatAll'), hasPrevious = computed(() => index.value > 0)
+
+// MARK: What only this file needs
+
+let session: string | null = null, original: QueueEntry[] = []
+let generation = 0, openedId: string | null = null, openedAt = 0
+let autoplayed = 0, hasReported = false, lastReport = 0, lastPosition = 0
+let fallback = 0, isRecovering = false, brokeOffAt: number | null = null
+let skipped = new Set<string>()
+/** The tracks someone picked, carried over to the next episode. */
+let picked: { audio?: MediaStream; subtitle?: MediaStream; noSubtitles?: boolean } | null = null
+let isAtHome = true, lastStopped: { id: string; at: number } | null = null
+let sleepClock = 0, beat = 0
+
+const start = (segment: Segment) => (segment.StartTicks ?? 0) / TICKS, end = (segment: Segment) => (segment.EndTicks ?? 0) / TICKS
+const now = () => (openedId === item.value?.Id && engine.isOpen ? engine.time : 0)
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function fail(text: string) {
+  isPreparing.value = false
+  error.value = text
+  if (openedId !== item.value?.Id) engine.close()
+  if (!showsPlayer.value) message.value = text
+}
+
+// MARK: Starting
+
+/** Plays an item. Folders play what's in them, and an episode brings the rest of its show along. */
+async function play(chosen: Item, { from, source: version, shuffled = false }: PlayOptions = {}) {
+  const owner = client.value
+  if (!owner) return
+  engine.unlock()
+  error.value = null
+  const mine = ++generation
+  if (isVideo(chosen) || isChannel(chosen) || ['Series', 'Season'].includes(chosen.Type ?? '')) prepare(chosen)
+  try {
+    const { items, start } = await build(owner, chosen, shuffled)
+    if (mine !== generation) return
+    if (!items.length) return fail("There's nothing to play here.")
+    await begin(items, start, { position: from, source: version }, shuffled)
+  } catch (problem) { if (mine === generation) fail((problem as Error).message) }
+}
+
+/** Plays a list as it stands, such as the songs of an album. */
+async function playList(items: Item[], at = 0, { from, shuffled = false }: PlayOptions = {}) {
+  if (!items[at]) return
+  engine.unlock()
+  error.value = null
+  const mine = ++generation
+  const list = !shuffled ? items : at === 0 ? shuffle(items) : [items[at], ...shuffle(items.filter((_, i) => i !== at))]
+  try { await begin(list, shuffled ? 0 : at, { position: from }, shuffled, shuffled ? items : undefined) } catch (problem) { if (mine === generation) fail((problem as Error).message) }
+}
+
+/** Shows the player at once, while the server is still asked. */
+function prepare(chosen: Item) {
+  if (openedId && openedId !== chosen.Id) { lastPosition = now(); engine.pause() }
+  batch(() => {
+    isPreparing.value = true
+    showsPlayer.value = true
+    if (entry.value?.item.Id !== chosen.Id && (isVideo(chosen) || isChannel(chosen))) item.value = chosen
+  })
+}
+
+async function begin(items: Item[], at: number, options: LoadOptions, shuffled: boolean, inOrder?: Item[]) {
+  reportStop()
+  const entries = items.map((one) => entryOf(one)), film = items[at]
+  original = inOrder ? inOrder.flatMap((one) => entries.find((other) => other.item.Id === one.Id) ?? []) : entries
+  isShuffled.value = shuffled
+  if (settings.value.cinemaMode && film.Type === 'Movie' && (options.position ?? resumePosition(film)) === 0) {
+    const mine = generation, intros = await client.value!.intros(film.Id).catch(() => [])
+    if (mine !== generation) return
+    entries.splice(at, 0, ...intros.map((one) => entryOf(one, true)))
+  }
+  if (sync.isActive.value) return sync.setQueue(entries.map((one) => one.item.Id), at, options.position ?? resumePosition(entries[at].item))
+  queue.value = entries
+  autoplayed = 0
+  picked = null
+  if (settings.value.openFullScreen && !isMusicItem(entries[at].item)) goFullScreen(true)
+  await load(at, options)
+}
+const isMusicItem = (one: Item) => isAudio(one)
+
+/** Opens the item at a place in the queue. */
+async function load(at: number, { position: wanted, source: version, audio, subtitle, isPaused: staysPaused = false, keepsFallback = false }: LoadOptions = {}) {
+  const owner = client.value, target = queue.value[at]?.item
+  if (!owner || !target) return
+  const mine = ++generation, changes = at !== index.value || openedId !== target.Id || !source.value, isSong = isAudio(target)
+  if (changes) engine.pause()
+  if (!keepsFallback) fallback = 0
+  batch(() => {
+    index.value = at
+    isPreparing.value = true
+    error.value = null
+    asksStillWatching.value = false
+    isBlocked.value = false
+    if (changes) {
+      hasStarted.value = false; hasPicture.value = false; currentSegment.value = null; showsUpNext.value = false; dismissedUpNext.value = false
+      segments.value = []; lyrics.value = null; secondSubtitleIndex.value = null; audioDelay.value = 0; subtitleDelay.value = 0
+      item.value = target; source.value = null; position.value = 0; loadedTo.value = 0
+      skipped = new Set()
+      brokeOffAt = null
+    }
+    if (isSong) { showsPlayer.value = false; if (isSmall.value) leaveSmall() } else if (!isSmall.value) showsPlayer.value = true
+  })
+
+  try {
+    // Lists carry parts of items, so the whole one is fetched while asking how to play it.
+    const asked = owner.item(target.Id).catch(() => null)
+    const rewind = settings.value.resumeRewind
+    let from = isChannel(target) ? 0 : wanted ?? Math.max(0, resumePosition(target) - rewind)
+    const chosen = version ?? (changes ? undefined : source.value?.Id)
+    let info = await ask(owner, target, { version: chosen, from, audio, subtitle })
+    if (info.ErrorCode === 'NoCompatibleStream' && isChannel(target)) {
+      // A server that has just started answers this until it has read its tuner's channels.
+      await wait(1000)
+      info = await ask(owner, target, { from, audio, subtitle })
+    }
+    const full = await asked
+    if (mine !== generation) return
+    if (info.ErrorCode) throw new Error(describe(info.ErrorCode))
+    let found = info.MediaSources?.find((one) => one.Id === chosen) ?? info.MediaSources?.[0]
+    if (!found) throw new Error('This item has no playable file.')
+
+    if (full && wanted == null && !isChannel(target) && hasMoved(target, full)) from = Math.max(0, resumePosition(full) - rewind)
+    // Something that's nearly over starts again.
+    if (wanted == null && runtime(full ?? target) && from > runtime(full ?? target) - 15) from = 0
+
+    // Asked how to play a file, the server names the first sound the browser can play, whatever its language. The item itself has the right one.
+    const itself = full?.MediaSources?.find((one) => one.Id === found!.Id) ?? found
+    const tracks = chooseTracks(found, itself, audio, subtitle)
+    const drawn = subtitlesOf(found).find((one) => one.Index === tracks.subtitle), mustBurn = !!drawn && (!canDraw(drawn.Codec) || settings.value.burnInSubtitles)
+    // A subtitle nobody chose isn't worth making the server draw it into every picture.
+    if (mustBurn && subtitle == null && !picked?.subtitle && !settings.value.burnInSubtitles) tracks.subtitle = null
+    const burns = mustBurn && tracks.subtitle != null
+    if ((audio == null && tracks.audio != null && tracks.audio !== found.DefaultAudioStreamIndex) || burns) {
+      info = await ask(owner, target, { version: found.Id, from, audio: tracks.audio ?? undefined, subtitle: burns ? tracks.subtitle! : undefined })
+      if (mine !== generation) return
+      if (info.ErrorCode) throw new Error(describe(info.ErrorCode))
+      found = info.MediaSources?.find((one) => one.Id === found!.Id) ?? info.MediaSources?.[0] ?? found
+    }
+    const { url, how } = streamOf(owner, target, found, info.PlaySessionId)
+
+    batch(() => {
+      if (full) item.value = full
+      source.value = found!
+      method.value = how
+      audioIndex.value = tracks.audio
+      subtitleIndex.value = tracks.subtitle
+      minute.value = Date.now()
+    })
+    burnt = burns
+    session = info.PlaySessionId ?? null
+    hasReported = false
+    lastPosition = from
+    openedId = target.Id
+    openedAt = Date.now()
+    isRecovering = false
+    position.value = from
+    applySound()
+    await engine.open({ url, isStream: how !== 'DirectPlay', start: from, isPaused: staysPaused, isLive: isLive.value }, isSong)
+    if (mine !== generation) return
+    applyRate()
+    startBeating()
+    loadExtras(owner, target, mine)
+  } catch (problem) {
+    if (mine === generation) fail((problem as Error).message)
+  }
+}
+/** Whether the subtitles are part of the picture. */
+let burnt = false
+
+function ask(owner: Client, target: Item, { version, from, audio, subtitle }: { version?: string; from: number; audio?: number; subtitle?: number }): Promise<PlaybackInfo> {
+  const { musicBitrate, homeBitrate, awayBitrate, audioChannels, burnInSubtitles } = settings.value
+  const limit = bitrateLimit.value ?? (isAudio(target) ? musicBitrate : isAtHome ? homeBitrate : awayBitrate)
+  // Pictures that can't be drawn here are the only subtitles the server has to know about.
+  const stream = subtitle != null && subtitle >= 0 ? subtitle : -1
+  return owner.playbackInfo(target.Id, {
+    UserId: owner.userId, MaxStreamingBitrate: limit || 1_000_000_000, StartTimeTicks: Math.round(from * TICKS), AudioStreamIndex: audio, SubtitleStreamIndex: stream, MediaSourceId: version,
+    MaxAudioChannels: audioChannels || undefined, DeviceProfile: deviceProfile(abilities(), limit, settings.value),
+    EnableDirectPlay: fallback < 1 && !(burnInSubtitles && stream >= 0), EnableDirectStream: fallback < 2, EnableTranscoding: true, AllowVideoStreamCopy: fallback < 2, AllowAudioStreamCopy: fallback < 2, AutoOpenLiveStream: true,
+    AlwaysBurnInSubtitleWhenTranscoding: burnInSubtitles || undefined,
+  })
+}
+
+function streamOf(owner: Client, target: Item, found: MediaSource, id?: string): { url: string; how: Method } {
+  if (found.SupportsDirectPlay && fallback < 1 && !found.TranscodingUrl) {
+    const ending = found.Container?.split(',')[0]
+    return { url: owner.mediaUrl(`/${isAudio(target) ? 'Audio' : 'Videos'}/${target.Id}/stream${ending ? `.${ending}` : ''}`, { static: true, mediaSourceId: found.Id, tag: found.ETag, playSessionId: id, liveStreamId: found.LiveStreamId, deviceId: owner.deviceId }), how: 'DirectPlay' }
+  }
+  if (!found.TranscodingUrl) throw new Error("The server can't stream this file.")
+  let url = found.TranscodingUrl
+  // For live channels the server forgets that a copy of the video was no use.
+  if (fallback > 1 && !/AllowVideoStreamCopy/i.test(url)) url += '&AllowVideoStreamCopy=false'
+  return { url, how: found.SupportsDirectStream && fallback < 2 ? 'DirectStream' : 'Transcode' }
+}
+
+const describe = (code: string) => ({
+  NotAllowed: "You don't have permission to play this.", NoCompatibleStream: 'The server has no version of this that can be played.', RateLimitExceeded: 'The server is streaming to as many devices as it allows.',
+} as Record<string, string>)[code] ?? "The server can't play this."
+
+/** Whether the server knows of a newer place than the list that was played from, because it was watched elsewhere since. */
+function hasMoved(listed: Item, full: Item) {
+  if (!listed.UserData) return true
+  // What was only just closed here may not have reached the server yet.
+  if (lastStopped?.id === listed.Id && Date.now() - lastStopped.at < 15_000) return false
+  return (full.UserData?.LastPlayedDate ?? '') > (listed.UserData.LastPlayedDate ?? '')
+}
+
+async function loadExtras(owner: Client, target: Item, mine: number) {
+  if (isVideo(target)) { const found = await owner.segments(target.Id); if (mine === generation) segments.value = found }
+  if (isAudio(target)) { const found = await owner.lyrics(target.Id).catch(() => null); if (mine === generation) lyrics.value = found }
+}
+
+// MARK: Tracks
+
+function chooseTracks(found: MediaSource, itself: MediaSource, audio?: number, subtitle?: number) {
+  const sounds = audioOf(found), texts = subtitlesOf(found), known = (at?: number) => (at != null && at >= 0 ? at : null)
+  return {
+    audio: audio ?? match(picked?.audio, sounds) ?? known(itself.DefaultAudioStreamIndex) ?? sounds[0]?.Index ?? null,
+    subtitle: subtitle != null ? known(subtitle) : picked?.noSubtitles ? null : match(picked?.subtitle, texts) ?? known(itself.DefaultSubtitleStreamIndex),
+  }
+}
+
+/** Finds the closest track in another episode: same language and title, then same language. */
+export function match(wanted: MediaStream | undefined, streams: MediaStream[]): number | null {
+  if (!wanted) return null
+  const same = streams.filter((one) => one.Language === wanted.Language), kind = same.filter((one) => !!one.IsForced === !!wanted.IsForced && !!one.IsHearingImpaired === !!wanted.IsHearingImpaired)
+  return (kind.find((one) => one.Title === wanted.Title && one.Codec === wanted.Codec) ?? kind.find((one) => one.Title === wanted.Title) ?? kind[0] ?? same[0])?.Index ?? null
+}
+
+function selectAudio(at: number) {
+  if (at === audioIndex.value || !source.value) return
+  audioIndex.value = at
+  picked = { ...picked, audio: audioOf(source.value).find((one) => one.Index === at) }
+  reload()
+}
+
+function selectSubtitle(at: number | null) {
+  if (at === subtitleIndex.value || !source.value) return
+  const chosen = subtitlesOf(source.value).find((one) => one.Index === at)
+  subtitleIndex.value = at
+  picked = { ...picked, subtitle: chosen, noSubtitles: at == null }
+  // Those that are part of the picture need a new one, to come and to go.
+  if (burnt || (chosen && (!canDraw(chosen.Codec) || settings.value.burnInSubtitles))) reload(); else report()
+}
+
+/** Reads the item's streams again after subtitles were added on the server. Says whether there was a new one to show. */
+async function refreshStreams(): Promise<boolean> {
+  const id = entry.value?.item.Id, old = source.value
+  if (!id || !old || !client.value) return false
+  const known = new Set(subtitlesOf(old).map((one) => one.Path))
+  const fresh = (await client.value.item(id).catch(() => null))?.MediaSources?.find((one) => one.Id === old.Id)
+  if (!fresh || source.value?.Id !== old.Id) return false
+  source.value = { ...source.value, MediaStreams: fresh.MediaStreams }
+  const added = subtitlesOf(fresh).find((one) => one.IsExternal && !known.has(one.Path))
+  if (!added) return false
+  selectSubtitle(added.Index)
+  return true
+}
+
+// MARK: Sound
+
+let graph: { context: AudioContext; delay: DelayNode } | null = null
+/** Later sound needs the browser's mixer in between, and nothing can make sound come earlier. */
+function applySound() {
+  const { volume, muted, normalization } = settings.value, playing = entry.value?.item
+  const gain = !playing || normalization === 'off' ? 0 : (normalization === 'album' ? playing.AlbumNormalizationGain : undefined) ?? playing.NormalizationGain ?? 0
+  for (const element of [engine.video, engine.audio]) {
+    // Ears don't hear evenly, so half way sounds half as loud this way.
+    element.volume = Math.min(1, Math.max(0, (volume / 100) ** 3 * Math.min(1, 10 ** (gain / 20))))
+    element.muted = muted
+  }
+}
+export const canDelayAudio = () => !abilities().playsHls && typeof AudioContext !== 'undefined'
+function setAudioDelay(seconds: number) {
+  audioDelay.value = Math.max(0, Math.min(5, Math.round(seconds * 20) / 20))
+  if (!graph && audioDelay.value > 0) {
+    const context = new AudioContext(), delay = context.createDelay(5)
+    context.createMediaElementSource(engine.video).connect(delay).connect(context.destination)
+    graph = { context, delay }
+  }
+  if (graph) { graph.delay.delayTime.value = audioDelay.value; graph.context.resume() }
+}
+
+function setVolume(value: number) {
+  const volume = Math.min(100, Math.max(0, value))
+  change({ volume, muted: volume > 0 ? false : settings.value.muted })
+  applySound()
+}
+function setMuted(muted: boolean) { change({ muted }); applySound() }
+
+function applyRate() {
+  const rate = isLive.value ? 1 : speed.value
+  engine.element.defaultPlaybackRate = rate
+  engine.element.playbackRate = rate
+}
+function setSpeed(value: number) {
+  speed.value = Math.min(4, Math.max(0.25, Math.round(value * 100) / 100))
+  if (settings.value.rememberSpeed) change({ speed: speed.value })
+  applyRate()
+}
+/** While a finger is held on the picture. */
+function rush(rate: number | null) { engine.element.playbackRate = rate ?? (isLive.value ? 1 : speed.value) }
+
+// MARK: Controls
+
+function toggle() { if (isPaused.value || asksStillWatching.value) resume(); else pause() }
+function pause() { if (sync.isActive.value) sync.requestPause(); else engine.pause() }
+function resume() {
+  engine.unlock()
+  isBlocked.value = false
+  if (asksStillWatching.value) return keepWatching()
+  autoplayed = 0
+  if (sync.isActive.value) return sync.requestPlay()
+  applyPlay()
+}
+function applyPlay() {
+  if (engine.isEnded) { load(index.value, { position: 0 }); return }
+  engine.play()
+}
+
+function seek(time: number) {
+  if (isLive.value) return
+  const target = Math.min(Math.max(0, time), Math.max(0, duration.value > 0 ? duration.value - 0.5 : Infinity))
+  if (sync.isActive.value) return sync.requestSeek(target)
+  applySeek(target)
+}
+function applySeek(target: number) {
+  lastPosition = target
+  position.value = target
+  // Going back to before a segment should offer or skip it again.
+  for (const one of segments.value) if (start(one) > target) skipped.delete(one.Id ?? '')
+  engine.seek(target)
+}
+const skip = (seconds: number) => seek(now() + seconds)
+
+function goNext() {
+  if (sync.isActive.value) return sync.requestNext()
+  if (next.value) advance(index.value + 1); else if (repeat.value === 'RepeatAll') advance(0)
+}
+/** Goes back to the start first, and to the one before when it's already near that. */
+function previous() {
+  if (sync.isActive.value) return sync.requestPrevious()
+  if ((now() > 5 && !isLive.value) || index.value === 0) seek(0); else advance(index.value - 1)
+}
+function jump(key: number) { const at = queue.value.findIndex((one) => one.key === key); if (at >= 0) { engine.unlock(); advance(at) } }
+
+function advance(to: number, isAutomatic = false) {
+  const target = queue.value[to]
+  if (!target) return
+  if (!isAutomatic) autoplayed = 0
+  reportStop()
+  load(to, { position: isAutomatic || isAudio(target.item) ? 0 : undefined })
+}
+
+function nextChapter() {
+  const found = chapters.value.find((one) => (one.StartPositionTicks ?? 0) / TICKS > now() + 0.5)
+  if (found) seek((found.StartPositionTicks ?? 0) / TICKS); else goNext()
+}
+function previousChapter() {
+  const found = chapters.value.findLast((one) => (one.StartPositionTicks ?? 0) / TICKS < now() - 3)
+  seek(found ? (found.StartPositionTicks ?? 0) / TICKS : 0)
+}
+
+function skipSegment() { if (currentSegment.value) leaveSegment(currentSegment.value) }
+function leaveSegment(segment: Segment) {
+  skipped.add(segment.Id ?? '')
+  if (segment.Type === 'Outro' && end(segment) >= duration.value - 5 && next.value) return goNext()
+  seek(end(segment))
+}
+
+function setRepeat(mode: Repeat) { repeat.value = mode; report() }
+const cycleRepeat = () => setRepeat(repeat.value === 'RepeatNone' ? 'RepeatAll' : repeat.value === 'RepeatAll' ? 'RepeatOne' : 'RepeatNone')
+
+function toggleShuffle() {
+  const current = entry.value
+  if (!current) return
+  batch(() => {
+    isShuffled.value = !isShuffled.value
+    if (isShuffled.value) {
+      original = queue.value
+      queue.value = [current, ...shuffle(queue.value.filter((one) => one !== current))]
+      index.value = 0
+    } else {
+      const present = new Set(queue.value), known = new Set(original)
+      queue.value = [...original.filter((one) => present.has(one)), ...queue.value.filter((one) => !known.has(one))]
+      index.value = Math.max(0, queue.value.indexOf(current))
+    }
+  })
+}
+
+function setBitrate(limit: number | null) { bitrateLimit.value = limit; reload() }
+
+/** Opens the stream again at the same place, after a change that needs a new one. */
+function reload(version?: string) {
+  if (!isActive.value) return
+  // Until something new has opened, the player still has the place of what was on before.
+  const place = openedId !== item.value?.Id ? undefined : error.value == null && now() > 0 ? now() : lastPosition
+  const keeps = !version || version === source.value?.Id, wasPaused = isPaused.value && error.value == null && hasStarted.value
+  stopEncoding()
+  load(index.value, { position: isLive.value ? undefined : place, source: version ?? source.value?.Id, audio: keeps ? audioIndex.value ?? undefined : undefined, subtitle: keeps ? subtitleIndex.value ?? -1 : undefined, isPaused: wasPaused, keepsFallback: true })
+}
+
+function stop() {
+  sync.stepAway()
+  generation++
+  reportStop()
+  clearInterval(beat)
+  if (isSmall.value) leaveSmall()
+  engine.close()
+  openedId = null
+  session = null
+  original = []
+  clearTimeout(sleepClock)
+  batch(() => {
+    queue.value = []; index.value = 0; item.value = null; source.value = null; segments.value = []; lyrics.value = null; currentSegment.value = null; showsUpNext.value = false
+    hasStarted.value = false; hasPicture.value = false; isPreparing.value = false; isWaiting.value = false; isPaused.value = true; error.value = null; asksStillWatching.value = false
+    showsPlayer.value = false; bitrateLimit.value = null; fit.value = 'fit'; sleepTimer.value = null; position.value = 0; loadedTo.value = 0
+    if (!settings.value.rememberSpeed) speed.value = 1
+  })
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
+}
+
+/** Someone else is in front now. */
+function leave() { if (isActive.value) stop(); sync.reset(); client.value?.isAtHome().then((isIt) => { isAtHome = isIt }) }
+
+// MARK: The queue
+
+function playNext(items: Item[]) {
+  if (!items.length) return
+  if (!isActive.value) { playList(items); return }
+  const added = items.map((one) => entryOf(one)), current = entry.value!, place = original.indexOf(current)
+  queue.value = queue.value.toSpliced(index.value + 1, 0, ...added)
+  original = original.toSpliced(place + 1, 0, ...added)
+  message.value = items.length === 1 ? 'Playing next' : `${items.length} items playing next`
+}
+function addToQueue(items: Item[]) {
+  if (!items.length) return
+  if (!isActive.value) { playList(items); return }
+  const added = items.map((one) => entryOf(one))
+  queue.value = [...queue.value, ...added]
+  original = [...original, ...added]
+  message.value = items.length === 1 ? 'Added to queue' : `${items.length} items added to queue`
+}
+function remove(key: number) {
+  const at = queue.value.findIndex((one) => one.key === key)
+  if (at < 0 || at === index.value) return
+  batch(() => { queue.value = queue.value.toSpliced(at, 1); if (at < index.value) index.value-- })
+  original = original.filter((one) => one.key !== key)
+}
+/** Moves an entry to the place that another has now. */
+function move(from: number, to: number) {
+  const current = entry.value, list = [...queue.value], [moved] = list.splice(from, 1)
+  if (!moved) return
+  list.splice(to, 0, moved)
+  batch(() => { queue.value = list; index.value = Math.max(0, list.indexOf(current!)) })
+}
+function clearUpcoming() {
+  const kept = queue.value.slice(0, index.value + 1), gone = new Set(queue.value.slice(index.value + 1))
+  queue.value = kept
+  original = original.filter((one) => !gone.has(one))
+}
+/** Changes what comes before and after without touching what's playing. */
+function updateQueue(items: Item[], at: number) {
+  const old = entry.value
+  batch(() => { queue.value = items.map((one, i) => (i === at && old?.item.Id === one.Id ? old : entryOf(one))); index.value = at })
+  original = queue.value
+}
+/** Takes over a queue from the others who are watching. */
+async function replaceQueue(items: Item[], at: number, place: number, staysPaused: boolean) {
+  const isSame = entry.value?.item.Id === items[at]?.Id && engine.isOpen
+  updateQueue(items, at)
+  if (!isSame) return load(at, { position: place, isPaused: staysPaused })
+  if (staysPaused) engine.pause()
+  if (Math.abs(now() - place) > 0.3) applySeek(place)
+}
+
+function setSleepTimer(timer: SleepTimer) {
+  clearTimeout(sleepClock)
+  sleepTimer.value = timer
+  if (timer && timer !== 'end') sleepClock = window.setTimeout(() => { sleepTimer.value = null; engine.pause() }, Math.max(0, timer.at - Date.now()))
+}
+
+// MARK: Moving on
+
+engine.on.ready = () => { hasPicture.value = true; if (isPreparing.value && engine.isPaused) { isPreparing.value = false } }
+engine.on.playing = () => {
+  isPaused.value = engine.isPaused
+  if (engine.isPaused || engine.isWaiting) return
+  isPreparing.value = false
+  isBlocked.value = false
+  if (!hasReported) reportStart(); else report()
+}
+engine.on.paused = () => { isPaused.value = true; if (!engine.isEnded && hasReported) report() }
+engine.on.moved = () => { tick(); if (hasReported) report() }
+engine.on.waiting = () => { isWaiting.value = engine.isWaiting }
+engine.on.blocked = () => { isPreparing.value = false; isBlocked.value = true; isPaused.value = true }
+engine.on.failed = (reason) => recover(reason)
+engine.on.ended = () => { if (!isPreparing.value && !error.value) finished() }
+engine.on.small = (isOn) => {
+  if (isSmall.value === isOn) return
+  isSmall.value = isOn
+  if (isActive.value && isFilm.value) showsPlayer.value = !isOn
+}
+
+/** Asks the server for something easier, and then for the easiest there is, before giving up. */
+function recover(reason: string) {
+  if (isRecovering || !isActive.value) return
+  isRecovering = true
+  console.warn('Bloom: playback failed', reason, fallback)
+  if (fallback >= 2 || (isMusic.value && fallback >= 1)) return fail(isMusic.value ? "This song can't be played." : "This video can't be played.")
+  // What already came through the server's hands is made anew at once.
+  fallback = method.value === 'DirectPlay' ? 1 : 2
+  const place = Math.max(lastPosition, now())
+  stopEncoding()
+  load(index.value, { position: isLive.value ? undefined : place, source: source.value?.Id, audio: audioIndex.value ?? undefined, subtitle: subtitleIndex.value ?? -1, keepsFallback: true })
+}
+
+/** Whether it stopped well before the end. Lengths are often a little off, so the last stretch counts as the end. */
+export const brokeOff = (at: number, length: number) => length > 0 && at < length * 0.9 && length - at > 20
+
+function finished() {
+  const current = entry.value
+  if (!current) return
+  if (isLive.value) return fail('This channel stopped.')
+  const reached = lastPosition
+  if (brokeOff(reached, duration.value)) {
+    // The browser gives up on a server that stays away and calls it the end. It mustn't count as watched.
+    if (brokeOffAt == null || reached >= brokeOffAt + 30) {
+      brokeOffAt = reached
+      load(index.value, { position: Math.max(0, reached - 2), source: source.value?.Id, audio: audioIndex.value ?? undefined, subtitle: subtitleIndex.value ?? -1, keepsFallback: true })
+      return
+    }
+    // Songs with a wrong length are common, and the next one can play.
+    if (!isMusic.value) return fail("The rest of this video can't be read.")
+  }
+  if (repeat.value === 'RepeatOne' && !sync.isActive.value) { load(index.value, { position: 0 }); return }
+  lastPosition = duration.value
+  if (sleepTimer.value === 'end') { setSleepTimer(null); return closeAfterEnd() }
+  if (sync.isActive.value) return sync.requestNext()
+  const isLast = !next.value
+  if (isLast && repeat.value !== 'RepeatAll') return closeAfterEnd()
+  if (current.item.Type === 'Episode') {
+    if (!settings.value.playNext) return closeAfterEnd()
+    autoplayed++
+    if (settings.value.stillWatchingAfter > 0 && autoplayed >= settings.value.stillWatchingAfter) { reportStop(); asksStillWatching.value = true; return }
+  }
+  advance(isLast ? 0 : index.value + 1, true)
+}
+
+function keepWatching() {
+  asksStillWatching.value = false
+  autoplayed = 0
+  advance(Math.min(index.value + 1, queue.value.length - 1))
+}
+/** Music stays, so that it can be started again. */
+function closeAfterEnd() { reportStop(); if (isMusic.value) { isPaused.value = true } else stop() }
+
+function startBeating() { clearInterval(beat); beat = window.setInterval(tick, 250) }
+
+function tick() {
+  if (!isActive.value) return
+  // A server that can't convert something may only ever answer with errors, which the player keeps trying to get past.
+  if (isPreparing.value && !error.value && openedAt && openedId === item.value?.Id && Date.now() - openedAt > 75_000) { openedAt = 0; recover("The server didn't send anything to play.") }
+  const time = now()
+  if (openedId === item.value?.Id && !engine.element.seeking && !engine.isEnded && time > 0) lastPosition = time
+  batch(() => {
+    if (openedId === item.value?.Id && engine.isOpen) { position.value = time; loadedTo.value = engine.loadedTo }
+    if (!hasStarted.value && !isPreparing.value && (isMusic.value ? time > 0 : hasPicture.value)) hasStarted.value = true
+    currentSegment.value = segments.value.find((one) => time >= start(one) && time < end(one) - 1 && settings.value.segmentActions[one.Type ?? ''] === 'ask') ?? null
+    showsUpNext.value = isUpNext(time)
+    if (isLive.value && Date.now() - minute.value > 15_000) { minute.value = Date.now(); if ((date(program.value?.EndDate)?.getTime() ?? Infinity) < Date.now()) refreshProgram() }
+  })
+  if (isPreparing.value) return
+  if (!engine.isPaused && hasReported && Date.now() - lastReport >= 10_000) report()
+  if (engine.isPaused || sync.isActive.value) return
+  const passing = segments.value.find((one) => time >= start(one) && time < end(one) - 1 && !skipped.has(one.Id ?? '') && settings.value.segmentActions[one.Type ?? ''] === 'skip')
+  if (passing) leaveSegment(passing)
+}
+
+/** Whether to show the next episode over the credits. */
+function isUpNext(time: number) {
+  if (!isFilm.value || dismissedUpNext.value || !settings.value.playNext || next.value?.item.Type !== 'Episode' || duration.value <= 300) return false
+  const left = duration.value - time, credits = segments.value.findLast((one) => one.Type === 'Outro')
+  if (left <= 0) return false
+  return credits ? time >= start(credits) : left <= (duration.value > 2400 ? 40 : 30)
+}
+
+/** Finds out what a channel shows next once a programme ends. */
+async function refreshProgram() {
+  const id = item.value?.Id, mine = generation, fresh = id ? await client.value?.item(id).catch(() => null) : null
+  if (fresh && mine === generation && item.value) item.value = { ...item.value, CurrentProgram: fresh.CurrentProgram }
+}
+
+// MARK: Telling the server
+
+function makeReport(isWhole: boolean) {
+  const current = entry.value, playing = source.value
+  if (!current || !playing) return null
+  const base = { ItemId: current.item.Id, MediaSourceId: playing.Id, PlaySessionId: session, LiveStreamId: playing.LiveStreamId, PositionTicks: Math.round(lastPosition * TICKS), PlaylistItemId: `playlistItem${index.value}` }
+  if (!isWhole) return base
+  return {
+    ...base, IsPaused: engine.isPaused, IsMuted: settings.value.muted, CanSeek: !isLive.value, VolumeLevel: Math.round(settings.value.volume), AudioStreamIndex: audioIndex.value, SubtitleStreamIndex: subtitleIndex.value ?? -1,
+    PlayMethod: method.value, RepeatMode: repeat.value, PlaybackOrder: isShuffled.value ? 'Shuffle' : 'Default', NowPlayingQueue: queue.value.slice(0, 200).map((one, i) => ({ Id: one.item.Id, PlaylistItemId: `playlistItem${i}` })),
+  }
+}
+function reportStart() {
+  const made = hasReported ? null : makeReport(true)
+  if (!made) return
+  hasReported = true
+  lastReport = Date.now()
+  client.value?.post('/Sessions/Playing', {}, made).catch(() => {})
+  if (item.value) playback.onStart(item.value)
+}
+function report() {
+  if (!hasReported) return
+  lastReport = Date.now()
+  const time = now()
+  if (time > 0 && !engine.isEnded) lastPosition = time
+  client.value?.post('/Sessions/Playing/Progress', {}, makeReport(true)).catch(() => {})
+}
+
+/** The server goes on converting until it's told that nobody is watching anymore. */
+function stopEncoding() {
+  const owner = client.value
+  if (owner && session && method.value !== 'DirectPlay') owner.remove('/Videos/ActiveEncodings', { deviceId: owner.deviceId, playSessionId: session }).catch(() => {})
+}
+
+/** Saves the place. It does nothing the second time. */
+function reportStop() {
+  const owner = client.value, made = hasReported ? makeReport(false) : null
+  if (!owner || !made) return
+  hasReported = false
+  lastStopped = { id: made.ItemId, at: Date.now() }
+  const live = source.value?.RequiresClosing ? source.value.LiveStreamId : null, encodes = method.value !== 'DirectPlay', id = session
+  owner.post('/Sessions/Playing/Stopped', {}, made).catch(() => {}).then(() => {
+    if (encodes && id) owner.remove('/Videos/ActiveEncodings', { deviceId: owner.deviceId, playSessionId: id }).catch(() => {})
+    if (live) owner.post('/LiveStreams/Close', { liveStreamId: live }).catch(() => {})
+    playback.onLibraryChange()
+  })
+}
+
+/** The tab is being closed, and only what's sent with `keepalive` still gets out. */
+function lastWords() {
+  const owner = client.value, made = hasReported ? makeReport(false) : null
+  if (!owner || !made) return
+  const headers = { Authorization: owner.authorization, 'Content-Type': 'application/json' }
+  fetch('/Sessions/Playing/Stopped', { method: 'POST', headers, body: JSON.stringify(made), keepalive: true }).catch(() => {})
+  if (method.value !== 'DirectPlay' && session) fetch(`/Videos/ActiveEncodings?deviceId=${encodeURIComponent(owner.deviceId)}&playSessionId=${session}`, { method: 'DELETE', headers, keepalive: true }).catch(() => {})
+}
+
+// MARK: The window
+
+/** iPhones only let the video itself fill the screen, with their own controls over it. */
+const canFillScreen = () => !!document.documentElement.requestFullscreen
+const isFullScreen = signal(false)
+function goFullScreen(isOn: boolean) {
+  if (canFillScreen()) (isOn ? document.documentElement.requestFullscreen({ navigationUI: 'hide' }) : document.fullscreenElement ? document.exitFullscreen() : Promise.resolve()).catch(() => {})
+  else if (isOn) (engine.video as any).webkitEnterFullscreen?.()
+}
+const toggleFullScreen = () => goFullScreen(!isFullScreen.value)
+
+const canBeSmall = () => document.pictureInPictureEnabled || !!(engine.video as any).webkitSupportsPresentationMode?.('picture-in-picture')
+async function toggleSmall() {
+  const video = engine.video as any
+  try {
+    if (video.webkitSupportsPresentationMode?.('picture-in-picture')) video.webkitSetPresentationMode(video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture')
+    else if (document.pictureInPictureElement) await document.exitPictureInPicture()
+    else await video.requestPictureInPicture()
+  } catch { message.value = "Your browser didn't open the small window." }
+}
+function leaveSmall() {
+  const video = engine.video as any
+  isSmall.value = false
+  if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {}); else if (video.webkitPresentationMode === 'picture-in-picture') video.webkitSetPresentationMode('inline')
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('fullscreenchange', () => { isFullScreen.value = !!document.fullscreenElement })
+  addEventListener('pagehide', lastWords)
+  // The screen stays on while a video plays.
+  let lock: WakeLockSentinel | null = null
+  const hold = async () => {
+    const wants = isFilm.value && !isPaused.value && !document.hidden
+    if (wants && !lock) { try { lock = await navigator.wakeLock?.request('screen') ?? null; lock?.addEventListener('release', () => { lock = null }) } catch { /* It isn't allowed when power is low. */ } } else if (!wants && lock) { lock.release().catch(() => {}); lock = null }
+  }
+  effect(() => { isFilm.value; isPaused.value; hold() })
+  document.addEventListener('visibilitychange', hold)
+  if (settings.value.rememberSpeed) speed.value = settings.value.speed
+}
+
+export const playback = {
+  queue, index, entry, item, source, method, error, isPreparing, hasStarted, hasPicture, isPaused, isWaiting, position, loadedTo, duration, segments, lyrics, chapters,
+  audioIndex, subtitleIndex, secondSubtitleIndex, audioDelay, subtitleDelay, speed, repeat, isShuffled, bitrateLimit, fit, sleepTimer, asksStillWatching, dismissedUpNext, currentSegment, showsUpNext, showsPlayer, isSmall, isFullScreen, isBlocked, message,
+  isActive, isAudio: isMusic, isVideo: isFilm, isLive, program, programProgress, next: goNext, nextEntry: next, hasNext, hasPrevious,
+  /** Between choosing something and seeing it, and whenever it runs dry. */
+  isBuffering: computed(() => isPreparing.value || isWaiting.value),
+  now, play, playList, playNext, addToQueue, remove, move, jump, clearUpcoming, updateQueue, replaceQueue, load, reload, stop, leave, pause, resume, toggle, applyPause: () => engine.pause(), applyPlay, applySeek, seek, skip, previous, nextChapter, previousChapter,
+  skipSegment, setSpeed, rush, setVolume, setMuted, setRepeat, cycleRepeat, toggleShuffle, setBitrate, setSleepTimer, keepWatching, selectAudio, selectSubtitle, setAudioDelay, refreshStreams, applySound,
+  setSubtitleDelay: (seconds: number) => { subtitleDelay.value = Math.round(seconds * 10) / 10 },
+  isBurnt: () => burnt,
+  goFullScreen, toggleFullScreen, canFillScreen, canBeSmall, toggleSmall,
+  canSetVolume: !isIOS,
+  /** Called when something starts, and when a watched state or place changed. */
+  onStart: (_item: Item) => {},
+  onLibraryChange: () => {},
+}
+
+

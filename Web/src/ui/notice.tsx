@@ -1,0 +1,26 @@
+import { useState } from 'preact/hooks'
+import { playback } from '../player/playback'
+import { dismissNotice, isImmersive, notice, type Notice } from '../state/app'
+import { Field, TextOption } from './pieces'
+import { showsFooter } from './bar'
+
+/** What the app has to say, at the foot of the window. */
+export function NoticeLine() {
+  const now = notice.value
+  return now ? <Line key={now.id} notice={now} /> : null
+}
+
+function Line({ notice: { text, answers, placeholder, submit, isSecret } }: { notice: Notice }) {
+  const [value, setValue] = useState('')
+  const finish = () => { const words = value.trim(); if (!words) return; dismissNotice(); submit?.(words) }
+  return (
+    <div class={`notice ${playback.showsPlayer.value ? 'playing' : isImmersive.value ? 'immersive' : ''} ${showsFooter() ? 'over-bar' : ''}`} role={answers.length || placeholder ? 'dialog' : 'status'} aria-label={text}>
+      <div>
+        <span>{text}</span>
+        {placeholder && <form style={{ display: 'contents' }} onSubmit={(event) => { event.preventDefault(); finish() }}><Field value={value} onInput={setValue} placeholder={placeholder} isSecret={isSecret} isFocused /></form>}
+        {placeholder && <div class="answers"><TextOption title="Done" isOn onClick={finish} /><TextOption title="Cancel" onClick={dismissNotice} /></div>}
+        {answers.length > 0 && <div class="answers">{answers.map((answer, i) => <TextOption key={answer.title} title={answer.title} isOn={i === 0} onClick={() => { dismissNotice(); answer.run() }} />)}</div>}
+      </div>
+    </div>
+  )
+}
