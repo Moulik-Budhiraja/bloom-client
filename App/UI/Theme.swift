@@ -326,6 +326,7 @@ struct TabLine<Tab: RawRepresentable<String> & CaseIterable & Hashable>: View wh
                     ForEach(Tab.allCases, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { withAnimation(Motion.arrive) { tab = item } }.id(item) }
                 }
             }
+            .onAppear { reader.scrollTo(tab, anchor: .center) }
             .onChange(of: tab) { _, new in withAnimation(.easeOut(duration: 0.25)) { reader.scrollTo(new, anchor: .center) } }
         }
     }

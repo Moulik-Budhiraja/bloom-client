@@ -23,13 +23,16 @@ struct LiveTVPage: View {
         .padding(.horizontal, metrics.margin)
         if tab == .guide {
             VStack(alignment: .leading, spacing: metrics.isCompact ? 6 : 18) { header; GuideView() }.padding(.top, metrics.bar + (metrics.isCompact ? 14 : 34))
+        } else if tab == .recordings, !Platform.isMac {
+            // The grid has margins of its own. It covers the part it comes after, or the names of the parts would be drawn twice on the way and flash.
+            Recordings { header.padding(.horizontal, -metrics.margin) }.background(Theme.background).transition(.asymmetric(insertion: .identity, removal: .opacity)).zIndex(1)
         } else {
             PageScroll {
                 VStack(alignment: .leading, spacing: 26) {
                     header
                     switch tab {
                     case .now, .guide: OnNow()
-                    case .recordings: Recordings()
+                    case .recordings: Recordings {}
                     case .scheduled: Scheduled()
                     }
                 }
@@ -399,22 +402,40 @@ extension AppModel {
     }
 }
 
-private struct Recordings: View {
+/// There can be hundreds of them. On iOS only a grid that's a page of its own leaves out the cards nobody sees, so there what's over them goes into it.
+struct Recordings<Header: View>: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
+    #if os(iOS)
+    @Environment(\.pageGlass) private var pageGlass
+    #endif
+    @ViewBuilder let header: Header
     @State private var items = Loaded<[Item]>()
+
     var body: some View {
         // Not a Group: loading attached to one that starts empty never runs.
         VStack(alignment: .leading, spacing: 0) {
+            #if os(macOS)
             if let list = items.value {
-                if list.isEmpty { EmptyMessage(text: "Nothing has been recorded yet.") }
-                CardGrid(width: metrics.still, ids: list.map(\.id)) { index in
-                    let item = list[index]
-                    return Card(item: item, shape: .wide, subtitle: [item.episodeTitle, item.status == "InProgress" ? "Recording now" : (item.programStart ?? item.added)?.formatted(.dateTime.day().month())].compactMap { $0 }.joined(separator: " · "), plays: true)
-                }
+                if list.isEmpty { message }
+                CardGrid(width: metrics.still, ids: list.map(\.id)) { card(list[$0]) }
             }
+            #else
+            let list = items.value ?? []
+            GridPage(width: metrics.still, shape: .wide, count: list.count, ids: list.map(\.id)) {
+                VStack(alignment: .leading, spacing: 26) {
+                    header
+                    if items.value?.isEmpty == true { message }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 4)
+            } cell: { card(list[$0]) }
+            // It starts at the top, and the part before it may have left the bar as it was further down.
+            .onAppear { if items.value == nil { pageGlass?.amount = 0; model.barGlass = 0 } }
+            #endif
         }
+        #if os(macOS)
         .padding(.horizontal, metrics.margin)
+        #endif
         .task(id: model.revision) {
             // Servers don't say when a recording starts or ends.
             while let client = model.client, !Task.isCancelled {
@@ -422,6 +443,12 @@ private struct Recordings: View {
                 try? await Task.sleep(for: .seconds(10))
             }
         }
+    }
+
+    private var message: some View { EmptyMessage(text: "Nothing has been recorded yet.") }
+
+    private func card(_ item: Item) -> Card {
+        Card(item: item, shape: .wide, subtitle: [item.episodeTitle, item.status == "InProgress" ? "Recording now" : (item.programStart ?? item.added)?.formatted(.dateTime.day().month())].compactMap { $0 }.joined(separator: " · "), plays: true)
     }
 }
 
