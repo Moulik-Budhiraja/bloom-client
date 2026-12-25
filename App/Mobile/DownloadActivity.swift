@@ -192,13 +192,18 @@ final class DownloadActivity {
             let left = max(1, left), whole = left / (1 - overview.share)
             state.began = now - (whole - left)
             state.ends = now + left
+            state.isLateWhenOld = state.now == nil || left < correction
         }
         return state
     }
 
+    /// The numbers are corrected more often than this.
+    private static let correction = 30.0
+
     /// When the system should take it for old. If the app is gone without having had the time to take back the speed, the card drops it by itself.
-    static func content(_ state: State) -> ActivityContent<State> {
-        ActivityContent(state: state, staleDate: [state.ends.map { $0 + 2 }, state.now.map { _ in .now + 30 }].compactMap { $0 }.min())
+    /// The system looks at that two minutes after it was sent at the earliest.
+    static func content(_ state: State, now: Date = .now) -> ActivityContent<State> {
+        ActivityContent(state: state, staleDate: state.isLateWhenOld ? state.ends.map { $0 + 2 } : state.now.map { _ in now + correction })
     }
 
     /// The bar moves by itself, so it only has to be told when it's going wrong. The words have to be right only while they're seen, and before they're taken for old.
