@@ -85,6 +85,6 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 
 ## Licences
 
-MPVUI is under the MIT licence. The libmpv build it downloads is under the GPL, which also covers any copy of the app given to other people. Instrument Sans is under the SIL Open Font License.
+MPVUI is under the MIT licence. The Mac app uses a [replaceable build of libmpv](MacRelease/Player/README.md) with GPL features disabled in mpv and FFmpeg. The iOS app still uses MPVUI's GPL build. Instrument Sans is under the SIL Open Font License.
 
 The web version contains hls.js and PDF.js, which are under the Apache License 2.0, Preact, fflate and libarchive.js, which are under the MIT licence, and libass as JASSUB builds it, which is under the LGPL 2.1 or later. The Liberation Sans font that comes with it is under the SIL Open Font License.
