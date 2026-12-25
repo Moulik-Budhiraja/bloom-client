@@ -122,6 +122,7 @@ struct RootView: View {
             if model.showsFooter { PlayingBar().transition(.opacity.combined(with: .offset(y: 30))) }
             TopBar().accessibilityElement(children: .contain).accessibilityHidden(isCovered)
             #endif
+            if let enlarged = model.enlarged { EnlargedView(enlarged).id(enlarged.id).transition(.identity).zIndex(2) }
             if let book = model.book { BookReader(item: book).transition(.opacity).zIndex(2) }
             #if os(iOS)
             let isSideways = Platform.isPhone && metrics.width > metrics.height
@@ -151,7 +152,7 @@ struct RootView: View {
         .animation(Motion.turn, value: model.trailer)
     }
 
-    private var isCovered: Bool { model.playback.showsPlayer || model.photo != nil || model.book != nil || model.trailer != nil }
+    private var isCovered: Bool { model.playback.showsPlayer || model.photo != nil || model.book != nil || model.trailer != nil || model.enlarged?.isLeaving == false }
 }
 
 #if os(iOS)

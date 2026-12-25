@@ -100,6 +100,13 @@ enum Artwork {
         return client.imageURL(id, .primary, tag: tag, width: width, fill: false)
     }
 
+    /// The same picture in the best size the server has.
+    static func best(_ url: URL) -> URL {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false), let query = parts.percentEncodedQueryItems else { return url }
+        parts.percentEncodedQueryItems = query.filter { !["maxWidth", "maxHeight", "fillWidth", "fillHeight"].contains($0.name) }
+        return parts.url ?? url
+    }
+
     /// Rounds up to a few sizes, so the same picture isn't fetched again for every window width.
     static func pixels(_ points: CGFloat, scale: CGFloat = 2) -> Int {
         let wanted = Int(points * scale)

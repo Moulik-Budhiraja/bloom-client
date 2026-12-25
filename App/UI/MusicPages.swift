@@ -78,10 +78,10 @@ struct AlbumPage: View {
         PageScroll {
             AdaptiveStack(alignment: .top, spacing: metrics.isCompact ? 20 : metrics.gap * 2) {
                 if metrics.isCompact || metrics.width > 820 {
-                    ZStack {
-                        Cover(item: item, url: model.client.flatMap { client in Artwork.poster(item, client: client, width: Artwork.pixels(art)) }, hash: Artwork.hash(item, .square))
-                    }
-                    .frame(width: art, height: art).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                    let url = model.client.flatMap { client in Artwork.poster(item, client: client, width: Artwork.pixels(art)) }
+                    ZStack { Cover(item: item, url: url, hash: Artwork.hash(item, .square)) }
+                        .frame(width: art, height: art).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                        .enlarges(item.title, url)
                 }
                 VStack(alignment: .leading, spacing: 0) {
                     PageTitle(item.title)
@@ -177,7 +177,8 @@ struct ArtistPage: View {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
                 AdaptiveStack(alignment: .center, spacing: metrics.gap * 1.6) {
                     if let client = model.client, item.imageTags?["Primary"] != nil {
-                        Picture(url: Artwork.poster(item, client: client, width: 600)).frame(width: metrics.poster * 1.1, height: metrics.poster * 1.1).clipShape(Circle())
+                        let url = Artwork.poster(item, client: client, width: 600), size = metrics.poster * 1.1
+                        Picture(url: url).frame(width: size, height: size).clipShape(Circle()).enlarges(item.title, url, radius: size / 2)
                     }
                     VStack(alignment: .leading, spacing: 18) {
                         PageTitle(item.title)
@@ -454,8 +455,10 @@ struct NowPlayingPage: View {
     }
 
     private func cover(_ item: Item, _ size: CGFloat) -> some View {
-        ZStack { Cover(item: item, url: model.playback.cover(of: item, width: 1280), hash: Artwork.hash(item, .square)) }
+        let url = model.playback.cover(of: item, width: 1280)
+        return ZStack { Cover(item: item, url: url, hash: Artwork.hash(item, .square)) }
             .frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+            .enlarges(item.album ?? item.title, url)
     }
 
     private func controls(_ item: Item) -> some View {
