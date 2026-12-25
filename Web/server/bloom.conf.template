@@ -1,8 +1,8 @@
 # Serves Bloom at the front of a Jellyfin server. The proxy in front sends only /, /bloom/ and the first page of /web/ here, and everything else straight to Jellyfin.
 
-# Jellyfin's apps, other programs and scripts ask for / as well. They get the answer they always got.
+# Jellyfin's apps, televisions, other programs and scripts ask for / as well. They get the answer they always got. front.js finds the apps that look like a browser from here.
 map $http_accept $is_page { default 0; ~text/html 1; }
-map $http_user_agent $is_app { default 0; ~*jellyfin 1; }
+map $http_user_agent $is_app { default 0; "~*jellyfin|QtWebEngine|Electron|; wv\)|Tizen|Web0S|webOS|SMART-TV|SmartTV|Xbox|PlayStation|CrKey|AFT[A-Z]|BRAVIA" 1; }
 map $is_page$is_app $goes_to_jellyfin { default 1; 10 0; }
 
 server {
