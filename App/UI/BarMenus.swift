@@ -166,8 +166,10 @@ struct BarIcons: View {
             BarMenuButton(.account, "Account") { _ in
                 Avatar(name: model.accounts.current?.userName ?? "", url: model.user.flatMap { model.client?.userImageURL($0) }, size: 30)
                     .overlay(alignment: .bottomTrailing) { if Downloads.shared.isBusy { Circle().fill(Theme.ink).frame(width: 9, height: 9) } }
+                    // As large as the others, so that all menus open at the same height.
+                    .frame(width: 40, height: 40)
             }
-            .padding(.leading, 8)
+            .padding(.leading, 3).padding(.trailing, -5)
         }
     }
 }
@@ -274,7 +276,10 @@ private final class MenuButton: NSButton {
         let menu = content { [weak list] in list?.show($0) }
         list.show(menu.parts)
         opened?(true)
-        withExtendedLifetime(menu) { _ = list.popUp(positioning: nil, at: NSPoint(x: 0, y: isFlipped ? bounds.maxY + 2 : -2), in: self) }
+        // Right under the icon, or a bit to the left where it would stick out of the window.
+        let room = (window?.contentView?.bounds.maxX ?? .infinity) - convert(bounds, to: nil).minX - 8
+        let corner = NSPoint(x: min(0, room - list.size.width), y: isFlipped ? bounds.maxY + 5 : -5)
+        withExtendedLifetime(menu) { _ = list.popUp(positioning: nil, at: corner, in: self) }
         self.list = nil
         opened?(false)
     }

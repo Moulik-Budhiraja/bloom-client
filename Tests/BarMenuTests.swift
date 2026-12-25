@@ -203,6 +203,12 @@ import XCTest
         XCTAssertEqual(picked, ["iPad"])
         list.show([head, BarPart(entries: [BarEntry("No other devices")])])
         XCTAssertEqual(list.items.map(\.title), ["Play on", "This Mac", "", "No other devices"])
+        // An open menu draws a blank line where a styled title is taken away again.
+        XCTAssertTrue(list.items.allSatisfy { $0.attributedTitle == nil })
+        // The note's own line becomes a device that can be picked.
+        list.show([head, BarPart(entries: [entry("Bedroom")])])
+        XCTAssertEqual(list.items.map(\.title), ["Play on", "This Mac", "", "Bedroom"])
+        XCTAssertTrue(before[3] === list.items[3] && list.items[3].isEnabled)
         // A menu with other parts is put together again.
         list.show([BarPart(entries: [entry("Leave")])])
         XCTAssertEqual(list.items.map(\.title), ["Leave"])
