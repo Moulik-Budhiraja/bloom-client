@@ -10,8 +10,8 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Audio and subtitle tracks, a second subtitle track, timing for both, subtitle search and subtitle files
 - Chapters, pictures along the timeline for every file, skip intro and credits, the next episode, a sleep timer and speeds from 0.25x to 4x
 - Picture in picture, AirPlay, SyncPlay, and remote control in both directions
-- Downloads that play without a connection, show their speed, and carry on while the iPhone app is closed. The Lock Screen and the Dynamic Island show how far they are.
-- Smaller downloads from 480p to 4K, with an estimate of the space each one takes. The device makes them itself, so the server needs no transcoding. HDR stays HDR at 4K and 1440p, and smaller sizes are SDR.
+- Downloads that play without a connection, show their speed, and carry on while the iPhone app is closed. The Lock Screen and the Dynamic Island show how far they are. When the system or a lost connection stops one, it goes on by itself. A film that's playing from the server gets the connection first.
+- Smaller downloads from 480p to 4K, with an estimate of the space each one takes. The device makes them itself with its video hardware while the original comes in, so the server needs no transcoding. HDR stays HDR at 4K and 1440p, and smaller sizes are SDR.
 - Search in your library, or in every film and show there is when you have [Seerr](https://github.com/seerr-team/seerr) beside Jellyfin. Titles you don't have can be requested in the app, by season for shows, and it shows how far along each request is. The app finds Seerr by itself and signs in through Quick Connect.
 - Suggestions based on what you've watched, from your library and from what isn't in it. "More like this" on a title has both, and a plus on the cover marks what you don't have.
 - Recent searches, and a way to take something out of Continue watching or Next up without marking it as watched. Both are kept with your account on the server, so every device shows the same.

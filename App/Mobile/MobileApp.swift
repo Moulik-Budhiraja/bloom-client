@@ -14,6 +14,7 @@ struct MobileApp: App {
 final class MobileDelegate: NSObject, UIApplicationDelegate {
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         Stopwatch.launch("did finish launching")
+        ConvertingOutside.shared.start()
         DownloadActivity.shared.start()
         HeadStart.land()
         return true
@@ -106,6 +107,9 @@ struct MobileSetup: ViewModifier {
                     // The system puts everything upright again, going by how the phone was held meanwhile.
                     if turns { Orientation.turn(free: true, sideways: model.playback.showsPlayer || model.trailer != nil) }
                     if model.playback.showsPlayer { controls.wake() }
+                } else if new == .active {
+                    // The system can have started the app while the phone was locked.
+                    model.accounts.wake()
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in ImageLoader.forget(); model.playback.dropReadiness() }
