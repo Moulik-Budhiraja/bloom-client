@@ -1,4 +1,4 @@
-import { deviceId, deviceName, version } from '../state/device'
+import { deviceName, ownDevice, version } from '../state/device'
 import { TICKS, type AuthResult, type BrandingInfo, type Filters, type Item, type ItemsResult, type Lyrics, type MediaSource, type PlaybackInfo, type PublicInfo, type QuickConnectResult, type RecordingTimer, type RemoteImage, type RemoteSession, type RemoteSubtitle, type Segment, type SyncGroup, type ThemeMedia, type User, type UserConfiguration } from './types'
 
 export type Query = Record<string, string | number | boolean | null | undefined>
@@ -20,15 +20,12 @@ export function withQuery(path: string, query: Query): string {
 
 /** Talks to the server that this page came from, as one user. */
 export class Client {
-  constructor(readonly token: string | null = null, readonly userId = '') {}
-
-  /** Jellyfin allows one sign-in per device, so everyone who uses this browser needs a device of their own. */
-  get deviceId() { return this.userId ? `${deviceId()}-${this.userId.slice(0, 8)}` : deviceId() }
+  constructor(readonly token: string | null = null, readonly userId = '', readonly deviceId = ownDevice()) {}
 
   get authorization() {
-    const fields = [`Client="Bloom"`, `Device="${deviceName}"`, `DeviceId="${this.deviceId}"`, `Version="${version}"`]
-    if (this.token) fields.push(`Token="${this.token}"`)
-    return `MediaBrowser ${fields.join(', ')}`
+    // The server knows which app and device a sign-in belongs to. A browser can't say it when it opens the live connection, so any other name here would make two sessions, and remote control and SyncPlay would talk to the wrong one.
+    if (this.token) return `MediaBrowser Token="${this.token}"`
+    return `MediaBrowser Client="Bloom", Device="${deviceName}", DeviceId="${this.deviceId}", Version="${version}"`
   }
 
   /** For what a browser loads by itself, where no header can go along. */

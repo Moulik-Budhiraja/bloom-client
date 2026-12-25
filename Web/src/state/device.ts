@@ -22,7 +22,7 @@ const system = isIPhone ? 'iPhone' : isIPad ? 'iPad' : isAndroid ? 'Android' : i
 export const deviceName = system ? `${browser} on ${system}` : browser
 export const thisDevice = isIPhone || (isAndroid && /Mobile/.test(agent)) ? 'This phone' : isIPad || isAndroid ? 'This tablet' : 'This computer'
 
-/** Jellyfin's own pages keep this device's ID under the same name, so both are one device to the server. */
+/** Jellyfin's own pages keep this device's ID under the same name. */
 const KEY = '_deviceId2'
 export function deviceId(): string {
   let id = localStorage.getItem(KEY)
@@ -32,3 +32,5 @@ export function deviceId(): string {
   }
   return id
 }
+/** A sign-in ends the one before it on the same device, so those made here and those made on Jellyfin's pages need a name each. */
+export const ownDevice = () => `${deviceId()}-bloom`

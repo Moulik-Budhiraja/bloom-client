@@ -229,7 +229,7 @@ export interface UserConfiguration {
 }
 
 export interface User { Id: string; Name?: string; PrimaryImageTag?: string; HasPassword?: boolean; Configuration?: UserConfiguration; Policy?: UserPolicy }
-export interface AuthResult { User: User; AccessToken: string; ServerId?: string }
+export interface AuthResult { User: User; AccessToken: string; ServerId?: string; SessionInfo?: { DeviceId?: string } }
 export interface PublicInfo { Id?: string; ServerName?: string; Version?: string; LocalAddress?: string; ProductName?: string }
 export interface BrandingInfo { LoginDisclaimer?: string; SplashscreenEnabled?: boolean }
 export interface QuickConnectResult { Authenticated?: boolean; Secret?: string; Code?: string }

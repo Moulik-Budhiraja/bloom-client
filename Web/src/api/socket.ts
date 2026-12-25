@@ -32,7 +32,7 @@ export class Socket {
   }
 
   private connect() {
-    const url = new URL(withQuery('/socket', { ApiKey: this.client.token, deviceId: this.client.deviceId }), location.href)
+    const url = new URL(withQuery('/socket', { ApiKey: this.client.token }), location.href)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     const socket = this.socket = new WebSocket(url)
     const started = Date.now()

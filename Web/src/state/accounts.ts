@@ -11,6 +11,10 @@ export interface Account {
   /** The sign-in. An account with a passcode has it sealed instead. */
   token?: string
   sealed?: string
+  /** The device that the sign-in was made for. */
+  device?: string
+  /** Kept so that the way to the dashboard is there from the first moment. */
+  isAdmin?: boolean
 }
 
 // Everyone who's signed in on this browser, and who's in front.
@@ -46,12 +50,12 @@ async function adopt(asked: Promise<PublicInfo>) {
   const info = await asked, saved = native.read().find((one) => one.Id === info.Id && one.AccessToken && one.UserId)
   if (!saved) return
   const user = await new Client(saved.AccessToken!, saved.UserId!).me()
-  if (!accounts.value.length) add({ User: user, AccessToken: saved.AccessToken! })
+  if (!accounts.value.length) add({ User: user, AccessToken: saved.AccessToken!, SessionInfo: { DeviceId: deviceId() } })
 }
 
 export function add(result: AuthResult) {
   const old = accounts.value.find((one) => one.userId === result.User.Id)
-  const account: Account = { userId: result.User.Id, userName: result.User.Name ?? '', imageTag: result.User.PrimaryImageTag, token: result.AccessToken }
+  const account: Account = { userId: result.User.Id, userName: result.User.Name ?? '', imageTag: result.User.PrimaryImageTag, token: result.AccessToken, device: result.SessionInfo?.DeviceId, isAdmin: result.User.Policy?.IsAdministrator === true }
   // Signing in with the password again takes the passcode away, which is the way out for someone who forgot it.
   accounts.value = old ? accounts.value.map((one) => (one === old ? account : one)) : [...accounts.value, account]
   save()
@@ -76,7 +80,7 @@ function activate(account: Account, token: string) {
   expired.value = null
   locked.value = null
   current.value = account
-  client.value = new Client(token, account.userId)
+  client.value = new Client(token, account.userId, account.device)
   write('current', account.userId)
   if (account.sealed) native.clear(); else native.share(account, token)
 }
@@ -113,7 +117,7 @@ export function expire() {
 
 export function signOut(account: Account) {
   const token = account.token ?? openTokens.read(account), isCurrent = current.value?.userId === account.userId
-  if (token) new Client(token, account.userId).signOut().catch(() => {})
+  if (token) new Client(token, account.userId, account.device).signOut().catch(() => {})
   openTokens.write(account, null)
   accounts.value = accounts.value.filter((one) => one.userId !== account.userId)
   save()

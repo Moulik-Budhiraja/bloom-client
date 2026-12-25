@@ -19,7 +19,7 @@ export const libraries = signal<Item[]>([])
 export const playlists = signal<Item[]>([])
 export const collections = signal<Item[]>([])
 export const user = signal<User | null>(null)
-export const isAdmin = computed(() => user.value?.Policy?.IsAdministrator === true)
+export const isAdmin = computed(() => (user.value ? user.value.Policy?.IsAdministrator : current.value?.isAdmin) === true)
 export const canDownload = computed(() => user.value?.Policy?.EnableContentDownloading !== false)
 export const canEditCollections = computed(() => isAdmin.value || user.value?.Policy?.EnableCollectionManagement === true)
 const isOffline = signal(false)
@@ -440,7 +440,7 @@ async function connect() {
   if (client.value !== owner) return
   const me = await owner.me().catch(() => null)
   if (client.value !== owner) return
-  if (me) { user.value = me; showsMissing.value = me.Configuration?.DisplayMissingEpisodes === true; if (me.Name !== account.userName || me.PrimaryImageTag !== account.imageTag) update({ userName: me.Name ?? account.userName, imageTag: me.PrimaryImageTag }) }
+  if (me) { user.value = me; showsMissing.value = me.Configuration?.DisplayMissingEpisodes === true; if (me.Name !== account.userName || me.PrimaryImageTag !== account.imageTag || isAdmin.value !== account.isAdmin) update({ isAdmin: isAdmin.value, userName: me.Name ?? account.userName, imageTag: me.PrimaryImageTag }) }
   socket = new Socket(owner)
   let isFirst = true
   socket.onConnect = () => {

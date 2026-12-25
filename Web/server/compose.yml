@@ -1,0 +1,39 @@
+# Runs Bloom's web server beside the proxy. deploy-web.sh puts this there, next to the folder with what build-web.sh makes.
+services:
+  web:
+    image: nginx:stable-alpine
+    container_name: bloom-web
+    restart: unless-stopped
+    environment:
+      # Where that machine reaches Jellyfin.
+      JELLYFIN: ${BLOOM_WEB_JELLYFIN:?Set BLOOM_WEB_JELLYFIN to the Jellyfin URL}
+      NGINX_ENVSUBST_FILTER: JELLYFIN
+    volumes:
+    - ./web:/srv/web:ro
+    - ./bloom.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+    - 127.0.0.1:37690:8080
+    read_only: true
+    tmpfs:
+    - /etc/nginx/conf.d
+    - /var/cache/nginx
+    - /run
+    security_opt:
+    - no-new-privileges:true
+    mem_limit: 128m
+    healthcheck:
+      test: wget -q -O /dev/null http://127.0.0.1:8080/bloom/native.js
+      interval: 60s
+    networks:
+      proxy:
+        aliases:
+        - bloom-web
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: '2'
+networks:
+  proxy:
+    name: nginx-proxy_default
+    external: true
