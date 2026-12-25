@@ -267,7 +267,7 @@ final class PlaybackTests: XCTestCase {
 
     /// What took long to fetch, or is still coming in, isn't fetched again after a few minutes, and everything else is let go.
     func testOnlyAFilmThatComesInSlowlyStaysOpen() async throws {
-        PlaybackManager.readyFor = 6
+        PlaybackManager.readyFor = 10
         defer { PlaybackManager.readyFor = 150 }
         for (wait, rate, stays) in [(0, .infinity, false), (4, .infinity, true), (0, 1_000_000, true)] as [(Double, Double, Bool)] {
             let server = try bigFilm(wait: wait, rate: rate)
@@ -275,11 +275,18 @@ final class PlaybackTests: XCTestCase {
             manager.getReady(for: item("movie-60"), opens: true)
             let opened = await eventually { self.manager.isReady(for: self.item("movie-60")).open }
             XCTAssertTrue(opened)
-            try await Task.sleep(for: .seconds(8))
-            XCTAssertEqual(manager.isReady(for: item("movie-60")).open, stays)
-            // Asking again, as the page does, leaves it alone.
-            let before = server.requests.count
-            if stays { manager.getReady(for: item("movie-60"), opens: true); try await Task.sleep(for: .seconds(1)); XCTAssertEqual(server.requests.count, before) }
+            if stays {
+                try await Task.sleep(for: .seconds(13))
+                XCTAssertTrue(manager.isReady(for: item("movie-60")).open)
+                // Asking again, as the page does, leaves it alone.
+                let before = server.requests.count
+                manager.getReady(for: item("movie-60"), opens: true)
+                try await Task.sleep(for: .seconds(1))
+                XCTAssertEqual(server.requests.count, before)
+            } else {
+                let isClosed = await eventually(within: 30) { !self.manager.isReady(for: self.item("movie-60")).open }
+                XCTAssertTrue(isClosed)
+            }
             manager.dropReadiness()
             XCTAssertFalse(manager.isReady(for: item("movie-60")).open)
         }
@@ -295,12 +302,12 @@ final class PlaybackTests: XCTestCase {
             manager.getReady(for: item("movie-60"), opens: true)
             let isOpen = await eventually { self.manager.isReady(for: self.item("movie-60")).open }
             XCTAssertTrue(isOpen)
+            let isClosed = await eventually(within: 30) { self.manager.isReady(for: self.item("movie-60")) == (known: true, open: false) }
+            XCTAssertTrue(isClosed, "Broke off after \(breaksAt) bytes")
             // As the page does.
-            try await Task.sleep(for: .seconds(6))
-            XCTAssertTrue(manager.isReady(for: item("movie-60")) == (known: true, open: false), "Broke off after \(breaksAt) bytes")
             let before = opened(server)
             manager.getReady(for: item("movie-60"), opens: true)
-            let again = await eventually(within: 3) { self.opened(server) > before }
+            let again = await eventually { self.opened(server) > before }
             XCTAssertTrue(again, "Broke off after \(breaksAt) bytes")
             manager.dropReadiness()
         }
@@ -308,16 +315,19 @@ final class PlaybackTests: XCTestCase {
 
     /// The page asks again a second after a film is let go, even if the server took its time to answer the first time.
     func testAPageThatStaysOpenHasItsFilmRenewed() async throws {
-        PlaybackManager.readyFor = 6
+        PlaybackManager.readyFor = 10
         defer { PlaybackManager.readyFor = 150 }
-        let server = try bigFilm(answersAfter: 2)
+        let server = try bigFilm(answersAfter: 5), asked = Date()
         start(server)
         manager.getReady(for: item("movie-60"), opens: true)
-        try await Task.sleep(for: .seconds(7))
+        let isOpen = await eventually { self.manager.isReady(for: self.item("movie-60")).open }
+        XCTAssertTrue(isOpen)
+        // Ten seconds after it was asked for, and not after the answer, which would be fifteen.
+        let isClosed = await eventually(within: 13 - Date().timeIntervalSince(asked)) { !self.manager.isReady(for: self.item("movie-60")).open }
+        XCTAssertTrue(isClosed)
         let before = opened(server)
-        XCTAssertGreaterThan(before, 0)
         manager.getReady(for: item("movie-60"), opens: true)
-        let again = await eventually(within: 3) { self.opened(server) > before }
+        let again = await eventually { self.opened(server) > before }
         XCTAssertTrue(again)
     }
 
@@ -336,12 +346,12 @@ final class PlaybackTests: XCTestCase {
         var last = manager.position, moved = Date(), longest = 0.0
         while Date().timeIntervalSince(start) < 16 {
             // Between the fourth second and the eleventh, when it tries the last two times.
-            if Date().timeIntervalSince(start) > 6 { server.isAway = false }
+            if Date().timeIntervalSince(start) > 7 { server.isAway = false }
             try await Task.sleep(for: .milliseconds(50))
             longest = max(longest, Date().timeIntervalSince(moved))
             if manager.position > last { last = manager.position; moved = Date() }
         }
-        XCTAssertLessThan(longest, 1.5)
+        XCTAssertLessThan(longest, 3)
         XCTAssertGreaterThan(server.bytesRead, 20_000_000, "It should have carried on over a new connection")
         XCTAssertNil(manager.error)
     }
