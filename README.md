@@ -2,7 +2,7 @@
 
 A Jellyfin client for the Mac, iPhone, iPad, web browsers and Samsung TVs. The Mac and iOS apps are written in Swift and SwiftUI and play files with mpv through the system's own video output. The web version looks like the Mac app and plays files with the browser's own player. The TV app is a small web app that plays files with the TV's own player. All of them ask the server to convert a file only when they can't play it or you pick a lower quality.
 
-It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or later. It works with Jellyfin 10.8 and later, and I tested it against 10.8.10 and 12.4.0.
+It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or later. It works with Jellyfin 10.8 and later, and I tested it against 10.8.10 and 12.4.0. The web version needs Jellyfin 10.9 or later, and I tested that one against 12.1.0.
 
 ## What it does
 
