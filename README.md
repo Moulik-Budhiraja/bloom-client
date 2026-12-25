@@ -50,7 +50,7 @@ Before the first deploy, set the SSH command, the directory on the web server an
 
 You can override these for a single deploy or rollback with `BLOOM_WEB_SSH`, `BLOOM_WEB_FOLDER` and `BLOOM_WEB_JELLYFIN`.
 
-The web version has to be on the same address as the Jellyfin server. `Web/server` has an nginx server for that, which runs beside the reverse proxy in Docker. The proxy sends it `/`, `/bloom/` and the first page of `/web/`, and sends everything else to Jellyfin as before. `deploy-web.sh` builds the pages, puts them on that machine and checks that they come up, and `deploy-web.sh back` returns to the version before.
+The web version has to be on the same address as the Jellyfin server. `Web/server` has an nginx server for that, which runs beside the reverse proxy in Docker. The proxy sends it `/`, `/bloom/` and the first page of `/web/`, and sends everything else to Jellyfin as before. `Web/server/proxy.conf` is what goes into the proxy for that. While Bloom's server is off, Jellyfin's own pages come up instead. `deploy-web.sh` builds the pages, puts them on that machine and checks that they come up, and `deploy-web.sh back` returns to the version before.
 
 People sign in with their Jellyfin account. Administrators find "Admin dashboard" in the menu under their picture, which opens Jellyfin's own dashboard at `/web/`. Everything else at `/web/` leads to Bloom, so old bookmarks and links still work. `/web/?native` opens Jellyfin's own pages until the tab is closed. Jellyfin's apps get their own pages too.
 
