@@ -33,6 +33,8 @@ function film(codec, blocks, encodings = []) {
 /** `trouble` can answer a request in its place, or hold it up. */
 function serve(file, trouble = () => null) {
   const asked = []
+  // It's another film each time.
+  session.file = session.part = null
   app.client = new Client({ base: 'http://server', token: 't', user: 'u', version: '10.8.10' })
   globalThis.fetch = async (url, { headers, signal }) => {
     const range = /bytes=(\d+)-(\d+)/.exec(headers.Range)
@@ -106,12 +108,15 @@ const settle = () => new Promise((resolve) => setImmediate(resolve))
 const byHand = (t) => t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 })
 /** Lets time pass as the player does, which looks five times a second. */
 async function pass(t, seconds, look) { for (let i = 0; i < seconds * 5; i++) { look(i / 5); await settle(); t.mock.timers.tick(200); await settle() } }
+/** What opening a file comes to, with time passing meanwhile. */
+async function comes(t, opening) { let is; opening.then((x) => { is = x }); for (let i = 0; i < 1000 && is === undefined; i++) { await settle(); t.mock.timers.tick(10) } return is }
 const TROUBLE = {
   'is refused': () => { throw new TypeError('Failed to fetch') },
   'breaks off': () => ({ status: 206, headers: { get: () => '' }, arrayBuffer: async () => { throw new TypeError('network error') } }),
   'gets an error': () => ({ status: 503, headers: { get: () => '' } }),
   'never has an answer': (signal) => new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(new Error('Stopped')))),
 }
+const pages = (subtitles) => subtitles.cues.filter((x) => x.page).length
 const everyTen = (minutes, data) => Array.from({ length: minutes * 6 }, (x, i) => ({ time: i * 10000 + 1000, duration: 4000, data: data(i) }))
 
 // That's what the server says while the disk with the films is away.
@@ -148,7 +153,7 @@ test('a line that’s broken in the file isn’t asked for again and again', asy
   await subtitles.open()
   asked.length = 0
   await pass(t, 20, () => subtitles.near(1))
-  assert.deepEqual(asked, [64, 2048, 2048, 2048])
+  assert.deepEqual(asked, [2048, 2048, 2048])
 })
 for (const minutes of [6, 60]) test(`going back ${minutes} minutes shows every line and picture, and what’s far away isn’t kept`, async (t) => {
   byHand(t)
@@ -165,7 +170,7 @@ for (const minutes of [6, 60]) test(`going back ${minutes} minutes shows every l
   const pictures = new FileSubtitles(session, { Index: 3 }), look = (at) => { pictures.near(at); return pictures.pictureAt(at) }
   await pictures.open()
   let most = 0
-  for (let at = 0; at <= 4000; at += 20) { await pass(t, 0.6, () => look(at)); most = Math.max(most, pictures.pages.length) }
+  for (let at = 0; at <= 4000; at += 20) { await pass(t, 0.6, () => look(at)); most = Math.max(most, pages(pictures)) }
   assert.ok(most <= 212, `${most} pages`)
   await pass(t, 5, () => look(from))
   for (let at = from; at < from + 80; at += 5) assert.equal(!!look(at + 2), Math.floor(at / 10) % 2 === 0, `picture at ${at + 2}`)
@@ -176,8 +181,8 @@ test('a picture that stays for minutes isn’t taken away when room is made', as
   serve(film('S_HDMV/PGS', [{ time: 1000, duration: 1, data: shown }].concat(Array.from({ length: 260 }, (x, i) => ({ time: 200000 + i * 300, duration: 1, data: gone })))))
   const subtitles = new FileSubtitles(session, { Index: 3 })
   await subtitles.open()
-  for (let at = 1; at < 199; at++) await pass(t, 0.4, () => { subtitles.near(at); assert.equal(!!subtitles.pictureAt(at), subtitles.pages.length > 0, `at ${at}`) })
-  assert.ok(subtitles.pages.length > 200)
+  for (let at = 1; at < 199; at++) await pass(t, 0.4, () => { subtitles.near(at); assert.equal(!!subtitles.pictureAt(at), pages(subtitles) > 0, `at ${at}`) })
+  assert.ok(pages(subtitles) > 200)
   assert.equal(subtitles.pictureAt(198).parts.length, 1)
 })
 
@@ -194,7 +199,7 @@ for (const [name, trouble] of Object.entries(TROUBLE)) test(`subtitles are there
     await pass(t, 16, () => it.at(1))
     assert.equal(given, 0)
     assert.ok(it.file, codec)
-    assert.ok(codec === 'S_HDMV/PGS' ? it.file.pages.length : it.words === 'Hello')
+    assert.ok(codec === 'S_HDMV/PGS' ? pages(it.file) : it.words === 'Hello')
     assert.equal(asked.filter((x) => typeof x === 'string').length, 0, 'the server isn’t asked to read the film')
   }
 })
@@ -516,20 +521,143 @@ test('a list of tracks that goes on after the start of the file is put together'
   await settle()
   assert.equal(subtitles.lines[0].words, 'Line 0')
 })
-test('a long index leaves room for buttons, and is left in the middle', async (t) => {
+
+// Long indexes
+
+const TRACKS = 14, wide = { item: { Id: 'a' }, length: 7000, source: { Id: 'a', Container: 'mkv', MediaStreams: Array.from({ length: 2 + TRACKS }, (x, Index) => ({ Index })) } }
+/** Nearly two hours in which someone speaks every seven seconds in each of 14 tracks, with an index of 500 KB. `has` leaves lines out of it, `order` moves its entries, and with `isPictures` each is a picture that stays until the next. */
+function longFilm({ has = () => true, order = (cues) => cues, isPictures = false } = {}) {
+  const info = el(0x1549a966, el(0x2ad7b1, number(1000000, 3))), tracks = el(0x1654ae6b, track(1, 1, 'V_MPEGH/ISO/HEVC'), track(2, 2, 'A_AC3'), ...Array.from({ length: TRACKS }, (x, i) => track(3 + i, 17, isPictures ? 'S_HDMV/PGS' : 'S_TEXT/UTF8')))
+  const seek = (at) => el(0x114d9b74, el(0x4dbb, el(0x53ab, 0x1c, 0x53, 0xbb, 0x6b), el(0x53ac, number(at, 4)))), clusters = [], cues = []
+  let at = seek(0).length + info.length + tracks.length
+  for (let i = 0; i < 1000; i++) {
+    const inside = [el(0xe7, number(i * 7000, 4))], start = at
+    cues.push({ time: i * 7000, track: 1, at, relative: 0 })
+    for (let n = 3; n < 3 + TRACKS; n++) {
+      if (has(n, i)) cues.push({ time: i * 7000 + n * 100, track: n, at, relative: inside.reduce((a, x) => a + x.length, 0) })
+      inside.push(el(0xa0, el(0xa1, 0x80 + n, 0, 0, 0, isPictures ? shown : `Track ${n} line ${i}`), el(0x9b, number(5000, 2))))
+    }
+    clusters.push(el(0x1f43b675, ...inside)); at = start + clusters[i].length
+  }
+  return bytes(el(0x1a45dfa3, el(0x4282, 'matroska')), el(0x18538067, seek(at), info, tracks, ...clusters, el(0x1c53bb6b, ...order(cues).map((x) => el(0xbb, el(0xb3, number(x.time, 4)), el(0xb7, el(0xf7, x.track), el(0xf1, number(x.at, 4)), el(0xf0, number(x.relative, 4))))))))
+}
+/** The line of a track that's on screen `after` seconds after the one numbered `i` begins. */
+const lineAt = (subtitles, n, i, after = 1) => { const now = i * 7 + n / 10 + after; return subtitles.lines.filter((x) => now >= x.start && now < x.end).map((x) => x.words).join() }
+
+test('of a long index only what’s near is read, and another track needs no more of it', async (t) => {
   byHand(t)
-  serve(film('S_TEXT/UTF8', Array.from({ length: 9000 }, (x, i) => ({ time: i * 1000, duration: 500, data: 'x' }))))
-  const subtitles = new FileSubtitles(session, { Index: 3 }), other = new FileSubtitles(session, { Index: 3 })
-  let found = null, foundOther = null
-  // A slow set, on which every look at the clock comes ten milliseconds later.
-  let ms = 1e12
-  t.mock.method(Date, 'now', () => ms += 10)
-  subtitles.open().then((x) => { found = x })
-  other.open().then((x) => { foundOther = x })
+  const asked = serve(longFilm()), film = Object.assign({}, wide), one = new FileSubtitles(film, { Index: 2 }), sum = () => asked.reduce((a, x) => a + x, 0)
+  assert.equal(await comes(t, one.open(3500)), true)
+  assert.ok(sum() <= 65536 + 2 * 131072, `${sum()} bytes`)
+  // On from there, then back to the start, to the end, and to the middle again.
+  for (const [from, to] of [[500, 700], [0, 30], [985, 999], [499, 505]]) for (let i = from; i <= to; i += 5) { await pass(t, 1, () => one.near(i * 7 + 1)); assert.equal(lineAt(one, 3, i), `Track 3 line ${i}`) }
+  one.close()
+  asked.length = 0
+  const other = new FileSubtitles(film, { Index: 9 })
+  assert.equal(await comes(t, other.open(3500)), true)
+  await pass(t, 1, () => other.near(3501))
+  assert.equal(lineAt(other, 10, 500), 'Track 10 line 500')
+  assert.ok(asked.every((x) => x === 2048), `${asked}`)
+})
+const ORDERS = { 'by track': (cues) => cues.slice().sort((a, b) => a.track - b.track || a.time - b.time), 'from the end to the start': (cues) => cues.slice().reverse(), 'with some half a minute late': (cues) => { const all = cues.slice(); all.splice(8064, 0, ...all.splice(8000, 20)); return all }, 'nearly in order': (cues) => cues.flatMap((x, i) => (i % 9 ? [] : cues.slice(i, i + 9).reverse())) }
+for (const [name, order] of Object.entries(ORDERS)) test(`every line is found in an index ${name}`, async (t) => {
+  byHand(t)
+  serve(longFilm({ order }))
+  const subtitles = new FileSubtitles(Object.assign({}, wide), { Index: 5 })
+  assert.equal(await comes(t, subtitles.open(0)), true)
+  for (const i of [0, 520, 530, 535, 540, 990, 300]) { await pass(t, 2, () => subtitles.near(i * 7 + 1)); assert.equal(lineAt(subtitles, 6, i), `Track 6 line ${i}`) }
+})
+const near = (subtitles, time) => subtitles.lines.filter((x) => Math.abs(x.start - time) < 100).length
+for (const [name, trouble, seconds] of Object.entries(TROUBLE).map((x) => [...x, 5]).concat([['is told there’s no such file', MISSING, 5], ['is told so just once', MISSING, 0]])) test(`after a jump during which every request ${name}, lines and pictures of the new place come, and no old picture`, async (t) => {
+  byHand(t)
+  for (const isPictures of [false, true]) {
+    let isGone = false
+    serve(longFilm({ isPictures }), (signal) => { if (!isGone) return null; if (!seconds) isGone = false; return trouble(signal) })
+    const one = new FileSubtitles(Object.assign({}, wide), { Index: 2 }), isThere = (i) => (isPictures ? !!one.pictureAt(i * 7 + 1) : lineAt(one, 3, i) === `Track 3 line ${i}`)
+    assert.equal(await comes(t, one.open(300)), true)
+    await pass(t, 3, () => one.near(301))
+    assert.ok(isThere(42))
+    isGone = true
+    await pass(t, seconds || 1, () => { one.near(4901); assert.equal(one.pictureAt(4901), null) })
+    assert.ok(!isThere(700))
+    isGone = false
+    // A request that never has an answer takes seventeen seconds to end, with as much as it asked for.
+    await pass(t, 20, () => one.near(4901))
+    assert.ok(isThere(700))
+    // Playing on from there, to where the index has to be read again.
+    for (let i = 700; i < 990; i += 5) { await pass(t, 0.6, () => one.near(i * 7 + 1)); assert.ok(isThere(i), `${i}`) }
+  }
+})
+test('what’s on screen stays when an index turns out not to be in order, and isn’t fetched again', async (t) => {
+  byHand(t)
+  // Every answer takes a second and a half of the film.
+  const asked = serve(longFilm({ order: ORDERS['with some half a minute late'] }), () => new Promise((resolve) => setTimeout(resolve, 300))), one = new FileSubtitles(Object.assign({}, wide), { Index: 2 })
+  assert.equal(await comes(t, one.open(2100)), true)
+  let at = 2100
+  await pass(t, 3, () => one.near(at))
+  const part = one.part, before = asked.length
+  assert.ok(!part.isAll)
+  for (; at < 3700; at++) { await pass(t, 0.2, () => one.near(at)); const i = Math.floor((at - 0.3) / 7); if (at < i * 7 + 5.3) assert.equal(lineAt(one, 3, i, at - i * 7 - 0.3), `Track 3 line ${i}`, `at ${at}`) }
+  assert.ok(one.part.isAll)
+  assert.ok(asked.slice(before).filter((x) => x === 2048).length <= 1600 / 7 + 6, `${asked.length - before} requests for ${Math.round(1600 / 7)} lines`)
+})
+test('of two jumps in a row, only the lines of the second place are read', async (t) => {
+  byHand(t)
+  const held = []
+  let isHeld = false
+  serve(longFilm(), () => (isHeld ? new Promise((resolve) => held.push(resolve)) : null))
+  const one = new FileSubtitles(Object.assign({}, wide), { Index: 2 })
+  assert.equal(await comes(t, one.open(300)), true)
+  await pass(t, 3, () => one.near(300))
+  isHeld = true
+  one.near(3000)
   await settle()
-  assert.equal(found, null)
-  other.close()
-  for (let i = 0; i < 100 && !found; i++) { t.mock.timers.tick(1); await settle() }
-  assert.deepEqual([found, foundOther], [true, false])
-  assert.equal(subtitles.cues.length, 9000)
+  assert.equal(held.length, 1)
+  one.near(5500)
+  let most = 0
+  for (let i = 0; i < 20; i++) { held.splice(0).forEach((x) => x()); await pass(t, 0.2, () => one.near(5500)); most = Math.max(most, near(one, 3000)) }
+  assert.equal(most, 0)
+  assert.ok(near(one, 5500) > 6)
+})
+test('a track with the odd line is told from one that has no place in the index', async (t) => {
+  byHand(t)
+  serve(longFilm({ has: (n, i) => n > 4 || (n === 4 && i % 400 === 350) }))
+  const film = Object.assign({}, wide), odd = new FileSubtitles(film, { Index: 3 }), none = new FileSubtitles(film, { Index: 2 })
+  assert.equal(await comes(t, odd.open(300)), true)
+  await pass(t, 1, () => odd.near(2400))
+  assert.equal(lineAt(odd, 4, 350), 'Track 4 line 350')
+  assert.equal(await comes(t, none.open(300)), false)
+})
+test('subtitles are found in clusters with any kind of head, and in simple blocks', async (t) => {
+  byHand(t)
+  // What comes before a block can look like the start of one that ends up at the same track, with a size that makes no sense.
+  const before = { false: [0xa0, 0x01, 0], true: [0xa3, 0x03, 0x20, 0x80, 0, 0] }
+  for (let length = 1; length <= 8; length++) for (const isSimple of [false, true]) for (const isMisleading of [false, true]) {
+    const file = film('S_TEXT/UTF8', [{ time: 1000, duration: 2000, data: 'Hello' }]), at = file.findIndex((x, i) => x === 0x1f && file[i + 1] === 0x43 && file[i + 2] === 0xb6 && file[i + 3] === 0x75)
+    // Here the size of the cluster takes five bytes, and its first block comes after a clock of seven.
+    const size = file.slice(at + 5, at + 9).reduce((a, x) => a * 256 + x, 0), inside = file.slice(at + 9, at + 9 + size), short = number(length > 1 ? size : 0x7f, length)
+    short[0] |= 0x80 >> (length - 1)
+    if (isSimple) { const block = bytes(0x83, 0, 0, 0x80, 'Hello'); inside.set(bytes(0xa3, 0x80 + block.length, block), 7) }
+    if (isMisleading) inside.set(before[isSimple], 7 - before[isSimple].length)
+    serve(bytes(new Array(at).fill(0), file.slice(at, at + 4), short, inside))
+    const subtitles = new FileSubtitles(session, { Index: 3 })
+    Object.assign(subtitles, { file: { base: at, tick: 0.001 }, info: { number: 3, codec: 'S_TEXT/UTF8' } })
+    const cue = { time: 1, duration: 2, cluster: 0, relative: 7 }
+    await subtitles.read(cue)
+    assert.deepEqual(cue.line, { start: 1, end: 3, words: 'Hello' }, `${length} ${isSimple} ${isMisleading}`)
+  }
+})
+test('a page that only clears the screen costs little, and a picture that belongs to another place isn’t shown', async (t) => {
+  byHand(t)
+  const asked = serve(film('S_HDMV/PGS', [{ time: 1000, duration: 1, data: shown }, { time: 5000, duration: 1, data: gone }, { time: 120000, duration: 1, data: shown }, { time: 125000, duration: 1, data: gone }])), subtitles = new FileSubtitles(session, { Index: 3 })
+  await subtitles.open(0)
+  asked.length = 0
+  await pass(t, 1, () => subtitles.near(2))
+  assert.deepEqual(asked, [49152, 2048])
+  assert.equal(subtitles.pictureAt(2).parts.length, 1)
+  // After a jump nothing is known yet of what's shown there.
+  assert.equal(subtitles.pictureAt(127), null)
+  await pass(t, 1, () => subtitles.near(122))
+  assert.equal(subtitles.pictureAt(122).parts.length, 1)
+  assert.equal(subtitles.pictureAt(127), null)
 })
