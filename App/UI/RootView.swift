@@ -104,7 +104,7 @@ struct RootView: View {
             #if os(iOS)
             let upright = pageMetrics(metrics), covers = hidesPages && model.playback.showsPlayer
             ZStack {
-                PagesView(model: model, controls: controls, pages: model.pages, front: model.page.id, usesTabs: model.usesTabs, metrics: upright, isCovered: isCovered, isHidden: covers)
+                PagesView(model: model, controls: controls, metrics: upright, isCovered: isCovered, isHidden: covers)
                 if covers {} else if model.showsFooter { PlayingBar().transition(.opacity.combined(with: .offset(y: 30))).zIndex(2) }
                 if covers {} else if model.usesTabs { TabBar().accessibilityElement(children: .contain).accessibilityHidden(isCovered || model.isImmersive).zIndex(3) } else if !isCovered { TopBar().zIndex(3) }
             }
