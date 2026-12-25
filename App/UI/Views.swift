@@ -287,22 +287,20 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
     var cell: (Data.Element) -> Card
     #if os(macOS)
     @State private var position = ScrollPosition(edge: .leading)
-    @State private var reach = Reach()
+    @State private var reach = RowReach()
+    /// Goes up in every frame while an arrow's glide runs, which makes the row again. Without that, SwiftUI jumps there on every other click and stops one margin too far.
+    @State private var frame = 0
 
-    private struct Reach { var offset: CGFloat = 0, view: CGFloat = 0 }
     /// Worked out here, because a lazy row only guesses its length until every card has been on screen.
     private var length: CGFloat { CGFloat(data.count) * (cellWidth + metrics.gap) - metrics.gap + 2 * metrics.margin }
 
     var body: some View {
+        let _ = frame
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 2) {
                 label
                 Spacer(minLength: 20)
-                if reach.view > 0, length > reach.view + 4 {
-                    IconButton("chevron.left", "Back", size: 16, box: 34) { page(-1) }.opacity(reach.offset > 4 ? 1 : 0.3).disabled(reach.offset <= 4)
-                    IconButton("chevron.right", "Forward", size: 16, box: 34) { page(1) }
-                        .opacity(reach.offset + reach.view < length - 4 ? 1 : 0.3).disabled(reach.offset + reach.view >= length - 4)
-                }
+                RowArrows(reach: reach, page: page)
             }
             .buttonStyle(.plain)
             .padding(.horizontal, metrics.margin)
@@ -318,9 +316,14 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
             .scrollIndicators(.never)
             .scrollClipDisabled()
             .scrollPosition($position)
-            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x + $0.contentInsets.leading } action: { _, new in reach.offset = new }
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x + $0.contentInsets.leading } action: { _, new in
+                reach.offset = new
+                if reach.isGliding { frame += 1 }
+            }
+            .onScrollPhaseChange { _, new in reach.isGliding = new == .animating }
             // The scroll view's own idea of its width leaves the margins out.
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { reach.view = $0 }
+            .onChange(of: length, initial: true) { reach.length = length }
             .onAppear { if let start, start != data.first?.id { position.scrollTo(id: start, anchor: .leading) } }
             .onChange(of: start) { _, new in if let new { position.scrollTo(id: new, anchor: .leading) } }
         }
@@ -342,6 +345,38 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
     }
     #endif
 }
+
+#if os(macOS)
+/// How far a row is scrolled. It's an object that only tells its arrows, and only when one of them changes, because the row would make its cards again in every frame.
+@MainActor @Observable
+final class RowReach {
+    @ObservationIgnored var offset: CGFloat = 0 { didSet { update() } }
+    @ObservationIgnored var view: CGFloat = 0 { didSet { update() } }
+    @ObservationIgnored var length: CGFloat = 0 { didSet { update() } }
+    @ObservationIgnored var isGliding = false
+    private(set) var isLong = false
+    private(set) var canGoBack = false
+    private(set) var canGoForward = false
+
+    private func update() {
+        let long = view > 0 && length > view + 4, back = offset > 4, forward = offset + view < length - 4
+        if isLong != long { isLong = long }
+        if canGoBack != back { canGoBack = back }
+        if canGoForward != forward { canGoForward = forward }
+    }
+}
+
+private struct RowArrows: View {
+    let reach: RowReach
+    let page: (CGFloat) -> Void
+    var body: some View {
+        if reach.isLong {
+            IconButton("chevron.left", "Back", size: 16, box: 34) { page(-1) }.opacity(reach.canGoBack ? 1 : 0.3).disabled(!reach.canGoBack)
+            IconButton("chevron.right", "Forward", size: 16, box: 34) { page(1) }.opacity(reach.canGoForward ? 1 : 0.3).disabled(!reach.canGoForward)
+        }
+    }
+}
+#endif
 
 /// Rows one under the other. The Mac makes them as they come into view. A phone would stumble over that while it scrolls, so there
 /// the ones below the first screen are made ahead, one at a time, as soon as the page is still.
