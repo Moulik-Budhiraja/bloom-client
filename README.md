@@ -18,6 +18,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Recent searches, and a way to take something out of Continue watching or Next up without marking it as watched. Both are kept with your account on the server, so every device shows the same.
 - Several servers and accounts, Quick Connect, and a passcode for an account
 - More than one address for a server, such as one at home and one from outside. The app measures them when it opens and when the network changes, and uses the quickest one that takes your sign-in.
+- On the iPhone and iPad, a swipe to the right anywhere on a page goes back. Photos, trailers, books and the playing song close when they're pulled down.
 - On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x
 
 The web version has everything here except requests, several servers, more than one address, and downloads that play without a connection. Download saves the original file there. It reads MKV and MP4 films by itself and decodes the Dolby and DTS sound that browsers don't know, so most films play from the original file. The server repackages or converts the rest, such as a film whose picture the browser can't decode.
