@@ -252,6 +252,32 @@ final class DownloadTests: XCTestCase {
         }
     }
 
+    /// What's there of an original that broke off is a file of the system's, somewhere else. It takes up room until someone deletes it.
+    func testRemovingOneThatBrokeOffFreesItsRoom() async throws {
+        let body = Data((0 ..< 4_000_000).map { UInt8(truncatingIfNeeded: $0 / 7) }), isGone = Flag()
+        let server = try FakeServer { request in
+            if isGone.isSet { return .status(503) }
+            guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":4000000}]}"#) }
+            isGone.isSet = true
+            return .file(body, breaksAt: 1_500_000)
+        }
+        let downloads = Downloads(folder: folder)
+        downloads.waits = [0.2]
+        downloads.account = "one"
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        let hasStopped = await eventually { downloads.entries.first?.failed != nil }
+        XCTAssertTrue(hasStopped)
+        let rest = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first { $0.pathExtension == "rest" })
+        let text = try String(decoding: Data(contentsOf: rest), as: UTF8.self), name = try XCTUnwrap(text.firstMatch(of: /CFNetworkDownload_\w+\.tmp/)).output
+        let file = FileManager.default.temporaryDirectory.appending(path: String(name))
+        XCTAssertGreaterThan(try XCTUnwrap(file.resourceValues(forKeys: [.fileSizeKey]).fileSize), 1_000_000)
+        try downloads.remove(XCTUnwrap(downloads.entries.first))
+        let isFreed = await eventually { !FileManager.default.fileExists(atPath: file.path) }
+        XCTAssertTrue(isFreed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rest.path))
+        XCTAssertTrue(downloads.entries.isEmpty)
+    }
+
     /// The server was ready a while ago, but the original had to wait for a film, or for its turn. By now it can be gone again.
     func testTheServerIsAskedWhenItsTurnComes() async throws {
         let body = Data((0 ..< 4_000_000).map { UInt8(truncatingIfNeeded: $0 / 7) }), isStarting = Flag(), wasBroken = Mutex(false)
