@@ -32,8 +32,6 @@ struct ItemAction: Identifiable {
     var id: String { title }
 }
 
-enum BarMenu: Equatable { case account, devices, together }
-
 /// A question or a message, shown as a line at the foot of the window.
 struct Notice: Identifiable {
     struct Answer: Identifiable { var title: String; var run: @MainActor () -> Void; var id: String { title } }
@@ -84,7 +82,6 @@ final class AppModel {
     /// The library that's about to be shown with its newest first.
     var newestFirst: String?
 
-    var barMenu: BarMenu?
     var notice: Notice?
     /// Set while someone picks how big a download may be.
     var sizes: SizeChoice?
@@ -229,7 +226,7 @@ final class AppModel {
         }
         PageStore.shared.clear()
         prefetcher.reset()
-        devices.disconnect()
+        devices.forget()
         Downloads.shared.account = accounts.current?.id
         isOffline = false
         libraries = []
@@ -239,7 +236,6 @@ final class AppModel {
         withdrawn = []
         selection = []
         user = nil
-        barMenu = nil
         stack = [Page(route: .home)]
         parked = [:]
         tab = .home
@@ -305,7 +301,6 @@ final class AppModel {
         Stopwatch.begin("open")
         // Before the page goes, or the keyboard comes back along with it.
         if !Platform.isMac { Platform.endEditing() }
-        barMenu = nil
         selection = []
         hasBrightArt = false
         withAnimation(turning) { stack.append(Page(route: route)); barGlass = 0 }
@@ -313,7 +308,6 @@ final class AppModel {
 
     func back() {
         if sizes != nil { return closeSizes() }
-        if barMenu != nil { return closeBarMenu() }
         if !selection.isEmpty { return selection = [] }
         guard canGoBack else { return }
         hasBrightArt = false
@@ -342,7 +336,6 @@ final class AppModel {
     }
 
     func select(_ new: Tab) {
-        barMenu = nil
         selection = []
         if new == tab {
             if canGoBack { withAnimation(turning) { stack = [stack[0]] } } else { topRequests += 1 }
@@ -406,7 +399,6 @@ final class AppModel {
     /// Goes straight to one of the places in the bar.
     func jump(to route: Route) {
         Stopwatch.begin("jump")
-        barMenu = nil
         selection = []
         hasBrightArt = false
         if usesTabs { return jumpInTabs(to: route) }
@@ -460,12 +452,6 @@ final class AppModel {
         guard let id else { return }
         open(Item(id: id, name: name, type: type))
     }
-
-    func toggleBarMenu(_ menu: BarMenu) {
-        withAnimation(.easeOut(duration: 0.22)) { barMenu = barMenu == menu ? nil : menu }
-    }
-
-    func closeBarMenu() { withAnimation(.easeOut(duration: 0.18)) { barMenu = nil } }
 
     // MARK: Playing
 
@@ -973,7 +959,9 @@ final class Devices {
         }
     }
 
-    func disconnect() { choose(nil); available = [] }
+    func disconnect() { choose(nil) }
+    /// Another account has other devices.
+    func forget() { choose(nil); available = [] }
 
     func play(_ item: Item, from position: Double?, shuffled: Bool) {
         guard let client = model?.client else { return }

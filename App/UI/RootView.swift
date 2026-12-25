@@ -238,7 +238,8 @@ struct TopBar: View {
                 }
                 if !isImmersive {
                     if isSelecting { SelectionLine() } else {
-                        if let menu = model.barMenu { Spacer(minLength: 0); BarMenuLine(menu: menu).transition(.opacity.combined(with: .offset(x: 14))) } else { Places(current: current).transition(.opacity); Spacer(minLength: 0) }
+                        Places(current: current).transition(.opacity)
+                        Spacer(minLength: 0)
                         BarIcons()
                     }
                 } else { Spacer() }
@@ -256,7 +257,7 @@ struct TopBar: View {
     }
 }
 
-/// Home, the libraries and favourites. The bar says which one is current: a line that had to find out for itself kept the old one marked when a menu closed and the page changed at once.
+/// Home, the libraries and favourites. The bar says which one is current: a line that had to find out for itself kept the old one marked when it came back and the page changed at once.
 private struct Places: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
@@ -280,25 +281,6 @@ private struct Places: View {
 
     private func place(_ title: String, _ id: String, _ route: Route) -> some View {
         TextOption(title: title, isOn: current == id, size: metrics.nav, dim: 0.66, padding: 12) { model.jump(to: route) }.artShadow().id(id)
-    }
-}
-
-/// Watching together, playing on something else, search and who's signed in.
-struct BarIcons: View {
-    @Environment(AppModel.self) private var model
-    var showsSearch = true
-
-    var body: some View {
-        HStack(spacing: 4) {
-            if model.user?.policy?.syncPlayAccess != "None" { IconButton("person.2", "SyncPlay", size: 18, isOn: model.barMenu == .together || model.playback.sync.isActive) { model.toggleBarMenu(.together) } }
-            IconButton("tv.badge.wifi", "Play on", size: 18, isOn: model.barMenu == .devices || model.devices.target != nil) { model.toggleBarMenu(.devices) }
-            if showsSearch { IconButton("magnifyingglass", "Search", size: 18, isOn: model.page.route == .search) { model.page.route == .search ? model.back() : model.open(.search) } }
-            Button { model.toggleBarMenu(.account) } label: {
-                Avatar(name: model.accounts.current?.userName ?? "", url: model.user.flatMap { model.client?.userImageURL($0) }, size: 30)
-                    .overlay(alignment: .bottomTrailing) { if Downloads.shared.isBusy { Circle().fill(Theme.ink).frame(width: 9, height: 9) } }
-            }
-            .buttonStyle(PlainPress(scale: 0.93)).padding(.leading, 8).help("Account").accessibilityLabel("Account")
-        }
     }
 }
 
@@ -360,71 +342,6 @@ extension AppModel {
         case let (a, b): return a == b
         }
     }
-}
-
-/// A menu that takes over the bar's own line.
-struct BarMenuLine: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
-    let menu: BarMenu
-    @State private var groups: [SyncGroup] = []
-    @State private var isLoading = true
-
-    var body: some View {
-        HStack(spacing: 0) {
-            switch menu {
-            case .account:
-                if !model.usesTabs { option("Downloads") { model.jump(to: .downloads) } }
-                option("Settings") { model.jump(to: .settings) }
-                ForEach(model.accounts.all.filter { $0.id != model.accounts.current?.id }) { account in option(name(account)) { model.accounts.open(account) } }
-                option("Add account") { model.accounts.showSignIn() }
-                option("Sign out") { if let account = model.accounts.current { model.accounts.signOut(account) } }
-            case .devices:
-                label("Play on")
-                option(Platform.thisDevice, isOn: model.devices.target == nil) { model.devices.choose(nil) }
-                ForEach(model.devices.available) { device in option(device.deviceName ?? device.client ?? "Device", isOn: model.devices.target?.id == device.id) { model.devices.choose(device) } }
-                if !isLoading, model.devices.available.isEmpty { Text("Open Jellyfin on another device to control it here").font(.ui(metrics.nav)).foregroundStyle(Theme.soft).padding(.leading, 11) }
-            case .together:
-                label("SyncPlay")
-                if let name = model.playback.sync.groupName {
-                    HStack(spacing: 8) {
-                        Text(name).font(.ui(metrics.nav, 640)).foregroundStyle(Theme.ink)
-                        Text(model.playback.sync.participants.joined(separator: ", ")).font(.ui(metrics.nav)).foregroundStyle(Theme.soft)
-                    }
-                    .lineLimit(1).padding(.horizontal, 11)
-                    if model.playback.sync.canRejoin { option("Back to the video") { model.playback.sync.rejoin() } }
-                    option("Leave") { model.playback.sync.leave() }
-                } else {
-                    ForEach(groups) { group in option(group.groupName ?? "Group") { join(group) } }
-                    if model.user?.policy?.syncPlayAccess != "JoinGroups" {
-                        option("Start a group") {
-                            let name = "\(model.accounts.current?.userName ?? "My")’s group"
-                            Task { do { try await model.playback.sync.create(name: name); model.show("Started \(name). Anything you play now, everyone sees.") } catch { model.show("The server couldn't start a group.") } }
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.trailing, 10)
-        .task(id: menu) {
-            isLoading = true
-            if menu == .devices { await model.devices.refresh() }
-            if menu == .together { groups = (try? await model.client?.syncGroups()) ?? [] }
-            isLoading = false
-        }
-    }
-
-    private func name(_ account: Account) -> String {
-        let isAmbiguous = model.accounts.all.filter { $0.userName == account.userName }.count > 1
-        return isAmbiguous ? "\(account.userName) on \(account.serverName)" : account.userName
-    }
-
-    private func label(_ text: String) -> some View { Text(text).font(.ui(metrics.nav, 550)).foregroundStyle(Theme.soft).padding(.trailing, 10).fixedSize() }
-    private func option(_ title: String, isOn: Bool = false, _ run: @escaping () -> Void) -> some View {
-        TextOption(title: title, isOn: isOn, size: metrics.nav, dim: 0.82) { model.closeBarMenu(); run() }.artShadow()
-    }
-
-    private func join(_ group: SyncGroup) { Task { do { try await model.playback.sync.join(group) } catch { model.show("That group couldn't be joined.") } } }
 }
 
 // MARK: - Messages
