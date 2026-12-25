@@ -205,6 +205,8 @@ struct CardView: View {
 struct ProgressLine: View {
     let value: Double
     var height: CGFloat = 4
+    /// What VoiceOver says has been done with that much of it.
+    var done = "watched"
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
@@ -214,7 +216,7 @@ struct ProgressLine: View {
         }
         .frame(height: height)
         .shadow(color: .black.opacity(0.5), radius: 5)
-        .accessibilityLabel("\(Int(value * 100)) percent watched")
+        .accessibilityLabel("\(Int(value * 100)) percent \(done)")
     }
 }
 

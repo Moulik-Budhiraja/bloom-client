@@ -200,7 +200,8 @@ extension PageRequest where Value == PersonPage.Work {
             guard let seerr = await requests.client else { throw SeerrError.unreachable }
             async let person = seerr.person(number)
             async let work = seerr.work(of: number)
-            let known = try await Requests.known(for: work)
+            let all = try await work, known = await Requests.known(for: all)
+            await requests.learn((all.cast ?? []) + (all.crew ?? []))
             return try await Value(item: Item(person), movies: known.filter { $0.type == "Movie" }, shows: known.filter { $0.type == "Series" }, episodes: [])
         }
     }

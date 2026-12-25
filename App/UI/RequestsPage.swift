@@ -88,11 +88,11 @@ struct RequestButton: View {
         let requests = model.requests, owned = requests.resolve(item), standing = requests.standing(item) ?? .there(nil)
         ZStack {
             switch standing {
-            case .missing: SolidButton(title: "Request", symbol: "plus", isWide: isWide) { requests.request(item) }
+            case .missing: SolidButton(title: "Request", symbol: "plus", isEnabled: requests.asking == nil || requests.asking != item.titleID, isWide: isWide) { requests.request(item) }
             case .there: SolidButton(title: "Play", symbol: "play.fill", isWide: isWide) { play(owned, standing) }
             case .failed:
                 // Seerr counts the one that failed as asked for, so only someone who may have it tried again can do something.
-                if let failure = requests.failure(of: item.titleID) { SolidButton(title: "Request again", symbol: "arrow.clockwise", isWide: isWide) { requests.retry(failure) } } else { state(standing) }
+                if let failure = requests.failure(of: item.titleID) { SolidButton(title: "Request failed, try again", symbol: "arrow.clockwise", isWide: isWide) { requests.retry(failure) } } else { state(standing) }
             default: state(standing)
             }
         }
@@ -183,7 +183,7 @@ struct SeasonsPanel: View {
     /// Every season at once, and back to the first with another press.
     private func all(_ choice: SeasonChoice) -> some View {
         let isOn = choice.chosen == choice.open
-        return TextOption(title: "All seasons", isOn: isOn, dim: isOn ? 1 : 0.78, padding: 0) { model.requests.seasons?.chosen = isOn ? Set(choice.open.sorted().prefix(1)) : choice.open }
+        return TextOption(title: "All seasons", isOn: isOn, dim: isOn ? 1 : 0.78, padding: 0) { model.requests.seasons?.chosen = isOn ? Set([choice.open.filter { $0 > 0 }.min() ?? choice.open.min()].compactMap { $0 }) : choice.open }
     }
 
     private func title(_ choice: SeasonChoice) -> String { choice.chosen.count < 2 ? "Request 1 season" : "Request \(choice.chosen.count) seasons" }
@@ -220,23 +220,27 @@ struct SeasonsPanel: View {
     }
 
     @ViewBuilder private func line(_ choice: SeasonChoice) -> some View {
-        FadingLine {
-            HStack(alignment: .top, spacing: metrics.gap * 1.8) {
-                ForEach(choice.seasons) { season in
-                    Button { toggle(season) } label: {
-                        HStack(alignment: .top, spacing: 11) {
-                            if season.state == nil { SeasonCheck(isOn: choice.chosen.contains(season.number)).padding(.top, 1) }
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(season.name).font(.ui(metrics.menu * 1.12, 600)).foregroundStyle(Theme.ink.opacity(season.state == nil ? 1 : 0.64))
-                                Text(note(season)).font(.ui(metrics.menu)).monospacedDigit().foregroundStyle(Theme.soft)
+        ScrollViewReader { reader in
+            FadingLine {
+                HStack(alignment: .top, spacing: metrics.gap * 1.8) {
+                    ForEach(choice.seasons) { season in
+                        Button { toggle(season) } label: {
+                            HStack(alignment: .top, spacing: 11) {
+                                if season.state == nil { SeasonCheck(isOn: choice.chosen.contains(season.number)).padding(.top, 1) }
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(season.name).font(.ui(metrics.menu * 1.12, 600)).foregroundStyle(Theme.ink.opacity(season.state == nil ? 1 : 0.64))
+                                    Text(note(season)).font(.ui(metrics.menu)).monospacedDigit().foregroundStyle(Theme.soft)
+                                }
                             }
+                            .lineLimit(1).fixedSize().padding(.vertical, 6).contentShape(Rectangle())
                         }
-                        .lineLimit(1).fixedSize().padding(.vertical, 6).contentShape(Rectangle())
+                        .buttonStyle(PlainPress()).disabled(season.state != nil).id(season.number)
+                        .accessibilityAddTraits(choice.chosen.contains(season.number) ? .isSelected : [])
                     }
-                    .buttonStyle(PlainPress()).disabled(season.state != nil)
-                    .accessibilityAddTraits(choice.chosen.contains(season.number) ? .isSelected : [])
                 }
             }
+            // Of a long show the one that's wanted can be far along.
+            .onAppear { if let first = choice.chosen.min() { reader.scrollTo(first, anchor: .center) } }
         }
         HStack(spacing: 14) {
             SolidButton(title: title(choice), isEnabled: !choice.chosen.isEmpty) { model.requests.send(choice) }
@@ -269,14 +273,18 @@ struct RequestsPage: View {
 
     var body: some View {
         let requests = model.requests, coming = Self.together(requests.failed + requests.open)
-        let done = Self.titles(requests.finished).compactMap(requests.item)
+        // Something that has been deleted since isn't in the library, whatever Seerr thinks.
+        let done = Self.titles(requests.finished).compactMap(requests.item).filter { !$0.isListed || !requests.knowsLibrary }
         PageScroll {
             VStack(alignment: .leading, spacing: 22) {
                 PageTitle("Requests")
                 if !requests.isOn { SeerrDoor() } else if coming.isEmpty, done.isEmpty {
-                    if requests.hasLoaded { EmptyMessage(text: "Films and shows you ask for are listed here until they're in your library.") }
-                    else if let trouble = requests.trouble { EmptyMessage(text: trouble) }
+                    if let trouble = requests.trouble { EmptyMessage(text: trouble) }
+                    else if requests.hasLoaded { EmptyMessage(text: "Films and shows you ask for are listed here until they're in your library.") }
                     else { Spinner().frame(maxWidth: .infinity).padding(.top, 60) }
+                } else if let trouble = requests.trouble {
+                    // What's below is from the last time it could be reached.
+                    Text(trouble).font(.ui(metrics.body * 1.05, 500)).foregroundStyle(Theme.soft)
                 }
                 if !coming.isEmpty {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: metrics.isCompact ? 300 : 460), spacing: metrics.gap * 3)], alignment: .leading, spacing: metrics.isCompact ? 12 : 26) {
@@ -323,8 +331,7 @@ private struct RequestRow: View {
     let group: RequestsPage.Group
     @State private var hovering = false
 
-    private var standing: Standing { group.requests.map(\.standing).max { Self.rank($0) < Self.rank($1) } ?? .requested }
-    private static func rank(_ standing: Standing) -> Int { switch standing { case .downloading: 4; case .failed: 3; case .waiting: 2; default: 1 } }
+    private var standing: Standing { group.requests.map(\.standing).max { $0.rank < $1.rank } ?? .requested }
 
     var body: some View {
         let requests = model.requests, item = requests.item(group.title), size = metrics.isCompact ? CGSize(width: 60, height: 90) : CGSize(width: 80, height: 120)
@@ -339,7 +346,7 @@ private struct RequestRow: View {
                         Text(item?.title ?? " ").font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(2)
                         Text(about(item)).font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).lineLimit(1)
                         TimelineView(.periodic(from: .now, by: 15)) { time in Text(status(item, time.date)).monospacedDigit().contentTransition(.numericText()) }.font(.ui(metrics.body, 500)).foregroundStyle(Theme.ink).lineLimit(1)
-                        if case let .downloading(part, _) = standing { ProgressLine(value: part).frame(maxWidth: 440).padding(.top, 6).accessibilityHidden(true) }
+                        if case let .downloading(part, _) = standing { ProgressLine(value: part, done: "downloaded").frame(maxWidth: 440).padding(.top, 6).accessibilityHidden(true) }
                     }
                     Spacer(minLength: 0)
                 }
@@ -441,7 +448,7 @@ extension AppModel {
 
     func unlockSeerr(_ url: URL) {
         guard let name = accounts.current?.userName else { return }
-        ask("Jellyfin password for \(name)", placeholder: "Password", secret: true) { password in
+        ask("Jellyfin password for \(name)", placeholder: "Password", secret: true, isExact: true) { password in
             Task { do { try await self.requests.connect(to: url, name: name, password: password); self.show("Connected to Seerr") } catch is CancellationError {} catch { self.show(error.localizedDescription) } }
         }
     }

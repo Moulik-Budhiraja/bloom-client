@@ -13,6 +13,8 @@ final class FakeServer: @unchecked Sendable {
         case refusal(Int, String)
         /// JSON from a server that takes its time.
         case late(String, seconds: Double)
+        /// Any other answer, after a while.
+        indirect case after(Double, Reply)
         /// Promises everything and goes away after so many bytes.
         case cut(Data, after: Int)
         /// A file as Jellyfin sends it for downloading, which breaks off at some point if it's told to.
@@ -64,7 +66,7 @@ final class FakeServer: @unchecked Sendable {
             lock.withLock { self.seen.append(request) }
             let reply = answer(request)
             var wait = 0.0
-            if case let .late(_, seconds) = reply { wait = seconds }
+            switch reply { case let .late(_, seconds), let .after(seconds, _): wait = seconds; default: break }
             queue.asyncAfter(deadline: .now() + wait) { connection.send(content: self.response(reply, range: header("range")), completion: .contentProcessed { _ in if case .stuck = reply { return }; connection.cancel() }) }
         }
     }
@@ -78,6 +80,7 @@ final class FakeServer: @unchecked Sendable {
         case let .signed(text, cookie): return make(200, "application/json", Data(text.utf8), "Set-Cookie: \(cookie); Path=/; HttpOnly\r\n")
         case let .refusal(code, text): return make(code, "application/json", Data(text.utf8))
         case let .status(code): return make(code, "text/html", Data())
+        case let .after(_, reply): return response(reply, range: range)
         case let .cut(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             guard start < limit else { return make(503, "text/html", Data()) }

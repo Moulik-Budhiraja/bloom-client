@@ -95,7 +95,10 @@ final class SeerrClient: Sendable {
 
     @discardableResult
     func data(_ method: String = "GET", _ path: String, _ query: [String: String] = [:], body: Data? = nil) async throws -> Data {
+        let session = cookies["connect.sid"]
         var (code, data) = try await send(request(method, path, query, body))
+        // Another request may have had the session renewed while this one was under way.
+        if code == 401 || code == 403, session != cookies["connect.sid"] { (code, data) = try await send(request(method, path, query, body)) }
         // It says the same to someone who isn't signed in as to someone who isn't allowed.
         if code == 401 || code == 403, !path.hasPrefix("/auth/"), let renew, try await send(request("GET", "/auth/me", [:], nil)).code != 200 {
             let fresh = try await renewal.cookies(renew)
@@ -192,6 +195,14 @@ final class SeerrClient: Sendable {
         return page.results
     }
 
+    /// Everything that's wanted and isn't there yet, also what others asked for or what was added without a request.
+    func underway() async throws -> [SeerrMedia] {
+        struct Page: Decodable { var results: [SeerrMedia] }
+        async let coming: Page = get("/media", ["filter": "processing", "sort": "modified", "take": "300"])
+        async let waiting: Page = get("/media", ["filter": "pending", "sort": "modified", "take": "100"])
+        return try await coming.results + waiting.results
+    }
+
     func request(_ title: TitleID, seasons: [Int]) async throws -> SeerrRequest {
         struct Order: Encodable { var mediaType: String; var mediaId: Int; var is4k = false; var seasons: [Int]? }
         return try await post("/request", Order(mediaType: title.kind, mediaId: title.id, seasons: title.isShow ? seasons : nil))
@@ -200,6 +211,8 @@ final class SeerrClient: Sendable {
     func cancel(_ request: Int) async throws { try await data("DELETE", "/request/\(request)") }
     /// Takes a title out of Radarr or Sonarr, with whatever it has of it.
     func removeFiles(of media: Int) async throws { try await data("DELETE", "/media/\(media)/file") }
+    /// Has Seerr start over with a title, as if it had never been there. Nothing is deleted anywhere else.
+    func forget(_ media: Int) async throws { try await data("DELETE", "/media/\(media)") }
     func answer(_ request: Int, approves: Bool) async throws { try await data("POST", "/request/\(request)/\(approves ? "approve" : "decline")") }
     func retry(_ request: Int) async throws { try await data("POST", "/request/\(request)/retry") }
 }
@@ -277,6 +290,8 @@ struct SeerrMedia: Codable, Hashable, Sendable {
     var downloadStatus: [SeerrDownload]?
     var seasons: [Season]?
     var requests: [SeerrRequest]?
+
+    var titleID: TitleID? { tmdbId.map { TitleID(isShow: mediaType == "tv", id: $0) } }
 }
 
 struct SeerrDownload: Codable, Hashable, Sendable {
