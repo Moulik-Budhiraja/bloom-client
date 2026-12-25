@@ -23,8 +23,8 @@ final class FakeServer: @unchecked Sendable {
         case file(Data, breaksAt: Int?)
         /// The same, but nothing more comes after so many bytes and the connection stays.
         case stuck(Data, after: Int)
-        /// A file that's sent as fast as it's read, after a wait. A connection nobody reads from for so many seconds is closed.
-        case read(Data, wait: Double, hangsUp: Double? = nil)
+        /// A file that's sent as fast as it's read or at so many bytes a second, after a wait. A connection nobody reads from for so many seconds is closed.
+        case read(Data, wait: Double, rate: Double = .infinity, hangsUp: Double? = nil)
     }
 
     private let listener: NWListener
@@ -78,16 +78,16 @@ final class FakeServer: @unchecked Sendable {
             var wait = 0.0
             switch reply {
             case let .late(_, seconds), let .after(seconds, _): wait = seconds
-            case let .read(data, seconds, limit):
+            case let .read(data, seconds, rate, limit):
                 let all = response(.file(data, breaksAt: nil), range: header("range"))
-                return queue.asyncAfter(deadline: .now() + seconds) { self.feed(connection, all[...], limit) }
+                return queue.asyncAfter(deadline: .now() + seconds) { self.feed(connection, all[...], rate, limit) }
             default: break
             }
             queue.asyncAfter(deadline: .now() + wait) { connection.send(content: self.response(reply, range: header("range")), completion: .contentProcessed { _ in if case .stuck = reply { return }; connection.cancel() }) }
         }
     }
 
-    private func feed(_ connection: NWConnection, _ rest: Data, _ limit: Double?) {
+    private func feed(_ connection: NWConnection, _ rest: Data, _ rate: Double, _ limit: Double?) {
         guard !rest.isEmpty else { return connection.cancel() }
         let part = rest.prefix(1 << 16)
         let late = DispatchWorkItem { [weak self] in self?.lock.withLock { self?.closed += 1 }; connection.forceCancel() }
@@ -96,7 +96,8 @@ final class FakeServer: @unchecked Sendable {
             late.cancel()
             guard let self, error == nil else { return connection.cancel() }
             lock.withLock { self.taken += part.count }
-            feed(connection, rest.dropFirst(part.count), limit)
+            guard rate.isFinite else { return feed(connection, rest.dropFirst(part.count), rate, limit) }
+            queue.asyncAfter(deadline: .now() + Double(part.count) / rate) { self.feed(connection, rest.dropFirst(part.count), rate, limit) }
         })
     }
 
@@ -116,7 +117,7 @@ final class FakeServer: @unchecked Sendable {
             guard start < limit else { return make(503, "text/html", Data()) }
             return Data("HTTP/1.1 206 X\r\nContent-Type: application/octet-stream\r\nContent-Length: \(data.count - start)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n\r\n".utf8) + data[start ..< limit]
         case let .stuck(data, limit): return response(.file(data, breaksAt: limit), range: range)
-        case let .read(data, _, _): return response(.file(data, breaksAt: nil), range: range)
+        case let .read(data, _, _, _): return response(.file(data, breaksAt: nil), range: range)
         case let .file(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             let head = range == nil ? "200 OK" : "206 X", part = range == nil ? "" : "Content-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n"
