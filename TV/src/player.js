@@ -161,7 +161,10 @@ export class Player {
       if (!session.isBurnedIn) this.useSubtitle(session.subtitle)
       this.drawOptions()
       this.drawTime()
-    } catch (error) { if (isMine()) this.giveUp(error.status === 0 ? `${serverName()} isn’t answering` : error.message) }
+    } catch (error) {
+      if (!isMine()) return
+      if (options.isDrawn) this.again({ subtitle: -1 }); else this.giveUp(error.status === 0 ? `${serverName()} isn’t answering` : error.message)
+    }
   }
   isMine(round) { return this.round === round && !this.isGone }
 
@@ -175,7 +178,7 @@ export class Player {
   again(change) {
     const { session } = this, from = this.isLive ? 0 : this.now
     this.close()
-    this.start(Object.assign({ from, source: session.source.Id, audio: session.audio ? session.audio.Index : undefined, subtitle: session.subtitle ? session.subtitle.Index : -1, bitrate: session.bitrate, tries: session.tries }, change))
+    this.start(Object.assign({ from, source: session.source.Id, audio: session.audio ? session.audio.Index : undefined, subtitle: session.subtitle ? session.subtitle.Index : -1, bitrate: session.bitrate, tries: session.tries, isDrawn: session.isDrawn && change.subtitle == null }, change))
   }
   /** Lets go of the video, and tells the server. */
   close() {
@@ -199,6 +202,8 @@ export class Player {
   }
   failed() {
     const { session } = this
+    // The server can't draw the subtitle either, so the film goes on without it.
+    if (session.isDrawn) return this.again({ subtitle: -1 })
     if (session.tries < 2) return this.again({ tries: session.tries + 1 })
     this.giveUp(`${this.item.Name} can’t be played on this TV`)
   }
@@ -428,7 +433,7 @@ export class Player {
     this.subtitles.use(this.session, stream, () => {
       if (this.isGone || this.session.subtitle !== stream) return
       // The server can still draw it into the video, if it's one that was asked for.
-      if (this.isChosen && !this.session.isBurnedIn) this.again({ subtitle: stream.Index, tries: Math.max(1, this.session.tries) })
+      if (this.isChosen && !this.session.isBurnedIn) this.again({ subtitle: stream.Index, isDrawn: true })
       else { this.session.subtitle = null; this.drawOptions() }
     })
   }

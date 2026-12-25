@@ -1,11 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { zlibSync } from 'fflate'
-import { wait } from './setup.mjs'
-const { app } = await import('../src/app.js')
+import { FakePlane, wait } from './setup.mjs'
+const { app, useAccount } = await import('../src/app.js')
 const { Client } = await import('../src/api.js')
 const { FileSubtitles } = await import('../src/mkv.js')
 const { PGS } = await import('../src/pgs.js')
+const player = await import('../src/player.js')
+const { picked } = await import('../src/session.js')
 const { Subtitles } = await import('../src/subtitles.js')
 globalThis.ImageData = function () {}
 
@@ -28,14 +30,14 @@ function film(codec, blocks, encodings = []) {
   const cues = el(0x1c53bb6b, ...blocks.map((x, i) => { const cue = el(0xbb, el(0xb3, number(x.time, 4)), el(0xb7, el(0xf7, 3), el(0xf1, number(clusterAt, 4)), el(0xf0, number(relative, 4)))); relative += groups[i].length; return cue }))
   return bytes(el(0x1a45dfa3, el(0x4282, 'matroska')), el(0x18538067, seek(clusterAt + cluster.length), info, tracks, cluster, cues))
 }
-/** `trouble` can answer a request in its place. */
+/** `trouble` can answer a request in its place, or hold it up. */
 function serve(file, trouble = () => null) {
   const asked = []
   app.client = new Client({ base: 'http://server', token: 't', user: 'u', version: '10.8.10' })
   globalThis.fetch = async (url, { headers, signal }) => {
     const range = /bytes=(\d+)-(\d+)/.exec(headers.Range)
     asked.push(range ? Number(range[2]) + 1 - range[1] : url)
-    const instead = trouble(signal, range ? Number(range[1]) : -1)
+    const instead = await trouble(signal, range ? Number(range[1]) : -1)
     if (instead) return instead
     if (!range) return { ok: true, text: async () => JSON.stringify({ TrackEvents: [{ StartPositionTicks: 1e7, EndPositionTicks: 3e7, Text: 'From the server' }] }) }
     const [, from, to] = range, part = file.slice(Number(from), Number(to) + 1)
@@ -254,4 +256,103 @@ test('nothing is asked for any more once the film is left or another track is on
   assert.ok(it.file)
   assert.equal(opened, 1)
   assert.equal(given, 0)
+})
+
+// In the player
+
+/** A clock moved by hand. Node's own one loses another timer when one that has gone off already is cleared, which the app does. */
+function clock() {
+  const real = [setTimeout, setInterval, clearTimeout, clearInterval, Date.now], timers = new Set()
+  let now = 1e12
+  const add = (isAgain) => (work, ms = 0) => { const one = { at: now + ms, work, every: isAgain ? ms : 0 }; timers.add(one); return one }
+  globalThis.setTimeout = add(false); globalThis.setInterval = add(true); globalThis.clearTimeout = globalThis.clearInterval = (x) => timers.delete(x); Date.now = () => now
+  return {
+    tick(ms) { now += ms; for (const x of Array.from(timers).sort((a, b) => a.at - b.at)) if (x.at <= now && timers.has(x)) { if (x.every) x.at += x.every; else timers.delete(x); x.work() } },
+    end() { [globalThis.setTimeout, globalThis.setInterval, globalThis.clearTimeout, globalThis.clearInterval, Date.now] = real },
+  }
+}
+const SHOWN = { Type: 'Subtitle', Index: 3, Codec: 'subrip', Language: 'eng' }, DRAWN = Object.assign({}, SHOWN, { Codec: 'PGSSUB' })
+/** A TV that can play one film of five minutes, with a line or a picture every ten seconds and the place to go on at 31. `go` lets time pass, and `hold` keeps back what's asked of the file until `release`. The server draws a subtitle that the TV has no use for, or does what `draws` says instead. */
+let sets = 0
+function set(t, { stream = SHOWN, video = 'SDR', container = 'mkv', usual = 3, isGone = () => null, file = null, hasWords = true, draws = 'well' } = {}) {
+  const time = clock()
+  useAccount({ base: 'http://server', user: 'u', token: 't', version: '10.8.10', userName: 'Someone' })
+  const plane = new FakePlane(), held = [], signals = []
+  const n = ++sets
+  let isHeld = false
+  const it = {
+    plane, held, signals, opened: 0, item: (id = 'film', at = 31) => ({ Id: `${id} ${n}`, Type: 'Movie', Name: id, RunTimeTicks: 300e7, UserData: { PlaybackPositionTicks: at * 1e7 } }),
+    go: async (ms) => { for (let left = ms; left > 0; left -= 5) { await settle(); time.tick(5) } await settle() },
+    hold: () => { isHeld = true }, release: async () => { isHeld = false; held.splice(0).forEach((x) => x()); await settle() },
+  }
+  it.asked = serve(file || film(isPictures(stream) ? 'S_HDMV/PGS' : 'S_TEXT/UTF8', everyTen(5, (i) => (i ? isPictures(stream) ? shown : `Line ${i}` : 'x'.repeat(100000)))), async (signal, from) => { signals.push(signal); if (!from) it.opened++; if (isHeld) await new Promise((resolve) => held.push(resolve)); return isGone() })
+  globalThis.webapis = { avplay: plane }
+  const read = globalThis.fetch, source = { Id: 'a', Container: container, Protocol: 'File', SupportsDirectPlay: true, DefaultSubtitleStreamIndex: usual, MediaStreams: [{ Type: 'Subtitle', Index: 0, Codec: 'subrip', Language: 'fre', IsExternal: true }, { Type: 'Video', Index: 1, VideoRangeType: video }, { Type: 'Audio', Index: 2 }, stream] }
+  const answer = (url, body) => {
+    if (/Stream\.js/.test(url)) return hasWords ? { TrackEvents: [] } : null
+    if (!/PlaybackInfo/.test(url)) return { Id: 'a', Type: 'Movie', MediaSources: [source] }
+    const { SubtitleStreamIndex: index, EnableDirectPlay, DeviceProfile } = JSON.parse(body), one = source.MediaStreams.find((x) => x.Index === index && x.Type === 'Subtitle')
+    const isDrawn = !!one && (isPictures(one) || !DeviceProfile.SubtitleProfiles.length)
+    if (isDrawn && draws === 'not') return { ErrorCode: 'NoCompatibleStream' }
+    return { PlaySessionId: 'x', MediaSources: [Object.assign({}, source, { SupportsDirectPlay: !isDrawn && EnableDirectPlay, TranscodingUrl: isDrawn ? `/${draws === 'badly' ? 'broken' : 'drawn'}.m3u8?subtitle=${index}` : EnableDirectPlay ? undefined : '/copied.m3u8' })] }
+  }
+  let starts = 0
+  globalThis.fetch = async (url, options) => {
+    if (options.headers.Range) return read(url, options)
+    // A film that starts over and over would leave no time for anything else here, the test's own limit included. So it gets no answer after a while, and the count is wrong.
+    if (/PlaybackInfo/.test(url) && ++starts > 50) return new Promise(() => {})
+    const found = answer(url, options.body)
+    return { ok: !!found, status: found ? 200 : 404, text: async () => JSON.stringify(found) }
+  }
+  app.pressedAt = 0
+  it.end = async () => { if (app.player) app.player.leave(); player.drop(true); await it.release(); await settle(); time.end() }
+  t.after(async () => { await it.end(); delete globalThis.webapis; picked.isOff = false; picked.subtitle = null })
+  return it
+}
+const isPictures = (stream) => stream.Codec === 'PGSSUB'
+
+const UNREADABLE = {
+  'pictures that aren’t in the film’s index': { stream: DRAWN, file: film('S_HDMV/PGS', []) },
+  'a file of pictures next to the film': { stream: Object.assign({}, DRAWN, { IsExternal: true }) },
+  'lines nobody can read': { file: film('S_TEXT/UTF8', []), hasWords: false },
+  'a file of lines that’s gone': { stream: Object.assign({}, SHOWN, { IsExternal: true }), hasWords: false },
+}
+for (const [name, change] of Object.entries(UNREADABLE)) test(`${name}, picked by hand, are drawn by the server or left out, and the film doesn’t start over and over`, async (t) => {
+  for (const draws of ['well', 'badly', 'not']) {
+    const tv = set(t, Object.assign({ usual: -1, draws }, change)), { plane } = tv, opened = () => plane.calls.filter((x) => x === 'open').length
+    player.play(tv.item())
+    await tv.go(1000)
+    const film = app.player
+    assert.deepEqual([plane.state, opened(), film.session.subtitle], ['PLAYING', 1, null])
+    film.pickSubtitle(film.session.subtitles.find((x) => x.Index === 3))
+    await tv.go(30000)
+    assert.equal(app.player, film, 'the film is still on')
+    assert.equal(plane.state, 'PLAYING')
+    assert.equal(film.now, 31)
+    if (draws !== 'well') {
+      assert.deepEqual([opened(), film.session.subtitle, film.session.isDirect], [draws === 'badly' ? 3 : 2, null, true])
+      await tv.end()
+      continue
+    }
+    assert.match(plane.url, /drawn\.m3u8\?subtitle=3/)
+    assert.deepEqual([opened(), film.session.subtitle.Index], [2, 3])
+    // It stays so at another quality, and the file itself is played again without subtitles.
+    film.again({ bitrate: 20, tries: 0 })
+    await tv.go(30000)
+    assert.match(plane.url, /drawn\.m3u8\?subtitle=3/)
+    assert.equal(opened(), 3)
+    film.pickSubtitle(null)
+    await tv.go(30000)
+    assert.deepEqual([opened(), film.session.subtitle, film.session.isDirect], [4, null, true])
+    await tv.end()
+  }
+})
+test('lines that can be read aren’t drawn by the server', async (t) => {
+  const tv = set(t, { usual: -1 })
+  player.play(tv.item())
+  await tv.go(1000)
+  app.player.pickSubtitle(app.player.session.subtitles.find((x) => x.Index === 3))
+  await tv.go(1000)
+  assert.equal(app.player.subtitles.words, 'Line 3')
+  assert.equal(tv.plane.calls.filter((x) => x === 'open').length, 1)
 })

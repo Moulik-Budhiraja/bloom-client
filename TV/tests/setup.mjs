@@ -15,6 +15,9 @@ class FakeElement {
   set textContent(words) { this.children.forEach((x) => { x.parentNode = null }); this.children = []; this.words = words }
   appendChild(el) { return this.insertBefore(el, null) }
   insertBefore(el, before) { if (el.remove) el.remove(); const at = before ? this.children.indexOf(before) : -1; this.children.splice(at < 0 ? this.children.length : at, 0, el); el.parentNode = this; return el }
+  replaceChild(el, old) { this.insertBefore(el, old); old.remove(); return old }
+  querySelectorAll() { return [] }
+  addEventListener() {}
   remove() { if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null }
   getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 100 } }
   getContext() { return new Proxy({}, { get: (x, k) => (k === 'createLinearGradient' ? () => ({ addColorStop() {} }) : () => {}), set: () => true }) }
