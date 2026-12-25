@@ -15,6 +15,9 @@ final class AirPlayEngine {
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var preparedItem: String?
+    @ObservationIgnored private var openItem: String?
+    /// The player has what was last asked for. Until then the item before plays on, and its place doesn't count.
+    var isOpen: Bool { openItem != nil && openItem == preparedItem }
 
     init() {
         player.allowsExternalPlayback = true
@@ -56,6 +59,7 @@ final class AirPlayEngine {
 
     func load(item: Item, at start: Double) async {
         preparedItem = item.id
+        openItem = nil
         position = start
         await open(item, at: start, playing: true)
     }
@@ -75,10 +79,15 @@ final class AirPlayEngine {
         let media = AVPlayerItem(url: url)
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: media, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.isActive == true { self?.manager?.next() } }
+            MainActor.assumeIsolated {
+                guard let self, self.isActive, let manager = self.manager else { return }
+                if manager.sync.isActive { manager.sync.requestNext(automatic: true) } else { manager.next() }
+            }
         }
         player.replaceCurrentItem(with: media)
         await player.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        openItem = item.id
+        if isOpen { position = start }
         if playing { play() } else { player.pause() }
     }
 
@@ -91,7 +100,7 @@ final class AirPlayEngine {
             position = start
             if timeObserver == nil {
                 timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] time in
-                    MainActor.assumeIsolated { if time.isNumeric { self?.position = time.seconds } }
+                    MainActor.assumeIsolated { if let self, time.isNumeric, self.isOpen { self.position = time.seconds } }
                 }
             }
             seek(to: start)
