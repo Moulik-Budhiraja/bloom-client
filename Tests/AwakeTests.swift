@@ -250,7 +250,7 @@ final class AwakeTests: XCTestCase {
 
     /// What a server says to a group whose episodes follow each other, and where someone joins in the middle. That it waits for everyone to open something isn't part of it.
     func testTheScreenStaysOnWhileAGroupGoesOn() async throws {
-        let server = try start(), ids = ["episode-2", "episodeslow-4"]
+        let server = try start(), ids = ["episode-7", "episodeslow-9"]
         tell("GroupJoined", #"{"GroupName":"Friday","Participants":["a","b"]}"#)
         for (index, id) in ids.enumerated() {
             open(index, of: ids, because: index == 0 ? "NewPlaylist" : "NextItem")
@@ -267,6 +267,8 @@ final class AwakeTests: XCTestCase {
                 await stays(.screen, "The server has yet to name the next one") { Date() > named }
             }
         }
+        // By then nothing is left of what was held for the start, as at the end of the first one.
+        await stays(.screen, "The second one plays") { self.manager.position > 5 }
         // Someone the group already knows, as after a lost connection.
         tell("UserJoined", #""b""#)
         manager.applyPause()
