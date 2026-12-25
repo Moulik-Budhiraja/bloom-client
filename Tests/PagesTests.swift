@@ -56,7 +56,12 @@ import XCTest
         return nil
     }
 
-    private func settle() async throws { try await Task.sleep(for: .milliseconds(900)) }
+    /// Until nothing has happened for a moment. A page that slides in has the shade beside it, and on a busy machine it can take its time.
+    private func settle() async throws {
+        try await Task.sleep(for: .milliseconds(900))
+        let isStill = await eventually { !pages.subviews.contains { $0.layer.animationKeys()?.isEmpty == false || type(of: $0) == UIView.self } }
+        XCTAssertTrue(isStill, state)
+    }
 
     /// Every page there is, from the back to the front, for when a check fails.
     private var state: String {
