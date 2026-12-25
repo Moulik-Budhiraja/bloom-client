@@ -90,7 +90,7 @@ extension Card {
 }
 
 /// Channels down the side and time across the top.
-private struct GuideView: View {
+struct GuideView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     @State private var channels: [Item] = []
@@ -101,8 +101,13 @@ private struct GuideView: View {
     @State private var selected: Item?
     @State private var failure: String?
     @State private var isLoaded = false
-    private let hours = 12.0, minute: CGFloat = 6, rowHeight: CGFloat = 74
+    /// Stands in for VoiceOver being on or off, which a test can't change.
+    private let isReadAloud: Bool?
+    /// The hours it goes over, and the size of a minute and of a line.
+    fileprivate static let hours = 12.0, minute: CGFloat = 6, width: CGFloat = hours * 60 * minute, rowHeight: CGFloat = 74, gap: CGFloat = 6
     private var side: CGFloat { metrics.isCompact ? 84 : 190 }
+
+    init(isReadAloud: Bool? = nil) { self.isReadAloud = isReadAloud }
 
     static func halfHour(_ date: Date) -> Date { Date(timeIntervalSinceReferenceDate: (date.timeIntervalSinceReferenceDate / 1800).rounded(.down) * 1800) }
 
@@ -119,15 +124,16 @@ private struct GuideView: View {
             else if isLoaded, channels.isEmpty { EmptyMessage(text: "There are no channels on this server.").padding(.horizontal, metrics.margin) }
             ScrollView(.vertical) {
                 HStack(alignment: .top, spacing: 0) {
-                    LazyVStack(alignment: .leading, spacing: 6) {
+                    // The lazy stack guesses where far channels are from the ones it has made. They're only level with their programmes if all are equally high, so each has its own gap and the space beside the times is outside.
+                    VStack(spacing: 0) {
                         Color.clear.frame(height: 26)
-                        ForEach(channels) { channel in ChannelName(channel: channel).frame(width: side, height: rowHeight) }
+                        LazyVStack(spacing: 0) { ForEach(channels) { channel in ChannelName(channel: channel).frame(width: side, height: Self.rowHeight).padding(.top, Self.gap) } }
                     }
                     .frame(width: side)
                     ScrollView(.horizontal) {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: Self.gap) {
                             times
-                            LazyVStack(alignment: .leading, spacing: 6) { ForEach(channels) { channel in line(channel) } }
+                            GuideLines(channels: channels, programs: programs, start: start, isReadAloud: isReadAloud, selected: $selected).environment(\.guideNow, now)
                         }
                         .overlay(alignment: .topLeading) { nowMark }
                         .padding(.trailing, metrics.margin)
@@ -151,13 +157,13 @@ private struct GuideView: View {
     }
 
     /// How far across the guide the present is.
-    private var nowOffset: CGFloat { now.timeIntervalSince(start) / 60 * minute }
+    private var nowOffset: CGFloat { now.timeIntervalSince(start) / 60 * Self.minute }
 
     private var times: some View {
         HStack(spacing: 0) {
-            ForEach(0 ..< Int(hours * 2), id: \.self) { slot in
+            ForEach(0 ..< Int(Self.hours * 2), id: \.self) { slot in
                 Text(start.addingTimeInterval(Double(slot) * 1800).formatted(date: .omitted, time: .shortened)).font(.ui(15, 550)).monospacedDigit().foregroundStyle(Theme.soft)
-                    .frame(width: 30 * minute, alignment: .leading)
+                    .frame(width: 30 * Self.minute, alignment: .leading)
             }
         }
         .frame(height: 26)
@@ -165,21 +171,7 @@ private struct GuideView: View {
 
     /// The present is a short mark among the times. A line down the whole guide would run through the titles, so each programme's own shading shows how far along it is.
     @ViewBuilder private var nowMark: some View {
-        if nowOffset >= 0, nowOffset < hours * 60 * minute { Capsule().fill(Theme.ink).frame(width: 3, height: 8).padding(.top, 24).offset(x: nowOffset - 1.5).allowsHitTesting(false) }
-    }
-
-    private func line(_ channel: Item) -> some View {
-        let end = start.addingTimeInterval(hours * 3600)
-        return ZStack(alignment: .topLeading) {
-            Color.clear.frame(width: hours * 60 * minute, height: rowHeight)
-            ForEach(programs[channel.id] ?? []) { program in
-                if let from = program.programStart, let to = program.programEnd, to > start, from < end {
-                    let left = max(0, from.timeIntervalSince(start) / 60) * minute, right = min(hours * 60, to.timeIntervalSince(start) / 60) * minute
-                    GuideCell(program: program, width: max(8, right - left - 4), isSelected: selected?.id == program.id, elapsed: from <= now && to > now ? nowOffset - left : nil) { withAnimation(.easeOut(duration: 0.2)) { selected = selected?.id == program.id ? nil : program } }
-                        .frame(width: max(8, right - left - 4), height: rowHeight).offset(x: left)
-                }
-            }
-        }
+        if nowOffset >= 0, nowOffset < Self.width { Capsule().fill(Theme.ink).frame(width: 3, height: 8).padding(.top, 24).offset(x: nowOffset - 1.5).allowsHitTesting(false) }
     }
 
     private func load() async {
@@ -187,12 +179,88 @@ private struct GuideView: View {
         do {
             let all = try await client.channels()
             withAnimation(Motion.arrive) { channels = all; isLoaded = true; failure = nil }
-            let found = try await client.programs(channels: channels.map(\.id), from: start, to: start.addingTimeInterval(hours * 3600))
+            let found = try await client.programs(channels: channels.map(\.id), from: start, to: start.addingTimeInterval(Self.hours * 3600))
             guard !Task.isCancelled else { return }
             withAnimation(Motion.arrive) { programs = Dictionary(grouping: found) { $0.channelId ?? "" } }
         } catch is CancellationError {
         } catch { withAnimation(Motion.arrive) { failure = error.localizedDescription } }
     }
+}
+
+extension EnvironmentValues {
+    /// The present in the guide. Only what shows it reads it, so nothing else is worked out again as time goes by.
+    @Entry fileprivate var guideNow = Date.now
+}
+
+/// The programmes of all channels, of which only those in view and just around it are made. A lazy stack would make every one, because it's in two scroll views, one in the other.
+private struct GuideLines: View {
+    @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
+    let channels: [Item]
+    let programs: [String: [Item]]
+    let start: Date
+    let isReadAloud: Bool?
+    @Binding var selected: Item?
+    /// What's in view, in whole lines and in tenths of half an hour.
+    @State private var seen = CGRect.zero
+
+    private static let line = GuideView.rowHeight + GuideView.gap, slot = 30 * GuideView.minute
+
+    var body: some View {
+        // VoiceOver goes from one programme to the next without scrolling, so it needs all of them.
+        let area = isReadAloud ?? isVoiceOverOn ? CGRect(x: 0, y: 0, width: GuideView.width, height: CGFloat(channels.count) * Self.line) : seen
+        let shown = (Int(area.minY / Self.line) - 1 ..< Int(area.maxY / Self.line) + 2).clamped(to: channels.indices)
+        VStack(alignment: .leading, spacing: GuideView.gap) {
+            ForEach(shown, id: \.self) { row in
+                // The lines take turns with the next half hour, so that going across never makes a programme for each of them at once.
+                let turn = Self.slot * CGFloat(row % 10) / 10, from = ((area.minX + turn) / Self.slot).rounded(.down) * Self.slot - turn
+                GuideLine(programs: programs[channels[row].id] ?? [], start: start, from: from - Self.slot, to: from + area.width + 2 * Self.slot, selected: $selected)
+                    .frame(height: GuideView.rowHeight)
+            }
+        }
+        .padding(.top, CGFloat(shown.lowerBound) * Self.line)
+        .frame(width: GuideView.width, height: max(0, CGFloat(channels.count) * Self.line - GuideView.gap), alignment: .topLeading)
+        .onGeometryChange(for: CGRect.self) { place in
+            let down = place.bounds(of: .scrollView(axis: .vertical)) ?? .zero, across = place.bounds(of: .scrollView(axis: .horizontal)) ?? .zero
+            return CGRect(x: (across.minX / Self.slot * 10).rounded(.down) * Self.slot / 10, y: (down.minY / Self.line).rounded(.down) * Self.line, width: across.width, height: (down.height / Self.line).rounded(.up) * Self.line)
+        } action: { seen = $0 }
+    }
+}
+
+/// What one channel shows between two places across.
+private struct GuideLine: View {
+    let programs: [Item]
+    let start: Date
+    let from: CGFloat
+    let to: CGFloat
+    @Binding var selected: Item?
+
+    var body: some View {
+        let places: [GuidePlace] = programs.compactMap { program in
+            guard let on = program.programStart, let off = program.programEnd else { return nil }
+            let place = GuidePlace(program: program, on: on, off: off, start: start)
+            return place.right > 0 && place.left < GuideView.width ? place : nil
+        }
+        // A keyboard can only go to a programme that's there. So the next one on each side is, however far away it is, and so are the line's first and last, which it goes to from the lines above and below.
+        let reachable: [String?] = [places.first?.id, places.last { $0.right <= from }?.id, places.first { $0.left >= to }?.id, places.last?.id]
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            ForEach(places.filter { $0.right > from && $0.left < to || reachable.contains($0.id) }) { place in
+                let width = max(8, place.right - place.left - 4)
+                GuideCell(place: place, width: width, selected: $selected).frame(width: width).offset(x: place.left)
+            }
+        }
+    }
+}
+
+/// A programme, and where it is in the guide.
+private struct GuidePlace: Identifiable {
+    let program: Item
+    let on: Date
+    let off: Date
+    let start: Date
+    var id: String { program.id }
+    var left: CGFloat { max(0, on.timeIntervalSince(start) / 60) * GuideView.minute }
+    var right: CGFloat { min(GuideView.hours * 60, off.timeIntervalSince(start) / 60) * GuideView.minute }
 }
 
 private struct ChannelName: View {
@@ -221,15 +289,13 @@ private struct ChannelName: View {
 }
 
 private struct GuideCell: View {
-    let program: Item
+    let place: GuidePlace
     let width: CGFloat
-    let isSelected: Bool
-    /// The width that has already been shown, while it's on.
-    let elapsed: CGFloat?
-    let action: () -> Void
+    @Binding var selected: Item?
     @State private var hovering = false
+    private var program: Item { place.program }
     var body: some View {
-        Button(action: action) {
+        Button { withAnimation(.easeOut(duration: 0.2)) { selected = selected?.id == program.id ? nil : program } } label: {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 7) {
                     if program.timerId != nil { Circle().fill(Color(red: 0.86, green: 0.25, blue: 0.22)).frame(width: 9, height: 9) }
@@ -243,12 +309,24 @@ private struct GuideCell: View {
             }
             .foregroundStyle(Theme.ink).padding(.horizontal, 12)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .background(alignment: .leading) { if let elapsed { Color.white.opacity(0.09).frame(width: max(0, elapsed)) } }
-            .background(Color.white.opacity(isSelected ? 0.2 : hovering ? 0.13 : elapsed != nil ? 0.08 : 0.05))
+            .background { GuideShade(place: place, isSelected: selected?.id == program.id, hovering: hovering) }
             .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)).contentShape(Rectangle())
         }
         .buttonStyle(PlainPress(scale: 1)).onHover { hovering = $0 }
         .contextMenu { RecordMenu(program: program) }
+    }
+}
+
+/// Behind a programme: brighter while it's on, and more so for the part that has been shown.
+private struct GuideShade: View {
+    @Environment(\.guideNow) private var now
+    let place: GuidePlace
+    let isSelected: Bool
+    let hovering: Bool
+    var body: some View {
+        let isOn = place.on <= now && place.off > now
+        Color.white.opacity(isSelected ? 0.2 : hovering ? 0.13 : isOn ? 0.08 : 0.05)
+            .overlay(alignment: .leading) { if isOn { Color.white.opacity(0.09).frame(width: max(0, now.timeIntervalSince(place.start) / 60 * GuideView.minute - place.left)) } }
     }
 }
 
