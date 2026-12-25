@@ -1,6 +1,6 @@
 // Works out what "Play" means for each kind of item.
 import type { Client } from '../api/client'
-import { isAudio, isMissing, isPlayed, isProgram, isPlayableFolder, isVideo, resumePosition } from '../api/item'
+import { isLookedAt, isMissing, isPlayed, isProgram, isPlayableFolder, resumePosition } from '../api/item'
 import type { Item } from '../api/types'
 
 export interface Built { items: Item[]; start: number }
@@ -41,7 +41,7 @@ export async function build(client: Client, item: Item, isShuffled = false): Pro
     }
     default:
   }
-  if (item.IsFolder || isPlayableFolder(item)) { const items = await contents(client, item); return from(isShuffled ? shuffled(items) : items) }
+  if (item.IsFolder || isPlayableFolder(item)) { const items = (await contents(client, item)).filter((one) => !isLookedAt(one)); return from(isShuffled ? shuffled(items) : items) }
   if ((item.Type === 'Movie' || item.Type === 'Video') && (item.PartCount ?? 1) > 1) return from([item, ...await client.additionalParts(item.Id).catch(() => [])])
   if (isProgram(item) && item.ChannelId) return build(client, { Id: item.ChannelId, Name: item.ChannelName, Type: 'TvChannel' })
   return from([item])
@@ -65,7 +65,7 @@ export function sent(items: Item[], start: number): Built {
   return show && items.every((one) => one.Type === 'Episode' && one.SeriesId === show) ? withoutCopies(items, start) : from(items, start)
 }
 
-/** Everything that plays inside a folder, in its natural order. */
+/** Everything inside a folder, in its natural order. */
 export async function contents(client: Client, item: Item): Promise<Item[]> {
   const list = async (query: Record<string, string | number>) => (await client.items({ recursive: true, ...query })).Items
   switch (item.Type) {
@@ -79,6 +79,6 @@ export async function contents(client: Client, item: Item): Promise<Item[]> {
       const children = (await client.items({ parentId: item.Id, sortBy: 'PremiereDate,ProductionYear,SortName' })).Items
       return (await Promise.all(children.map((child) => (child.IsFolder ? contents(client, child) : [child])))).flat()
     }
-    default: return (await list({ parentId: item.Id, filters: 'IsNotFolder', sortBy: 'SortName', limit: 1000 })).filter((one) => !isMissing(one) && (isAudio(one) || isVideo(one)))
+    default: return (await list({ parentId: item.Id, filters: 'IsNotFolder', sortBy: 'SortName', limit: 1000 })).filter((one) => !isMissing(one))
   }
 }

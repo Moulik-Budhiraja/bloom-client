@@ -30,11 +30,11 @@ export function parse(hash: string): Route {
 export const same = (a: Route, b: Route) => hashOf(a) === hashOf(b)
 
 export interface Page { key: number; at: number; route: Route }
-interface Entry { bloom: true; at: number; layer: number; /** The page's own, so that one that has to be made again finds what was kept about it. */ key?: number }
+interface Entry { bloom: true; at: number; layer: number; /** The page's own, so that one that has to be made again finds what was kept about it. */ key?: number; /** Goes up when someone else signs in. */ era?: number }
 
-let count = 0
+let count = 0, era = 0
 const make = (route: Route, at: number, key = count + 1): Page => { count = Math.max(count, key); return { key, at, route } }
-const entryFor = ({ at, key }: Page, layer = 0): Entry => ({ bloom: true, at, layer, key })
+const entryFor = ({ at, key }: Page, layer = 0): Entry => ({ bloom: true, at, layer, key, era })
 
 /** The pages that are kept alive: the one in front, and those that Back goes to, just as they were left. */
 export const pages = signal<Page[]>([make({ page: 'home' }, 0)])
@@ -76,7 +76,9 @@ function show(next: Page) {
 
 export function startRouter() {
   history.scrollRestoration = 'manual'
-  const entry = state(), route = parse(location.hash), first = make(route, entry?.at ?? 0, entry?.key), layer = entry?.layer ?? 0
+  const entry = state()
+  era = entry?.era ?? 0
+  const route = parse(location.hash), first = make(route, entry?.at ?? 0, entry?.key), layer = entry?.layer ?? 0
   history.replaceState(entryFor(first, layer), '', hashOf(route))
   pages.value = [first]
   at.value = first.at
@@ -93,6 +95,13 @@ function arrive() {
     const route = parse(location.hash), next = make(route, at.value + 1)
     history.replaceState(entryFor(next), '', hashOf(route))
     return show(next)
+  }
+  if (entry.at !== at.value && (entry.era ?? 0) !== era) {
+    // The pages of whoever was here before aren't for this person, and neither is what was typed on them.
+    closeLayers(0)
+    const made = make({ page: 'home' }, entry.at)
+    history.replaceState(entryFor(made), '', '#/')
+    return show(made)
   }
   closeLayers(entry.layer)
   if (entry.at !== at.value) {
@@ -133,6 +142,8 @@ export function replace(next: Route) {
 
 /** After changing accounts nothing of the last one's pages is left. */
 export function restart(next: Route = { page: 'home' }) {
+  era++
+  memories.clear()
   const depth = layers.length, made = make(next, at.value), write = () => history.replaceState(entryFor(made), '', hashOf(next))
   closeLayers(0)
   known.clear()

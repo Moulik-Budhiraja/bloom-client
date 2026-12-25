@@ -18,7 +18,7 @@ async function load(from: Client): Promise<Shelf[]> {
       case 'Artists': return { name, items: await from.artists(undefined, false, { isFavorite: true }).then((all) => all.Items, none) }
       case 'Channels': return { name, items: await from.channels(true).catch(none) }
       case 'People': return { name, items: await from.get<ItemsResult>('/Persons', { userId: from.userId, isFavorite: true }).then((all) => all.Items, none) }
-      default: return { name, items: (await from.items({ filters: 'IsFavorite', recursive: true, includeItemTypes, sortBy: 'SortName', limit: 200 })).Items }
+      default: return { name, items: (await from.items({ filters: 'IsFavorite', recursive: true, includeItemTypes, sortBy: 'SortName' })).Items }
     }
   }))
   return found.filter((one) => one.items.length)

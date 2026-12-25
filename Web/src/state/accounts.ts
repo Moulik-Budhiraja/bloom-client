@@ -28,8 +28,10 @@ export const expired = signal<Account | null>(null)
 export const server = signal<PublicInfo>({})
 /** Whether there's a way in without the password. */
 const canOpen = (account: Account) => !!(account.token || account.sealed)
-export const canReturn = computed(() => !current.value && !locked.value && accounts.value.some(canOpen))
-let last: string | null = null
+const last = signal<string | null>(null)
+/** Who was here before the sign-in page, when there's still a way in for them. */
+const before = computed(() => accounts.value.find((one) => one.userId === last.value && canOpen(one)))
+export const canReturn = computed(() => !current.value && !locked.value && !!before.value)
 
 /** Other tabs change the list too, so every change starts from what's kept and not from what this tab last saw. */
 function edit(change: (all: Account[]) => Account[]) {
@@ -111,10 +113,10 @@ export function followOtherTabs() {
   addEventListener('storage', (event) => {
     if (event.key !== 'bloom.accounts') return
     accounts.value = read<Account[]>('accounts') ?? []
-    const before = current.value, token = client.value?.token, waiting = locked.value ?? expired.value, now = accounts.value.find((one) => one.userId === (before ?? waiting)?.userId)
-    if (!before) { if (waiting) if (now) open(now); else showSignIn(); return }
+    const old = current.value, token = client.value?.token, waiting = locked.value ?? expired.value, now = accounts.value.find((one) => one.userId === (old ?? waiting)?.userId)
+    if (!old) { if (waiting) if (now) open(now); else showSignIn(); return }
     if (!now) return showSignIn()
-    if (now.sealed) { if (!before.sealed && token) openTokens.write(now, token); current.value = now; return }
+    if (now.sealed) { if (!old.sealed && token) openTokens.write(now, token); current.value = now; return }
     if (now.token === token) { openTokens.write(now, null); current.value = now; return }
     // The server ends a sign-in when the same person signs in here again, and there's a new one now.
     open(now)
@@ -123,13 +125,10 @@ export function followOtherTabs() {
 
 /** The next visit still opens the last account, in case this was only a look. */
 export function showSignIn() {
-  last = current.value?.userId ?? last
+  last.value = (current.value ?? locked.value)?.userId ?? last.value
   close()
 }
-export function returnToLast() {
-  const able = accounts.value.filter(canOpen), account = able.find((one) => one.userId === last) ?? able[0]
-  if (account) open(account)
-}
+export function returnToLast() { if (before.value) open(before.value) }
 /** Asks for the password of the current account again. */
 export function expire() {
   const account = current.value

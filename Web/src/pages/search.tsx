@@ -1,6 +1,6 @@
 import { useContext, useEffect, useRef, useState } from 'preact/hooks'
 import type { Client } from '../api/client'
-import { episodeCode, isAudio, isChannel, isProgram, title } from '../api/item'
+import { episodeCode, isAudio, isChannel, isProgram, stillOn, title } from '../api/item'
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
 import { open, play, playAll, type Action } from '../state/app'
@@ -40,7 +40,7 @@ const KINDS = [['Movies', 'Movie'], ['Shows', 'Series'], ['Episodes', 'Episode']
 async function ask(from: Client, searchTerm: string, signal: AbortSignal): Promise<Group[]> {
   const failures: Error[] = [], found = await Promise.all(KINDS.map(async ([name, includeItemTypes]): Promise<Group> => {
     const items = name === 'People' ? from.people(searchTerm, 12, signal) : name === 'Artists' ? from.artists(undefined, false, { searchTerm, limit: 12 }).then((all) => all.Items)
-      : from.items({ searchTerm, includeItemTypes, recursive: true, limit: 24, enableTotalRecordCount: false, ...(name === 'On TV' ? { minEndDate: new Date().toISOString(), sortBy: 'StartDate', fields: 'ChannelInfo,PrimaryImageAspectRatio' } : {}) }, signal).then((all) => all.Items)
+      : from.items({ searchTerm, includeItemTypes, recursive: true, limit: 24, enableTotalRecordCount: false, ...(name === 'On TV' ? { limit: 300, sortBy: 'StartDate', fields: 'ChannelInfo,PrimaryImageAspectRatio' } : {}) }, signal).then((all) => (name === 'On TV' ? stillOn(all.Items).slice(0, 24) : all.Items))
     return { title: name, items: await items.catch((error) => { failures.push(error); return [] }) }
   }))
   if (failures.length === KINDS.length) throw failures[0]
@@ -51,27 +51,35 @@ const WIDE = ['Episodes', 'Videos', 'On TV'], SQUARE = ['Albums', 'Artists', 'So
 
 export function SearchPage() {
   const page = useContext(KeyContext), [text, write] = useState(() => memoryOf(page).words ?? ''), [failure, setFailure] = useState<string | null>(null), now = revision.value, [results, setResults] = useState<Group[]>([]), [searched, setSearched] = useState(''), field = useRef<HTMLInputElement>(null)
+  /** What's shown stays until there's something newer, so it can belong to fewer words than there are by now. Return waits for its own. */
+  const shown = useRef(''), awaited = useRef<string | null>(null)
   const { isCompact, poster: posterWidth, person, width } = metrics.value, isActive = useIsActive(), owner = client.value, term = text.trim()
   const suggestions = useLoaded(suggestionsRequest, { age: 60, stays: true }).value, titles = useLoaded(titlesRequest).value
   usePageTitle('Search')
   const setText = (words: string) => { remember(page, { words }); write(words) }
-  useEffect(() => { if (!isActive) { field.current?.blur(); return } remembered.refresh(); if (!canHover) return; const timer = setTimeout(() => field.current?.focus({ preventScroll: true }), 150); return () => clearTimeout(timer) }, [isActive])
+  useEffect(() => { if (!isActive) { awaited.current = null; field.current?.blur(); return } remembered.refresh(); if (!canHover) return; const timer = setTimeout(() => field.current?.focus({ preventScroll: true }), 150); return () => clearTimeout(timer) }, [isActive])
   const asked = topRequests.value, wasAsked = useRef(asked)
   useEffect(() => { if (asked !== wasAsked.current && isActive) field.current?.focus({ preventScroll: true }); wasAsked.current = asked }, [asked])
+  const showFor = (groups: Group[]) => {
+    setResults(groups)
+    shown.current = term
+    if (awaited.current === term) { awaited.current = null; openFirst(groups) }
+  }
   useEffect(() => {
-    if (!term || !owner) return setResults([])
+    if (awaited.current !== term) awaited.current = null
+    if (!term || !owner) { shown.current = ''; return setResults([]) }
     const known = matches(term, titles ?? [])
-    if (known.length) setResults(known)
+    if (known.length) showFor(known)
     const stop = new AbortController(), timer = setTimeout(async () => {
       try {
         const found = await ask(owner, term, stop.signal)
         if (stop.signal.aborted) return
-        setResults(bestFirst(found, term))
+        showFor(bestFirst(found, term))
         setFailure(null)
       } catch (error) {
         if (stop.signal.aborted) return
         // The titles that are here already still say something.
-        setResults(known)
+        showFor(known)
         setFailure((error as Error).message)
       }
       setSearched(term)
@@ -82,10 +90,10 @@ export function SearchPage() {
 
   // Keeps what was opened, which says more than the words that led to it.
   const note = (item: Item) => { if (!isProgram(item)) remembered.opened(item, term) }
+  const openFirst = (groups: Group[]) => { const first = groups[0]?.items[0]; if (first) { note(first); open(first) } }
   const submit = () => {
     if (!canHover) { field.current?.blur(); if (term && results.length) remembered.searched(term); return }
-    const first = results[0]?.items[0]
-    if (first) { note(first); open(first) }
+    if (shown.current === term) openFirst(results); else awaited.current = term
   }
   const recent = remembered.memory.value.recent.slice(0, isCompact ? 8 : 12)
   return (

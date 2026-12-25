@@ -2,7 +2,8 @@ import { serve } from './setup'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Client } from '../src/api/client'
-import { fetchLibrary, listKey, shuffleAgain, usualOptions, type LibraryQuery } from '../src/state/library'
+import { fetchLibrary, isByFolder, libraryQuery, listKey, shuffleAgain, usualOptions, type LibraryQuery } from '../src/state/library'
+import { PagedItems } from '../src/state/paged'
 
 const client = new Client('t', 'u', 'd')
 const movies = { Id: 'movies', Type: 'CollectionFolder', CollectionType: 'movies' }
@@ -35,4 +36,25 @@ test('other orders are left to the server', async () => {
   const asked = serve(() => ({ Items: [], TotalRecordCount: 0 }))
   await fetchLibrary({ library: movies, options: usualOptions(movies), tab: 'Albums' }, client, 40, 20)
   assert.deepEqual(['startIndex', 'limit', 'parentId'].map((name) => asked[0].query.get(name)), ['40', '20', 'movies'])
+})
+test('every genre of a big music library is there once', async () => {
+  const all = Array.from({ length: 250 }, (_, i) => ({ Id: `genre${i}`, Name: `Genre ${i}` }))
+  const asked = serve(({ path }) => (path === '/Genres' ? { Items: all } : { Items: [], TotalRecordCount: 0 }))
+  const library = { Id: 'music', Type: 'CollectionFolder', CollectionType: 'music' }, one: LibraryQuery = { library, options: usualOptions(library), tab: 'Genres' }, list = new PagedItems()
+  await list.reset(listKey(one), (start, limit) => fetchLibrary(one, client, start, limit))
+  await list.needRest()
+  assert.equal(list.count.value, 250)
+  assert.deepEqual(list.loaded.map((genre) => genre.Id), all.map((genre) => genre.Id))
+  assert.equal(asked.filter(({ path }) => path === '/Genres').length, 1)
+  // A change on the server is seen once the list starts again.
+  all.push({ Id: 'new', Name: 'New' })
+  assert.equal((await fetchLibrary(one, client, 0, 100)).TotalRecordCount, 251)
+})
+test('a genre is one list from A to Z, and only folders come before the rest', () => {
+  const genre = { Id: 'drama', Type: 'Genre', CollectionType: 'favorites' }, fixed = { genreIds: 'drama', recursive: true, includeItemTypes: 'Movie,Series' }, options = usualOptions(genre)
+  const asked = libraryQuery({ library: genre, options, fixed, tab: 'Albums' }, 0, 100)
+  assert.deepEqual([asked.sortBy, asked.recursive, asked.includeItemTypes], ['SortName', true, 'Movie,Series'])
+  assert.equal(libraryQuery({ library: { Id: 'x', Type: 'CollectionFolder' }, options, tab: 'Albums' }, 0, 100).sortBy, 'IsFolder,SortName')
+  const kinds = { movies: false, tvshows: false, music: false, books: true, homevideos: true, mixed: true }
+  for (const [kind, isIt] of Object.entries(kinds)) assert.equal(isByFolder({ library: { Id: 'x', Type: 'CollectionFolder', CollectionType: kind === 'mixed' ? undefined : kind }, tab: 'Albums' }), isIt, kind)
 })
