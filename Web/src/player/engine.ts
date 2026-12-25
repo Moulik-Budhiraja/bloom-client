@@ -17,7 +17,7 @@ export class Engine {
   hasPicture = false
   isEnded = false
 
-  on = { ready: () => {}, playing: () => {}, paused: () => {}, moved: () => {}, waiting: () => {}, ended: () => {}, failed: (_reason: string) => {}, blocked: () => {}, small: (_isOn: boolean) => {} }
+  on = { ready: () => {}, playing: () => {}, paused: () => {}, moved: () => {}, waiting: () => {}, ended: () => {}, /** `isGone` when the server didn't answer, which says nothing about what it would send. */ failed: (_reason: string, _isGone = false) => {}, blocked: () => {}, small: (_isOn: boolean) => {} }
 
   private hls: Hls | null = null
   private turn = 0
@@ -47,7 +47,7 @@ export class Engine {
       when('canplay', () => { if (element.paused) this.wait(false) })
       when('timeupdate', () => { if (!element.seeking && this.isWaiting && !element.paused && element.readyState > 2 && element.currentTime !== this.stoodAt) this.wait(false) })
       when('ended', () => { this.isEnded = true; this.on.ended() })
-      when('error', () => { if (!this.hls) this.on.failed(element.error?.message || 'The file can\'t be read.') })
+      when('error', () => { if (!this.hls) this.on.failed(element.error?.message || 'The file can\'t be read.', element.error?.code === MediaError.MEDIA_ERR_NETWORK) })
     }
     this.video.addEventListener('enterpictureinpicture', () => this.on.small(true))
     this.video.addEventListener('leavepictureinpicture', () => this.on.small(false))
@@ -91,7 +91,7 @@ export class Engine {
       hls.on(Player.Events.ERROR, (_, error) => {
         if (!error.fatal || turn !== this.turn) return
         if (error.type === Player.ErrorTypes.MEDIA_ERROR && this.repairs++ < 2) return hls.recoverMediaError()
-        this.on.failed(error.reason || error.details)
+        this.on.failed(error.reason || error.details, error.type === Player.ErrorTypes.NETWORK_ERROR && [0, 502, 503, 504].includes(error.response?.code ?? 0))
       })
       hls.loadSource(url)
       hls.attachMedia(this.element)
@@ -111,7 +111,8 @@ export class Engine {
   seek(time: number) { this.isEnded = false; this.start = 0; this.element.currentTime = time }
 
   get time() { return this.start > 0 && this.element.readyState < 1 ? this.start : this.element.currentTime }
-  get length() { return this.element.duration }
+  /** Up to where there's something to see. Safari calls something that's still being made endless. */
+  get length() { const { duration, seekable } = this.element; return Number.isFinite(duration) ? duration : seekable.length ? seekable.end(seekable.length - 1) : 0 }
   get isPaused() { return this.element.paused }
   /** How far what's loaded reaches from here. */
   get loadedTo() {

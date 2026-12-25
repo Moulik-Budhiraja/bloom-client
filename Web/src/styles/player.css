@@ -35,7 +35,7 @@
 .player .hud { pointer-events: none; transition: opacity .2s ease-out }
 .quiet .hud { opacity: 0; transition-duration: .35s }
 .player .edges { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: space-between }
-.player:not(.quiet) .head, .player:not(.quiet) .foot, .player:not(.quiet) .transport { pointer-events: auto }
+.player:not(.quiet) .head, .player:not(.quiet) .foot, .player:not(.quiet) .transport .icon-button:not(.absent) { pointer-events: auto }
 .player .head { display: flex; align-items: center; gap: 6px; height: var(--bar); padding: var(--safe-top) calc(var(--margin) - 9px) 0 calc(var(--margin) - 12px) }
 .player h1 { display: flex; align-items: baseline; gap: 12px; flex: 1; min-width: 0; font-weight: 500; line-height: 1.25; text-shadow: var(--shade) }
 .player h1.narrow { flex-direction: column; gap: 0; align-items: stretch }
@@ -71,12 +71,12 @@
 /* What opens above it */
 .tray { display: flex; justify-content: flex-end; max-height: calc(100dvh - var(--bar) - 118px - var(--safe-bottom)); padding-bottom: 10px; opacity: 0; transform: translateY(12px); transition: opacity .18s ease-out, transform .22s ease-out; text-shadow: var(--shade) }
 .tray.on { opacity: 1; transform: none }
-.touch .tray { justify-content: flex-start; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: none; touch-action: pan-y; margin-inline: calc(-1 * var(--margin)); padding-inline: var(--margin) }
+.touch .tray { justify-content: flex-start; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: none; touch-action: pan-y; margin-inline: calc(-1 * var(--margin)); padding-inline: var(--margin); -webkit-mask-image: linear-gradient(#000 calc(100% - 44px * var(--more, 0)), transparent); mask-image: linear-gradient(#000 calc(100% - 44px * var(--more, 0)), transparent) }
 .tray-text { width: fit-content; max-width: 62vw; min-width: 0 }
 .tray-text.wide { max-width: 70vw }
 .touch .tray-text { width: 100%; max-width: 100% }
 .tray .content { min-height: 44px; display: flex; align-items: center }
-.tray .content .fading { flex: 0 1 auto; touch-action: pan-x }
+.tray .content .fading { flex: 0 1 auto; touch-action: pan-x pan-y }
 .tray .turns { display: flex; flex-wrap: wrap; gap: 0 28px }
 .turn-to { display: inline-flex; align-items: center; gap: 6px; height: 44px; font-size: var(--menu); font-weight: 550; color: var(--soft-on-art); transition: color .15s ease-out }
 .turn-to .icon { stroke-width: 2.2; margin-inline: -2px }
@@ -122,13 +122,13 @@
 .up-next { position: relative; display: flex; align-items: flex-end; gap: 20px }
 .up-next::before { content: ""; position: absolute; left: 50%; top: 50%; width: 900px; height: 620px; transform: translate(-50%, -50%); background: radial-gradient(closest-side, rgba(0, 0, 0, .6), transparent); pointer-events: none; z-index: -1 }
 .up-next .about { width: 280px }
-.up-next .about span { display: block; margin-bottom: 6px; font-size: 17px; font-weight: 550; font-variant-numeric: tabular-nums; color: var(--soft-on-art); text-shadow: 0 1px 6px rgba(0, 0, 0, .8) }
+.up-next .about > span { display: block; margin-bottom: 6px; font-size: 17px; font-weight: 550; font-variant-numeric: tabular-nums; color: var(--soft-on-art); text-shadow: 0 1px 6px rgba(0, 0, 0, .8) }
 .up-next .about b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; font-size: var(--heading); font-weight: 640; line-height: 1.25; filter: drop-shadow(0 1px 3px rgba(0, 0, 0, .8)) }
 .up-next .answers { display: flex; align-items: center; gap: 6px; margin-top: 14px }
 .up-next .still { position: relative; width: 248px; height: 139.5px; border-radius: var(--radius); overflow: hidden; background: #212121 }
 .up-next.line { align-items: center; gap: 16px }
 .up-next.line .about { width: auto; text-align: right }
-.up-next.line .about span { margin-bottom: 2px }
+.up-next.line .about > span { margin-bottom: 2px }
 .up-next.line .about b { display: block; font-size: 19px; white-space: nowrap; text-overflow: ellipsis; max-width: 40vw }
 .up-next.line .answers { margin: 0 -10px 0 0 }
 .up-next.line::before { width: 700px; height: 300px }

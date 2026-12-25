@@ -5,6 +5,7 @@ import { TICKS, type Chapter, type Trickplay } from '../api/types'
 import type { Client } from '../api/client'
 import { client } from '../state/accounts'
 import { playback } from './playback'
+import { sync } from './syncplay'
 
 /** A part of a larger picture. */
 export interface Still { from: ImageBitmap; x: number; y: number; width: number; height: number }
@@ -89,6 +90,13 @@ function chapterPictures(owner: Client, id: string, chapters: Chapter[], aspect:
 }
 
 export const previews = signal<Previews | null>(null)
+let followedAt = 0
+/** While someone looks for a place and there are no pictures, the video itself goes along, where that costs the server nothing. */
+export function follow(time: number) {
+  if (previews.value || playback.method.value !== 'DirectPlay' || sync.isActive.value || Date.now() - followedAt < 250) return
+  followedAt = Date.now()
+  playback.applySeek(time)
+}
 let madeFor = ''
 if (typeof document !== 'undefined') effect(() => {
   const owner = client.value, item = playback.item.value, source = playback.source.value, key = playback.isVideo.value && item && source ? `${item.Id}/${source.Id}` : ''

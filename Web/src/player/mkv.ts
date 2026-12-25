@@ -45,6 +45,8 @@ export type EmbeddedKind = 'text' | 'ass' | 'pgs'
 /** How much may be kept of pictures that were already shown. */
 const MOST_BYTES = 48_000_000
 const AT_ONCE = 4
+/** The server couldn't be reached, which says nothing about what's in the file. */
+class Away extends Error {}
 
 export class EmbeddedSubtitles implements Embedded {
   kind: EmbeddedKind | null = null
@@ -65,9 +67,10 @@ export class EmbeddedSubtitles implements Embedded {
   constructor(private readonly url: string, private readonly place: number) {}
 
   private async fetch(from: number, length: number) {
-    const answer = await fetch(this.url, { headers: { Range: `bytes=${from}-${from + length - 1}` }, signal: this.stop.signal })
+    const answer = await fetch(this.url, { headers: { Range: `bytes=${from}-${from + length - 1}` }, signal: this.stop.signal }).catch(() => { throw new Away() })
+    if (answer.status >= 500) { answer.body?.cancel(); throw new Away() }
     if (answer.status !== 206) { answer.body?.cancel(); throw new Error('This server only sends whole files') }
-    return new Uint8Array(await answer.arrayBuffer())
+    return new Uint8Array(await answer.arrayBuffer().catch(() => { throw new Away() }))
   }
   /** Everything in one of the big parts at the start or the end of the file. */
   private async part(at: number, id: number) {
@@ -123,7 +126,7 @@ export class EmbeddedSubtitles implements Embedded {
     // What's due comes first, and what's already over last.
     const isOver = (one: Cue) => one.time + (one.duration || 6) < time
     const batch = wanted.sort((a, b) => Number(isOver(a)) - Number(isOver(b)) || a.time - b.time).slice(0, AT_ONCE)
-    Promise.all(batch.map((one) => this.read(one).then(() => { one.isDone = true }, () => { if (++one.misses > 2) one.isDone = true }))).then(() => {
+    Promise.all(batch.map((one) => this.read(one).then(() => { one.isDone = true }, (problem) => { if (!(problem instanceof Away) && ++one.misses > 2) one.isDone = true }))).then(() => {
       this.isBusy = false
       if (this.stop.signal.aborted) return
       if (this.bytes > MOST_BYTES) this.tidy(time)
