@@ -268,7 +268,7 @@ struct RequestsPage: View {
     var body: some View {
         let requests = model.requests, coming = Self.together(requests.failed + requests.open)
         // Something that has been deleted since isn't in the library, whatever Seerr thinks.
-        let done = Self.titles(requests.finished).compactMap(requests.item).filter { !$0.isListed || !requests.knowsLibrary }
+        let done = Self.once(Self.titles(requests.finished).compactMap(requests.item).filter { !$0.isListed || !requests.knowsLibrary })
         PageScroll {
             VStack(alignment: .leading, spacing: 22) {
                 PageTitle("Requests")
@@ -315,6 +315,9 @@ struct RequestsPage: View {
             return (rank(a.element), a.offset) < (rank(b.element), b.offset)
         }.map(\.element)
     }
+
+    /// Two titles at TMDB can be the same one in the library.
+    static func once(_ items: [Item]) -> [Item] { var seen = Set<String>(); return items.filter { seen.insert($0.id).inserted } }
 
     static func titles(_ all: [SeerrRequest]) -> [TitleID] { var seen = Set<TitleID>(); return all.compactMap(\.titleID).filter { seen.insert($0).inserted } }
 }

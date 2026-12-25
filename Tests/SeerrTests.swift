@@ -875,6 +875,11 @@ import XCTest
         XCTAssertEqual(SeasonChoice(show, details, withSpecials: true)?.seasons.first?.name, "Specials")
     }
 
+    func testAFilmWithTwoNumbersIsListedOnce() {
+        let coco = Item(id: "coco", name: "Coco", type: "Movie"), dune = Item(id: "dune", name: "Dune", type: "Movie")
+        XCTAssertEqual(RequestsPage.once([coco, coco, dune]).map(\.id), ["coco", "dune"])
+    }
+
     func testTheRequestsOfAShowAreTogether() {
         func request(_ id: Int, _ title: Int, season: Int, status: Int = 2, _ left: Double? = nil) -> SeerrRequest {
             SeerrRequest(id: id, status: status, type: "tv", media: SeerrMedia(tmdbId: title, status: 3, downloadStatus: left.map { [SeerrDownload(size: 10, sizeLeft: $0)] }), seasons: [.init(seasonNumber: season)])
