@@ -218,5 +218,6 @@ export const sync = {
   groupName, participants, groups, isWaiting, isActive, isAway, canRejoin,
   create, join, leave, lookUp, stepAway, rejoin, reset, handle, setQueue,
   requestPlay: () => { send('Unpause') }, requestPause: () => { send('Pause') }, requestSeek: (time: number) => { send('Seek', { PositionTicks: Math.round(time * TICKS) }) },
+  requestItem: (at: number) => { const entry = playlist[at]; if (entry) send('SetPlaylistItem', { PlaylistItemId: entry }) },
   requestNext: () => { if (currentEntry()) send('NextItem', { PlaylistItemId: currentEntry() }) }, requestPrevious: () => { if (currentEntry()) send('PreviousItem', { PlaylistItemId: currentEntry() }) },
 }

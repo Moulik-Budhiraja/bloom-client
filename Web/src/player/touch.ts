@@ -3,6 +3,7 @@
 import { settings } from '../state/preferences'
 import { FITS, controls, speedText, type Side } from './controls'
 import { playback } from './playback'
+import { follow } from './previews'
 
 const HOLD = 500, SLOP = 10
 interface Finger { x: number; y: number; startX: number; startY: number }
@@ -67,7 +68,9 @@ export function followFingers(surface: HTMLElement) {
     const across = finger.x - finger.startX, along = finger.y - finger.startY
     if (slide) {
       // Ten minutes from edge to edge, so that a scene can be found by hand. The line below covers the rest.
-      controls.slideTime.value = Math.min(playback.duration.value, Math.max(0, slide.from + across / surface.clientWidth * Math.min(600, playback.duration.value)))
+      const to = Math.min(playback.duration.value, Math.max(0, slide.from + across / surface.clientWidth * Math.min(600, playback.duration.value)))
+      if (to !== controls.slideTime.value) follow(to)
+      controls.slideTime.value = to
       return
     }
     if (!isTap || fingers.size > 1 || Math.hypot(across, along) < SLOP) return
@@ -111,7 +114,16 @@ export function followFingers(surface: HTMLElement) {
     }
     if (isTap && event.type !== 'pointercancel') { isTap = false; tap(event.clientX) }
   }
+  // The controls that a tap brings up are under the finger at once, and the click that the browser makes of the tap would press them.
+  const swallow = (event: TouchEvent) => { if (event.cancelable) event.preventDefault() }
+  surface.addEventListener('touchend', swallow, { passive: false })
+  // On a busy iPhone that can come too late, and the click arrives all the same. One that began on the picture isn't meant for a button.
+  let pressedAt = -Infinity
+  const pressed = (event: PointerEvent) => { pressedAt = event.pointerType !== 'mouse' && event.target === surface ? performance.now() : -Infinity }
+  const clicked = (event: MouseEvent) => { if (event.detail > 0 && performance.now() - pressedAt < 2000) { event.preventDefault(); event.stopPropagation() } }
+  addEventListener('pointerdown', pressed, true)
+  addEventListener('click', clicked, true)
   const events = [['pointerdown', down], ['pointermove', move], ['pointerup', up], ['pointercancel', up]] as const
   for (const [name, run] of events) surface.addEventListener(name, run)
-  return () => { for (const [name, run] of events) surface.removeEventListener(name, run); clearTimeout(holdTimer); clearTimeout(tapTimer); if (rushes) playback.rush(null) }
+  return () => { surface.removeEventListener('touchend', swallow); removeEventListener('pointerdown', pressed, true); removeEventListener('click', clicked, true); for (const [name, run] of events) surface.removeEventListener(name, run); clearTimeout(holdTimer); clearTimeout(tapTimer); if (rushes) playback.rush(null) }
 }

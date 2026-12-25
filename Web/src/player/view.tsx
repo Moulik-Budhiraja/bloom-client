@@ -32,22 +32,27 @@ export function PlayerView() {
     controls.isLocked.value = false
     controls.reset()
     controls.watchBusy(() => !!hud.current?.querySelector('.edges > .foot:hover, :focus-visible') && !isTouch)
-    const stops = [followFingers(surface.current!), takeKeys((event) => (playback.showsPlayer.value ? pressKey(event) : false))]
+    const stops = [followFingers(surface.current!), ]
     return () => { for (const stop of stops) stop(); controls.watchBusy(() => false); engine.video.remove() }
   }, [])
+  // While it plays in the small window the keys belong to the pages.
+  useLayoutEffect(() => (playback.showsPlayer.value ? takeKeys(pressKey) : undefined), [playback.showsPlayer.value])
   const key = playback.entry.value?.key, isPaused = playback.isPaused.value
   useEffect(() => { controls.reset() }, [key])
   useEffect(() => { if (isPaused) controls.wake() }, [isPaused])
   const isAsking = !!playback.error.value || playback.asksStillWatching.value, isVisible = controls.isVisible.value, tray = controls.tray.value, isOn = playback.showsPlayer.value
 
-  // The first click plays or pauses at once, and the second one of a double click takes that back.
+  // The first click plays or pauses at once, and the second one of a double click puts it back as it was. In a group that would stop everyone for a moment, so there it waits for the second one first.
+  const wasPaused = useRef(false), single = useRef(0)
   const click = (event: MouseEvent) => {
     if (isTouch || (event as PointerEvent).pointerType === 'touch') return
     if (tray) return controls.close()
     if (isAsking) return
-    playback.toggle()
-    if (event.detail === 2) return playback.toggleFullScreen()
-    controls.wake()
+    clearTimeout(single.current)
+    const isSecond = event.detail % 2 === 0
+    if (isSecond) playback.toggleFullScreen(); else controls.wake()
+    if (sync.isActive.value && !playback.isBlocked.value) { if (!isSecond) single.current = window.setTimeout(playback.toggle, 280); return }
+    if (!isSecond) { wasPaused.current = playback.isPaused.value; playback.toggle() } else if (wasPaused.current) playback.pause(); else playback.resume()
   }
   return (
     <div class={`player ${isVisible ? '' : 'quiet'} ${isOn ? '' : 'away'} fit-${playback.fit.value}`} ref={player} inert={!isOn} onPointerMove={(event) => { if (event.pointerType === 'mouse' && (event.movementX || event.movementY)) controls.wake() }}>
@@ -102,13 +107,16 @@ const Question = ({ text, isLarge = false, children }: { text: string; isLarge?:
 function TrayHolder({ tray }: { tray: Tray | null }) {
   const { isThere, isShown } = usePresence(!!tray, 180), last = useRef<Tray>('tracks'), holder = useRef<HTMLDivElement>(null)
   if (tray) last.current = tray
+  // The edge fades where there's more below it.
+  const look = () => { const now = holder.current; if (now) now.style.setProperty('--more', now.scrollTop + now.clientHeight < now.scrollHeight - 4 ? '1' : '0') }
   useLayoutEffect(() => {
     if (!holder.current) return
-    const watcher = new ResizeObserver(() => { controls.trayHeight.value = (holder.current?.offsetHeight ?? 0) + 130 })
+    const watcher = new ResizeObserver(() => { controls.trayHeight.value = (holder.current?.offsetHeight ?? 0) + 130; look() })
     watcher.observe(holder.current)
+    if (holder.current.firstElementChild) watcher.observe(holder.current.firstElementChild)
     return () => watcher.disconnect()
-  }, [isThere])
-  return isThere ? <div class={`tray ${isShown ? 'on' : ''}`} ref={holder} inert={!tray}><TrayView key={last.current} tray={last.current} /></div> : null
+  }, [isThere, last.current])
+  return isThere ? <div class={`tray ${isShown ? 'on' : ''}`} ref={holder} inert={!tray} onScroll={look}><TrayView key={last.current} tray={last.current} /></div> : null
 }
 
 // MARK: Buttons

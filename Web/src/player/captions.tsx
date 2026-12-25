@@ -10,7 +10,7 @@ import { metrics } from '../ui/metrics'
 import { controls } from './controls'
 import { at, fromBlock, fromFile, fromServer, fromStyled, type Cue, type TrackEvents } from './cues'
 import { EmbeddedSubtitles, isMatroska } from './mkv'
-import { engine, playback } from './playback'
+import { engine, playback, trackKey } from './playback'
 import { isPictureSubtitle, isStyledSubtitle, isTextSubtitle } from './profile'
 import type { Rect, Renderer, RendererOptions } from './renderer'
 import { subtitleStyle } from './subtitle-style'
@@ -42,7 +42,7 @@ function trackOf(at: number | null): Track | null {
   const place = (source.MediaStreams ?? []).filter((one) => !one.IsExternal).findIndex((one) => one.Index === stream.Index), isInside = !stream.IsExternal && place >= 0
   return {
     file: isInside && isMatroska(source) ? { url: owner.mediaUrl(`/Videos/${item.Id}/stream.mkv`, { static: true, mediaSourceId: source.Id, tag: source.ETag }), place } : undefined, isSlow: isInside && (source.Size ?? 0) > 4e9,
-    key: `${source.Id}/${stream.Index}`, codec, lines: `${start}.js`,
+    key: trackKey(source, stream), codec, lines: `${start}.js`,
     url: owner.mediaUrl(`${start}.${isPictureSubtitle(codec) ? 'sup' : codec === 'ssa' ? 'ssa' : 'ass'}`),
     fonts: fonts.map((one) => ({ url: owner.mediaUrl(`/Videos/${item.Id}/${source.Id}/Attachments/${one.Index}`), name: one.FileName ?? '' })),
   }
@@ -94,11 +94,11 @@ function followVideo(run: () => void) { for (const name of EVENTS) engine.video.
 function useLines(cues: Cue[]): Cue[] {
   const [shown, setShown] = useState<Cue[]>([]), delay = playback.subtitleDelay.value
   useEffect(() => {
-    let timer = 0, last: Cue[] = []
+    let timer = 0, last: Cue[] | null = null
     const look = () => {
       clearTimeout(timer)
       const time = playback.now() - delay, found = at(cues, time)
-      if (found.shown.length !== last.length || found.shown.some((one, i) => one !== last[i])) { last = found.shown; setShown(found.shown) }
+      if (!last || found.shown.length !== last.length || found.shown.some((one, i) => one !== last![i])) { last = found.shown; setShown(found.shown) }
       if (!engine.isPaused) timer = window.setTimeout(look, Math.min(1000, Math.max(8, (found.next - time) * 1000 / (engine.video.playbackRate || 1))))
     }
     const stop = followVideo(look)

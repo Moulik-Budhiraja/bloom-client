@@ -8,8 +8,7 @@ import { TICKS } from '../api/types'
 import { change, settings } from '../state/preferences'
 import { controls } from './controls'
 import { playback } from './playback'
-import { previews, type Still } from './previews'
-import { sync } from './syncplay'
+import { follow, previews, type Still } from './previews'
 
 /** Holds on to the last time shown, so that nothing jumps while the controls fade. */
 const held = { position: 0, loadedTo: 0 }
@@ -32,7 +31,7 @@ export const moved = (from: number, by: number, width: number, duration: number)
 const hover = signal<number | null>(null)
 
 export function Timeline() {
-  const line = useRef<HTMLDivElement>(null), [width, setWidth] = useState(1), [dragged, setDragged] = useState<number | null>(null), drag = useRef<{ id: number; last: number; hasMoved: boolean; isTouch: boolean } | null>(null), wait = useRef(0), seekAt = useRef(0)
+  const line = useRef<HTMLDivElement>(null), [width, setWidth] = useState(1), [dragged, setDragged] = useState<number | null>(null), drag = useRef<{ id: number; last: number; hasMoved: boolean; isTouch: boolean } | null>(null), wait = useRef(0)
   useLayoutEffect(() => {
     const watcher = new ResizeObserver(() => setWidth(line.current?.clientWidth || 1))
     watcher.observe(line.current!)
@@ -65,8 +64,7 @@ export function Timeline() {
     if (to === from) return
     now.hasMoved = true
     setDragged(to)
-    // Without pictures the video itself shows the place, where that costs the server nothing.
-    if (!previews.value && playback.method.value === 'DirectPlay' && !sync.isActive.value && Date.now() - seekAt.current > 250) { seekAt.current = Date.now(); playback.applySeek(to) }
+    follow(to)
   }
   const up = (event: JSX.TargetedPointerEvent<HTMLDivElement>) => {
     const now = drag.current, target = dragged
