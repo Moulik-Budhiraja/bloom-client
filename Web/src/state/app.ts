@@ -1,7 +1,7 @@
 // What the whole app knows and does: libraries, what's been watched, messages at the foot of the window, and what can be done to an item.
-import { batch, computed, effect, signal } from '@preact/signals'
+import { batch, computed, effect, signal, untracked } from '@preact/signals'
 import { Client, ServerError } from '../api/client'
-import { isAudio, isBook, isChannel, isPhoto, isPlayableFolder, isVideo, progress, title, versionNames } from '../api/item'
+import { isAudio, isBook, isChannel, isLookedAt, isPhoto, isPlayableFolder, isVideo, progress, title, versionNames } from '../api/item'
 import { Socket, type Message } from '../api/socket'
 import { TICKS, type Item, type RemoteSession, type User, type UserData } from '../api/types'
 import { contents, sent } from '../player/queue'
@@ -132,16 +132,21 @@ export interface PlayOptions { from?: number; source?: string; shuffled?: boolea
 let starts = 0
 export function play(item: Item, options: PlayOptions = {}) {
   starts++
-  if (isBook(item) && item.Type !== 'AudioBook') return openBook(item)
-  if (isPhoto(item)) return showPhoto([item], item)
+  if (isLookedAt(item)) return look([item], item)
   if (devices.target.value) return devices.play(item, options)
+  // There may be only pictures or books in it.
+  if ((item.Type === 'PhotoAlbum' || item.Type === 'BoxSet') && !options.shuffled) return void playFound(inside(item))
   playback.play(item, options)
 }
-export function playAll(items: Item[], index = 0, shuffled = false) {
-  if (!items.length) return
+const look = (items: Item[], chosen: Item) => (isPhoto(chosen) ? showPhoto(items, chosen) : openBook(chosen))
+export function playAll(items: Item[], index?: number, shuffled = false) {
+  const chosen = items[index ?? 0], list = items.filter((one) => !isLookedAt(one))
+  if (!chosen) return
   starts++
-  if (devices.target.value) return devices.send(items, index, 0)
-  playback.playList(items, index, { shuffled })
+  if (!list.length || (index != null && !shuffled && isLookedAt(chosen))) return look(items, chosen)
+  const at = Math.max(0, list.indexOf(chosen))
+  if (devices.target.value) return devices.send(list, at, 0)
+  playback.playList(list, at, { shuffled })
 }
 /** Plays what the server finds, unless something else was started while it was looking. */
 export async function playFound(find: Promise<Item[]> | undefined, nothing = "There's nothing to play here.") {
@@ -248,12 +253,13 @@ export function actionsFor(item: Item, { onPage = false, plays = false, extra = 
   if (isVideo(item) && hasPlace) add('Play from the start', () => play(item, { from: 0 }))
   if (plays && pageName(item)) add(`Go to ${pageName(item)}`, () => open(item))
   if (item.Type === 'Episode' && item.SeriesId) add('Go to show', () => openId(item.SeriesId, 'Series', item.SeriesName))
-  if (isPlayableFolder(item)) add('Shuffle', () => play(item, { shuffled: true }))
+  if (isPlayableFolder(item) && item.Type !== 'PhotoAlbum') add('Shuffle', () => play(item, { shuffled: true }))
   const sources = item.MediaSources ?? []
   if (sources.length > 1) list.push({ title: 'Versions', children: versionNames(sources).map((name, i) => ({ title: name, run: () => play(item, { source: sources[i].Id }) })) })
   if (isMedia) {
-    if (playback.isActive.value) add('Play next', async () => playback.playNext(await inside(item)))
-    add('Add to queue', async () => playback.addToQueue(await inside(item)))
+    const queueable = async () => { const all = (await inside(item)).filter((one) => !isLookedAt(one)); if (!all.length) show("There's nothing to play here."); return all }
+    if (playback.isActive.value) add('Play next', async () => playback.playNext(await queueable()))
+    add('Add to queue', async () => playback.addToQueue(await queueable()))
   }
   if (['Audio', 'MusicAlbum', 'MusicArtist', 'MusicGenre'].includes(item.Type ?? '') || (item.Type === 'Playlist' && item.MediaType === 'Audio')) {
     add('Instant mix', () => playFound(client.value?.instantMix(item), "There's nothing to mix."))
@@ -294,7 +300,7 @@ export const selectionActions = computed((): Action[] => {
 const listChoices = (items: Item[]): Action[] => [...playlists.value.map((list) => ({ title: title(list), run: () => addTo(list, items) })), { title: 'New playlist…', run: () => newPlaylist(items) }]
 const setChoices = (items: Item[]): Action[] => [...collections.value.map((set) => ({ title: title(set), run: () => addTo(set, items) })), { title: 'New collection…', run: () => newCollection(items) }]
 
-/** What plays when an item does. */
+/** What's in an item, or the item itself. */
 async function inside(item: Item): Promise<Item[]> {
   if (!client.value) return []
   return item.IsFolder || isPlayableFolder(item) ? contents(client.value, item).catch(() => []) : [item]
@@ -374,7 +380,8 @@ export function addAccount() {
   addLayer('sign-in', () => { if (!client.value) returnToLast() })
   showSignIn()
 }
-export function leaveSignIn() { returnToLast(); dropLayer('sign-in') }
+/** The page goes out of the history once the account is open. */
+export const leaveSignIn = returnToLast
 
 // MARK: Other screens and speakers
 
@@ -398,7 +405,8 @@ export const devices = {
   async play(item: Item, { from, shuffled }: PlayOptions) {
     const mine = starts, { build } = await import('../player/queue')
     const made = await build(client.value!, item, shuffled).catch(() => null)
-    if (mine === starts && made?.items.length) this.send(made.items, made.start, from != null ? from * TICKS : dataOf(made.items[made.start])?.PlaybackPositionTicks ?? 0)
+    if (mine !== starts) return
+    if (!made?.items.length) show("There's nothing to play here."); else this.send(made.items, made.start, from != null ? from * TICKS : dataOf(made.items[made.start])?.PlaybackPositionTicks ?? 0)
   },
   async send(items: Item[], index: number, ticks: number) {
     const target = this.target.value
@@ -428,10 +436,22 @@ export function libraryChanged() {
   reload = window.setTimeout(() => {
     store.expire()
     batch(() => { if (hasMissed) userData.value = {}; hasMissed = false; revision.value++ })
+    refreshFolders()
     loadLibraries()
     loadLists()
     if (!user.value) loadUser()
   }, 400)
+}
+/** Whether a show has been watched depends on its episodes. The server tells when one of those changes, but not what that makes of the show. */
+async function refreshFolders() {
+  const owner = client.value, before = userData.value, ids = Object.keys(before).filter((id) => before[id].UnplayedItemCount != null)
+  if (!owner || !ids.length) return
+  const found = await owner.byId(ids).catch(() => null)
+  if (!found || client.value !== owner) return
+  const all = { ...userData.value }
+  // What was changed here in the meantime is newer.
+  for (const id of ids) { const fresh = found.get(id)?.UserData; if (fresh && all[id] === before[id]) all[id] = fresh }
+  userData.value = all
 }
 let hasMissed = false
 /** The connection was gone for a while. What's on the screen is from before, and what changed in the meantime was never heard of. */
@@ -507,7 +527,8 @@ async function connect() {
   socket = new Socket(owner)
   let isFirst = true
   socket.onConnect = () => {
-    owner.announce().catch(() => {})
+    const announced = owner.announce().catch(() => {})
+    if (!isFirst) announced.then(() => { if (client.value === owner) sync.reconnect() })
     if (!isFirst || isOffline.value) catchUp()
     isFirst = false
   }
@@ -521,7 +542,6 @@ async function connect() {
 export function startApp() {
   // What's playing says where it stopped before the sign-in it was opened with ends.
   beforeSignOut(() => playback.leave())
-  effect(() => { client.value; queueMicrotask(connect) })
   onTurn(() => { selection.value = []; hasBrightArt.value = false; pageTitle.value = '' })
   playback.onStart = (item) => { remembered.unhide(item); withdrawn.value = withdrawn.value.filter((one) => one.item !== item.Id) }
   playback.onLibraryChange = libraryChanged
@@ -537,9 +557,11 @@ export function startApp() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { away = Date.now(); return }
     // Time passed, and the connection may have been cut without anyone noticing.
-    if (away && Date.now() - away > 60_000) { socket?.restart(); catchUp() }
+    if (away && Date.now() - away > 60_000) { socket?.check(); catchUp() }
   })
   addEventListener('online', () => { socket?.restart(); catchUp() })
+  // At once, or the last person's page would be drawn for the next one before it's gone.
+  effect(() => { client.value; untracked(connect) })
 }
 /** True when the art behind the back arrow is too bright for a light arrow. */
 export const hasBrightArt = signal(false)
@@ -547,6 +569,8 @@ export const hasBrightArt = signal(false)
 function handle({ type, data }: Message) {
   switch (type) {
     case 'UserDataChanged': {
+      // Another tab can have someone else in it, and to the server both are the same browser.
+      if (data?.UserId && data.UserId.replaceAll('-', '') !== client.value?.userId.replaceAll('-', '')) break
       store.expire()
       const all = { ...userData.value }
       for (const one of (data?.UserDataList ?? []) as UserData[]) if (one.ItemId) all[one.ItemId.replaceAll('-', '')] = one
@@ -572,12 +596,11 @@ export async function startFrom(request: { ItemIds?: string[]; StartPositionTick
   await client.value.byId([...new Set(ids)], known).catch(() => {})
   const items = ids.flatMap((id) => known.get(id) ?? [])
   if (!items.length || owner !== client.value || (!isAdded && mine !== starts)) return
-  // Pictures and books have viewers of their own, and can't wait in the queue.
-  const isLookedAt = (item: Item) => isPhoto(item) || (isBook(item) && item.Type !== 'AudioBook'), playable = items.filter((item) => !isLookedAt(item))
+  const playable = items.filter((item) => !isLookedAt(item))
   if (request.PlayCommand === 'PlayNext') return playback.playNext(playable)
   if (request.PlayCommand === 'PlayLast') return playback.addToQueue(playable)
   const chosen = items[Math.min(request.StartIndex ?? 0, items.length - 1)]
-  if (isLookedAt(chosen)) return void leaveLayers().then(() => (isPhoto(chosen) ? showPhoto(items, chosen) : openBook(chosen)))
+  if (isLookedAt(chosen)) return void leaveLayers().then(() => look(items, chosen))
   // A video would begin behind a book that's still open.
   if (photo.value || book.value || trailer.value) await leaveLayers()
   if (mine !== starts) return

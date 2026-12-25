@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Client } from '../src/api/client'
 import type { Item } from '../src/api/types'
-import { build, sent, withoutCopies } from '../src/player/queue'
+import { build, contents, sent, withoutCopies } from '../src/player/queue'
 
 const episode = (season: number, number: number, more: Partial<Item> = {}): Item => ({ Id: `s${season}e${number}`, Name: `Episode ${number}`, Type: 'Episode', SeriesId: 'show', ParentIndexNumber: season, IndexNumber: number, ...more })
 const client = new Client('t', 'u', 'd')
@@ -40,4 +40,10 @@ test('an episode that is there twice plays once, in the copy that was started', 
   assert.deepEqual(names(sent(all, 3)), ['large1 large2 small3', 1])
   // A mixed list is left as it is.
   assert.equal(sent([small(1), { Id: 'film', Type: 'Movie' }, small(1)], 0).items.length, 3)
+})
+test('pictures and books are in a folder, but not in the queue', async () => {
+  const inside = [{ Id: 'sea', Type: 'Photo' }, { Id: 'novel', Type: 'Book' }, { Id: 'clip', Type: 'Video' }, { Id: 'told', Type: 'AudioBook' }, { Id: 'lost', Type: 'Video', LocationType: 'Virtual' }]
+  serve(() => ({ Items: inside }))
+  for (const Type of ['PhotoAlbum', 'BoxSet']) assert.deepEqual((await build(client, { Id: 'all', Type, IsFolder: true })).items.map((one) => one.Id).slice(0, 2), ['clip', 'told'])
+  assert.deepEqual((await contents(client, { Id: 'all', Type: 'PhotoAlbum', IsFolder: true })).map((one) => one.Id), ['sea', 'novel', 'clip', 'told'])
 })

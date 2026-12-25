@@ -108,7 +108,7 @@ export class Client {
     if (own) {
       return (await this.items({ parentId: library.Id, includeItemTypes: own[0], recursive: true, sortBy: own[1], sortOrder: 'Descending', limit, fields: ROW_FIELDS, collapseBoxSetItems: false, enableTotalRecordCount: false })).Items
     }
-    const list = (isPlayed: boolean) => this.get<Item[]>('/Items/Latest', { userId: this.userId, parentId: library.Id, limit, fields: `${ROW_FIELDS},DateCreated,DateLastMediaAdded`, enableImageTypes: IMAGE_TYPES, isPlayed })
+    const list = (isPlayed: boolean) => this.get<Item[]>('/Items/Latest', { userId: this.userId, parentId: library.Id, limit, fields: `${ROW_FIELDS},DateCreated,DateLastMediaAdded${library.CollectionType === 'books' ? ',People' : ''}`, enableImageTypes: IMAGE_TYPES, isPlayed })
     const [fresh, played] = await Promise.all([list(false), list(true)])
     return newest([...fresh, ...played], limit)
   }

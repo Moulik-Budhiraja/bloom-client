@@ -4,7 +4,7 @@ import { title } from '../api/item'
 import type { Filters, Item } from '../api/types'
 import { client, current } from '../state/accounts'
 import { libraries, libraryChanged, newestFirst, playFound, playFrom, showsBack } from '../state/app'
-import { fetchLetters, fetchLibrary, kindOf, listKey, MUSIC_TABS, queryKey, shapeIn, shuffleAgain, sortsFor, typesOf, usualOptions, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
+import { fetchLetters, fetchLibrary, isByFolder, kindOf, listKey, MUSIC_TABS, queryKey, shapeIn, shuffleAgain, sortsFor, typesOf, usualOptions, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
 import { PagedItems } from '../state/paged'
 import { keyFor, revision, store, useIsActive, useLoaded, usePageTitle } from '../state/pages'
 import { filterCount, libraryOptions, optionsQuery, saveLibraryOptions, SORTS, withoutFilters, type LibraryOptions } from '../state/preferences'
@@ -48,7 +48,7 @@ function Library({ library, fixed }: { library: Item; fixed?: Query }) {
   const change = (next: LibraryOptions) => { passing.current = false; if (next.sort === 'random') shuffleAgain(); set(next); saveLibraryOptions(saved, next) }
 
   const query: LibraryQuery = { library, options, fixed, tab }, key = queryKey(query), isFlat = isMusic && (tab === 'Genres' || tab === 'Songs')
-  const showsLetters = options.sort === 'name' && !options.descending && (count ?? 0) > 60 && (isCompact || all.height > 560) && !isFlat
+  const showsLetters = options.sort === 'name' && !options.descending && (count ?? 0) > 60 && (isCompact || all.height > 560) && !isFlat && !isByFolder(query)
   useEffect(() => {
     if (!owner || !isActive || wanted === library.Id && !fixed) return
     list.reset(listKey(query), (start, limit) => fetchLibrary(query, owner, start, limit)).then(() => list.needRest())
@@ -66,7 +66,7 @@ function Library({ library, fixed }: { library: Item; fixed?: Query }) {
   useEffect(() => { if (showsFilters || filterCount(options)) owner?.filters(fixed ? undefined : library.Id, types).then(setFilters, () => {}) }, [showsFilters, types])
 
   const shuffle = () => {
-    const isShows = kind === 'tvshows', asked: Query = { ...optionsQuery(options), ...(isShows ? { genres: null, tags: null, years: null, officialRatings: null } : {}), parentId: library.Id, recursive: true, includeItemTypes: isShows ? 'Episode' : isMusic ? 'Audio' : types ?? 'Video', limit: 200, sortBy: 'Random', sortOrder: undefined }
+    const isShows = kind === 'tvshows', asked: Query = { ...optionsQuery(options), ...(isShows ? { genres: null, tags: null, years: null, officialRatings: null } : {}), parentId: library.Id, recursive: true, includeItemTypes: isShows ? 'Episode' : isMusic ? 'Audio' : types ?? 'Video', limit: 200, sortBy: 'Random', sortOrder: undefined, collapseBoxSetItems: false }
     playFound(owner?.items(asked).then((result) => result.Items))
   }
   const chosen = filterCount(options), hasTitle = !isCompact || showsBack.value, toggle = () => setShowsFilters(!showsFilters)

@@ -4,7 +4,7 @@ import { after, beforeEach, test } from 'node:test'
 import type { Item } from '../src/api/types'
 import { engine, loudness, movedTo, playback } from '../src/player/playback'
 import { abilities } from '../src/player/profile'
-import { sync } from '../src/player/syncplay'
+import { patience, sync } from '../src/player/syncplay'
 import * as accounts from '../src/state/accounts'
 import { change } from '../src/state/preferences'
 
@@ -40,9 +40,16 @@ const sentTo = (path: string) => asked.filter((one) => one.path === path)
 const closed = () => sentTo('/LiveStreams/Close').map((one) => one.query.get('liveStreamId')).sort()
 
 /** What the server says once someone is in a group, and whenever its list changes. */
-const joined = () => sync.handle({ type: 'SyncPlayGroupUpdate', data: { Type: 'GroupJoined', Data: { GroupName: 'Group', Participants: ['Ada', 'Leo'] } } } as never)
+const joined = () => sync.handle({ type: 'SyncPlayGroupUpdate', data: { Type: 'GroupJoined', Data: { GroupId: 'group', GroupName: 'Group', Participants: ['Ada', 'Leo'] } } } as never)
 const group = (Reason: string, ids: string[], at = 0, more = {}) => sync.handle({ type: 'SyncPlayGroupUpdate', data: { Type: 'PlayQueue', Data: { Reason, Playlist: ids.map((id) => ({ ItemId: id, PlaylistItemId: `entry-${id}` })), PlayingItemIndex: at, StartPositionTicks: 0, RepeatMode: 'RepeatNone', ShuffleMode: 'Sorted', ...more } } } as never)
-after(() => sync.reset())
+/** Lets time pass at once, as far as the clock goes. */
+let ahead = 0
+const clock = Date.now
+Date.now = () => clock() + ahead
+/** Waits for something, however busy this computer is. */
+const until = async (isSo: () => unknown) => { for (let i = 0; i < 300 && !isSo(); i++) await wait(10); assert.ok(isSo(), `it never came to ${isSo}`) }
+const asks = (id: string) => sentTo(`/Items/${id}/PlaybackInfo`)
+after(() => { playback.stop(); sync.reset() })
 beforeEach(async () => {
   playback.stop()
   sync.reset()
@@ -295,6 +302,10 @@ test('music goes on by itself in a group that has nothing on yet', async () => {
   const audio = engine.audio as unknown as Media
   audio.arrives()
   joined()
+  // The server says this to everyone who joins a group that has nothing on.
+  sync.handle({ type: 'SyncPlayCommand', data: { Command: 'Stop' } } as never)
+  await wait(20)
+  assert.equal(playback.isActive.value, true)
   playback.pause()
   assert.equal(audio.paused, true)
   playback.resume()
@@ -357,4 +368,147 @@ test('quiet songs get louder only as far as there is room', () => {
   assert.ok(loudness(100, -6) < 0.52)
   assert.equal(loudness(50, 30), loudness(50, 12))
   assert.equal(loudness(0, 12), 0)
+})
+test('something that is opened again after a while has all the time it needs', async () => {
+  server([film('one')])
+  playback.play(film('one'))
+  await until(() => asks('one').length)
+  await wait(20)
+  video.arrives()
+  await until(() => playback.hasStarted.value)
+  playback.setRepeat('RepeatOne')
+  ahead += 80_000
+  slowness = 600
+  video.currentTime = 599
+  await wait(300)
+  video.ended = true
+  video.tell('ended')
+  await wait(500)
+  assert.equal(playback.isPreparing.value, true)
+  await until(() => asks('one').length === 2)
+  slowness = 0
+  await wait(300)
+  assert.deepEqual(asks('one').map((one) => [one.body.EnableDirectPlay, one.body.StartTimeTicks]), [[true, 0], [true, 0]])
+  video.ended = false
+})
+test('a show that takes a while to find plays, whatever was on before', async () => {
+  const episode = film('first', { Type: 'Episode', SeriesId: 'show', ParentIndexNumber: 1, IndexNumber: 1 })
+  server([film('one'), episode], ({ path }) => (path.startsWith('/Shows/') ? { Items: path.endsWith('/Episodes') ? [episode] : [] } : undefined))
+  playback.play(film('one'))
+  await until(() => asks('one').length)
+  await wait(20)
+  video.arrives()
+  ahead += 80_000
+  late = [['/Episodes', 600]]
+  playback.play({ Id: 'show', Type: 'Series', Name: 'Show', IsFolder: true } as Item)
+  await until(() => asks('first').length)
+  assert.equal(asks('one').length, 1, 'what was on before was opened again')
+  assert.equal(playback.entry.value?.item.Id, 'first')
+})
+test('Repeat is over once something is closed, or something else than music begins', async () => {
+  const song = (Id: string) => ({ ...film(Id), Type: 'Audio' }) as Item
+  server([film('one'), film('two'), song('three'), song('four')])
+  playback.playList([film('one')])
+  playback.setRepeat('RepeatOne')
+  playback.stop()
+  assert.equal(playback.repeat.value, 'RepeatNone')
+  playback.playList([song('three')])
+  playback.setRepeat('RepeatAll')
+  playback.playList([song('four')])
+  await wait(20)
+  assert.equal(playback.repeat.value, 'RepeatAll')
+  playback.playList([film('two')])
+  await wait(20)
+  assert.equal(playback.repeat.value, 'RepeatNone')
+})
+test("the server still hears about something that's paused", async () => {
+  server([film('one')])
+  playback.play(film('one'))
+  await until(() => asks('one').length)
+  await wait(20)
+  video.arrives()
+  await until(() => sentTo('/Sessions/Playing').length)
+  playback.pause()
+  await wait(300)
+  const before = sentTo('/Sessions/Playing/Progress').length
+  await wait(300)
+  assert.equal(sentTo('/Sessions/Playing/Progress').length, before)
+  ahead += 61_000
+  await until(() => sentTo('/Sessions/Playing/Progress').length > before)
+  assert.equal(sentTo('/Sessions/Playing/Progress').at(-1)!.body.IsPaused, true)
+})
+test("something a group can't have says so, and the player closes", async () => {
+  server([film('one'), film('two')])
+  joined()
+  patience.seconds = 0.3
+  try {
+    await playback.play(film('one'))
+    assert.deepEqual(sentTo('/SyncPlay/SetNewQueue').map((one) => one.body.PlayingQueue), [['one']])
+    assert.deepEqual([playback.showsPlayer.value, playback.isPreparing.value], [false, false])
+    assert.match(playback.message.value ?? '', /group/)
+    // One that it does take comes back from the server.
+    patience.seconds = 10
+    playback.message.value = null
+    const playing = playback.play(film('two'))
+    await until(() => sentTo('/SyncPlay/SetNewQueue').length === 2)
+    group('NewPlaylist', ['two'])
+    await playing
+    await until(() => asks('two').length)
+    assert.deepEqual([playback.entry.value?.item.Id, playback.message.value], ['two', null])
+  } finally { patience.seconds = 10 }
+})
+test("without a group anymore, what's chosen plays by itself", async () => {
+  server([film('one')])
+  joined()
+  const playing = playback.play(film('one'))
+  await until(() => sentTo('/SyncPlay/SetNewQueue').length)
+  sync.handle({ type: 'SyncPlayGroupUpdate', data: { Type: 'NotInGroup', Data: '' } } as never)
+  await until(() => asks('one').length)
+  await playing
+  assert.deepEqual([sync.isActive.value, playback.entry.value?.item.Id], [false, 'one'])
+})
+test('after the connection was cut, someone is back in their group without the film starting again', async () => {
+  server([film('one'), film('two')])
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => asks('one').length)
+  await wait(20)
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length)
+  await sync.reconnect()
+  assert.deepEqual(sentTo('/SyncPlay/Join').map((one) => one.body), [{ GroupId: 'group' }])
+  joined()
+  group('NewPlaylist', ['one'], 0, { StartPositionTicks: 40 * TICKS })
+  await until(() => sentTo('/SyncPlay/Ready').length === 2)
+  assert.deepEqual([asks('one').length, playback.now(), sync.isActive.value], [1, 40, true])
+  // The group is gone when the server was started anew. What's on goes on alone.
+  await sync.reconnect()
+  sync.handle({ type: 'SyncPlayGroupUpdate', data: { Type: 'GroupDoesNotExist', Data: '' } } as never)
+  playback.resume()
+  assert.deepEqual([sync.isActive.value, playback.isActive.value, video.paused], [false, true, false])
+  assert.ok(playback.message.value)
+})
+test("someone who closed the video isn't brought back to it by a new connection", async () => {
+  server([film('one')])
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => asks('one').length)
+  playback.stop()
+  await sync.reconnect()
+  assert.equal(sentTo('/SyncPlay/Join').length, 0)
+  assert.equal(sync.isActive.value, false)
+})
+test("Pause works in a group when the server can't be reached", async () => {
+  let isAway = false
+  server([film('one')], ({ path }) => (isAway && path.startsWith('/SyncPlay') ? new Response(null, { status: 502 }) : undefined))
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => asks('one').length)
+  await wait(20)
+  video.arrives()
+  playback.applyPlay()
+  isAway = true
+  playback.pause()
+  await until(() => video.paused)
 })

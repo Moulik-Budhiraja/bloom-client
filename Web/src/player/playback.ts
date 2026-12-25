@@ -157,6 +157,8 @@ function prepare(chosen: Item) {
   if (openedId && openedId !== chosen.Id) { lastPosition = now(); engine.pause() }
   // Only the next episode goes on in the small window by itself.
   if (isSmall.value) leaveSmall()
+  // How long it takes only counts from when it's open.
+  openedAt = 0
   batch(() => {
     isPreparing.value = true
     showsPlayer.value = true
@@ -169,18 +171,21 @@ let lists = 0
 async function begin(items: Item[], at: number, options: LoadOptions, shuffled: boolean, inOrder?: Item[]) {
   lists++
   reportStop()
-  const entries = items.map((one) => entryOf(one)), film = items[at]
+  const mine = generation, entries = items.map((one) => entryOf(one)), film = items[at]
   original = inOrder ? inOrder.flatMap((one) => entries.find((other) => other.item.Id === one.Id) ?? []) : entries
   isShuffled.value = shuffled
   if (settings.value.cinemaMode && film.Type === 'Movie' && (options.position ?? resumePosition(film)) === 0) {
-    const mine = generation, intros = await client.value!.intros(film.Id).catch(() => [])
+    const intros = await client.value!.intros(film.Id).catch(() => [])
     if (mine !== generation) return
     entries.splice(at, 0, ...intros.map((one) => entryOf(one, true)))
   }
-  if (sync.isActive.value) return sync.setQueue(entries.map((one) => one.item.Id), at, options.position ?? resumePosition(entries[at].item))
+  if (sync.isActive.value && await sync.setQueue(entries.map((one) => one.item.Id), at, options.position ?? resumePosition(entries[at].item))) return
+  if (mine !== generation) return
   queue.value = entries
   autoplayed = 0
   picked = null
+  // Music goes on repeating from one album to the next. Anything else ends unless someone says otherwise.
+  if (!isMusicItem(entries[at].item)) repeat.value = 'RepeatNone'
   if (settings.value.openFullScreen && !isMusicItem(entries[at].item)) goFullScreen(true)
   await load(at, options)
 }
@@ -192,6 +197,7 @@ async function load(at: number, { position: wanted, source: version, audio, subt
   if (!owner || !target) return
   const mine = ++generation, changes = at !== index.value || openedId !== target.Id || !source.value, isSong = isAudio(target)
   if (changes) engine.pause()
+  openedAt = 0
   if (!keepsFallback) { fallback = 0; wasReopened = false; lostAt = null }
   batch(() => {
     index.value = at
@@ -617,7 +623,7 @@ function stop() {
   batch(() => {
     queue.value = []; index.value = 0; item.value = null; source.value = null; segments.value = []; lyrics.value = null; currentSegment.value = null; showsUpNext.value = false
     hasStarted.value = false; hasPicture.value = false; isPreparing.value = false; isWaiting.value = false; isPaused.value = true; error.value = null; asksStillWatching.value = false
-    showsPlayer.value = false; bitrateLimit.value = null; fit.value = 'fit'; sleepTimer.value = null; position.value = 0; loadedTo.value = 0
+    showsPlayer.value = false; bitrateLimit.value = null; fit.value = 'fit'; sleepTimer.value = null; repeat.value = 'RepeatNone'; position.value = 0; loadedTo.value = 0
     if (!settings.value.rememberSpeed) speed.value = 1
   })
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
@@ -816,7 +822,8 @@ function tick() {
   if (isPreparing.value) return
   if (goesOnAt != null && measured.value > goesOnAt + 1) applySeek(goesOnAt)
   if (engine.watch() && !error.value) return void reopen(Math.max(lastPosition, time))
-  if (!engine.isPaused && hasReported && Date.now() - lastReport >= 10_000) report()
+  // The server takes something for closed when it hears nothing about it for five minutes.
+  if (hasReported && Date.now() - lastReport >= (engine.isPaused ? 60_000 : 10_000)) report()
   if (engine.isPaused || sync.isShared.value) return
   const passing = segments.value.find((one) => time >= start(one) && time < end(one) - 1 && !skipped.has(one.Id ?? '') && settings.value.segmentActions[one.Type ?? ''] === 'skip')
   if (!passing) return
@@ -829,7 +836,7 @@ function tick() {
 
 /** Whether to show the next episode over the credits. */
 function isUpNext(time: number) {
-  if (!isFilm.value || dismissedUpNext.value || !settings.value.playNext || next.value?.item.Type !== 'Episode' || duration.value <= 300) return false
+  if (!isFilm.value || dismissedUpNext.value || (repeat.value === 'RepeatOne' && !sync.isShared.value) || !settings.value.playNext || next.value?.item.Type !== 'Episode' || duration.value <= 300) return false
   const left = duration.value - time, credits = segments.value.findLast((one) => one.Type === 'Outro')
   if (left <= 0) return false
   return credits ? time >= start(credits) : left <= (duration.value > 2400 ? 40 : 30)

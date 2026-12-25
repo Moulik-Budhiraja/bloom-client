@@ -8,6 +8,8 @@ const PLAYABLE_FOLDERS = new Set(['Series', 'Season', 'BoxSet', 'Playlist', 'Mus
 export const isAudio = (item: Item) => item.Type === 'Audio' || item.Type === 'AudioBook' || (item.MediaType === 'Audio' && item.IsFolder !== true && item.Type !== 'Playlist')
 export const isBook = (item: Item) => item.Type === 'Book' || item.MediaType === 'Book'
 export const isPhoto = (item: Item) => item.Type === 'Photo' || item.MediaType === 'Photo'
+/** Pictures and books have viewers of their own, and can't wait in a queue. */
+export const isLookedAt = (item: Item) => isPhoto(item) || (isBook(item) && item.Type !== 'AudioBook')
 export const isChannel = (item: Item) => item.Type === 'TvChannel' || item.Type === 'LiveTvChannel'
 export const isProgram = (item: Item) => item.Type === 'Program' || item.Type === 'LiveTvProgram'
 export const isVideo = (item: Item) => VIDEOS.has(item.Type ?? '') || (item.MediaType === 'Video' && item.IsFolder !== true)
@@ -77,6 +79,8 @@ export const date = (text?: string): Date | null => {
 }
 export const programStart = (item: Item) => date(item.StartDate)
 export const programEnd = (item: Item) => date(item.EndDate)
+/** The server keeps programs for up to a day after they're over, and finds those too. */
+export const stillOn = (programs: Item[]) => programs.filter((one) => (programEnd(one)?.getTime() ?? Infinity) > Date.now())
 
 /** Two copies of a playlist entry are two things, though they're the same item. */
 export const rowId = (item: Item) => item.PlaylistItemId ?? item.Id

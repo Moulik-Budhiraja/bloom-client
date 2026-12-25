@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import * as format from '../src/api/format'
 import * as item from '../src/api/item'
-import type { MediaSource, MediaStream } from '../src/api/types'
+import type { Item, MediaSource, MediaStream } from '../src/api/types'
 import { spot } from '../src/player/previews'
 
 test('lengths and sizes are written the way people say them', () => {
@@ -53,4 +53,8 @@ test('a moment is found on the right sheet of small pictures', () => {
 })
 test("a playlist of songs is opened, and isn't a song itself", () => {
   assert.deepEqual([{ Type: 'Audio' }, { Type: 'AudioBook' }, { Type: 'Recording', MediaType: 'Audio' }, { Type: 'Playlist', MediaType: 'Audio', IsFolder: true }, { Type: 'Playlist', MediaType: 'Audio' }].map((one) => item.isAudio({ Id: 'x', ...one })), [true, true, true, false, false])
+})
+test("programs that are over aren't found", () => {
+  const at = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString(), program = (Id: string, from: number, to?: number) => ({ Id, Type: 'LiveTvProgram', StartDate: at(from), EndDate: to == null ? undefined : at(to) }) as Item
+  assert.deepEqual(item.stillOn([program('morning', -8, -7), program('now', -0.5, 0.5), program('open', -1), program('later', 2, 3)]).map((one) => one.Id), ['now', 'open', 'later'])
 })

@@ -9,6 +9,7 @@ import { playback } from './playback'
 interface Command { PlaylistItemId?: string; When?: string; PositionTicks?: number; Command: string; EmittedAt?: string }
 interface QueueInfo { Reason?: string; LastUpdate?: string; Playlist: { ItemId: string; PlaylistItemId: string }[]; PlayingItemIndex: number; StartPositionTicks?: number; IsPlaying?: boolean; ShuffleMode?: string; RepeatMode?: string }
 
+let groupId: string | null = null
 const groupName = signal<string | null>(null), participants = signal<string[]>([]), groups = signal<SyncGroup[]>([])
 const isWaiting = signal(false)
 /** Closed the video but stayed in the group, which carries on without this device. */
@@ -23,6 +24,8 @@ const canRejoin = computed(() => isAway.value && lastQueue.value !== null)
 let playlist: string[] = [], offset = 0, lastCommand: Command | null = null, lastQueueUpdate = 0, waitsForReady = false
 /** What the group is on hasn't been opened here yet. It stays so when a newer list comes in before that. */
 let hasToLoad = false
+/** Goes up with each new list that the group gets. */
+let newLists = 0
 /** Goes up with each command, so that one that's overtaken stops. */
 let turn = 0, clock = 0, watcher = 0
 
@@ -34,9 +37,17 @@ const serverTime = () => Date.now() + offset
 // MARK: Joining and leaving
 
 const create = (name: string) => client.value!.syncPlay('New', { GroupName: name })
-const join = (group: SyncGroup) => client.value!.syncPlay('Join', { GroupId: group.GroupId })
+const join = (group: Pick<SyncGroup, 'GroupId'>) => client.value!.syncPlay('Join', { GroupId: group.GroupId })
 function leave() { send('Leave'); reset() }
 async function lookUp() { groups.value = await client.value?.syncGroups().catch(() => null) ?? groups.value }
+
+/** The server takes a device out of its group when the connection is cut. This brings it back in, at the point the others are at. */
+async function reconnect() {
+  if (!isActive.value || !groupId) return
+  // They'd all have to wait for someone who isn't watching anymore.
+  if (isAway.value) return leave()
+  try { await join({ GroupId: groupId }) } catch { reset(); playback.message.value = "You're not watching together anymore." }
+}
 
 /** The video was closed here. Without this the server would hold everyone else up waiting for this device. */
 function stepAway() {
@@ -54,6 +65,7 @@ async function rejoin() {
   if (!canRejoin.value || !info) return
   isAway.value = false
   hasToLoad = true
+  playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
   await send('SetIgnoreWait', { IgnoreWait: false })
   const isCurrent = command?.PlaylistItemId === info.Playlist[info.PlayingItemIndex]?.PlaylistItemId
   if (!await load(info, command && isCurrent ? placeOf(command) : (info.StartPositionTicks ?? 0) / TICKS) || command?.Command !== 'Unpause') return
@@ -69,7 +81,7 @@ function placeOf(command: Command) {
 }
 
 function reset() {
-  groupName.value = null; participants.value = []; isWaiting.value = false; isAway.value = false; lastQueue.value = null
+  groupId = null; groupName.value = null; participants.value = []; isWaiting.value = false; isAway.value = false; lastQueue.value = null
   playlist = []; lastCommand = null; lastQueueUpdate = 0; waitsForReady = false; hasToLoad = false
   turn++
   clearTimeout(clock)
@@ -83,16 +95,18 @@ function handle({ type, data }: Message) {
   const about = data?.Data
   switch (data?.Type) {
     case 'GroupJoined':
+      groupId = about?.GroupId ?? null
       groupName.value = about?.GroupName ?? 'Group'
       participants.value = about?.Participants ?? []
       startClock()
       watchBuffering()
       // Whoever starts a group brings along what they're already watching.
-      if (playback.isVideo.value && participants.value.length <= 1) setQueue(playback.queue.value.map((one) => one.item.Id), playback.index.value, playback.now())
+      if (playback.isVideo.value && participants.value.length <= 1 && !lastQueue.value) setQueue(playback.queue.value.map((one) => one.item.Id), playback.index.value, playback.now()).catch((problem) => { playback.message.value = (problem as Error).message })
       break
     case 'UserJoined': if (about && !participants.value.includes(about)) { participants.value = [...participants.value, about]; playback.message.value = `${about} joined` } break
     case 'UserLeft': if (about) { participants.value = participants.value.filter((one) => one !== about); playback.message.value = `${about} left` } break
-    case 'GroupLeft': case 'NotInGroup': case 'GroupDoesNotExist': reset(); break
+    case 'GroupDoesNotExist': if (isActive.value) playback.message.value = 'The group has ended.'; reset(); break
+    case 'GroupLeft': case 'NotInGroup': reset(); break
     case 'LibraryAccessDenied': playback.message.value = "You don't have access to what this group is watching."; reset(); break
     case 'StateUpdate': isWaiting.value = about?.State === 'Waiting'; break
     case 'PlayQueue': if (about) follow(about); break
@@ -105,12 +119,13 @@ async function follow(info: QueueInfo) {
   // Updates can arrive out of order.
   const stamp = date(info.LastUpdate)?.getTime()
   if (stamp) { if (stamp < lastQueueUpdate) return; lastQueueUpdate = stamp }
-  const previous = currentEntry()
+  const previous = currentEntry(), isNew = (info.Reason ?? 'NewPlaylist') === 'NewPlaylist'
+  if (isNew) newLists++
   lastQueue.value = info.Playlist.length ? info : null
   playlist = info.Playlist.map((one) => one.PlaylistItemId)
   if (!info.Playlist[info.PlayingItemIndex]) return
-  if (isAway.value && info.Reason !== 'NewPlaylist') return
-  if (['NewPlaylist', 'SetCurrentItem', 'NextItem', 'PreviousItem'].includes(info.Reason ?? 'NewPlaylist') || previous !== playlist[info.PlayingItemIndex]) hasToLoad = true
+  if (isAway.value && !isNew) return
+  if (isNew || ['SetCurrentItem', 'NextItem', 'PreviousItem'].includes(info.Reason!) || previous !== playlist[info.PlayingItemIndex]) hasToLoad = true
   // Someone picked something new, so everyone's in again.
   if (isAway.value) {
     isAway.value = false
@@ -175,7 +190,8 @@ async function obey(command: Command) {
       waitsForReady = true
       await sendReady(target)
       break
-    case 'Stop': playback.stop(); break
+    // It's also what someone hears who joins a group with nothing on. What they have on themselves is their own.
+    case 'Stop': if (isShared.value) playback.stop(); break
     default:
   }
 }
@@ -184,10 +200,22 @@ async function obey(command: Command) {
 
 /** How much of a long list a group gets. The server looks at each item for everyone in it, and that takes seconds for a thousand. */
 export const NEAR = { before: 50, after: 250 }
-function setQueue(ids: string[], at: number, position: number) {
-  const from = Math.max(0, at - NEAR.before)
-  return send('SetNewQueue', { PlayingQueue: ids.slice(from, at + NEAR.after), PlayingItemPosition: at - from, StartPositionTicks: Math.round(position * TICKS) })
+/** How many seconds a new list has to come back in, once the server has it. */
+export const patience = { seconds: 10 }
+/**
+ * Gives the group something new to play. It comes back from the server like a list that anyone else chose.
+ * The server doesn't say when it won't have it, for one because someone in the group may not see it. Then nothing comes back.
+ * False when there turned out to be no group anymore.
+ */
+async function setQueue(ids: string[], at: number, position: number): Promise<boolean> {
+  const from = Math.max(0, at - NEAR.before), before = newLists
+  await client.value!.syncPlay('SetNewQueue', { PlayingQueue: ids.slice(from, at + NEAR.after), PlayingItemPosition: at - from, StartPositionTicks: Math.round(position * TICKS) })
+  for (const end = Date.now() + patience.seconds * 1000; isActive.value && Date.now() < end; await wait(100)) if (newLists !== before) return true
+  if (isActive.value) throw new Error("The group can't play this. Someone in it may not have access.")
+  return false
 }
+/** Asks the group for what a button does. When the server can't be reached, it's better done here alone than not at all. */
+const request = (action: string, body: unknown, alone: () => void) => { client.value?.syncPlay(action, body).catch(alone) }
 const stateOf = (isPlaying: boolean) => ({ When: new Date(serverTime()).toISOString(), PositionTicks: Math.round(playback.now() * TICKS), IsPlaying: isPlaying, PlaylistItemId: currentEntry() })
 
 /**
@@ -242,8 +270,9 @@ function startClock() {
 
 export const sync = {
   groupName, participants, groups, isWaiting, isActive, isShared, isAway, canRejoin,
-  create, join, leave, lookUp, stepAway, rejoin, reset, handle, setQueue,
-  requestPlay: () => { send('Unpause') }, requestPause: () => { send('Pause') }, requestSeek: (time: number) => { send('Seek', { PositionTicks: Math.round(time * TICKS) }) },
+  create, join, leave, lookUp, reconnect, stepAway, rejoin, reset, handle, setQueue,
+  requestPlay: () => request('Unpause', undefined, playback.applyPlay), requestPause: () => request('Pause', undefined, playback.applyPause),
+  requestSeek: (time: number) => request('Seek', { PositionTicks: Math.round(time * TICKS) }, () => playback.applySeek(time)),
   requestItem: (at: number) => { const entry = playlist[at]; if (entry) send('SetPlaylistItem', { PlaylistItemId: entry }) },
   // Changes to the list go to everyone, and come back from the server like anyone else's.
   requestMore: (ids: string[], isNext: boolean) => { send('Queue', { ItemIds: ids, Mode: isNext ? 'QueueNext' : 'Queue' }) },

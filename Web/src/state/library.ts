@@ -25,6 +25,9 @@ export function shapeIn({ library, fixed }: Pick<LibraryQuery, 'library' | 'fixe
 export const usualOptions = (library: Item): LibraryOptions => ({ ...plainOptions, sort: library.CollectionType === 'homevideos' ? 'released' : 'name' })
 export const queryKey = ({ library, options, fixed, tab }: LibraryQuery) => `library/${library.Id}/${kindOf(library) === 'music' ? tab : ''}/${Object.entries({ ...optionsQuery(options), ...fixed }).filter(([, value]) => value != null).sort(([a], [b]) => (a < b ? -1 : 1)).map((one) => one.join('=')).join('&')}`
 
+/** Whether folders come first, each with its own order from A to Z. What has something in common, such as a genre, is one list from anywhere. */
+export const isByFolder = ({ library, fixed, tab }: Omit<LibraryQuery, 'options'>) => !fixed && (!typesOf(library, tab) || kindOf(library) === 'books')
+
 /** The whole question to the server for one part of the list. */
 export function libraryQuery({ library, options, fixed, tab }: LibraryQuery, startIndex: number, limit: number): Query {
   const kind = kindOf(library), types = typesOf(library, tab), query: Query = { ...optionsQuery(options), startIndex, limit }, keys = SORTS[options.sort][0]
@@ -33,7 +36,7 @@ export function libraryQuery({ library, options, fixed, tab }: LibraryQuery, sta
   if (kind === 'music' && tab === 'Songs') query.sortBy = keys.replace('SortName', 'Name')
   // A show is as new as its newest episode, as it is on the home page.
   if (kind === 'tvshows' && options.sort === 'added') query.sortBy = 'DateLastContentAdded,SortName'
-  if (!types || kind === 'books') {
+  if (isByFolder({ library, fixed, tab })) {
     // A folder's own order, with folders before the files next to them.
     query.sortBy = `IsFolder,${keys}`
     query.sortOrder = `Ascending,${query.sortOrder}`
@@ -60,11 +63,21 @@ async function fetchShuffled(asked: LibraryQuery, from: Client, start: number, l
   return { Items: wanted.map((id) => known.get(id) ?? { Id: id }), TotalRecordCount: ids.length }
 }
 
+/** The server gives all genres at once, so the parts of a list come out of the answer that its beginning came from. */
+let genres: { key: string; all: Promise<Item[]> } | null = null
+async function fetchGenres(library: string, from: Client, start: number, limit: number): Promise<ItemsResult> {
+  const key = `${from.userId}/${library}`, made = start > 0 && genres?.key === key ? genres : { key, all: from.musicGenres(library) }
+  genres = made
+  made.all.catch(() => { if (genres === made) genres = null })
+  const all = await made.all
+  return { Items: all.slice(start, start + limit), TotalRecordCount: all.length }
+}
+
 export async function fetchLibrary(asked: LibraryQuery, from: Client, start: number, limit: number): Promise<ItemsResult> {
   if (asked.options.sort === 'random' && !(kindOf(asked.library) === 'music' && asked.tab === 'Genres')) return fetchShuffled(asked, from, start, limit)
   const isMusic = kindOf(asked.library) === 'music'
   if (isMusic && asked.tab === 'Artists') return from.artists(asked.library.Id, true, { ...optionsQuery(asked.options), startIndex: start, limit })
-  if (isMusic && asked.tab === 'Genres') { const all = await from.musicGenres(asked.library.Id); return { Items: all, TotalRecordCount: all.length } }
+  if (isMusic && asked.tab === 'Genres') return fetchGenres(asked.library.Id, from, start, limit)
   return from.items(libraryQuery(asked, start, limit))
 }
 
