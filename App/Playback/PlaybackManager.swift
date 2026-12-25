@@ -159,6 +159,13 @@ final class PlaybackManager {
         _ = beats
         return player?.currentBufferStatus.bufferedEnd?.seconds ?? 0
     }
+    /// The film has little in store, so nothing else should take the connection from it.
+    @ObservationIgnored private(set) var needsConnection = false
+    /// Told about it again and again, on the screen or not.
+    @ObservationIgnored var askForConnection: ((Bool) -> Void)?
+    @ObservationIgnored private var isStreaming = false
+    /// The most a channel has had in store lately.
+    @ObservationIgnored private var most = 0.0
     private var beats = 0
     @ObservationIgnored private var beatTask: Task<Void, Never>?
     @ObservationIgnored private var lastBeat = 0.0
@@ -192,6 +199,8 @@ final class PlaybackManager {
     var nextEntry: QueueEntry? { index + 1 < queue.count ? queue[index + 1] : nil }
     var isInPictureInPicture: Bool { player?.pictureInPicture.isActive ?? false }
     var isEnteringPictureInPicture: Bool { player?.pictureInPicture.isTransitioning ?? false }
+    /// A video goes on while the app isn't on the screen.
+    var playsOutside: Bool { isVideo && !isPaused && !isRecovering && !asksStillWatching && error == nil && (airPlay.isActive || isInPictureInPicture || isEnteringPictureInPicture) }
 
     /// The intro, recap or credits under the playhead that should offer a skip button.
     private(set) var currentSegment: Segment?
@@ -475,6 +484,8 @@ final class PlaybackManager {
             source = chosen
             self.isOffline = isOffline
             isConverted = download?.size != nil
+            isStreaming = !url.isFileURL
+            most = 0
             self.method = method
             playSession = info.playSessionId
             chooseTracks(in: chosen, audio: audio, subtitle: subtitle)
@@ -1115,6 +1126,9 @@ final class PlaybackManager {
         captionTask?.cancel()
         tickTask?.cancel()
         beatTask?.cancel()
+        isStreaming = false
+        needsConnection = false
+        askForConnection?(false)
         currentSegment = nil
         showsUpNext = false
         hasStarted = false
@@ -1269,7 +1283,38 @@ final class PlaybackManager {
         }
     }
 
+    /// - Parameters:
+    ///   - now: Whether it has been needed until now. It's given back only once there's plenty, or it would go back and forth.
+    ///   - ahead: How many seconds are in store.
+    ///   - left: How many are left of the film.
+    ///   - room: How many there's room for.
+    nonisolated static func needsConnection(_ now: Bool, ahead: Double, left: Double, room: Double) -> Bool {
+        ahead < min(now ? 30 : 12, left - 5, room * (now ? 0.6 : 0.3))
+    }
+
+    /// The same for a channel, which never has more in store than what has been broadcast. That can be one second all the time, so it's measured by what this one usually has.
+    nonisolated static func needsConnection(_ now: Bool, ahead: Double, most: Double) -> Bool { max(0, ahead) < min(now ? 8 : 4, most * (now ? 0.6 : 0.25)) }
+
+    private func checkConnection() {
+        var needs = false
+        // One that's paused or over has time. A receiver fetches even a downloaded film from the server.
+        if isStreaming || airPlay.isActive, isVideo, error == nil, !asksStillWatching, isPreparing || !isPaused {
+            let ahead = airPlay.isActive ? airPlay.ahead : bufferedEnd - position
+            if isLive {
+                // One that has less from now on gets by with that as well after a minute.
+                most = max(ahead, most * 0.99)
+                needs = isBuffering || Self.needsConnection(needsConnection, ahead: ahead, most: most)
+            } else {
+                let room = source?.bitrate.map { Double(Self.cacheBytes) * 8 / Double(max(1, $0)) } ?? 60
+                needs = isBuffering || Self.needsConnection(needsConnection, ahead: ahead, left: duration - position, room: room)
+            }
+        }
+        needsConnection = needs
+        askForConnection?(needs)
+    }
+
     private func startTicking() {
+        checkConnection()
         beatTask?.cancel()
         beatTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -1299,6 +1344,7 @@ final class PlaybackManager {
             self.openedAt = nil
             recover(from: "The server didn't send anything to play.")
         }
+        checkConnection()
         guard isActive, !isPreparing else { return }
         let time = position
         if isLive, Date().timeIntervalSince(clock) >= 15 {

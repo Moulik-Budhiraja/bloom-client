@@ -53,6 +53,41 @@ final class PlaybackTests: XCTestCase {
 
     private func ids(_ requests: [FakeServer.Request]) -> [String] { requests.compactMap { $0.json["ItemId"] as? String } }
 
+    func testWhenAFilmNeedsTheConnection() {
+        func needs(_ now: Bool, _ ahead: Double, left: Double = 5000, room: Double = 200) -> Bool { PlaybackManager.needsConnection(now, ahead: ahead, left: left, room: room) }
+        XCTAssertTrue(needs(false, 0), "it's only starting")
+        // It takes the connection when there's little left, and keeps it until there's plenty.
+        XCTAssertEqual([needs(false, 11), needs(false, 13), needs(true, 13), needs(true, 29), needs(true, 31)], [true, false, true, true, false])
+        // A 4K film on a phone, where not even half a minute fits in the memory.
+        XCTAssertEqual([needs(false, 6, room: 20), needs(false, 5, room: 20), needs(true, 11, room: 20), needs(true, 13, room: 20)], [false, true, true, false])
+        // Near the end there's nothing more to get.
+        XCTAssertFalse(needs(true, 5, left: 8))
+        XCTAssertFalse(needs(false, 0, left: 0))
+    }
+
+    /// Every download stood still for as long as a channel was on, because it never has much in store.
+    func testAChannelGivesTheConnectionBack() {
+        func needs(_ now: Bool, _ ahead: Double, _ most: Double) -> Bool { PlaybackManager.needsConnection(now, ahead: ahead, most: most) }
+        XCTAssertFalse(needs(true, 1, 1), "someone else is watching it already, so there's nothing but the present")
+        XCTAssertFalse(needs(true, -3000, 0), "a receiver that doesn't say how much it has")
+        // A download gets in its way. It takes the connection, and gives it back when it has caught up.
+        XCTAssertEqual([needs(false, 2, 6), needs(false, 1, 6), needs(true, 3, 6), needs(true, 4, 6)], [false, true, true, false])
+        XCTAssertEqual([needs(false, 5, 60), needs(true, 9, 60)], [false, false], "a few seconds are enough")
+    }
+
+    func testAFilmAsksForTheConnectionWhileItStarts() async throws {
+        let server = try server()
+        start(server)
+        var asked: [Bool] = []
+        manager.askForConnection = { if asked.last != $0 { asked.append($0) } }
+        manager.play([item("film-60")])
+        let hasEnough = await eventually { asked.count == 2 && self.manager.position > 0 }
+        XCTAssertTrue(hasEnough)
+        XCTAssertEqual(asked, [true, false], "all of it is there after a moment")
+        manager.stop()
+        XCTAssertEqual(asked.last, false)
+    }
+
     func testAnAlbumPlaysThroughAndIsReported() async throws {
         let server = try server()
         start(server)
@@ -309,6 +344,9 @@ final class PlaybackTests: XCTestCase {
         manager.play([item("episode-1"), item("episodeb-30")])
         let asked = await eventually(within: 20) { self.manager.asksStillWatching }
         XCTAssertTrue(asked)
+        // Nothing more comes until someone answers, so the downloads can go on.
+        let hasGiven = await eventually { !self.manager.needsConnection }
+        XCTAssertTrue(hasGiven)
         XCTAssertEqual(manager.index, 0)
         manager.togglePlay()
         let went = await eventually { self.manager.openedID == "episodeb-30" && !self.manager.asksStillWatching }
