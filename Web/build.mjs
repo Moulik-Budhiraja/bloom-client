@@ -67,7 +67,7 @@ export async function buildApp({ minify = true } = {}) {
   copyReaders(out + 'bloom/')
   // What index.html and the manifest ask for by a name that stays the same.
   cpSync(here('app/static/'), out + 'bloom/', { recursive: true })
-  cpSync(here('server/native.js'), out + 'bloom/native.js')
+  for (const name of ['front.js', 'native.js']) cpSync(here('server/' + name), out + 'bloom/' + name)
   const page = readFileSync(here('app/index.html'), 'utf8')
     .replaceAll('BLOOM.js', named('bloom-', '.js')).replaceAll('BLOOM.css', named('bloom-', '.css')).replaceAll('FONT.woff2', named('InstrumentSans-', '.woff2'))
   writeFileSync(out + 'index.html', page)
