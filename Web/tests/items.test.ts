@@ -51,3 +51,6 @@ test('a moment is found on the right sheet of small pictures', () => {
   assert.deepEqual(spot(info, 99999), { sheet: 2, place: 49 })
   assert.deepEqual(spot(info, -4), { sheet: 0, place: 0 })
 })
+test("a playlist of songs is opened, and isn't a song itself", () => {
+  assert.deepEqual([{ Type: 'Audio' }, { Type: 'AudioBook' }, { Type: 'Recording', MediaType: 'Audio' }, { Type: 'Playlist', MediaType: 'Audio', IsFolder: true }, { Type: 'Playlist', MediaType: 'Audio' }].map((one) => item.isAudio({ Id: 'x', ...one })), [true, true, true, false, false])
+})

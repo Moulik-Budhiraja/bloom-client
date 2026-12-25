@@ -114,6 +114,15 @@ export class Client {
   }
 
   items(query: Query, signal?: AbortSignal) { return this.get<ItemsResult>('/Items', { userId: this.userId, enableImageTypes: IMAGE_TYPES, fields: GRID_FIELDS, ...query }, signal) }
+  /** Finds items by their IDs. An address has room for about a hundred, so more are asked for in parts. What was found before a part failed is in `known` too. */
+  async byId(ids: string[], known = new Map<string, Item>()) {
+    const parts: string[][] = []
+    for (let i = 0; i < ids.length; i += 100) parts.push(ids.slice(i, i + 100))
+    const ask = async (): Promise<void> => { for (let part = parts.shift(); part; part = parts.shift()) for (const one of (await this.items({ ids: part.join() })).Items) known.set(one.Id, one) }
+    const failed = (await Promise.allSettled([1, 2, 3, 4].map(ask))).find((one) => one.status === 'rejected')
+    if (failed) throw failed.reason
+    return known
+  }
   item(id: string) { return this.get<Item>(`/Items/${id}`, { userId: this.userId }) }
   suggestions(types: string, limit = 30) { return this.list('/Items/Suggestions', { type: types, limit }) }
   similar(item: Item, limit = 16) { return this.list(`/Items/${item.Id}/Similar`, { limit, fields: GRID_FIELDS }) }

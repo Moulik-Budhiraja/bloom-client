@@ -1,11 +1,12 @@
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
 import type { Query } from '../api/client'
-import { isAudio, isPhoto, title } from '../api/item'
+import { title } from '../api/item'
 import type { Filters, Item } from '../api/types'
 import { client, current } from '../state/accounts'
-import { libraries, libraryChanged, newestFirst, playAll, show, showsBack } from '../state/app'
+import { playback } from '../player/playback'
+import { libraries, libraryChanged, newestFirst, playAll, playFrom, show, showsBack } from '../state/app'
 import { fetchLetters, fetchLibrary, kindOf, listKey, MUSIC_TABS, queryKey, shapeIn, shuffleAgain, sortsFor, typesOf, usualOptions, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
-import { PAGE, PagedItems } from '../state/paged'
+import { PagedItems } from '../state/paged'
 import { keyFor, revision, store, useIsActive, useLoaded, usePageTitle } from '../state/pages'
 import { filterCount, libraryOptions, optionsQuery, saveLibraryOptions, SORTS, withoutFilters, type LibraryOptions } from '../state/preferences'
 import { lookUp, memoryOf, remember } from '../state/router'
@@ -66,6 +67,7 @@ function Library({ library, fixed }: { library: Item; fixed?: Query }) {
   useEffect(() => { if (showsFilters || filterCount(options)) owner?.filters(fixed ? undefined : library.Id, types).then(setFilters, () => {}) }, [showsFilters, types])
 
   const shuffle = async () => {
+    playback.unlock()
     const isShows = kind === 'tvshows', asked: Query = { ...optionsQuery(options), ...(isShows ? { genres: null, tags: null, years: null, officialRatings: null } : {}), parentId: library.Id, recursive: true, includeItemTypes: isShows ? 'Episode' : isMusic ? 'Audio' : types ?? 'Video', limit: 200, sortBy: 'Random', sortOrder: undefined }
     const found = await owner?.items(asked).then((result) => result.Items, () => null)
     if (found?.length) playAll(found); else show("There's nothing to play here.")
@@ -93,19 +95,18 @@ function Library({ library, fixed }: { library: Item; fixed?: Query }) {
         : count == null && failure && <EmptyMessage text={failure} button="Try again" onClick={libraryChanged} />}
     </div>
   )
-  const near = (from: number, to: number) => { for (let at = Math.floor(from / PAGE) * PAGE; at < to; at += PAGE) list.need(at) }
-  const shape = shapeIn(query) ?? (items[0] ? shapeOf(items[0]) : 'poster'), context = () => list.loaded
+  const near = (from: number, to: number) => list.see(from, to), shape = shapeIn(query) ?? (items[0] ? shapeOf(items[0]) : 'poster')
   return (
     <>
       <PageScroll>
         <div class="inset-x">
           {top}
           {isMusic && tab === 'Songs'
-            ? count != null && <SongList count={count} item={(i) => items[i]} onRange={near} onPlay={(i) => { const songs = list.loaded; playAll(songs, Math.max(0, songs.indexOf(items[i]))) }} />
+            ? count != null && <SongList count={count} item={(i) => items[i]} onRange={near} onPlay={(i) => { playFrom(items[i], list) }} />
             // Empty places until it's known how many there are.
             : <CardGrid
                 key={tab} count={count ?? (failure ? 0 : 24)} width={cardWidth(shape)} shape={shape} onRange={near} goTo={goTo}
-                card={(i) => { const item = items[i]; return item ? { item, shape, plays: item.Type === 'MusicVideo' || item.Type === 'Video', context: isPhoto(item) || isAudio(item) ? context : undefined } : null }}
+                card={(i) => { const item = items[i]; return item ? { item, shape, plays: item.Type === 'MusicVideo' || item.Type === 'Video', list } : null }}
               />}
         </div>
       </PageScroll>

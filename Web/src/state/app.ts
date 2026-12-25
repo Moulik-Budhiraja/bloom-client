@@ -6,9 +6,10 @@ import { Socket, type Message } from '../api/socket'
 import { TICKS, type Item, type RemoteSession, type User, type UserData } from '../api/types'
 import { contents, sent } from '../player/queue'
 import { playback } from '../player/playback'
-import { sync } from '../player/syncplay'
+import { NEAR, sync } from '../player/syncplay'
 import { beforeSignOut, client, current, expire, openDashboard, returnToLast, showSignIn, update } from './accounts'
 import { settings } from './preferences'
+import type { PagedItems } from './paged'
 import { fetchAhead, revision, store } from './pages'
 import * as remembered from './remembered'
 import { showsMissing, suggestionsRequest, titlesRequest } from './requests'
@@ -97,10 +98,17 @@ export const book = signal<Item | null>(null)
 export const trailer = signal<string | null>(null)
 export const isCovered = computed(() => playback.showsPlayer.value || !!photo.value || !!book.value || !!trailer.value)
 
-export function showPhoto(items: Item[], item: Item) {
-  const photos = items.filter(isPhoto)
+/** Shows a photo among others. The rest of a long list comes in around it once it's there. */
+export function showPhoto(items: Item[], item: Item, rest?: Promise<Item[]>) {
+  const found = items.filter(isPhoto), photos = found.length ? found : [item]
   if (!photo.value) addLayer('photo', () => { photo.value = null })
-  photo.value = { items: photos.length ? photos : [item], index: Math.max(0, photos.findIndex((one) => one.Id === item.Id)) }
+  photo.value = { items: photos, index: Math.max(0, photos.findIndex((one) => one.Id === item.Id)) }
+  rest?.then((all) => {
+    const now = photo.value
+    if (now?.items !== photos) return
+    const every = all.filter(isPhoto), index = every.findIndex((one) => one.Id === now.items[now.index].Id)
+    if (index >= 0) photo.value = { items: every, index }
+  }, () => {})
 }
 export function closePhoto() { photo.value = null; dropLayer('photo') }
 export function openBook(item: Item) { if (!book.value) addLayer('book', () => { book.value = null }); book.value = item }
@@ -120,7 +128,10 @@ effect(() => {
 // MARK: Playing
 
 export interface PlayOptions { from?: number; source?: string; shuffled?: boolean }
+/** Goes up with everything that's started, so that what took longer to find doesn't come after it. */
+let starts = 0
 export function play(item: Item, options: PlayOptions = {}) {
+  starts++
   if (isBook(item) && item.Type !== 'AudioBook') return openBook(item)
   if (isPhoto(item)) return showPhoto([item], item)
   if (devices.target.value) return devices.play(item, options)
@@ -128,8 +139,21 @@ export function play(item: Item, options: PlayOptions = {}) {
 }
 export function playAll(items: Item[], index = 0, shuffled = false) {
   if (!items.length) return
+  starts++
   if (devices.target.value) return devices.send(items, index, 0)
   playback.playList(items, index, { shuffled })
+}
+/** Plays the songs of a page's list from one of them on. All of them go into the queue, also those that were never scrolled to. */
+export async function playFrom(item: Item, list: PagedItems) {
+  const mine = ++starts, owner = client.value, isSent = !!devices.target.value || sync.isActive.value
+  if (isSent) {
+    // They get no more than what's near.
+    playback.unlock()
+    await list.needNear(item, NEAR.before, NEAR.after)
+    if (mine !== starts || owner !== client.value) return
+  }
+  const songs = list.around(item).filter(isAudio), at = Math.max(0, songs.findIndex((one) => one.Id === item.Id))
+  if (isSent || list.isWhole) playAll(songs, at); else playback.playList(songs, at, { rest: list.all().then((all) => all.filter(isAudio)) })
 }
 
 // MARK: Watched and favourite
@@ -224,7 +248,7 @@ export function actionsFor(item: Item, { onPage = false, plays = false, extra = 
     add('Add to queue', async () => playback.addToQueue(await inside(item)))
   }
   if (['Audio', 'MusicAlbum', 'MusicArtist', 'MusicGenre'].includes(item.Type ?? '') || (item.Type === 'Playlist' && item.MediaType === 'Audio')) {
-    add('Instant mix', async () => { const mix = await client.value?.instantMix(item).catch(() => null); if (mix?.length) playAll(mix); else show("There's nothing to mix.") })
+    add('Instant mix', async () => { playback.unlock(); const mix = await client.value?.instantMix(item).catch(() => null); if (mix?.length) playAll(mix); else show("There's nothing to mix.") })
   }
   if (!onPage && (isMedia || isBook(item)) && MARKABLE(item)) {
     const played = isPlayed(item)
@@ -539,8 +563,9 @@ function handle({ type, data }: Message) {
 export async function startFrom(request: { ItemIds?: string[]; StartPositionTicks?: number; PlayCommand?: string; StartIndex?: number }) {
   const ids = request?.ItemIds ?? []
   if (!ids.length || !client.value) return
-  const found = await client.value.items({ ids: ids.slice(0, 100).join() }).then((all) => all.Items, () => [])
-  const items = ids.flatMap((id) => found.find((item) => item.Id === id) ?? [])
+  const known = new Map<string, Item>()
+  await client.value.byId([...new Set(ids)], known).catch(() => {})
+  const items = ids.flatMap((id) => known.get(id) ?? [])
   if (!items.length) return
   // Pictures and books have viewers of their own, and can't wait in the queue.
   const isLookedAt = (item: Item) => isPhoto(item) || (isBook(item) && item.Type !== 'AudioBook'), playable = items.filter((item) => !isLookedAt(item))

@@ -3,7 +3,8 @@ import { useRef } from 'preact/hooks'
 import { isAudio, isChannel, isPhoto, subtitle as subtitleOf, title as titleOf } from '../api/item'
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
-import { actionsFor, isPlayed, open, play, playAll, progressOf, selection, selectionActions, showPhoto, toggleSelection, type Action } from '../state/app'
+import { actionsFor, isPlayed, open, play, playAll, playFrom, progressOf, selection, selectionActions, showPhoto, toggleSelection, type Action } from '../state/app'
+import type { PagedItems } from '../state/paged'
 import { prefetch } from '../state/requests'
 import { settings } from '../state/preferences'
 import { hashOf as addressOf, routeOf } from '../state/router'
@@ -24,6 +25,8 @@ export interface CardProps {
   plays?: boolean
   /** What it's among, for photos and songs that lead on to the next one. */
   context?: () => Item[]
+  /** The same for a page's list, which may not all be here yet. */
+  list?: PagedItems
   action?: () => void
   /** Told when it's opened or played, before that happens. */
   opened?: () => void
@@ -70,8 +73,8 @@ export function Card(card: CardProps) {
   const name = card.title ?? (isSeason ? item.SeriesName! : titleOf(item)), second = card.subtitle ?? (isSeason ? titleOf(item) : subtitleOf(item))
   const isChosen = selection.value.some((one) => one.Id === item.Id), isSelecting = hasMenu && selection.value.length > 0
   const showsName = card.isNamed || look.showsNames || shape !== 'poster' || card.overview != null
-  const isWatched = look.showsWatchedMarks && isPlayed(item) && !isAudio(item) && item.Type !== 'MusicAlbum' && item.Type !== 'MusicArtist'
-  const progress = isAudio(item) ? null : progressOf(item)
+  const isMusic = isAudio(item) || item.MediaType === 'Audio', isWatched = look.showsWatchedMarks && isPlayed(item) && !isMusic && item.Type !== 'MusicAlbum' && item.Type !== 'MusicArtist'
+  const progress = isMusic ? null : progressOf(item)
   const { swallow, ...holds } = useItemMenu((x, y) => openItemMenu(item, x, y, { plays: card.plays && !card.isCurrent, extra: card.extra }), hasMenu)
 
   const tap = (isPicture: boolean) => (event: JSX.TargetedMouseEvent<HTMLElement>) => {
@@ -85,7 +88,8 @@ export function Card(card: CardProps) {
     card.opened?.()
     if (isPicture && card.action) return card.action()
     if (isPicture && card.plays) return play(item)
-    if (isPhoto(item)) return showPhoto(card.context?.() ?? [], item)
+    if (isPhoto(item)) return showPhoto(card.list?.loaded ?? card.context?.() ?? [], item, card.list?.all())
+    if (isAudio(item) && card.list) return void playFrom(item, card.list)
     const context = isAudio(item) ? card.context?.() ?? [] : []
     if (context.length) return playAll(context, Math.max(0, context.findIndex((one) => one.Id === item.Id)))
     if (item.Type === 'Video' && item.ExtraType) return play(item)
