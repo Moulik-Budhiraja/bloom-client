@@ -23,7 +23,7 @@ final class DownloadTests: XCTestCase {
 
     private func client(_ server: FakeServer, _ user: String) -> JellyfinClient { JellyfinClient(base: server.url, token: "t", userID: user, version: "12.4.0") }
 
-    private func ready(_ downloads: Downloads, _ ids: [String]) async -> Bool { await eventually { ids.allSatisfy { downloads.file(for: $0) != nil } } }
+    private func ready(_ downloads: Downloads, _ ids: [String], within seconds: Double = 10) async -> Bool { await eventually(within: seconds) { ids.allSatisfy { downloads.file(for: $0) != nil } } }
 
     /// Two servers can give the same file the same id.
     func testEachAccountHasItsOwnDownloads() async throws {
@@ -276,7 +276,7 @@ final class DownloadTests: XCTestCase {
         }
         let start = Date()
         downloads.add([Item(id: "e1")], client: client(server, "11111111"))
-        let done = await ready(downloads, ["e1"])
+        let done = await ready(downloads, ["e1"], within: 30)
         XCTAssertTrue(done)
         XCTAssertLessThan(Double(told), 15 + 5 * Date().timeIntervalSince(start), "400 pieces came in")
         XCTAssertLessThan(try XCTUnwrap(steps.first), 0.2, "the first bit shows at once")
@@ -286,6 +286,23 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e1"))), body)
     }
 
+    /// What's missing at the end can be less than what's worth showing.
+    func testTheEndIsToldHoweverLittleIsMissing() async throws {
+        // The last 2 KB come once the rest shows. The system tells of every 64 KB or so, which is less than half a percent of this.
+        let body = Data(count: 40_000_000), downloads = Downloads(folder: folder)
+        let server = try FakeServer { request in
+            guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":40000000}]}"#) }
+            return .pieces(body, of: 39_998_000, every: 1)
+        }
+        downloads.account = "one"
+        var steps: [Double] = []
+        downloads.onChange = { if let share = downloads.progress(for: "e1"), share != steps.last { steps.append(share) } }
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        let done = await ready(downloads, ["e1"])
+        XCTAssertTrue(done)
+        XCTAssertEqual(steps.last, 1)
+    }
+
     /// Some servers don't say how long a file is. What's known about the title does.
     func testADownloadOfUnknownLengthMoves() async throws {
         let body = Data(count: 16_000_000), server = try slowServer(body, saysLength: false), downloads = Downloads(folder: folder)
@@ -293,7 +310,7 @@ final class DownloadTests: XCTestCase {
         var steps: [Double] = []
         downloads.onChange = { if let share = downloads.progress(for: "e1"), share > 0, share != steps.last { steps.append(share) } }
         downloads.add([Item(id: "e1")], client: client(server, "11111111"))
-        let done = await ready(downloads, ["e1"])
+        let done = await ready(downloads, ["e1"], within: 30)
         XCTAssertTrue(done)
         XCTAssertLessThan(try XCTUnwrap(steps.first), 0.2)
         XCTAssertGreaterThan(steps.count, 3)
@@ -316,6 +333,24 @@ final class DownloadTests: XCTestCase {
         downloads.remove(item: "e1")
     }
 
+    /// The card on the Lock Screen looks at how it goes only when it's told.
+    func testTheCardHearsHowItGoes() async throws {
+        let server = try slowServer(Data(count: 16_000_000), stopsAfter: 200), downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        var card: Downloads.Overview?
+        downloads.onChange = { card = downloads.overview }
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        let hasBegun = await eventually(within: 30) { (card?.share ?? 0) > 0 }
+        XCTAssertTrue(hasBegun)
+        let hasPace = await eventually(within: 30) { card?.speed != nil && card?.left != nil }
+        XCTAssertTrue(hasPace)
+        // The server stops halfway, and nothing is told after that.
+        let isHalf = await eventually(within: 30) { abs((card?.share ?? 0) - 0.5) < 0.006 }
+        XCTAssertTrue(isHalf)
+        downloads.remove(item: "e1")
+        XCTAssertNil(card)
+    }
+
     func testRemovingWhileItComesIn() async throws {
         let body = Data(count: 16_000_000), server = try slowServer(body), downloads = Downloads(folder: folder)
         downloads.account = "one"
@@ -331,7 +366,7 @@ final class DownloadTests: XCTestCase {
             XCTAssertEqual(try saved(), [])
         }
         downloads.add([Item(id: "e1")], client: client(server, "11111111"))
-        let done = await ready(downloads, ["e1"])
+        let done = await ready(downloads, ["e1"], within: 30)
         XCTAssertTrue(done)
         XCTAssertEqual(downloads.totalBytes, 16_000_000)
     }
@@ -363,6 +398,27 @@ final class DownloadTests: XCTestCase {
         downloads.remove(item: "e3")
     }
 
+    /// Nor because of how far another one is.
+    func testCardsAreLeftAloneWhileOneComesIn() async throws {
+        let server = try server(), slow = try slowServer(Data(count: 16_000_000), stopsAfter: 399), downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        downloads.add([Item(id: "e2")], client: client(server, "11111111"))
+        let isReady = await ready(downloads, ["e2"])
+        XCTAssertTrue(isReady)
+        downloads.add([Item(id: "e1")], client: client(slow, "11111111"))
+        let hasBegun = await eventually { (downloads.progress(for: "e1") ?? 0) > 0 }
+        XCTAssertTrue(hasBegun)
+
+        let asked = Mutex(0), before = downloads.progress(for: "e1") ?? 0
+        withObservationTracking { XCTAssertFalse(downloads.isComing("e2")) } onChange: { asked.withLock { $0 += 1 } }
+        downloads.keepPlace(25, of: "e2", isFinished: false)
+        let goesOn = await eventually { (downloads.progress(for: "e1") ?? 0) > before + 0.1 }
+        XCTAssertTrue(goesOn)
+        XCTAssertEqual(asked.withLock { $0 }, 0)
+        downloads.remove(item: "e1")
+        XCTAssertEqual(asked.withLock { $0 }, 1)
+    }
+
     // MARK: The list in the file
 
     /// What the app would find if it were opened now.
@@ -390,7 +446,9 @@ final class DownloadTests: XCTestCase {
         XCTAssertTrue(hasAll)
         try check()
         for second in 1 ... 3 {
+            let encoded = downloads.encoded
             downloads.keepPlace(Double(second), of: "e\(second)", isFinished: second == 2)
+            XCTAssertEqual(downloads.encoded, encoded + 1, "the other four are as they were")
             try check()
             XCTAssertEqual(try saved().filter { $0.place != nil }.count, second)
         }

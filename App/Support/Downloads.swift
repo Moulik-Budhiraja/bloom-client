@@ -97,6 +97,8 @@ final class Downloads {
     @ObservationIgnored let folder: URL
     /// What each one looks like in the file, and what it was like then.
     @ObservationIgnored private var written: [String: (entry: Entry, data: Data)] = [:]
+    /// How many were put into JSON so far, for the tests.
+    @ObservationIgnored private(set) var encoded = 0
 
     init(folder: URL? = nil) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -531,9 +533,9 @@ final class Downloads {
         let size = total > 0 ? total : all[index].bytes
         if total > 0, all[index].bytes != total { all[index].bytes = total }
         let value = size > 0 ? min(1, Double(done) / Double(size)) : 0
-        // The first bit counts however small it is, because until then it seems to wait.
+        // The first bit counts however small it is, because until then it seems to wait. So does the last.
         let shown = running[id] ?? 0
-        if abs(value - shown) > 0.005 || (shown == 0 && value > 0) { running[id] = value }
+        if abs(value - shown) > 0.005 || (shown == 0 && value > 0) || (value == 1 && shown < 1) { running[id] = value }
         changed()
     }
 
@@ -691,7 +693,7 @@ final class Downloads {
         var list = Data("[".utf8), parts: [String: (entry: Entry, data: Data)] = [:]
         for entry in all {
             let old = written[entry.id]
-            guard let data = old?.entry == entry ? old?.data : try? JSONEncoder().encode(entry) else { return }
+            guard let data = old?.entry == entry ? old?.data : encode(entry) else { return }
             if !parts.isEmpty { list.append(UInt8(ascii: ",")) }
             list.append(data)
             parts[entry.id] = (entry, data)
@@ -699,6 +701,11 @@ final class Downloads {
         written = parts
         list.append(UInt8(ascii: "]"))
         try? list.write(to: folder.appending(path: "downloads.json"), options: .atomic)
+    }
+
+    private func encode(_ entry: Entry) -> Data? {
+        encoded += 1
+        return try? JSONEncoder().encode(entry)
     }
 
     @MainActor private final class Watcher: NSObject, URLSessionDownloadDelegate {
