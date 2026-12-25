@@ -35,9 +35,71 @@ export function* inside(bytes, from, to) {
     at = one.start + one.size
   }
 }
-const number = (bytes, e) => { let n = 0; for (let i = 0; i < e.size; i++) n = n * 256 + bytes[e.start + i]; return n }
+const number = (bytes, e) => numberAt(bytes, e.start, e.size)
 const words = (bytes) => new TextDecoder('utf-8').decode(bytes)
 const join = (a, b) => { const all = new Uint8Array(a.length + b.length); all.set(a); all.set(b, a.length); return all }
+
+// The index of a film with thirty tracks has 40,000 entries. Making something for each takes older sets most of a second, so what goes through them only works with numbers.
+
+/** How much is in the element whose size is written here. It starts at `begin`. */
+function sizeAt(bytes, at) {
+  const lead = bytes[at]
+  let length = 1
+  while (length < 8 && !(lead & (0x80 >> (length - 1)))) length++
+  let size = lead & (0xff >> length)
+  for (let i = 1; i < length; i++) size = size * 256 + bytes[at + i]
+  begin = at + length
+  return size
+}
+let begin = 0
+function numberAt(bytes, at, size) { let n = 0; for (let i = 0; i < size; i++) n = n * 256 + bytes[at + i]; return n }
+/** Where the first entry begins in a piece from the middle of the index: there three follow each other. */
+function firstCue(bytes) {
+  for (let i = 0; i < bytes.length; i++) {
+    let at = i, count = 0
+    while (count < 3 && bytes[at] === ID.cue) { const size = sizeAt(bytes, at + 1); if (bytes[begin] !== ID.cueTime) break; at = begin + size; count++ }
+    if (count === 3) return i
+  }
+  return -1
+}
+/** Goes through the entries from a place on. Gives where the subtitles of one track are, as `{ time, duration, cluster, relative }`, the times of the first and the last entry, and where the last whole one ends. */
+function scan(bytes, at, wanted, tick) {
+  const cues = []
+  let first = Infinity, last = 0, one = 0, isShared = false, isMixed = false, isEnd = false
+  while (at < bytes.length) {
+    const isCue = bytes[at] === ID.cue
+    // There can be empty room between them, or a checksum.
+    if (!isCue && bytes[at] !== 0xec && bytes[at] !== 0xbf) { isEnd = true; break }
+    const size = sizeAt(bytes, at + 1), end = begin + size
+    if (!(end <= bytes.length)) break
+    let time = 0
+    for (let i = begin; isCue && i < end;) {
+      const id = bytes[i], length = sizeAt(bytes, i + 1), start = begin
+      if (id === ID.cueTime) {
+        time = numberAt(bytes, start, length) * tick
+        if (time < last - 5) isMixed = true
+        first = Math.min(first, time); last = Math.max(last, time)
+      }
+      if (id === ID.cueTrack) {
+        let track = 0, cluster = -1, relative = -1, duration = 0
+        for (let k = start; k < start + length;) {
+          const name = bytes[k], n = sizeAt(bytes, k + (name < 0x80 ? 2 : 1)), from = begin
+          if (name === ID.cueTrackNumber) { track = numberAt(bytes, from, n); if (one && track !== one) isShared = true; one = track; if (track !== wanted) break }
+          if (name === ID.cueCluster) cluster = numberAt(bytes, from, n)
+          if (name === ID.cueRelative) relative = numberAt(bytes, from, n)
+          if (name === ID.cueDuration) duration = numberAt(bytes, from, n) * tick
+          k = from + n
+        }
+        if (track === wanted && cluster >= 0 && relative >= 0) cues.push({ time, duration, cluster, relative })
+      }
+      i = start + length
+    }
+    at = end
+  }
+  return { cues, first, last, to: at, isShared, isMixed, isEnd }
+}
+/** How much of a long index is fetched at a time. */
+const PIECE = 131072
 
 /** The server couldn't be reached, or has trouble of its own and says so with a `status`. That's no word about what's in the file. */
 export class Away extends Error { constructor(status) { super('The server can’t answer now'); this.status = status } }
@@ -49,11 +111,12 @@ const within = (ms, promise) => new Promise((resolve, reject) => {
 
 export class FileSubtitles {
   constructor(session, stream) {
+    this.session = session
     this.url = fileURL(app.client, session.item, session.source)
     // The number of the track among all the file's tracks. Files of subtitles next to the video come before or after them.
     this.place = session.source.MediaStreams.filter((x) => !x.IsExternal).findIndex((x) => x.Index === stream.Index)
-    this.lines = []
-    this.pages = []
+    // What the index has for this track around the moment being watched. Once it's read, there's a `line` or a `page` with it.
+    this.cues = []
     this.size = 0
     this.stops = new Set()
     this.isOpen = true
@@ -75,7 +138,7 @@ export class FileSubtitles {
     } catch (e) { if (stop) stop.abort(); throw e } finally { this.stops.delete(stop) }
   }
   /** Everything in one of the big parts at the start or the end of the file. `known` is the start of it, which often has the part already. */
-  async part(at, id, known) {
+  async whole(at, id, known) {
     // The index is the last thing in most files. Then it's fetched in one go.
     const left = this.size - at
     let bytes = at + 16 < known.length ? known.subarray(at) : await this.fetch(at, left > 0 && left < 4000000 ? left : 65536)
@@ -85,36 +148,84 @@ export class FileSubtitles {
     return { bytes, from: head.start, to: head.start + head.size }
   }
 
-  /** Reads the index, once. Says whether this track is in it. */
-  open() { if (!this.opened) this.opened = this.look(); return this.opened }
-  async look() {
+  /** What there is to know about the file itself: its tracks, and where the index is. */
+  async start() {
     const bytes = await this.fetch(0, 65536), places = {}
     let scale = 1000000, segment = null
     for (const e of inside(bytes, 0, bytes.length)) if (e.id === ID.segment) { segment = e; break }
-    if (!segment) return false
-    this.base = segment.start
-    for (const e of inside(bytes, segment.start, bytes.length)) {
+    if (!segment) return null
+    const base = segment.start
+    for (const e of inside(bytes, base, bytes.length)) {
       if (!places[e.id]) places[e.id] = e.start - e.head
       if (e.id === ID.cluster) break
       if (e.id !== ID.seekHead || e.start + e.size > bytes.length) continue
       for (const seek of inside(bytes, e.start, e.start + e.size)) {
         let id = 0, position = -1
         for (const x of inside(bytes, seek.start, seek.start + seek.size)) { if (x.id === ID.seekID) id = number(bytes, x); if (x.id === ID.seekPosition) position = number(bytes, x) }
-        if (position >= 0 && !places[id]) places[id] = this.base + position
+        if (position >= 0 && !places[id]) places[id] = base + position
       }
     }
-    if (!places[ID.tracks] || !places[ID.cues]) return false
-    if (places[ID.info]) { const info = await this.part(places[ID.info], ID.info, bytes); for (const x of inside(info.bytes, info.from, info.to)) if (x.id === ID.scale) scale = number(info.bytes, x) }
-    this.tick = scale / 1e9
-    const tracks = await this.part(places[ID.tracks], ID.tracks, bytes), list = Array.from(inside(tracks.bytes, tracks.from, tracks.to)).filter((x) => x.id === ID.track).map((x) => this.track(tracks.bytes, x))
-    const track = list[this.place]
+    if (!places[ID.tracks] || !places[ID.cues]) return null
+    if (places[ID.info]) { const info = await this.whole(places[ID.info], ID.info, bytes); for (const x of inside(info.bytes, info.from, info.to)) if (x.id === ID.scale) scale = number(info.bytes, x) }
+    const list = await this.whole(places[ID.tracks], ID.tracks, bytes), tracks = Array.from(inside(list.bytes, list.from, list.to)).filter((x) => x.id === ID.track).map((x) => this.track(list.bytes, x))
+    // The index ends no later than where the next part begins, or the file ends.
+    const from = places[ID.cues], head = element(bytes, from), to = head ? head.start + head.size : Object.keys(places).reduce((end, id) => (places[id] > from ? Math.min(end, places[id]) : end), this.size)
+    return { base, tick: scale / 1e9, tracks, from, to }
+  }
+
+  /** Reads the start of the file and the index around a moment, once. Says whether this kind of track can be read. */
+  look(time) { if (!this.looked) this.looked = this.find(time); return this.looked }
+  async find(time) {
+    const { session } = this
+    // Another track of the same film needs neither again.
+    const file = this.file = session.file || (session.file = await this.start())
+    if (!file) return false
+    const track = file.tracks[this.place]
     if (!track || track.type !== 17 || track.isEncrypted) return false
     this.info = track
     if (/^S_HDMV\/PGS/.test(track.codec)) this.isPictures = true
     else if (!/^S_TEXT\/(UTF8|ASS|SSA)|^S_ASS|^S_SSA/.test(track.codec)) return false
-    const cues = await this.part(places[ID.cues], ID.cues, bytes)
-    this.cues = await this.index(cues, track.number)
+    this.part = session.part
+    if (this.part) this.part.pieces.forEach((x) => this.add(scan(x, 0, track.number, file.tick).cues))
+    await this.reach(time)
+    return true
+  }
+  /** Says whether this track is in the index. */
+  async open(time) {
+    if (!(await this.look(time))) return false
+    // It may only have the odd line, or not be there at all.
+    if (!this.cues.length && !this.part.isAll) await this.all()
     return this.cues.length > 0 && this.isOpen
+  }
+
+  /** Gets the index around a moment. It's in the order of time and has all tracks, so of a long one a piece or two will do. */
+  async reach(time) {
+    const { file } = this, from = Math.max(0, time - 30), room = file.to - file.from - PIECE, { length } = this.session
+    let at = from / length * (room + PIECE) - PIECE / 4
+    for (let tries = 0; tries < 6 && !this.covers(from, time + 90); tries++) {
+      if (!length || room < PIECE || room > 40000000 || file.isMixed) return this.all()
+      const old = this.covers(from, from) ? this.part : null, start = old ? old.end : Math.round(file.from + Math.max(0, Math.min(room, at)))
+      const bytes = await this.fetch(start, Math.min(PIECE, file.to - start)), skip = old ? 0 : firstCue(bytes), found = scan(bytes, Math.max(0, skip), this.info.number, file.tick)
+      if (skip < 0 || found.to === skip || found.isMixed || (old ? found.first < old.last - 5 : !found.isShared)) { file.isMixed = true; continue }
+      const piece = bytes.subarray(skip, found.to), rate = piece.length / (found.last - found.first || 1)
+      this.add(found.cues, !old)
+      this.part = this.session.part = { pieces: old ? old.pieces.concat([piece]) : [piece], first: old ? old.first : start + skip < file.from + 32 ? 0 : found.first, last: found.isEnd || start + found.to >= file.to ? Infinity : found.last, end: start + found.to }
+      // More is said in some parts of a film than in others.
+      at = start - file.from - PIECE / 4 + (from > found.last ? PIECE + (from - found.last) * rate : (from - found.first) * rate)
+    }
+    if (!this.covers(from, time + 90)) await this.all()
+  }
+  async all() {
+    const { bytes, from, to } = await this.whole(this.file.from, ID.cues, []), piece = bytes.subarray(from, to)
+    this.add(scan(piece, 0, this.info.number, this.file.tick).cues, true)
+    this.part = this.session.part = { pieces: [piece], first: 0, last: Infinity, isAll: true }
+  }
+  covers(from, to) { return !!this.part && this.part.first <= from && this.part.last >= to }
+  /** Puts in where more subtitles are, or with `isNew` where all of them are. Those that have been read stay as they are, so nothing goes from the screen. */
+  add(cues, isNew) {
+    const place = (x) => `${x.cluster} ${x.relative}`, read = {}
+    if (isNew) { for (const x of this.cues) if (x.isDone) read[place(x)] = x; this.cues = [] }
+    this.cues = this.cues.concat(cues.map((x) => read[place(x)] || x)).sort((a, b) => a.time - b.time)
   }
 
   track(bytes, e) {
@@ -138,106 +249,87 @@ export class FileSubtitles {
     return info
   }
 
-  /** Where each of a track's subtitles is: `{ time, duration, cluster, relative }`. */
-  async index({ bytes, from, to }, wanted) {
-    const list = []
-    let count = 0, began = Date.now()
-    for (const cue of inside(bytes, from, to)) {
-      // With many tracks this takes older sets a second or more, so buttons pressed meanwhile are heard in between.
-      if (++count % 200 === 0 && Date.now() - began > 40) { await new Promise((resolve) => setTimeout(resolve, 0)); if (!this.isOpen) return []; began = Date.now() }
-      if (cue.id !== ID.cue) continue
-      let time = 0
-      for (const x of inside(bytes, cue.start, cue.start + cue.size)) {
-        if (x.id === ID.cueTime) time = number(bytes, x) * this.tick
-        if (x.id !== ID.cueTrack) continue
-        const found = { time, duration: 0, cluster: -1, relative: -1 }
-        let track = 0
-        for (const y of inside(bytes, x.start, x.start + x.size)) {
-          if (y.id === ID.cueTrackNumber) track = number(bytes, y)
-          if (y.id === ID.cueCluster) found.cluster = number(bytes, y)
-          if (y.id === ID.cueRelative) found.relative = number(bytes, y)
-          if (y.id === ID.cueDuration) found.duration = number(bytes, y) * this.tick
-        }
-        if (track === wanted && found.cluster >= 0 && found.relative >= 0) list.push(found)
-      }
-    }
-    return list.sort((a, b) => a.time - b.time)
-  }
-
   /** Fetches what's shown from a bit before a moment until a minute and a half after it. */
   near(time) {
+    this.wanted = time
     if (this.isBusy || !this.isOpen || Date.now() < this.restsUntil) return
-    // Pictures build on each other, so they start further back.
-    const back = this.isPictures ? 20 : 12
+    if (!this.covers(Math.max(0, time - 30), time + 90) && !(Date.now() < this.reachesAfter)) {
+      this.isBusy = true
+      // Whatever went wrong, it's asked for again: in a second without a line, and otherwise in ten, with what's known already until then. By now the film may be somewhere else.
+      this.reach(time).catch((e) => { if (e instanceof Away) this.restsUntil = Date.now() + 1000; else this.reachesAfter = Date.now() + 10000 }).then(() => { this.isBusy = false; this.near(this.wanted) })
+      return
+    }
+    if (!this.covers(time, time)) return
+    // Pictures can build on the ones before, back to one that stands by itself.
+    const now = this.last(time), from = this.isPictures ? (now < 0 ? time : this.cues[this.first(now)].time) : time - 12
     // What's on screen now comes first, and then the nearest.
-    const last = this.cues.filter((x) => x.time <= time).pop(), away = (x) => (x === last || (x.time <= time && x.time + x.duration > time) ? 0 : Math.abs(x.time - time)), batch = this.cues.filter((x) => !x.isDone && x.time >= time - back && x.time <= time + 90).sort((a, b) => away(a) - away(b)).slice(0, 6)
+    const isOn = (x) => x.time <= time && (x === this.cues[now] || this.isPictures || x.time + x.duration > time), away = (x) => (isOn(x) ? 0 : Math.abs(x.time - time)), batch = this.cues.filter((x) => !x.isDone && x.time >= from && x.time <= time + 90).sort((a, b) => away(a) - away(b)).slice(0, 6)
     if (!batch.length) return
     this.isBusy = true
-    Promise.all(batch.map((cue) => this.read(cue).then(() => { cue.isDone = true }, (e) => {
+    Promise.all(batch.map((cue) => this.read(cue, cue.time <= time).then(() => { cue.isDone = true }, (e) => {
       // Without a line it's asked for again in a second, and in ten when the server says there's no such file. What's wrong in the file stays wrong.
       if (e instanceof Away) this.restsUntil = Date.now() + 1000
       else if (e.status) this.restsUntil = Date.now() + 10000
       else { cue.misses = (cue.misses || 0) + 1; if (cue.misses > 2) cue.isDone = true }
     }))).then(() => {
       this.isBusy = false
-      if (!this.isPictures) this.keep(time - 300, Infinity)
+      // Only what's near is kept. The rest is fetched again when someone goes back to it.
+      for (const cue of this.cues) if (cue.isDone && (cue.time < Math.min(from, time - 300) || cue.time > time + 300)) { cue.isDone = false; cue.line = cue.page = null }
     })
   }
-  /** Only what's near is kept. The rest is fetched again when someone goes back to it. */
-  keep(from, to) {
-    this.lines = this.lines.filter((x) => x.start > from && x.start < to)
-    this.pages = this.pages.filter((x) => x.time > from && x.time < to)
-    for (const cue of this.cues) if (cue.time <= from || cue.time >= to) cue.isDone = false
-  }
+  /** The place of the last one that began by a moment, or -1. */
+  last(time) { let i = this.cues.length - 1; while (i >= 0 && this.cues[i].time > time) i--; return i }
+  /** The place of the page that the one at `i` builds on, as far as they've been read. */
+  first(i) { while (i > 0 && this.cues[i].page && !PGS.isStart(this.cues[i].page)) i--; return i }
 
-  async read(cue) {
-    const at = this.base + cue.cluster
-    this.heads = this.heads || {}
-    if (!this.heads[cue.cluster]) {
-      this.heads[cue.cluster] = this.fetch(at, 64).then((bytes) => { const head = element(bytes, 0); if (!head || head.id !== ID.cluster) throw new Error('Not a cluster'); return head.head })
-      this.heads[cue.cluster].catch(() => { delete this.heads[cue.cluster] })
-    }
-    const start = at + (await this.heads[cue.cluster]) + cue.relative
-    let bytes = await this.fetch(start, this.isPictures ? 49152 : 2048)
-    const outer = element(bytes, 0)
-    if (!outer || (outer.id !== ID.group && outer.id !== ID.simpleBlock)) throw new Error('Not a block')
-    if (outer.start + outer.size > bytes.length) bytes = await this.fetch(start, outer.start + outer.size)
+  /** `isDue` is for what's on screen already. */
+  async read(cue, isDue) {
+    // The index doesn't say how long the head of a cluster is, but it's 5 to 12 bytes. So the block begins at one of the first eight places in what comes.
+    const cluster = this.file.base + cue.cluster, at = cluster + cue.relative + 5
+    // Half of the pages only clear the screen, which takes a few bytes.
+    let bytes = await this.fetch(at, this.isPictures && isDue ? 49152 : 2048)
+    const places = [0, 1, 2, 3, 4, 5, 6, 7].filter((x) => this.isBlock(bytes, x))
+    if (!places.length) throw new Error('Not a block')
+    // Now and then what's before it looks like one too. Then the cluster has to say.
+    const start = places.length > 1 ? element(await this.fetch(cluster, 64), 0).head - 5 : places[0]
+    const outer = element(bytes, start), end = outer.start + outer.size
+    if (end > bytes.length) bytes = join(bytes, await this.fetch(at + bytes.length, end - bytes.length))
     let block = outer, duration = cue.duration
-    if (outer.id === ID.group) for (const x of inside(bytes, outer.start, outer.start + outer.size)) { if (x.id === ID.block) block = x; if (x.id === ID.duration) duration = number(bytes, x) * this.tick }
+    if (outer.id === ID.group) for (const x of inside(bytes, outer.start, end)) { if (x.id === ID.block) block = x; if (x.id === ID.duration) duration = number(bytes, x) * this.file.tick }
     // The number of the track, the time and the flags come first.
-    let head = 1
-    while (!(bytes[block.start] & (0x80 >> (head - 1)))) head++
-    let data = bytes.subarray(block.start + head + 3, block.start + block.size)
+    sizeAt(bytes, block.start)
+    let data = bytes.subarray(begin + 3, block.start + block.size)
     if (this.info.isZipped) data = unzlibSync(data)
     else if (this.info.prefix) data = join(this.info.prefix, data)
-    if (!this.isOpen) return
-    if (this.isPictures) { this.pages.push({ time: cue.time, data }); this.pages.sort((a, b) => a.time - b.time); this.version = (this.version || 0) + 1; return }
+    if (this.isPictures) { cue.page = data.slice(); return }
     let line = words(data)
     // An ASS line has eight fields before its text.
     if (!/UTF8/.test(this.info.codec)) line = line.split(',').slice(8).join(',')
     const shown = clean(line)
-    if (shown) { this.lines.push({ start: cue.time, end: cue.time + (duration || 4), words: shown }); this.lines.sort((a, b) => a.start - b.start) }
+    if (shown) cue.line = { start: cue.time, end: cue.time + (duration || 4), words: shown }
+  }
+  /** Whether a block of this track begins here. */
+  isBlock(bytes, at) {
+    const outer = element(bytes, at), id = outer && outer.id === ID.group ? ID.block : ID.simpleBlock
+    if (!outer || (outer.id !== ID.group && outer.id !== id)) return false
+    // Subtitles are never put together with others in one block, which two of the flags would say.
+    for (const x of id === ID.block ? inside(bytes, outer.start, Math.min(bytes.length, outer.start + outer.size)) : [outer]) if (x.id === id) return sizeAt(bytes, x.start) === this.info.number && !(bytes[begin + 2] & 6)
+    return false
   }
 
-  /** The picture that belongs to a moment, or null. */
+  get lines() { return this.cues.filter((x) => x.line).map((x) => x.line) }
+  /** The picture that belongs to a moment, or null. That's also so while it's on its way. */
   pictureAt(time) {
-    let last = -1
-    for (let i = 0; i < this.pages.length && this.pages[i].time <= time; i++) last = i
-    if (last < 0) return null
-    const page = this.pages[last]
-    // What came before it may still be on its way.
-    if (page.picture !== undefined && page.version === this.version) return page.picture
-    let first = last
-    while (first > 0 && !PGS.isStart(this.pages[first].data)) first--
+    const last = this.covers(time, time) ? this.last(time) : -1, first = this.first(last)
+    if (last < 0 || !this.cues[first].page) return null
+    // It takes twenty times the room of its page, so only the one on screen is kept.
+    const { shown } = this
+    if (shown && shown.first === this.cues[first] && shown.last === this.cues[last]) return shown.picture
     const pgs = new PGS()
     let picture = null
-    for (let i = first; i <= last; i++) picture = pgs.read(this.pages[i].data)
-    page.version = this.version
-    if (page.picture === undefined || !same(page.picture, picture)) page.picture = picture
-    // What's on screen can be older than that, and so can what it builds on.
-    if (this.pages.length > 200) this.keep(Math.min(time - 110, this.pages[first].time - 1), time + 110)
-    return page.picture
+    for (let i = first; i <= last; i++) picture = pgs.read(this.cues[i].page)
+    this.shown = { first: this.cues[first], last: this.cues[last], picture }
+    return picture
   }
-  close() { this.isOpen = false; this.stops.forEach((x) => x.abort()); this.lines = []; this.pages = [] }
+  close() { this.isOpen = false; this.stops.forEach((x) => x.abort()); this.cues = []; this.shown = null }
 }
-const same = (a, b) => (!a && !b) || (!!a && !!b && a.parts.length === b.parts.length && a.parts.every((x, i) => x.x === b.parts[i].x && x.y === b.parts[i].y && x.pixels.length === b.parts[i].pixels.length))

@@ -438,7 +438,7 @@ export class Player {
       // The server can still draw it into the video, if it's one that was asked for.
       if (this.isChosen && !this.session.isBurnedIn) this.again({ subtitle: stream.Index, isDrawn: true })
       else { this.session.subtitle = null; this.drawOptions() }
-    }, words)
+    }, words, this.now)
   }
   pickSubtitle(stream) {
     const { session } = this
