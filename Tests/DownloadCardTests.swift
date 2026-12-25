@@ -68,6 +68,9 @@ final class DownloadCardTests: XCTestCase {
         waiting.waits = .server
         XCTAssertEqual(waiting.progress, "Waiting for the server")
         XCTAssertEqual(waiting.contents, "Open Bloom to continue")
+        // The system asks the server by itself, so nobody has to do anything.
+        waiting.waits = .answer
+        XCTAssertEqual([waiting.progress, waiting.summary, waiting.contents], Array(repeating: "Waiting for the server", count: 3))
     }
 
     func testABrokenConnectionIsNoFailure() async throws {
@@ -131,10 +134,30 @@ final class DownloadCardTests: XCTestCase {
         XCTAssertEqual(DownloadActivity.state(waiting, now: now).detail(isOld: false), "Waiting for the server")
         XCTAssertEqual(DownloadActivity.state(waiting, isAwake: false, now: now).detail(isOld: false), "Open Bloom to continue")
         XCTAssertNil(DownloadActivity.state(waiting, now: now).share, "Nobody knows how much of it is still there")
+        waiting.waits = .answer
+        XCTAssertEqual(DownloadActivity.state(waiting, isAwake: false, now: now).detail(isOld: true), "Waiting for the server")
+        XCTAssertEqual(DownloadActivity.state(waiting, now: now).phase, .waiting)
+        XCTAssertEqual(DownloadActivity.state(waiting, now: now).share, 0.38)
+        waiting.share = 0
+        XCTAssertNil(DownloadActivity.state(waiting, now: now).share)
         XCTAssertEqual(DownloadActivity.state(season(done: 12, isOver: true)).phase, .over)
         XCTAssertEqual(DownloadActivity.state(season(done: 11, failed: 1, isOver: true)).phase, .over)
         XCTAssertEqual(DownloadActivity.state(season(done: 0, failed: 12, isOver: true)).phase, .failed)
         XCTAssertNil(DownloadActivity.state(season(done: 12, isOver: true)).share)
+    }
+
+    /// A cancelled download left a card about one from the day before.
+    func testOlderOnesGetNoCard() {
+        var old = one(1), new = one(0.4)
+        (old.isOver, old.batch, new.batch) = (true, now - 86400, now)
+        XCTAssertTrue(DownloadActivity.isAnother(old, than: now))
+        XCTAssertFalse(DownloadActivity.isAnother(old, than: old.batch), "it was the one on the card")
+        XCTAssertFalse(DownloadActivity.isAnother(old, than: nil), "the app was closed meanwhile")
+        XCTAssertFalse(DownloadActivity.isAnother(new, than: old.batch))
+        (old.isOver, old.waits) = (false, .server)
+        XCTAssertTrue(DownloadActivity.isAnother(old, than: now))
+        old.waits = nil
+        XCTAssertFalse(DownloadActivity.isAnother(old, than: now), "it's on its way again")
     }
 
     func testWhatIsSentWhen() {

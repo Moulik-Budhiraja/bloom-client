@@ -290,6 +290,8 @@ final class DownloadTests: XCTestCase {
         let body = Data((0 ..< 4_000_000).map { UInt8(truncatingIfNeeded: $0 / 7) }), broken = Mutex(Set<String>())
         let server = try FakeServer { request in
             let id = ["e1", "e2", "e3", "e4", "e5"].first { request.path.contains($0) } ?? "e1"
+            // Its disk has to wake up first.
+            if request.path.hasSuffix("/File") { return .late("{}", seconds: 0.5) }
             guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie","MediaSources":[{"Id":"\#(id)","Container":"mkv","Size":4000000}]}"#) }
             return .file(body, breaksAt: broken.withLock { $0.insert(id).inserted } && ["e1", "e2"].contains(id) ? 1_500_000 : nil)
         }
@@ -307,6 +309,9 @@ final class DownloadTests: XCTestCase {
         XCTAssertTrue(areKnown)
         let downloads = Downloads(folder: folder)
         downloads.account = "one"
+        // The app does this twice when it starts, and the second time nothing has been heard yet.
+        downloads.connect(client(server, "11111111"))
+        try await Task.sleep(for: .seconds(0.2))
         downloads.connect(client(server, "11111111"))
         let done = await ready(downloads, ["e1", "e2", "e3", "e4", "e5"])
         XCTAssertTrue(done)

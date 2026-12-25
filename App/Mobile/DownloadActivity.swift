@@ -14,6 +14,8 @@ final class DownloadActivity {
     private let downloads = Downloads.shared
     private var activity: Activity<DownloadStatus>?
     private var shown: State?
+    /// When the downloads it's about were added.
+    private var batch: Date?
     private var sent = Date.distantPast, looked = Date.distantPast
     /// What's being sent, so that nothing overtakes it.
     private var sending: Task<Void, Never>?
@@ -73,6 +75,9 @@ final class DownloadActivity {
         guard isReady else { return }
         // The system shows how converting goes by itself when it has allowed that outside the app.
         guard let overview = downloads.overview, !(overview.onlyConverts && ConvertingOutside.shared.isAllowed) else { return end(nil) }
+        // The ones it was about were cancelled.
+        if Self.isAnother(overview, than: batch) { return end(nil) }
+        batch = overview.batch
         // Nobody sees the card while the app is in front, and the news comes many times a second.
         if isInFront, activity != nil, !overview.isOver, Date().timeIntervalSince(looked) < 1 { return }
         looked = .now
@@ -119,6 +124,7 @@ final class DownloadActivity {
         guard let activity else { return }
         self.activity = nil
         shown = nil
+        batch = nil
         let time = UIApplication.shared.beginBackgroundTask(withName: "Lock Screen"), before = sending
         sending = Task {
             await before?.value
@@ -156,6 +162,9 @@ final class DownloadActivity {
 
     // MARK: What it shows
 
+    /// Whether these are older ones that only came up because those on the card are gone. How they ended was told long ago.
+    static func isAnother(_ overview: Downloads.Overview, than batch: Date?) -> Bool { batch.map { overview.batch < $0 } == true && (overview.isOver || overview.isPaused) }
+
     /// Adds the pictures, which are only ready a moment after the first download is.
     private func drawn(_ state: State, _ overview: Downloads.Overview) -> State {
         var state = state
@@ -186,7 +195,7 @@ final class DownloadActivity {
     static func state(_ overview: Downloads.Overview, isAwake: Bool = true, now: Date = .now) -> State {
         let phase: DownloadStatus.Phase = overview.hasFailed ? .failed : overview.isOver ? .over : overview.waits == nil ? .coming : .waiting
         let progress = overview.progress, contents = overview.contents
-        var state = State(title: overview.title, now: isAwake && progress != contents ? progress : nil, lasting: contents, done: overview.done, share: overview.isOver || overview.waits == .server ? nil : overview.share, phase: phase)
+        var state = State(title: overview.title, now: isAwake && progress != contents ? progress : nil, lasting: contents, done: overview.done, share: overview.isOver || overview.waits == .server || overview.waits == .answer && overview.share == 0 ? nil : overview.share, phase: phase)
         // The last bytes take a moment to be put in their place.
         if phase == .coming, let left = overview.left, overview.share < 1, left.isFinite, left < 86400 {
             let left = max(1, left), whole = left / (1 - overview.share)

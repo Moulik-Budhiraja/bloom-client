@@ -21,6 +21,8 @@ final class ConvertingOutside {
     private var watch: Task<Void, Never>?
     /// What was told last, how far the downloads were then, and for how many seconds nothing has got any further.
     private var share = 0.0, steps = 0, stood = 0
+    /// When the downloads on the card were added. An older one that failed says nothing about them.
+    private var batch: Date?
     /// Tests don't wait for real.
     var second = 1.0
     /// How many seconds a server may be gone before the permission is given back.
@@ -115,7 +117,7 @@ final class ConvertingOutside {
     private func hold(_ new: any BackgroundPermission) {
         permission?.end(isSuccess: true)
         permission = new
-        (share, steps, stood, isConnecting) = (0, downloads.steps, 0, false)
+        (share, steps, stood, batch, isConnecting) = (0, downloads.steps, 0, nil, false)
         new.whenEnded { [weak self, weak new] in if let self, let new, permission === new { expired() } }
         watch?.cancel()
         watch = Task { [weak self] in
@@ -145,9 +147,16 @@ final class ConvertingOutside {
     /// One that was paused before the phone was locked keeps nothing from going on.
     private func followFilm() { if isAway, let film { downloads.pause(.playing, film().plays) } }
 
+    /// How the downloads on the card are doing. Nothing once they've been cancelled.
+    private func overview() -> Downloads.Overview? {
+        let overview = downloads.conversions
+        if downloads.hasToConvert { batch = overview?.batch }
+        return overview?.batch == batch ? overview : nil
+    }
+
     /// The system draws its card by itself, from a title, a line of text and how much is done.
     private func tell() {
-        guard let permission, let overview = downloads.conversions else { return }
+        guard let permission, let overview = overview() else { return }
         share = max(share, overview.share)
         permission.tell(overview.title, overview.summary, share: share)
     }
@@ -166,7 +175,7 @@ final class ConvertingOutside {
         guard let permission = letGo() else { return }
         if isAway { downloads.handOver() }
         // What only waits doesn't stay on the Lock Screen as a failure, and neither do the others because of one that can't be made.
-        permission.end(isSuccess: downloads.hasMore || downloads.conversions?.hasFailed != true)
+        permission.end(isSuccess: downloads.hasMore || overview()?.hasFailed != true)
         waitForLater()
     }
 
