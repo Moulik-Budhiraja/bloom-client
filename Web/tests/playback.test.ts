@@ -1,6 +1,6 @@
 import { serve, wait, type Asked, type Media } from './setup'
 import assert from 'node:assert/strict'
-import { beforeEach, test } from 'node:test'
+import { after, beforeEach, test } from 'node:test'
 import type { Item } from '../src/api/types'
 import { engine, loudness, movedTo, playback } from '../src/player/playback'
 import { abilities } from '../src/player/profile'
@@ -37,6 +37,10 @@ function server(items: Item[], more: (one: Asked) => unknown = () => undefined) 
 const sentTo = (path: string) => asked.filter((one) => one.path === path)
 const closed = () => sentTo('/LiveStreams/Close').map((one) => one.query.get('liveStreamId')).sort()
 
+/** What the server says once someone is in a group, and whenever its list changes. */
+const joined = () => sync.handle({ type: 'SyncPlayGroupUpdate', data: { Type: 'GroupJoined', Data: { GroupName: 'Group', Participants: ['Ada', 'Leo'] } } } as never)
+const group = (Reason: string, ids: string[], at = 0, more = {}) => sync.handle({ type: 'SyncPlayGroupUpdate', data: { Type: 'PlayQueue', Data: { Reason, Playlist: ids.map((id) => ({ ItemId: id, PlaylistItemId: `entry-${id}` })), PlayingItemIndex: at, StartPositionTicks: 0, RepeatMode: 'RepeatNone', ShuffleMode: 'Sorted', ...more } } } as never)
+after(() => sync.reset())
 beforeEach(async () => {
   playback.stop()
   sync.reset()
@@ -169,8 +173,9 @@ test('credits that are skipped by themselves are an end like any other', async (
 })
 test('in a group, the press on Play starts it right away where a browser insists on a touch', async () => {
   server([film('one')])
-  sync.groupName.value = 'Group'
-  await playback.replaceQueue([film('one')], 0, 0, true)
+  joined()
+  group('NewPlaylist', ['one'])
+  await wait(20)
   video.arrives()
   video.isRefusing = true
   playback.applyPlay()
@@ -180,6 +185,73 @@ test('in a group, the press on Play starts it right away where a browser insists
   playback.resume()
   assert.equal(video.paused, false)
   assert.equal(sentTo('/SyncPlay/Unpause').length, 1)
+})
+test('changes to the list of a group go to everyone', async () => {
+  server(['one', 'two', 'three', 'four'].map((id) => film(id)))
+  joined()
+  group('NewPlaylist', ['one', 'two', 'three'], 1)
+  await wait(20)
+  video.arrives()
+  const keys = playback.queue.value.map((one) => one.key), names = () => playback.queue.value.map((one) => one.item.Id)
+  playback.playNext([film('four')])
+  playback.addToQueue([film('four')])
+  playback.move(2, 0)
+  playback.remove(keys[0])
+  playback.remove(keys[1])
+  playback.clearUpcoming()
+  playback.setRepeat('RepeatAll')
+  playback.toggleShuffle()
+  await wait()
+  assert.deepEqual([...sentTo('/SyncPlay/Queue'), ...sentTo('/SyncPlay/MovePlaylistItem'), ...sentTo('/SyncPlay/RemoveFromPlaylist'), ...sentTo('/SyncPlay/SetRepeatMode'), ...sentTo('/SyncPlay/SetShuffleMode')].map((one) => one.body), [
+    { ItemIds: ['four'], Mode: 'QueueNext' }, { ItemIds: ['four'], Mode: 'Queue' }, { PlaylistItemId: 'entry-three', NewIndex: 0 },
+    { PlaylistItemIds: ['entry-one'], ClearPlaylist: false, ClearPlayingItem: false }, { PlaylistItemIds: ['entry-three'], ClearPlaylist: false, ClearPlayingItem: false }, { Mode: 'RepeatAll' }, { Mode: 'Shuffle' },
+  ])
+  // Nothing changes here before the server says so, or the places in the two lists would be different ones.
+  assert.deepEqual(names(), ['one', 'two', 'three'])
+  const asks = sentTo('/Items/two/PlaybackInfo').length
+  group('QueueNext', ['one', 'two', 'four', 'three'], 1, { RepeatMode: 'RepeatAll', ShuffleMode: 'Shuffle' })
+  await wait(20)
+  assert.deepEqual([names(), playback.index.value, playback.repeat.value, playback.isShuffled.value], [['one', 'two', 'four', 'three'], 1, 'RepeatAll', true])
+  assert.deepEqual([0, 1, 3].map((at) => playback.queue.value[at].key), keys, 'what was there before is made anew')
+  assert.equal(sentTo('/Items/two/PlaybackInfo').length, asks, 'what plays was opened again')
+  playback.jump(playback.queue.value[2].key)
+  await wait()
+  assert.deepEqual(sentTo('/SyncPlay/SetPlaylistItem').map((one) => one.body), [{ PlaylistItemId: 'entry-four' }])
+})
+test('the server hears where a film stopped when a group moves on', async () => {
+  server([film('one'), film('two')])
+  joined()
+  group('NewPlaylist', ['one', 'two'])
+  await wait(20)
+  video.arrives()
+  playback.applyPlay()
+  video.currentTime = 90
+  video.tell('timeupdate')
+  await wait(300)
+  group('NextItem', ['one', 'two'], 1)
+  await wait(20)
+  video.arrives()
+  playback.applyPlay()
+  await wait(20)
+  assert.deepEqual(sentTo('/Sessions/Playing/Stopped').map((one) => [one.body.ItemId, one.body.PositionTicks]), [['one', 90 * TICKS]])
+  assert.deepEqual(sentTo('/Sessions/Playing').map((one) => one.body.ItemId), ['one', 'two'])
+  assert.ok(sentTo('/Sessions/Playing/Progress').every((one) => one.body?.ItemId), 'a report without anything in it')
+})
+test('music goes on by itself in a group that has nothing on yet', async () => {
+  server(['one', 'two'].map((Id) => ({ ...film(Id), Type: 'Audio' }) as Item))
+  playback.playList(['one', 'two'].map((Id) => ({ ...film(Id), Type: 'Audio' }) as Item))
+  await wait(20)
+  const audio = engine.audio as unknown as Media
+  audio.arrives()
+  joined()
+  playback.pause()
+  assert.equal(audio.paused, true)
+  playback.resume()
+  assert.equal(audio.paused, false)
+  playback.next()
+  await wait(20)
+  assert.equal(playback.entry.value?.item.Id, 'two')
+  assert.equal(asked.filter((one) => /SyncPlay\/(Pause|Unpause|NextItem)/.test(one.path)).length, 0)
 })
 test('Play tries again after the server was away', async () => {
   const songs = ['one', 'two'].map((Id) => ({ ...film(Id), Type: 'Audio' }) as Item)

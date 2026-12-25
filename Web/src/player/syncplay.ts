@@ -7,7 +7,7 @@ import { client } from '../state/accounts'
 import { playback } from './playback'
 
 interface Command { PlaylistItemId?: string; When?: string; PositionTicks?: number; Command: string; EmittedAt?: string }
-interface QueueInfo { Reason?: string; LastUpdate?: string; Playlist: { ItemId: string; PlaylistItemId: string }[]; PlayingItemIndex: number; StartPositionTicks?: number; IsPlaying?: boolean }
+interface QueueInfo { Reason?: string; LastUpdate?: string; Playlist: { ItemId: string; PlaylistItemId: string }[]; PlayingItemIndex: number; StartPositionTicks?: number; IsPlaying?: boolean; ShuffleMode?: string; RepeatMode?: string }
 
 const groupName = signal<string | null>(null), participants = signal<string[]>([]), groups = signal<SyncGroup[]>([])
 const isWaiting = signal(false)
@@ -15,6 +15,8 @@ const isWaiting = signal(false)
 const isAway = signal(false)
 const lastQueue = signal<QueueInfo | null>(null)
 const isActive = computed(() => groupName.value !== null)
+/** Whether what's playing here is the group's. Music from before stays this device's own until the group has something on. */
+const isShared = computed(() => isActive.value && !isAway.value && lastQueue.value !== null)
 /** There's something on that this device can come back to. */
 const canRejoin = computed(() => isAway.value && lastQueue.value !== null)
 
@@ -110,12 +112,17 @@ async function follow(info: QueueInfo) {
     isAway.value = false
     await send('SetIgnoreWait', { IgnoreWait: false })
   }
+  playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
   const start = (info.StartPositionTicks ?? 0) / TICKS
   if (['NewPlaylist', 'SetCurrentItem', 'NextItem', 'PreviousItem'].includes(info.Reason ?? 'NewPlaylist') || previous !== playlist[info.PlayingItemIndex]) {
     waitsForReady = true
     await load(info, start)
     await sendReady(start)
-  } else playback.updateQueue(await itemsOf(info), info.PlayingItemIndex)
+  } else {
+    const items = await itemsOf(info)
+    // Finding out about new items takes a moment, and a newer list may be here by then.
+    if (lastQueue.value === info) playback.updateQueue(items, info.PlayingItemIndex)
+  }
 }
 
 const load = async (info: QueueInfo, start: number) => playback.replaceQueue(await itemsOf(info), info.PlayingItemIndex, start, true)
@@ -215,9 +222,14 @@ function startClock() {
 }
 
 export const sync = {
-  groupName, participants, groups, isWaiting, isActive, isAway, canRejoin,
+  groupName, participants, groups, isWaiting, isActive, isShared, isAway, canRejoin,
   create, join, leave, lookUp, stepAway, rejoin, reset, handle, setQueue,
   requestPlay: () => { send('Unpause') }, requestPause: () => { send('Pause') }, requestSeek: (time: number) => { send('Seek', { PositionTicks: Math.round(time * TICKS) }) },
   requestItem: (at: number) => { const entry = playlist[at]; if (entry) send('SetPlaylistItem', { PlaylistItemId: entry }) },
+  // Changes to the list go to everyone, and come back from the server like anyone else's.
+  requestMore: (ids: string[], isNext: boolean) => { send('Queue', { ItemIds: ids, Mode: isNext ? 'QueueNext' : 'Queue' }) },
+  requestRemoval: (places: number[]) => { const ids = places.flatMap((at) => playlist[at] ?? []); if (ids.length) send('RemoveFromPlaylist', { PlaylistItemIds: ids, ClearPlaylist: false, ClearPlayingItem: false }) },
+  requestMove: (from: number, to: number) => { const entry = playlist[from]; if (entry) send('MovePlaylistItem', { PlaylistItemId: entry, NewIndex: to }) },
+  requestRepeat: (mode: string) => { send('SetRepeatMode', { Mode: mode }) }, requestShuffle: (isOn: boolean) => { send('SetShuffleMode', { Mode: isOn ? 'Shuffle' : 'Sorted' }) },
   requestNext: () => { if (currentEntry()) send('NextItem', { PlaylistItemId: currentEntry() }) }, requestPrevious: () => { if (currentEntry()) send('PreviousItem', { PlaylistItemId: currentEntry() }) },
 }

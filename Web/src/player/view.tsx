@@ -51,7 +51,7 @@ export function PlayerView() {
     clearTimeout(single.current)
     const isSecond = event.detail % 2 === 0
     if (isSecond) playback.toggleFullScreen(); else controls.wake()
-    if (sync.isActive.value && !playback.isBlocked.value) { if (!isSecond) single.current = window.setTimeout(playback.toggle, 280); return }
+    if (sync.isShared.value && !playback.isBlocked.value) { if (!isSecond) single.current = window.setTimeout(playback.toggle, 280); return }
     if (!isSecond) { wasPaused.current = playback.isPaused.value; playback.toggle() } else if (wasPaused.current) playback.pause(); else playback.resume()
   }
   return (
