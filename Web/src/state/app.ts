@@ -1,0 +1,550 @@
+// What the whole app knows and does: libraries, what's been watched, messages at the foot of the window, and what can be done to an item.
+import { batch, computed, effect, signal } from '@preact/signals'
+import { type Client, ServerError } from '../api/client'
+import { isAudio, isBook, isChannel, isPhoto, isPlayableFolder, isVideo, progress, title, versionNames } from '../api/item'
+import { Socket, type Message } from '../api/socket'
+import { TICKS, type Item, type RemoteSession, type User, type UserData } from '../api/types'
+import { contents, sent } from '../player/queue'
+import { playback } from '../player/playback'
+import { sync } from '../player/syncplay'
+import { client, current, expire, openDashboard, update } from './accounts'
+import { settings } from './preferences'
+import { fetchAhead, revision, store } from './pages'
+import * as remembered from './remembered'
+import { showsMissing, suggestionsRequest, titlesRequest } from './requests'
+import { addLayer, dropLayer, leaveLayers, note, onTurn, open as openRoute, page, pageTitle, replace, restart, routeOf, route, type Route } from './router'
+import { disk } from './storage'
+
+export const libraries = signal<Item[]>([])
+export const playlists = signal<Item[]>([])
+export const collections = signal<Item[]>([])
+export const user = signal<User | null>(null)
+export const isAdmin = computed(() => user.value?.Policy?.IsAdministrator === true)
+export const canDownload = computed(() => user.value?.Policy?.EnableContentDownloading !== false)
+export const canEditCollections = computed(() => isAdmin.value || user.value?.Policy?.EnableCollectionManagement === true)
+const isOffline = signal(false)
+/** The server has said which libraries there are, or that it can't. */
+export const knowsLibraries = signal(false)
+
+const hiddenKey = (library: Item) => `${current.value?.userId}/${library.Id}`
+export const isLibraryHidden = (library: Item) => settings.value.hiddenLibraries.includes(hiddenKey(library))
+export const hiddenLibraries = (library: Item, isHidden: boolean) => [...settings.value.hiddenLibraries.filter((one) => one !== hiddenKey(library)), ...(isHidden ? [hiddenKey(library)] : [])]
+export const visibleLibraries = computed(() => libraries.value.filter((one) => !isLibraryHidden(one)))
+/** The library that's about to be shown with its newest first. */
+export const newestFirst = signal<string | null>(null)
+
+// MARK: Messages
+
+export interface Answer { title: string; run: () => void }
+export interface Notice { id: number; text: string; answers: Answer[]; placeholder?: string; isSecret?: boolean; submit?: (text: string) => void }
+export const notice = signal<Notice | null>(null)
+let notices = 0, noticeTimer = 0
+
+function present(made: Omit<Notice, 'id'>) {
+  clearTimeout(noticeTimer)
+  notice.value = { ...made, id: ++notices }
+}
+/** Says something at the foot of the window. A question waits for its answer, unless it has a time of its own. */
+export function show(text: string, answers: Answer[] = [], seconds = answers.length ? 0 : 3.2) {
+  present({ text, answers })
+  if (seconds) noticeTimer = window.setTimeout(dismissNotice, seconds * 1000)
+}
+export const ask = (text: string, placeholder: string, submit: (text: string) => void, isSecret = false) => present({ text, answers: [], placeholder, submit, isSecret })
+export function dismissNotice() { clearTimeout(noticeTimer); notice.value = null }
+
+// MARK: Moving around
+
+export const place = (library: Item): Route => ({ page: library.CollectionType === 'livetv' ? 'livetv' : 'library', id: library.Id })
+
+/** Whether the bar has a place of its own for a page. */
+const isPlace = (one: Route) => one.page === 'home' || one.page === 'favorites' || one.page === 'livetv' || (one.page === 'library' && libraries.value.some((library) => library.Id === one.id))
+
+/** What was found by searching has no place in the bar. Everything else belongs to the place it was opened from. */
+export function placeOf(routes: Route[]): Route | null {
+  for (const one of routes.toReversed()) { if (one.page === 'search') return null; if (isPlace(one)) return one }
+  return null
+}
+export const showsBack = computed(() => !isPlace(route.value) && route.value.page !== 'search')
+/** Pages that are about one thing hide the bar and leave the art alone. */
+export const isImmersive = computed(() => route.value.page === 'title' || route.value.page === 'playing')
+
+export function go(to: Route) {
+  selection.value = []
+  if (to.page === 'library' || to.page === 'livetv') if (libraries.value.some((one) => one.Id === to.id) && current.value) rememberLibrary(to.id)
+  openRoute(to)
+}
+const rememberLibrary = (id: string) => import('./preferences').then(({ change }) => change({ lastLibrary: { ...settings.value.lastLibrary, [current.value!.userId]: id } }))
+
+/** Opens the page about an item, or plays what has none. */
+export async function open(item: Item) {
+  note(item)
+  if (isPhoto(item)) return showPhoto([item], item)
+  if (item.Type === 'Season' && item.SeriesId) { chosenSeason.value = item.Id; return go({ page: 'title', id: item.SeriesId }) }
+  const to = routeOf(item)
+  if (to) go(to); else play(item)
+}
+/** The season a show's page opens at, when one was asked for. */
+export const chosenSeason = signal<string | null>(null)
+export function openId(id: string | undefined, type: string, name?: string) { if (id) open({ Id: id, Type: type, Name: name }) }
+
+// MARK: What lies over the pages
+
+export interface PhotoShow { items: Item[]; index: number }
+export const photo = signal<PhotoShow | null>(null)
+export const book = signal<Item | null>(null)
+/** A trailer that lives on the web. */
+export const trailer = signal<string | null>(null)
+export const isCovered = computed(() => playback.showsPlayer.value || !!photo.value || !!book.value || !!trailer.value)
+
+export function showPhoto(items: Item[], item: Item) {
+  const photos = items.filter(isPhoto)
+  if (!photo.value) addLayer('photo', () => { photo.value = null })
+  photo.value = { items: photos.length ? photos : [item], index: Math.max(0, photos.findIndex((one) => one.Id === item.Id)) }
+}
+export function closePhoto() { photo.value = null; dropLayer('photo') }
+export function openBook(item: Item) { if (!book.value) addLayer('book', () => { book.value = null }); book.value = item }
+export function closeBook() { book.value = null; dropLayer('book') }
+export function openTrailer(url: string) { trailer.value = url; addLayer('trailer', () => { trailer.value = null }) }
+export function closeTrailer() { trailer.value = null; dropLayer('trailer') }
+
+// The player fills the window, so Back closes it like any page.
+let hadPlayer = false
+effect(() => {
+  const isOn = playback.showsPlayer.value
+  if (isOn === hadPlayer) return
+  hadPlayer = isOn
+  if (isOn) addLayer('player', () => { if (playback.showsPlayer.peek()) playback.stop() }); else dropLayer('player')
+})
+
+// MARK: Playing
+
+export interface PlayOptions { from?: number; source?: string; shuffled?: boolean }
+export function play(item: Item, options: PlayOptions = {}) {
+  if (isBook(item) && item.Type !== 'AudioBook') return openBook(item)
+  if (isPhoto(item)) return showPhoto([item], item)
+  if (devices.target.value) return devices.play(item, options)
+  playback.play(item, options)
+}
+export function playAll(items: Item[], index = 0, shuffled = false) {
+  if (!items.length) return
+  if (devices.target.value) return devices.send(items, index, 0)
+  playback.playList(items, index, { shuffled })
+}
+
+// MARK: Watched and favourite
+
+/** States that changed since a list was loaded. */
+export const userData = signal<Record<string, UserData>>({})
+export const dataOf = (item: Item): UserData | undefined => userData.value[item.Id] ?? item.UserData
+export const isPlayed = (item: Item) => dataOf(item)?.Played === true
+export const isFavorite = (item: Item) => dataOf(item)?.IsFavorite === true
+export const progressOf = (item: Item) => progress(item, dataOf(item))
+const setData = (item: Item, data: UserData | undefined) => {
+  const all = { ...userData.value }
+  if (data) all[item.Id] = data; else delete all[item.Id]
+  userData.value = all
+}
+const notSaved = () => show("The server didn't save that.")
+
+export async function setPlayed(played: boolean, item: Item) {
+  const before = dataOf(item)
+  setData(item, { ...before, Played: played, PlaybackPositionTicks: 0, PlayedPercentage: undefined, UnplayedItemCount: played ? 0 : before?.UnplayedItemCount })
+  try { await client.value?.setPlayed(played, item.Id); libraryChanged() } catch { setData(item, before); notSaved() }
+}
+export async function setFavorite(favorite: boolean, item: Item) {
+  const before = dataOf(item)
+  setData(item, { ...before, IsFavorite: favorite })
+  try { await client.value?.setFavorite(favorite, item.Id); store.expire() } catch { setData(item, before); notSaved() }
+}
+
+// MARK: Taking things out of the rows on the home page
+
+export type HomeRow = 'Continue watching' | 'Next up' | 'Continue listening'
+/** What was just taken out of a row, until the server's list goes without it. */
+const withdrawn = signal<{ item: string; row: HomeRow }[]>([])
+export const isShown = (item: Item, row: HomeRow) => !withdrawn.value.some((one) => one.item === item.Id && one.row === row) && !(row === 'Next up' && remembered.isHidden(item))
+/** The home page has a new list, so there's no need to leave out what it doesn't have. */
+export function settle(row: HomeRow, items: Item[]) {
+  const left = withdrawn.peek().filter((one) => one.row !== row || items.some((item) => item.Id === one.item))
+  if (left.length !== withdrawn.peek().length) withdrawn.value = left
+}
+export const withdrawing = (item: Item, row: HomeRow): Action[] => [{ title: `Remove from ${row}`, run: () => withdraw(item, row) }]
+
+function withdraw(item: Item, row: HomeRow) {
+  // What's left of a half-watched episode would only move over to the row below.
+  const hides = row === 'Next up' || item.Type === 'Episode', before = dataOf(item)
+  const clears = row !== 'Next up'
+  if (clears) { withdrawn.value = [...withdrawn.value, { item: item.Id, row }]; setData(item, { ...before, PlaybackPositionTicks: 0, PlayedPercentage: undefined }) }
+  // What's hidden needs nothing more, and comes back by itself when its show is watched.
+  if (hides) remembered.hide(item)
+  const restore = () => {
+    withdrawn.value = withdrawn.value.filter((one) => one.item !== item.Id || one.row !== row)
+    if (clears) setData(item, before)
+    if (hides) remembered.unhide(item)
+  }
+  const clearing = clears ? client.value?.setPosition(0, item.Id).then(() => { libraryChanged(); return true }, () => { restore(); notSaved(); return false }) : null
+  show(`Removed from ${row}`, [{
+    title: 'Undo', run: async () => {
+      restore()
+      if (!clearing || !await clearing) return
+      try { await client.value?.setPosition(before?.PlaybackPositionTicks ?? 0, item.Id); libraryChanged() } catch { notSaved() }
+    },
+  }], 7)
+}
+
+// MARK: Choosing several things at once
+
+export const selection = signal<Item[]>([])
+export const toggleSelection = (item: Item) => { selection.value = selection.value.some((one) => one.Id === item.Id) ? selection.value.filter((one) => one.Id !== item.Id) : [...selection.value, item] }
+
+// MARK: What can be done to an item
+
+/** The same list makes the row of options on an item's page and the menu on a right click. */
+export interface Action { title: string; run?: () => void; children?: Action[]; isOn?: boolean }
+
+const MARKABLE = (item: Item) => !isAudio(item) && !['MusicAlbum', 'MusicArtist', 'Playlist'].includes(item.Type ?? '')
+/** Extras and what's on a channel now have no page of their own. */
+const pageName = (item: Item) => ({ Movie: 'movie', Episode: 'episode', Video: item.ExtraType ? null : 'video', MusicVideo: item.ExtraType ? null : 'video' } as Record<string, string | null>)[item.Type ?? ''] ?? null
+
+interface ActionOptions { onPage?: boolean; plays?: boolean; extra?: Action[] }
+/** `extra` is what only makes sense where the item is shown. It goes above the longer list of things that are always there. */
+export function actionsFor(item: Item, { onPage = false, plays = false, extra = [] }: ActionOptions = {}): Action[] {
+  const list: Action[] = [], add = (name: string, run: () => void) => list.push({ title: name, run })
+  const isMedia = isVideo(item) || isAudio(item) || isPlayableFolder(item), hasPlace = (dataOf(item)?.PlaybackPositionTicks ?? 0) > 0
+  if (!onPage && (isMedia || isChannel(item) || isBook(item))) add(isBook(item) ? 'Read' : hasPlace ? 'Resume' : 'Play', () => play(item))
+  if (isVideo(item) && hasPlace) add('Play from the start', () => play(item, { from: 0 }))
+  if (plays && pageName(item)) add(`Go to ${pageName(item)}`, () => open(item))
+  if (item.Type === 'Episode' && item.SeriesId) add('Go to show', () => openId(item.SeriesId, 'Series', item.SeriesName))
+  if (isPlayableFolder(item)) add('Shuffle', () => play(item, { shuffled: true }))
+  const sources = item.MediaSources ?? []
+  if (sources.length > 1) list.push({ title: 'Versions', children: versionNames(sources).map((name, i) => ({ title: name, run: () => play(item, { source: sources[i].Id }) })) })
+  if (isMedia) {
+    if (playback.isActive.value) add('Play next', async () => playback.playNext(await inside(item)))
+    add('Add to queue', async () => playback.addToQueue(await inside(item)))
+  }
+  if (['Audio', 'MusicAlbum', 'MusicArtist', 'MusicGenre'].includes(item.Type ?? '') || (item.Type === 'Playlist' && item.MediaType === 'Audio')) {
+    add('Instant mix', async () => { const mix = await client.value?.instantMix(item).catch(() => null); if (mix?.length) playAll(mix); else show("There's nothing to mix.") })
+  }
+  if (!onPage && (isMedia || isBook(item)) && MARKABLE(item)) {
+    const played = isPlayed(item)
+    add(isBook(item) ? (played ? 'Mark as unread' : 'Mark as read') : played ? 'Mark as unwatched' : 'Mark as watched', () => setPlayed(!played, item))
+  }
+  list.push(...extra)
+  if (!onPage) add(isFavorite(item) ? 'Remove from favorites' : 'Add to favorites', () => setFavorite(!isFavorite(item), item))
+  if (isMedia && item.Type !== 'Playlist') list.push({ title: 'Add to playlist', children: listChoices([item]) })
+  if (canEditCollections.value && ['Movie', 'Series', 'Video', 'MusicAlbum', 'Book'].includes(item.Type ?? '')) list.push({ title: 'Add to collection', children: setChoices([item]) })
+  if (item.Type === 'Audio' && item.AlbumId) add('Go to album', () => openId(item.AlbumId, 'MusicAlbum', item.Album))
+  const artist = item.AlbumArtists?.[0] ?? item.ArtistItems?.[0]
+  if ((item.Type === 'Audio' || item.Type === 'MusicAlbum') && artist) add('Go to artist', () => openId(artist.Id, 'MusicArtist', artist.Name))
+  if (canDownload.value && (isMedia || isBook(item)) && item.Type !== 'Playlist') add('Download', () => download([item]))
+  if (isVideo(item) || isAudio(item)) add('Copy stream URL', () => copyStream(item))
+  if (item.CanDelete) add('Delete', () => confirmDelete([item]))
+  return list
+}
+
+/** What can be done to everything that's chosen. */
+export const selectionActions = computed((): Action[] => {
+  const items = selection.value, after = (run: () => void) => () => { run(); selection.value = [] }
+  const list: Action[] = [
+    { title: 'Play', run: after(() => playAll(items)) },
+    { title: 'Mark as watched', run: after(() => items.forEach((item) => setPlayed(true, item))) },
+    { title: 'Mark as unwatched', run: after(() => items.forEach((item) => setPlayed(false, item))) },
+    { title: 'Add to favorites', run: after(() => items.forEach((item) => setFavorite(true, item))) },
+    { title: 'Add to playlist', children: listChoices(items).map((one) => ({ ...one, run: after(one.run!) })) },
+  ]
+  if (canEditCollections.value) list.push({ title: 'Add to collection', children: setChoices(items).map((one) => ({ ...one, run: after(one.run!) })) })
+  if (canDownload.value) list.push({ title: 'Download', run: after(() => download(items)) })
+  if (isAdmin.value) list.push({ title: 'Delete', run: () => confirmDelete(items) })
+  return list
+})
+
+const listChoices = (items: Item[]): Action[] => [...playlists.value.map((list) => ({ title: title(list), run: () => addTo(list, items) })), { title: 'New playlist…', run: () => newPlaylist(items) }]
+const setChoices = (items: Item[]): Action[] => [...collections.value.map((set) => ({ title: title(set), run: () => addTo(set, items) })), { title: 'New collection…', run: () => newCollection(items) }]
+
+/** What plays when an item does. */
+async function inside(item: Item): Promise<Item[]> {
+  if (!client.value) return []
+  return item.IsFolder || isPlayableFolder(item) ? contents(client.value, item).catch(() => []) : [item]
+}
+
+async function addTo(list: Item, items: Item[]) {
+  const ids = items.map((item) => item.Id)
+  try {
+    await (list.Type === 'BoxSet' ? client.value?.addToCollection(list.Id, ids) : client.value?.addToPlaylist(list.Id, ids))
+    show(`Added to ${title(list)}`)
+    libraryChanged()
+  } catch { show(`That couldn't be added to ${title(list)}.`) }
+}
+function newPlaylist(items: Item[]) {
+  ask('New playlist', 'Name', async (name) => {
+    try {
+      await client.value?.createPlaylist(name, items.map((item) => item.Id), items[0] && (isAudio(items[0]) || items[0].Type === 'MusicAlbum') ? 'Audio' : 'Video')
+      show(`Created ${name}`)
+      libraryChanged()
+    } catch { show("The playlist couldn't be created.") }
+  })
+}
+function newCollection(items: Item[]) {
+  ask('New collection', 'Name', async (name) => {
+    try { await client.value?.createCollection(name, items.map((item) => item.Id)); show(`Created ${name}`); libraryChanged() } catch { show("The collection couldn't be created.") }
+  })
+}
+export function confirmDelete(items: Item[]) {
+  show(`Delete ${items.length === 1 ? title(items[0]) : `${items.length} items`} and its files from the server?`.replace('items and its', 'items and their'), [
+    {
+      title: 'Delete', run: async () => {
+        const done = await Promise.allSettled(items.map((item) => client.value!.delete(item.Id))), failed = done.filter((one) => one.status === 'rejected').length
+        selection.value = []
+        const now = route.value
+        if ('id' in now && !failed && items.some((item) => item.Id === now.id)) history.back()
+        libraryChanged()
+        show(failed ? `The server didn't delete ${failed === items.length ? 'that' : `${failed} of them`}.` : 'Deleted')
+      },
+    },
+    { title: 'Keep', run: dismissNotice },
+  ])
+}
+
+async function copyStream(item: Item) {
+  try { await navigator.clipboard.writeText(client.value!.streamUrl(item, isAudio(item))); show('Copied') } catch { show("Your browser didn't let Bloom copy that.") }
+}
+
+/** Hands the files to the browser, which saves them where it saves everything. */
+export async function download(items: Item[]) {
+  const owner = client.value
+  if (!owner) return
+  const all = (await Promise.all(items.map(inside))).flat().filter((item) => item.LocationType !== 'Virtual')
+  if (!all.length) return show("There's nothing to download.")
+  const start = async () => {
+    show(all.length === 1 ? `Downloading ${title(all[0])}` : `Downloading ${all.length} files`)
+    for (const item of all) {
+      const link = document.createElement('a')
+      link.href = owner.downloadUrl(item.Id)
+      link.download = ''
+      document.body.append(link)
+      link.click()
+      link.remove()
+      // Browsers drop all but the last of several that are asked for at once.
+      await new Promise((resolve) => setTimeout(resolve, 700))
+    }
+  }
+  if (all.length < 4) start(); else show(`Download ${all.length} files?`, [{ title: 'Download', run: start }, { title: 'Cancel', run: dismissNotice }])
+}
+
+// MARK: Other screens and speakers
+
+export const devices = {
+  available: signal<RemoteSession[]>([]),
+  /** The one that this browser is controlling. */
+  target: signal<RemoteSession | null>(null),
+  timer: 0,
+  async refresh() {
+    const found = await client.value?.sessions().catch(() => null)
+    if (!found) return
+    this.available.value = found
+    const id = this.target.value?.Id
+    if (id) this.target.value = found.find((one) => one.Id === id) ?? this.target.value
+  },
+  choose(session: RemoteSession | null) {
+    this.target.value = session
+    clearInterval(this.timer)
+    if (session) this.timer = window.setInterval(() => { if (!document.hidden) this.refresh() }, 1500)
+  },
+  async play(item: Item, { from, shuffled }: PlayOptions) {
+    const { build } = await import('../player/queue')
+    const made = await build(client.value!, item, shuffled).catch(() => null)
+    if (made?.items.length) this.send(made.items, made.start, from != null ? from * TICKS : dataOf(made.items[made.start])?.PlaybackPositionTicks ?? 0)
+  },
+  async send(items: Item[], index: number, ticks: number) {
+    const target = this.target.value
+    if (!target?.Id) return
+    try {
+      // The list travels in the address, so only what's ahead goes along.
+      await client.value!.playOn(target.Id, items.slice(index, index + 100).map((item) => item.Id), ticks)
+      show(`Playing on ${target.DeviceName ?? 'the other device'}`)
+    } catch { show(`${target.DeviceName ?? 'That device'} didn't answer.`) }
+  },
+  async command(name: string, seconds?: number) {
+    const id = this.target.value?.Id
+    if (!id) return
+    await client.value?.sendPlaystate(name, id, seconds).catch(() => {})
+    setTimeout(() => this.refresh(), 250)
+  },
+  setVolume(value: number) { const id = this.target.value?.Id; if (id) client.value?.sendCommand('SetVolume', id, { Volume: String(Math.round(value)) }).catch(() => {}) },
+}
+
+// MARK: Keeping up with the server
+
+let socket: Socket | null = null, reload = 0
+
+/** Reloads open pages soon. Changes arrive in bursts, so this waits for a quiet moment. */
+export function libraryChanged() {
+  clearTimeout(reload)
+  reload = window.setTimeout(() => { store.expire(); revision.value++; loadLibraries(); loadLists() }, 400)
+}
+
+async function loadLibraries() {
+  const owner = client.value, account = current.value
+  if (!owner || !account) return
+  try {
+    const views = await owner.views()
+    if (client.value !== owner) return
+    isOffline.value = false
+    knowsLibraries.value = true
+    if (JSON.stringify(views) !== JSON.stringify(libraries.value)) libraries.value = views
+    disk.write(`${account.userId}/views`, views)
+  } catch (error) {
+    if (client.value !== owner) return
+    if (error instanceof ServerError && error.kind === 'unauthorized') { show('Your sign-in has expired.'); expire() } else {
+      if (!isOffline.value && libraries.value.length) show("Can't reach the server.")
+      isOffline.value = true
+      knowsLibraries.value = true
+    }
+  }
+}
+
+async function loadLists() {
+  const owner = client.value
+  if (!owner) return
+  const list = (includeItemTypes: string) => owner.items({ includeItemTypes, recursive: true, sortBy: 'SortName' }).then((found) => found.Items, () => null)
+  const [lists, sets] = await Promise.all([list('Playlist'), list('BoxSet')])
+  if (client.value !== owner) return
+  batch(() => { if (lists) playlists.value = lists; if (sets) collections.value = sets })
+}
+
+let opened: Client | null = null, openedFor: string | null = null
+/** Runs whenever someone else is in front, or the same person signed in anew. */
+async function connect() {
+  const owner = client.value, account = current.value
+  if (owner === opened) return
+  opened = owner
+  socket?.stop()
+  socket = null
+  const isSame = openedFor !== null && openedFor === account?.userId
+  if (!isSame) {
+    playback.leave()
+    devices.choose(null)
+    store.clear()
+    batch(() => { devices.available.value = []; libraries.value = []; playlists.value = []; collections.value = []; userData.value = {}; withdrawn.value = []; selection.value = []; user.value = null; isOffline.value = false; knowsLibraries.value = false })
+    // The first page may have been asked for by its address.
+    if (openedFor !== null && account) restart()
+    if (account) openedFor = account.userId
+  }
+  remembered.refresh()
+  if (!owner || !account) return
+  if (!isSame) {
+    const saved = await disk.read<Item[]>(`${account.userId}/views`)
+    if (client.value === owner && saved && !libraries.value.length) libraries.value = saved
+  }
+  await loadLibraries()
+  if (client.value !== owner) return
+  const me = await owner.me().catch(() => null)
+  if (client.value !== owner) return
+  if (me) { user.value = me; showsMissing.value = me.Configuration?.DisplayMissingEpisodes === true; if (me.Name !== account.userName || me.PrimaryImageTag !== account.imageTag) update({ userName: me.Name ?? account.userName, imageTag: me.PrimaryImageTag }) }
+  socket = new Socket(owner)
+  let isFirst = true
+  socket.onConnect = () => {
+    owner.announce().catch(() => {})
+    // What's on the screen is from before it went away.
+    if (!isFirst || isOffline.value) { libraryChanged(); remembered.refresh() }
+    isFirst = false
+  }
+  socket.onMessage = handle
+  socket.start()
+  loadLists()
+  // The server takes a few seconds to make these up, so they're asked for before anyone goes to search.
+  setTimeout(() => { if (client.value === owner) { fetchAhead(suggestionsRequest, owner, 3600); fetchAhead(titlesRequest, owner) } }, 3000)
+}
+
+export function startApp() {
+  effect(() => { client.value; queueMicrotask(connect) })
+  onTurn(() => { selection.value = []; hasBrightArt.value = false; pageTitle.value = '' })
+  playback.onStart = (item) => { remembered.unhide(item); withdrawn.value = withdrawn.value.filter((one) => one.item !== item.Id) }
+  playback.onLibraryChange = libraryChanged
+  effect(() => { const text = playback.message.value; if (text) { show(text); playback.message.value = null } })
+  // The page about the current song has nothing to show once the music is over or a video took its place.
+  effect(() => { if (!(playback.isActive.value && playback.isAudio.value) && route.value.page === 'playing') queueMicrotask(() => { if (page.value.at > 0) history.back(); else replace({ page: 'home' }) }) })
+  let away = 0
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { away = Date.now(); return }
+    // Time passed, and the connection may have been cut without anyone noticing.
+    if (away && Date.now() - away > 60_000) { socket?.restart(); remembered.refresh(); libraryChanged() }
+  })
+  addEventListener('online', () => { socket?.restart(); libraryChanged() })
+}
+/** True when the art behind the back arrow is too bright for a light arrow. */
+export const hasBrightArt = signal(false)
+
+function handle({ type, data }: Message) {
+  switch (type) {
+    case 'UserDataChanged': {
+      store.expire()
+      const all = { ...userData.value }
+      for (const one of (data?.UserDataList ?? []) as UserData[]) if (one.ItemId) all[one.ItemId.replaceAll('-', '')] = one
+      userData.value = all
+      if (!playback.showsPlayer.value) libraryChanged()
+      break
+    }
+    case 'LibraryChanged': case 'TimerCreated': case 'TimerCancelled': case 'SeriesTimerCreated': case 'SeriesTimerCancelled': libraryChanged(); break
+    case 'SyncPlayCommand': case 'SyncPlayGroupUpdate': sync.handle({ type, data }); break
+    case 'Play': startFrom(data); break
+    case 'Playstate': steer(data); break
+    case 'GeneralCommand': obey(data?.Name, data?.Arguments ?? {}); break
+    default:
+  }
+}
+
+/** Another device sends something to play here. */
+async function startFrom(request: { ItemIds?: string[]; StartPositionTicks?: number; PlayCommand?: string; StartIndex?: number }) {
+  const ids = request?.ItemIds ?? []
+  if (!ids.length || !client.value) return
+  const found = await client.value.items({ ids: ids.slice(0, 100).join() }).then((all) => all.Items, () => [])
+  const items = ids.flatMap((id) => found.find((item) => item.Id === id) ?? [])
+  if (!items.length) return
+  if (request.PlayCommand === 'PlayNext') return playback.playNext(items)
+  if (request.PlayCommand === 'PlayLast') return playback.addToQueue(items)
+  const from = (request.StartPositionTicks ?? 0) / TICKS
+  if (items.length === 1 && (isPlayableFolder(items[0]) || isVideo(items[0]))) return playback.play(items[0], { from })
+  const made = sent(items, Math.min(request.StartIndex ?? 0, items.length - 1))
+  playback.playList(made.items, made.start, { from, shuffled: request.PlayCommand === 'PlayShuffle' })
+}
+
+function steer(request: { Command?: string; SeekPositionTicks?: number }) {
+  switch (request?.Command) {
+    case 'Stop': return playback.stop()
+    case 'Pause': return playback.pause()
+    case 'Unpause': return playback.resume()
+    case 'PlayPause': return playback.toggle()
+    case 'NextTrack': return playback.next()
+    case 'PreviousTrack': return playback.previous()
+    case 'Seek': return playback.seek((request.SeekPositionTicks ?? 0) / TICKS)
+    case 'FastForward': return playback.skip(settings.value.skipForward)
+    case 'Rewind': return playback.skip(-settings.value.skipBack)
+    default:
+  }
+}
+
+async function obey(name: string | undefined, values: Record<string, string>) {
+  const value = (wanted: string) => Object.entries(values).find(([key]) => key.toLowerCase() === wanted.toLowerCase())?.[1]
+  const number = (wanted: string) => { const found = Number(value(wanted)); return value(wanted) == null || isNaN(found) ? null : found }
+  switch (name) {
+    case 'SetVolume': { const volume = number('Volume'); if (volume != null) playback.setVolume(volume); break }
+    case 'VolumeUp': playback.setVolume(settings.value.volume + 5); break
+    case 'VolumeDown': playback.setVolume(settings.value.volume - 5); break
+    case 'Mute': playback.setMuted(true); break
+    case 'Unmute': playback.setMuted(false); break
+    case 'ToggleMute': playback.setMuted(!settings.value.muted); break
+    case 'SetAudioStreamIndex': { const index = number('Index'); if (index != null) playback.selectAudio(index); break }
+    case 'SetSubtitleStreamIndex': { const index = number('Index'); if (index != null) playback.selectSubtitle(index < 0 ? null : index); break }
+    case 'SetRepeatMode': { const mode = value('RepeatMode'); if (mode === 'RepeatNone' || mode === 'RepeatAll' || mode === 'RepeatOne') playback.setRepeat(mode); break }
+    case 'SetShuffleQueue': case 'SetPlaybackOrder': if (((value('ShuffleMode') ?? value('PlaybackOrder')) === 'Shuffle') !== playback.isShuffled.value) playback.toggleShuffle(); break
+    case 'ToggleFullscreen': playback.toggleFullScreen(); break
+    case 'DisplayMessage': { const text = value('Text'); if (text) show(text); break }
+    case 'DisplayContent': { const id = value('ItemId'), item = id ? await client.value?.item(id).catch(() => null) : null; if (item) leaveLayers().then(() => open(item)); break }
+    case 'GoHome': go({ page: 'home' }); break
+    case 'GoToSearch': go({ page: 'search' }); break
+    default:
+  }
+}
+
+export { openDashboard }

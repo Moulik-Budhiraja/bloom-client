@@ -1,0 +1,222 @@
+// Watching together: keeps playback in step with everyone else in a group.
+import { computed, signal } from '@preact/signals'
+import { date } from '../api/item'
+import type { Message } from '../api/socket'
+import { TICKS, type Item, type SyncGroup } from '../api/types'
+import { client } from '../state/accounts'
+import { playback } from './playback'
+
+interface Command { PlaylistItemId?: string; When?: string; PositionTicks?: number; Command: string; EmittedAt?: string }
+interface QueueInfo { Reason?: string; LastUpdate?: string; Playlist: { ItemId: string; PlaylistItemId: string }[]; PlayingItemIndex: number; StartPositionTicks?: number; IsPlaying?: boolean }
+
+const groupName = signal<string | null>(null), participants = signal<string[]>([]), groups = signal<SyncGroup[]>([])
+const isWaiting = signal(false)
+/** Closed the video but stayed in the group, which carries on without this device. */
+const isAway = signal(false)
+const lastQueue = signal<QueueInfo | null>(null)
+const isActive = computed(() => groupName.value !== null)
+/** There's something on that this device can come back to. */
+const canRejoin = computed(() => isAway.value && lastQueue.value !== null)
+
+let playlist: string[] = [], offset = 0, lastCommand: Command | null = null, lastQueueUpdate = 0, waitsForReady = false
+/** Goes up with each command, so that one that's overtaken stops. */
+let turn = 0, clock = 0, watcher = 0
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const currentEntry = () => playlist[playback.index.value]
+const send = (action: string, body?: unknown) => client.value?.syncPlay(action, body).catch(() => {}) ?? Promise.resolve()
+const serverTime = () => Date.now() + offset
+
+// MARK: Joining and leaving
+
+const create = (name: string) => client.value!.syncPlay('New', { GroupName: name })
+const join = (group: SyncGroup) => client.value!.syncPlay('Join', { GroupId: group.GroupId })
+function leave() { send('Leave'); reset() }
+async function lookUp() { groups.value = await client.value?.syncGroups().catch(() => null) ?? groups.value }
+
+/** The video was closed here. Without this the server would hold everyone else up waiting for this device. */
+function stepAway() {
+  if (!isActive.value || isAway.value) return
+  isAway.value = true
+  waitsForReady = false
+  turn++
+  send('SetIgnoreWait', { IgnoreWait: true })
+}
+
+/** Goes back to what the group is watching, at the point they're at. */
+async function rejoin() {
+  const info = lastQueue.value, command = lastCommand
+  if (!canRejoin.value || !info) return
+  isAway.value = false
+  await send('SetIgnoreWait', { IgnoreWait: false })
+  const isCurrent = command?.PlaylistItemId === info.Playlist[info.PlayingItemIndex]?.PlaylistItemId
+  await load(info, command && isCurrent ? placeOf(command) : (info.StartPositionTicks ?? 0) / TICKS)
+  if (command?.Command !== 'Unpause' || isAway.value) return
+  for (let i = 0; i < 200 && playback.isBuffering.value; i++) await wait(100)
+  // A newer command has already put it right.
+  if (command === lastCommand) { playback.applySeek(placeOf(command)); playback.applyPlay() }
+}
+
+/** Where the group is now, going by the last thing the server said. */
+function placeOf(command: Command) {
+  const start = (command.PositionTicks ?? 0) / TICKS, when = date(command.When)
+  return command.Command === 'Unpause' && when ? start + Math.max(0, serverTime() - when.getTime()) / 1000 : start
+}
+
+function reset() {
+  groupName.value = null; participants.value = []; isWaiting.value = false; isAway.value = false; lastQueue.value = null
+  playlist = []; lastCommand = null; lastQueueUpdate = 0; waitsForReady = false
+  turn++
+  clearTimeout(clock)
+  clearInterval(watcher)
+}
+
+// MARK: Messages from the server
+
+function handle({ type, data }: Message) {
+  if (type === 'SyncPlayCommand') return obey(data)
+  const about = data?.Data
+  switch (data?.Type) {
+    case 'GroupJoined':
+      groupName.value = about?.GroupName ?? 'Group'
+      participants.value = about?.Participants ?? []
+      startClock()
+      watchBuffering()
+      // Whoever starts a group brings along what they're already watching.
+      if (playback.isVideo.value && participants.value.length <= 1) setQueue(playback.queue.value.map((one) => one.item.Id), playback.index.value, playback.now())
+      break
+    case 'UserJoined': if (about && !participants.value.includes(about)) { participants.value = [...participants.value, about]; playback.message.value = `${about} joined` } break
+    case 'UserLeft': if (about) { participants.value = participants.value.filter((one) => one !== about); playback.message.value = `${about} left` } break
+    case 'GroupLeft': case 'NotInGroup': case 'GroupDoesNotExist': reset(); break
+    case 'LibraryAccessDenied': playback.message.value = "You don't have access to what this group is watching."; reset(); break
+    case 'StateUpdate': isWaiting.value = about?.State === 'Waiting'; break
+    case 'PlayQueue': if (about) follow(about); break
+    default:
+  }
+}
+
+async function follow(info: QueueInfo) {
+  if (!isActive.value) return
+  // Updates can arrive out of order.
+  const stamp = date(info.LastUpdate)?.getTime()
+  if (stamp) { if (stamp < lastQueueUpdate) return; lastQueueUpdate = stamp }
+  const previous = currentEntry()
+  lastQueue.value = info.Playlist.length ? info : null
+  playlist = info.Playlist.map((one) => one.PlaylistItemId)
+  if (!info.Playlist[info.PlayingItemIndex]) return
+  // Someone picked something new, so everyone's in again.
+  if (isAway.value) {
+    if (info.Reason !== 'NewPlaylist') return
+    isAway.value = false
+    await send('SetIgnoreWait', { IgnoreWait: false })
+  }
+  const start = (info.StartPositionTicks ?? 0) / TICKS
+  if (['NewPlaylist', 'SetCurrentItem', 'NextItem', 'PreviousItem'].includes(info.Reason ?? 'NewPlaylist') || previous !== playlist[info.PlayingItemIndex]) {
+    waitsForReady = true
+    await load(info, start)
+    await sendReady(start)
+  } else playback.updateQueue(await itemsOf(info), info.PlayingItemIndex)
+}
+
+const load = async (info: QueueInfo, start: number) => playback.replaceQueue(await itemsOf(info), info.PlayingItemIndex, start, true)
+
+async function itemsOf(info: QueueInfo): Promise<Item[]> {
+  const ids = info.Playlist.map((one) => one.ItemId.replaceAll('-', '')), known = new Map(playback.queue.value.map((one) => [one.item.Id, one.item]))
+  const missing = [...new Set(ids.filter((id) => !known.has(id)))]
+  for (let i = 0; i < missing.length; i += 80) for (const item of (await client.value?.items({ ids: missing.slice(i, i + 80).join() }).catch(() => null))?.Items ?? []) known.set(item.Id, item)
+  return ids.map((id) => known.get(id) ?? { Id: id })
+}
+
+async function obey(command: Command) {
+  if (!isActive.value || !command || (lastCommand && JSON.stringify(command) === JSON.stringify(lastCommand))) return
+  lastCommand = command
+  if (isAway.value) return
+  if (command.PlaylistItemId && command.Command !== 'Stop' && command.PlaylistItemId !== currentEntry()) return
+  const mine = ++turn, delay = (date(command.When)?.getTime() ?? serverTime()) - serverTime(), target = (command.PositionTicks ?? 0) / TICKS
+  if (delay > 0) await wait(delay)
+  if (mine !== turn) return
+  waitsForReady = false
+  switch (command.Command) {
+    case 'Unpause': {
+      // Arriving late means the others are already ahead.
+      const expected = target + Math.max(0, -delay) / 1000
+      if (Math.abs(playback.now() - expected) > 0.4) playback.applySeek(expected)
+      playback.applyPlay()
+      break
+    }
+    case 'Pause':
+      playback.applyPause()
+      if (Math.abs(playback.now() - target) > 0.1) playback.applySeek(target)
+      break
+    case 'Seek':
+      playback.applyPause()
+      playback.applySeek(target)
+      waitsForReady = true
+      await sendReady(target)
+      break
+    case 'Stop': playback.stop(); break
+    default:
+  }
+}
+
+// MARK: Requests
+
+const setQueue = (ids: string[], at: number, position: number) => send('SetNewQueue', { PlayingQueue: ids, PlayingItemPosition: at, StartPositionTicks: Math.round(position * TICKS) })
+const stateOf = (isPlaying: boolean) => ({ When: new Date(serverTime()).toISOString(), PositionTicks: Math.round(playback.now() * TICKS), IsPlaying: isPlaying, PlaylistItemId: currentEntry() })
+
+/**
+ * Tells the group that this device has the video loaded. The server starts everyone once all are ready.
+ * It has to wait until the video is really at `target`: the server answers a "ready" from anywhere else with another seek, and the two would go back and forth many times a second.
+ */
+async function sendReady(target: number) {
+  const mine = turn
+  for (let i = 0; i < 300; i++) {
+    if (!isActive.value || mine !== turn) return
+    if (!playback.isBuffering.value && (Math.abs(playback.now() - target) < 0.3 || i > 100)) break
+    await wait(100)
+  }
+  if (mine !== turn) return
+  waitsForReady = false
+  if (currentEntry()) await send('Ready', stateOf(false))
+}
+
+function watchBuffering() {
+  clearInterval(watcher)
+  let hasReported = false, since = 0
+  watcher = window.setInterval(() => {
+    if (!playback.isVideo.value || waitsForReady || isAway.value || !currentEntry()) { since = 0; return }
+    if (playback.isBuffering.value) {
+      since ||= Date.now()
+      if (!hasReported && Date.now() - since > 1500) { hasReported = true; send('Buffering', stateOf(true)) }
+    } else {
+      since = 0
+      if (hasReported) { hasReported = false; send('Ready', stateOf(true)) }
+    }
+  }, 250)
+}
+
+/** Measures how far this device's clock is from the server's. */
+function startClock() {
+  clearTimeout(clock)
+  let samples: { delay: number; offset: number }[] = [], count = 0
+  const measure = async () => {
+    const sentAt = Date.now(), answer = await client.value?.get<{ RequestReceptionTime: string; ResponseTransmissionTime: string }>('/GetUtcTime').catch(() => null), back = Date.now()
+    if (!isActive.value) return
+    const received = date(answer?.RequestReceptionTime)?.getTime(), replied = date(answer?.ResponseTransmissionTime)?.getTime()
+    if (received && replied) {
+      samples = [...samples, { delay: back - sentAt - (replied - received), offset: (received - sentAt + replied - back) / 2 }].slice(-8)
+      const best = samples.reduce((a, b) => (b.delay < a.delay ? b : a))
+      offset = best.offset
+      send('Ping', { Ping: Math.max(0, Math.round(best.delay / 2)) })
+    }
+    clock = window.setTimeout(measure, ++count < 4 ? 1000 : 30_000)
+  }
+  measure()
+}
+
+export const sync = {
+  groupName, participants, groups, isWaiting, isActive, isAway, canRejoin,
+  create, join, leave, lookUp, stepAway, rejoin, reset, handle, setQueue,
+  requestPlay: () => { send('Unpause') }, requestPause: () => { send('Pause') }, requestSeek: (time: number) => { send('Seek', { PositionTicks: Math.round(time * TICKS) }) },
+  requestNext: () => { if (currentEntry()) send('NextItem', { PlaylistItemId: currentEntry() }) }, requestPrevious: () => { if (currentEntry()) send('PreviousItem', { PlaylistItemId: currentEntry() }) },
+}
