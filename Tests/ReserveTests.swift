@@ -593,8 +593,13 @@ final class ReserveTests: XCTestCase {
         XCTAssertEqual(Date().timeIntervalSince(began), 2.5, accuracy: 1.5)
         XCTAssertTrue(reserve.isCutOff)
         XCTAssertFalse(reserve.isBroken)
+        // The player asks once more to make sure that it's the end, and shouldn't wait for that all over again.
+        let asked = Date(), again = await trouble { _ = try await read(reader, 12_000_000 ..< 12_050_000) }
+        XCTAssertEqual(again, .gone)
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 1)
         // Back too late, but it's still the same film.
         mood.set { _ in .part(film) }
+        try await Task.sleep(for: .seconds(1.6))
         let data = try await read(reader, 12_000_000 ..< 12_050_000)
         XCTAssertTrue(data == film.subdata(in: 12_000_000 ..< 12_050_000))
         XCTAssertFalse(reserve.isCutOff)
@@ -735,6 +740,10 @@ final class SkippingTests: XCTestCase {
         var item = Item(id: "film", name: "film", type: "Movie")
         item.runTimeTicks = 400_000_000
         manager.play(item, from: start)
+        // There's no window here, and without one the player leaves the picture out.
+        let opens = await eventually(within: 20) { self.manager.openedID == "film" }
+        XCTAssertTrue(opens)
+        manager.player?.prepareWithoutView()
         let plays = await eventually(within: 20) { self.manager.position > start + 0.3 }
         XCTAssertTrue(plays, manager.error ?? "")
         return server

@@ -111,7 +111,8 @@ final class Reserve: @unchecked Sendable {
     private struct Need { var offset: Int64, purpose: Purpose, since: TimeInterval }
     private var needs: [ObjectIdentifier: Need] = [:]
     private var jobs: [Job] = []
-    private var stamp: String?
+    /// What the server says about the file's age and content.
+    private var stamps: [String: String] = [:]
 
     /// When somebody last went somewhere.
     private var wentAt = 0.0
@@ -369,8 +370,8 @@ final class Reserve: @unchecked Sendable {
         private var isCancelled = false
         /// Where the last read ended, and when the first of those that followed each other without a gap began.
         private var run = (end: Int64(-1), since: 0.0)
-        /// Nobody waits for this place any more. It stays that way until the player reads somewhere else, or for a moment at most.
-        private var abandoned: (offset: Int64, until: TimeInterval)?
+        /// Nobody waits for this place any more, or it has waited for too long. It stays that way until the player reads somewhere else, or for a moment at most.
+        private var abandoned: (offset: Int64, until: TimeInterval, why: Trouble)?
         var byteCount: Int64 { reserve.size }
 
         fileprivate init(_ reserve: Reserve, _ purpose: Purpose) { self.reserve = reserve; self.purpose = purpose }
@@ -390,7 +391,7 @@ final class Reserve: @unchecked Sendable {
                 if let one = abandoned {
                     if one.offset == offset, Reserve.now < one.until {
                         if reserve.needs.removeValue(forKey: me) != nil { reserve.arrange() }
-                        throw Trouble.abandoned
+                        throw one.why
                     }
                     abandoned = nil
                 }
@@ -410,6 +411,7 @@ final class Reserve: @unchecked Sendable {
                 let since = max(reserve.needs[me]?.since ?? now, reserve.lastByte)
                 if now - since > patience || now - (reserve.needs[me]?.since ?? now) > patience * 1.5 {
                     reserve.needs[me] = nil
+                    abandoned = (offset, now + 1.5, .gone)
                     if purpose == .film { reserve.gaveUp = true }
                     // Nothing of it ever came, so there's no use in anyone else waiting as long.
                     if reserve.have.count == 0 { reserve.trouble = .gone; gate.broadcast() }
@@ -427,7 +429,7 @@ final class Reserve: @unchecked Sendable {
                 // Close by, it reads on instead of moving. And half an index would be worse than waiting for it.
                 guard let need = reserve.needs[ObjectIdentifier(self)], run.since < moment, let film = reserve.film, !film.pins.contains(where: { $0.contains(need.offset) }),
                       abs(film.start(of: reserve.mind.place, text: reserve.mind.readsText) - need.offset) > 1 << 20 else { return }
-                abandoned = (need.offset, Reserve.now + 1.5)
+                abandoned = (need.offset, Reserve.now + 1.5, .abandoned)
                 reserve.gate.broadcast()
             }
         }
@@ -609,9 +611,11 @@ final class Reserve: @unchecked Sendable {
                 return false
             }
             // Bytes of two different files don't belong in one.
-            let stamp = http.value(forHTTPHeaderField: "ETag") ?? http.value(forHTTPHeaderField: "Last-Modified")
-            if let known = self.stamp, let stamp, known != stamp { trouble = .changed; gate.broadcast(); return false }
-            self.stamp = self.stamp ?? stamp
+            // Another address can leave one of the two out, or mark it as weak.
+            var new: [String: String] = [:]
+            for name in ["Last-Modified", "ETag"] { new[name] = http.value(forHTTPHeaderField: name).map { $0.hasPrefix("W/") ? String($0.dropFirst(2)) : $0 } }
+            if let name = ["Last-Modified", "ETag"].first(where: { stamps[$0] != nil && new[$0] != nil }), stamps[name] != new[name] { trouble = .changed; gate.broadcast(); return false }
+            stamps.merge(new) { known, _ in known }
             let now = Self.now
             // Nothing came in while this was on its way, which says nothing about the speed.
             if !jobs.contains(where: { $0.hasAnswered && !$0.rest.isEmpty }) { lastByte = now }
