@@ -1,0 +1,162 @@
+import SwiftUI
+import UIKit
+
+/// The ways something can be pulled off the screen, and what tells such a pull from everything else a finger does.
+enum Pull {
+    /// Back to the page before.
+    case right
+    /// Away from what it covers.
+    case down
+
+    enum Answer { case undecided, yes, no }
+
+    /// How close to the left edge a finger lands when it can only mean to go back.
+    static let edge: CGFloat = 28
+    /// How far a finger goes before a list starts to scroll with it. Everything is decided by then.
+    static let reach: CGFloat = 10
+
+    /// How far something has moved this way.
+    func along(_ moved: CGPoint) -> CGFloat { self == .right ? moved.x : moved.y }
+    private func across(_ moved: CGPoint) -> CGFloat { abs(self == .right ? moved.y : moved.x) }
+
+    /// What a finger that has moved this far is up to. A thumb that scrolls draws a curve, so a pull has to be a good deal straighter than halfway between the two.
+    /// Whatever is clearly something else is let go of long before a list would start to scroll, so that no list ever waits for this.
+    func answer(_ moved: CGPoint, isFromEdge: Bool = false) -> Answer {
+        let along = along(moved), across = across(moved), reach = hypot(along, across)
+        if reach >= 4, along < across { return .no }
+        guard reach >= Self.reach else { return .undecided }
+        return isMeant(moved, isFromEdge: isFromEdge) ? .yes : .no
+    }
+
+    func isMeant(_ moved: CGPoint, isFromEdge: Bool = false) -> Bool { along(moved) > across(moved) * (self == .right && isFromEdge ? 1 : 1.4) }
+
+    /// Whether what was pulled goes, or comes back. A finger that starts further in has less way to go, and what counts is where the pull was heading.
+    func leaves(moved: CGFloat, velocity: CGFloat, start: CGFloat, length: CGFloat) -> Bool {
+        let heading = moved + velocity * 0.2
+        switch self {
+        case .right: return heading > min(length * 0.45, max(110, (length - start) * 0.7))
+        case .down: return heading > min(260, length * 0.3)
+        }
+    }
+}
+
+/// Follows a finger that pulls something away. It gives up as soon as the finger does anything else.
+final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate {
+    /// The ways that lead anywhere at the moment.
+    var ways: [Pull] = [.right]
+    /// Asked when a finger lands and again when it starts to pull.
+    var mayPull: () -> Bool = { true }
+    /// Whether it comes before everything else on the same view. SwiftUI has a single gesture for a whole view, and nothing says which of the two notices a finger first.
+    var goesFirst = false
+    private(set) var way = Pull.right
+    /// Where the finger landed.
+    private(set) var start = CGPoint.zero
+    /// The ways that nothing under the finger wants for itself.
+    private var free: [Pull] = []
+    private var isFromEdge = false
+    private var finger: UITouch?
+    private var travelled = CGPoint.zero
+
+    init() {
+        super.init(target: nil, action: nil)
+        maximumNumberOfTouches = 1
+        delegate = self
+    }
+
+    // MARK: What it may have
+
+    func gestureRecognizer(_: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // A second finger is let in only so that this can give up.
+        if finger != nil { return state == .possible }
+        guard state == .possible, mayPull() else { return false }
+        let place = touch.location(in: view)
+        // A web page's views aren't the app's own, and the touch doesn't always say which one it's on.
+        land(place, on: touch.view ?? view?.hitTest(place, with: nil))
+        return !free.isEmpty
+    }
+
+    private func land(_ place: CGPoint, on touched: UIView?) {
+        start = place
+        isFromEdge = place.x < Pull.edge
+        free = ways.filter { $0 == .right && isFromEdge || Self.isFree(touched, $0, in: view) }
+    }
+
+    /// Whether a pull that starts on a view is left over: a row that isn't at its start scrolls, and a list that isn't at its top does.
+    static func isFree(_ touched: UIView?, _ way: Pull, in page: UIView?) -> Bool {
+        var next = touched
+        while let view = next, view !== page {
+            if let scroll = view as? UIScrollView, scroll.isScrollEnabled {
+                let before = way == .right ? scroll.contentOffset.x + scroll.adjustedContentInset.left : scroll.contentOffset.y + scroll.adjustedContentInset.top
+                if before > 1 { return false }
+            }
+            // The cursor is moved in a field that's being typed in, and a row that shows its buttons is put back.
+            if view is UITextField || view is UITextView, view.isFirstResponder { return false }
+            if let cell = view as? UICollectionViewCell, cell.configurationState.isSwiped { return false }
+            next = view.superview
+        }
+        return true
+    }
+
+    // MARK: Deciding
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        // Two fingers pinch. And a list must never wait for a thumb that only rests on the screen while another finger scrolls.
+        guard finger == nil, touches.count == 1 else { return state = .failed }
+        finger = touches.first
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        follow()
+        if state == .possible {
+            if free.allSatisfy({ $0.answer(travelled, isFromEdge: isFromEdge) == .no }) { return state = .failed }
+        }
+        super.touchesMoved(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        follow()
+        super.touchesEnded(touches, with: event)
+    }
+
+    private func follow() {
+        guard let finger else { return }
+        let place = finger.location(in: view)
+        travelled = CGPoint(x: place.x - start.x, y: place.y - start.y)
+    }
+
+    override func reset() {
+        super.reset()
+        finger = nil
+        travelled = .zero
+    }
+
+    func gestureRecognizerShouldBegin(_: UIGestureRecognizer) -> Bool {
+        guard mayPull() else { return false }
+        // Two fingers on a trackpad move the page without having touched it.
+        if finger == nil { let place = location(in: view); land(place, on: view?.hitTest(place, with: nil)); travelled = translation(in: view) }
+        guard let way = free.first(where: { $0.isMeant(travelled, isFromEdge: isFromEdge) }) else { return false }
+        self.way = way
+        return true
+    }
+
+    /// Lists wait for this to give up, which it does before they'd start to scroll. Otherwise the two would race for a finger that goes sideways.
+    func gestureRecognizer(_: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool { other is UIPanGestureRecognizer }
+
+    override func canBePrevented(by other: UIGestureRecognizer) -> Bool { !(goesFirst && other.view === view) && super.canBePrevented(by: other) }
+
+    /// Takes the finger away from everything else that already follows it on the same view, so that a button isn't pressed when it's let go of.
+    func takeOver() {
+        for other in view?.gestureRecognizers ?? [] where other !== self && [.began, .changed].contains(other.state) {
+            other.isEnabled = false
+            other.isEnabled = true
+        }
+    }
+
+    // MARK: How far it has got
+
+    var moved: CGFloat { max(0, way.along(translation(in: view))) }
+    var speed: CGFloat { way.along(velocity(in: view)) }
+    /// Goes by the whole way of the finger. When the app was busy, a quick swipe can arrive in one piece, before the page has moved at all.
+    func leaves(of length: CGFloat) -> Bool { way.leaves(moved: finger == nil ? moved : way.along(travelled), velocity: speed, start: way.along(start), length: length) }
+}

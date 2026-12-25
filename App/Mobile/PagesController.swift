@@ -44,7 +44,7 @@ struct PagesView: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: PagesController, context _: Context) { controller.update(self) }
 }
 
-final class PagesController: UIViewController, UIGestureRecognizerDelegate {
+final class PagesController: UIViewController {
     @MainActor private final class Sheet {
         let page: Page
         let place = PagePlace()
@@ -61,7 +61,7 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
     private var front: Page.ID?
     private var wanted: PagesView?
     private var turning: UIViewPropertyAnimator?
-    private let edge = UIPanGestureRecognizer()
+    private let swipe = PullRecognizer()
     /// The page under the front one while a finger pulls it away.
     private var under: Sheet?
     /// The page that was just pulled away and is still sliding off.
@@ -83,10 +83,11 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
         dim.backgroundColor = .black
         dim.isUserInteractionEnabled = false
         dim.alpha = 0
-        edge.maximumNumberOfTouches = 1
-        edge.delegate = self
-        edge.addTarget(self, action: #selector(pull))
-        view.addGestureRecognizer(edge)
+        // Two fingers on an iPad's trackpad do the same.
+        swipe.allowedScrollTypesMask = .continuous
+        swipe.mayPull = { [weak self] in self?.canPull == true }
+        swipe.addTarget(self, action: #selector(pull))
+        view.addGestureRecognizer(swipe)
     }
 
     override func viewDidLayoutSubviews() {
@@ -96,6 +97,8 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
     }
 
     private var width: CGFloat { view.bounds.width }
+    /// How far the page has to go until it's off the screen.
+    private var length: CGFloat { swipe.way == .right ? width : view.bounds.height }
     private func fit(_ sheet: Sheet) {
         sheet.view.bounds = CGRect(origin: .zero, size: view.bounds.size)
         sheet.view.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
@@ -133,7 +136,9 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
             if place.usesTabs != usesTabs { place.usesTabs = usesTabs }
             if place.metrics != wanted.metrics { place.metrics = wanted.metrics }
         }
-        edge.isEnabled = model.canGoBack && !wanted.isCovered || edge.state == .changed
+        swipe.isEnabled = model.canGoBack && !wanted.isCovered || swipe.state == .changed
+        // What's playing can also be pulled down, as in every other player.
+        swipe.ways = now.page.route == .nowPlaying ? [.right, .down] : [.right]
         let isTurning = before !== now
         let gone = sheets.values.filter { !known.contains($0.page.id) }
         for sheet in gone {
@@ -261,20 +266,14 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
         }
     }
 
-    // MARK: Pulling a page away from the edge
+    // MARK: Pulling a page away
 
-    /// A finger that lands anywhere else isn't followed at all, so that nothing on the page has to wait for this.
-    func gestureRecognizer(_: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool { touch.location(in: view).x < 28 }
-    func gestureRecognizerShouldBegin(_: UIGestureRecognizer) -> Bool {
-        let velocity = edge.velocity(in: view)
-        return velocity.x > abs(velocity.y) && model.canGoBack && wanted?.isCovered == false && (turning == nil || turning?.state == .active)
-    }
-    func gestureRecognizer(_: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool { other is UIPanGestureRecognizer }
+    private var canPull: Bool { model.canGoBack && wanted?.isCovered == false && (turning == nil || turning?.state == .active) }
 
-    @objc private func pull(_ gesture: UIPanGestureRecognizer) {
+    @objc private func pull() {
         guard let top = front.flatMap({ sheets[$0] }) else { return }
-        let x = max(0, gesture.translation(in: view).x), way = x / max(1, width)
-        switch gesture.state {
+        let way = swipe.moved / max(1, length)
+        switch swipe.state {
         case .began:
             finishTurning()
             guard model.stack.count > 1 else { return }
@@ -291,9 +290,7 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
             Platform.endEditing()
             fallthrough
         case .changed: drag(top, way)
-        case .ended:
-            let velocity = gesture.velocity(in: view).x
-            finish(top, way, velocity, leaves: x + velocity * 0.2 > width * 0.45)
+        case .ended: finish(top, way, swipe.speed, leaves: swipe.leaves(of: length))
         case .cancelled, .failed: finish(top, way, 0, leaves: false)
         default: break
         }
@@ -302,20 +299,30 @@ final class PagesController: UIViewController, UIGestureRecognizerDelegate {
     private func drag(_ top: Sheet, _ way: CGFloat) {
         guard let under else { return }
         let slides = model.usesTabs
-        if slides {
-            top.view.transform = CGAffineTransform(translationX: way * width, y: 0)
-            under.view.transform = CGAffineTransform(translationX: (way - 1) * width * 0.28, y: 0)
-            dim.alpha = 0.35 * (1 - way)
-        } else { top.view.transform = CGAffineTransform(translationX: way * width, y: 0) }
+        guard swipe.way == .right else {
+            top.view.transform = CGAffineTransform(translationX: 0, y: way * length)
+            return dim.alpha = 0.35 * (1 - way)
+        }
+        top.view.transform = CGAffineTransform(translationX: way * width, y: 0)
+        guard slides else { return }
+        under.view.transform = CGAffineTransform(translationX: (way - 1) * width * 0.28, y: 0)
+        dim.alpha = 0.35 * (1 - way)
     }
 
     private func finish(_ top: Sheet, _ way: CGFloat, _ velocity: CGFloat, leaves: Bool) {
         guard under != nil else { return settle() }
-        let left = (leaves ? 1 - way : way) * width
+        let left = (leaves ? 1 - way : way) * length
         let animator = UIViewPropertyAnimator(duration: 0, timingParameters: Self.spring(left > 1 ? min(30, max(-30, (leaves ? velocity : -velocity) / left)) : 0))
         animator.addAnimations { [self] in drag(top, leaves ? 1 : 0) }
         start(animator)
         // The page under it is the one that's open from here on, so a tap that comes before it's all over is for that one.
         if leaves { pulled = top; leaving = [top]; model.finishSwipe() }
+    }
+
+    /// Two fingers drawing a Z with VoiceOver go back too.
+    override func accessibilityPerformEscape() -> Bool {
+        guard wanted?.isCovered == false, model.goesBack else { return super.accessibilityPerformEscape() }
+        model.back()
+        return true
     }
 }
