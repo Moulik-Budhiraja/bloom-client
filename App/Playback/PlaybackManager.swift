@@ -111,7 +111,7 @@ final class PlaybackManager {
     /// Where the stream broke off before its end, so a file that really is short is only tried again once.
     @ObservationIgnored private var brokeOffAt: Double?
     /// What the system is asked to keep awake.
-    @ObservationIgnored private var activity: (options: ProcessInfo.ActivityOptions, token: NSObjectProtocol)?
+    @ObservationIgnored private(set) var activity: (options: ProcessInfo.ActivityOptions, token: NSObjectProtocol)?
     @ObservationIgnored private var userTracks: UserTracks?
     @ObservationIgnored private var isAtHome = true
     /// On a mobile connection, or one that's meant to be used sparingly.
@@ -1133,10 +1133,10 @@ final class PlaybackManager {
     /// - Parameter step: How far that is, when it's by one of the steps that the buttons and keys take.
     func applySeek(_ target: Double, exact: Bool = true, slack: Foresight.Slack = .init(), step: Double? = nil) {
         let now = Reserve.now
-        var place = target, isKeyFrame = false
+        var place = target, beyond: Double?
         if !airPlay.isActive, let film = reserve?.index, target < film.duration - 5 {
-            if exact, let near = Foresight.landing(at: target, slack, in: film) { place = near; isKeyFrame = true }
-            if !exact, let last = film.keyFrame(before: target) { place = last; isKeyFrame = true }
+            if exact, let near = Foresight.landing(at: target, slack, in: film) { place = near; beyond = film.beyond }
+            if !exact, let last = film.keyFrame(before: target) { place = last; beyond = film.beyond }
         }
         lastPosition = place
         seeks += 1
@@ -1149,7 +1149,7 @@ final class PlaybackManager {
         // Music that the server converts can't go everywhere, so that only shows where it really is.
         if isVideo, player != nil { aim = Aim(time: place, since: now) }
         // A little past the key frame, so that rounding never makes it the one before. Before the first picture only an exact place is gone to at once.
-        player?.seek(to: .seconds(isKeyFrame ? place + 0.08 : place), precision: exact && (!isKeyFrame || !hasPicture) ? .exact : .keyframes)
+        player?.seek(to: .seconds(place + (beyond ?? 0)), precision: exact && (beyond == nil || !hasPicture) ? .exact : .keyframes)
         beat()
     }
 

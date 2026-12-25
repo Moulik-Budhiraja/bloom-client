@@ -234,6 +234,10 @@ final class FilmIndexTests: XCTestCase {
         var apart = 100, lead = 0
         /// How much later than it's decoded every picture is shown, instead of some of them earlier.
         var late: Int?
+        /// Whether each fourth picture is decoded before the three that are shown before it, as most films have it. All are shown two frames later then.
+        var isMixed = false
+        /// How far apart the frames of sound are that it can be picked up at, when that's not all of them.
+        var soundKeys: Int?
         /// Where in the pictures the film starts, and where it goes on after its first part.
         var start: Int?, cut: Int?
         /// How the key frames after the second one are listed when it's not along with those.
@@ -262,7 +266,17 @@ final class FilmIndexTests: XCTestCase {
                 return box("trak", full("tkhd", [0, 0, number, 0, 0]) + edits + link + box("mdia", media))
             }
             let frames = Self.frames, seconds = 0 ..< 10
-            let shifts = full("ctts", late.map { [1, frames, $0] } ?? [4, 1, 0, 1, -400, 1, 100, frames - 3, 0]), numbers = seconds.map { $0 * 24 + 1 }
+            var delays: [Int] = [4, 1, 0, 1, -400, 1, 100, frames - 3, 0]
+            if let late { delays = [1, frames, late] }
+            if isMixed {
+                let order: [Int] = [0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11, 16, 14, 13, 15, 20, 18, 17, 19, 21, 22, 23]
+                delays = [frames]
+                for frame in 0 ..< frames {
+                    let place = frame % 24, shown: Int = order[place] + 2
+                    delays += [1, (shown - place) * 100]
+                }
+            }
+            let shifts = full("ctts", delays), numbers = seconds.map { $0 * 24 + 1 }
             let keys = switch listing {
             case .along: full("stss", [10] + numbers)
             case .apart: full("stss", [2] + numbers[..<2]) + full("stps", [8] + numbers[2...])
@@ -271,7 +285,12 @@ final class FilmIndexTests: XCTestCase {
             }
             var tracks = track(1, "vide", 100, size, (0 ..< frames).map(picture), empty: emptyPicture, starts: [start, cut].compactMap { $0 }, shifts + keys, box("tref", box("chap", words([4]))))
             if hasWebText { tracks += track(7, "text", 2400, 50, seconds.map { line($0) + 60 }, box("stsd", words([0, 1, 16]) + Array("wvtt".utf8) + words([0, 0]))) }
-            tracks += track(2, "soun", 100, size, (0 ..< frames).map(sound), empty: emptySound)
+            var marks: [UInt8] = []
+            if let soundKeys {
+                let all: [Int] = Array(stride(from: 1, through: frames, by: soundKeys))
+                marks = full("stss", [all.count] + all)
+            }
+            tracks += track(2, "soun", 100, size, (0 ..< frames).map(sound), empty: emptySound, marks)
             tracks += track(3, "sbtl", 2400, 50, seconds.map { line($0) }) + track(4, "text", 2400, 50, seconds.map { line(20 + $0) }) + track(5, "subp", 2400, 50, seconds.map { line($0, of: 1) })
             if let comment { tracks += track(6, "soun", 100, size, (0 ..< comment).map(sound), empty: emptySound) }
             let body = [UInt8](repeating: 7, count: first - 24 + (frames + 4) * 2 * size)
@@ -349,6 +368,37 @@ final class FilmIndexTests: XCTestCase {
         for (time, other) in zip(film.times, [0] + (4 ..< 10).map { Double($0) - 7300.0 / 2400 }) { XCTAssertEqual(time, other, accuracy: 0.001) }
         let parts = try await read(HandMade(start: 0, cut: 12000).data)
         XCTAssertFalse(parts.isExact)
+    }
+
+    /// The player looks for a key frame by when it's decoded, and takes off how much later the first picture is shown than that. It has to be sent further
+    /// when that's more than for the key frames, as in a film that begins in the middle of a few pictures that belong together.
+    func testMP4ThatWasCutBetweenPicturesOutOfOrder() async throws {
+        let whole = try await read(HandMade(isMixed: true).data), begins = try await read(HandMade(isMixed: true, start: 200).data)
+        XCTAssertEqual(whole.beyond, 0.08, accuracy: 0.001)
+        for film in [whole, begins] { XCTAssertGreaterThan(film.beyond, 0.079); XCTAssertLessThan(film.beyond, 0.08 + 2.1 / 24) }
+        // The twelfth picture is decoded before those three. When the film begins with the ninth, that's two frames before the first one is shown, as it is for the key frames.
+        for (picture, frames) in [(9, 2.0), (10, 3), (11, 4), (12, 5)] {
+            let film = try await read(HandMade(isMixed: true, start: (picture + 2) * 100 - 30).data)
+            XCTAssertTrue(film.isExact)
+            XCTAssertEqual(film.times[1], Double(24 - picture) / 24, accuracy: 0.001)
+            XCTAssertEqual(film.beyond, 0.08 + frames / 24, accuracy: 0.001, "\(picture)")
+        }
+        // Pictures that are shown before they're decoded are taken off as well.
+        let early = try await read(HandMade().data)
+        XCTAssertEqual(early.beyond, 0.08 + 4.0 / 24, accuracy: 0.001)
+        // Nobody can say what happens in a file like that.
+        let odd = try await read(HandMade(late: 2500, start: 2500).data)
+        XCTAssertFalse(odd.isExact)
+    }
+
+    /// Some sound can only be picked up at places of its own.
+    func testMP4WithSoundThatHasKeyFrames() async throws {
+        let made = HandMade(soundKeys: 5), film = try await read(made.data)
+        for second in 1 ..< 10 {
+            let start = film.start(of: Double(second)), before = (second * 24 - 4) / 5 * 5
+            XCTAssertLessThanOrEqual(start, Int64(made.sound(before)))
+            XCTAssertGreaterThanOrEqual(start, Int64(made.sound(before - 5)))
+        }
     }
 
     /// Nobody counts subtitles that the player can't show.

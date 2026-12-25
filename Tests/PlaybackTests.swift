@@ -335,9 +335,13 @@ final class PlaybackTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertTrue(manager.isPaused)
         XCTAssertLessThan(manager.position, 1)
+        // Nothing keeps the Mac or the screen awake for it until it plays.
+        let rests = await eventually { self.manager.activity == nil }
+        XCTAssertTrue(rests)
         manager.togglePlay()
         let goesOn = await eventually { self.manager.position > 0.3 }
         XCTAssertTrue(goesOn)
+        XCTAssertNotNil(manager.activity)
     }
 
     /// An episode takes a moment to look up, and that has nothing to do with how long ago the song before it was opened, or with whoever presses play meanwhile.

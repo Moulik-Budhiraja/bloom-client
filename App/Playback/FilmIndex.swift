@@ -13,6 +13,8 @@ struct FilmIndex: Codable, Equatable, Sendable {
     var pins: [Range<Int64>] = []
     /// Whether it was read from the file, rather than guessed.
     let isExact: Bool
+    /// How many seconds past a key frame the player has to be sent for it to end up there, rather than at the one before.
+    private(set) var beyond = 0.08
     /// Where reading really starts for each key frame. The sound that goes with it can come before it in the file.
     private var begins: [Int64]
     /// Where the line is that's shown at each key frame, for each of the subtitles in the file, when the player goes there for it and comes straight back.
@@ -392,7 +394,9 @@ extension FilmIndex {
             guard let chunks = table(find([isWide ? "co64" : "stco"], in: tables), entry: isWide ? 8 : 4), chunks.count > 0 else { return nil }
             let (start, empty, isCut) = edits(of: track), early = start ?? 0
             guard !isCut else { return nil }
-            var found: [Int64] = [], span = 0, spanStart = 0, spanTime = 0.0, group = 0, chunk = 0, chunkStart = 0
+            // Some kinds of sound have key frames of their own, and the player goes back to one of those.
+            let marks = table(find(["stss"], in: tables), entry: 4) ?? (0, 0)
+            var found: [Int64] = [], span = 0, spanStart = 0, spanTime = 0.0, group = 0, chunk = 0, chunkStart = 0, mark = 0
             for moment in moments {
                 let time = max(0, (moment - empty / clock) * scale + early)
                 while span + 1 < spans.count, spanTime + Double(word(spans.first + span * 8)) * Double(word(spans.first + span * 8 + 4)) <= time {
@@ -400,7 +404,12 @@ extension FilmIndex {
                     spanStart += word(spans.first + span * 8)
                     span += 1
                 }
-                let long = Double(max(1, word(spans.first + span * 8 + 4))), sample = spanStart + Int(min(Double(max(0, word(spans.first + span * 8) - 1)), max(0, (time - spanTime) / long)))
+                let long = Double(max(1, word(spans.first + span * 8 + 4)))
+                var sample = spanStart + Int(min(Double(max(0, word(spans.first + span * 8) - 1)), max(0, (time - spanTime) / long)))
+                if marks.count > 0 {
+                    while mark + 1 < marks.count, word(marks.first + (mark + 1) * 4) - 1 <= sample { mark += 1 }
+                    sample = min(sample, max(0, word(marks.first + mark * 4) - 1))
+                }
                 while chunk + 1 < chunks.count {
                     while group + 1 < groups.count, word(groups.first + (group + 1) * 12) - 1 <= chunk { group += 1 }
                     let inside = word(groups.first + group * 12 + 4)
@@ -456,23 +465,25 @@ extension FilmIndex {
 
             let (cut, empty, isCut) = boxes.edits(of: track.body), shifts = table("ctts", 8)
             guard !isCut else { return nil }
-            var early = cut ?? 0
+            var early = cut ?? 0, ahead = 0.0, taken = 0.0
+            // When some frames are shown before they're decoded, FFmpeg moves the track's clock by the most that happens. It leaves out the last two.
+            if let shifts { for index in 0 ..< max(0, shifts.count - 2) where boxes.word(shifts.first + index * 8) > 0 { ahead = max(ahead, -Double(Int32(truncatingIfNeeded: boxes.word(shifts.first + index * 8 + 4)))) } }
             if cut != nil {
                 // The player counts from the first picture that's really shown from there on.
                 let lengths = boxes.runs(spans), delays = shifts.map(boxes.runs)
-                var decoded = 0.0, first = Double.infinity, sample = 0
+                var decoded = 0.0, first = Double.infinity, sample = 0, origin: Double?
                 while sample < count, decoded <= early + scale {
                     let shown = decoded + Double(Int32(truncatingIfNeeded: delays?.next() ?? 0))
-                    if shown >= early { first = min(first, shown) }
+                    if shown >= early { first = min(first, shown); origin = origin ?? decoded }
                     decoded += Double(lengths.next() ?? 0)
                     sample += 1
                 }
-                if first.isFinite { early = first }
+                if let origin { early = max(first, origin); taken = max(0, first - origin) }
             }
-
-            // When some frames are shown before they're decoded, FFmpeg moves the track's clock by the most that happens. It leaves out the last two.
-            var ahead = 0.0
-            if let shifts { for index in 0 ..< max(0, shifts.count - 2) where boxes.word(shifts.first + index * 8) > 0 { ahead = max(ahead, -Double(Int32(truncatingIfNeeded: boxes.word(shifts.first + index * 8 + 4)))) } }
+            // FFmpeg takes both of these off a place before it looks for the key frame. That can be more than there is between when that one is decoded and shown,
+            // as in a film that was cut between two key frames.
+            let extra = (taken + ahead) / scale
+            guard extra < 1 else { return nil }
 
             // The tables are run through once, side by side, from one key frame to the next.
             var times: [Double] = [], offsets: [Int64] = [], decodes: [Double] = []
@@ -543,6 +554,7 @@ extension FilmIndex {
                 if isText { lines.append(known) }
             }
             film.add(sound: sound, lines: lines)
+            film.beyond += extra
             return film.isExact ? film : nil
         }
         return nil
