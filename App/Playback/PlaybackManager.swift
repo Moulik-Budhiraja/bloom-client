@@ -485,6 +485,11 @@ final class PlaybackManager {
             if airPlay.isActive {
                 await airPlay.load(item: item ?? target, at: start)
                 guard generation == loadGeneration else { return }
+                guard airPlay.isOpen else {
+                    // The one before would go on without it.
+                    airPlay.pause()
+                    throw JellyfinError.server(0, "This can't be opened over AirPlay.")
+                }
                 isPreparing = false
             } else {
                 let configuration = configuration(for: chosen, client: client)
@@ -1301,7 +1306,7 @@ final class PlaybackManager {
             if let end = program?.programEnd, end < clock { refreshProgram() }
         }
         notePlace()
-        if airPlay.isActive, !reportedStart, time > 0 { reportStart() }
+        if airPlay.isActive, !reportedStart, error == nil, time > 0 { reportStart() }
         if !isPaused, Date().timeIntervalSince(lastReport) >= 10 { report() }
         guard !isPaused, !sync.isActive else { return }
         for segment in segments where time >= segment.start && time < segment.end - 1 && !skipped.contains(segment.id ?? "") {

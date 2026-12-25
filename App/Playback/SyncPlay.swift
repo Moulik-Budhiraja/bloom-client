@@ -138,17 +138,25 @@ final class SyncPlay {
                 let ids = manager.queue.map(\.item.id), index = manager.index, position = manager.position
                 Task { await setQueue(ids, at: index, position: position) }
             }
-        case "UserJoined": if let name = payload(String.self), !participants.contains(name) { participants.append(name); manager?.message = "\(name) joined" }
+        case "UserJoined":
+            // Everyone else is paused until the newcomer has opened the film as well, and that isn't called a wait either.
+            if manager?.isPaused == false { goesOnUntil = .now + patience }
+            if let name = payload(String.self), !participants.contains(name) { participants.append(name); manager?.message = "\(name) joined" }
         case "UserLeft": if let name = payload(String.self) { participants.removeAll { $0 == name }; manager?.message = "\(name) left" }
         case "GroupLeft", "NotInGroup", "GroupDoesNotExist": reset()
         case "LibraryAccessDenied":
             manager?.message = "You don't have access to what this group is watching."
             reset()
         case "StateUpdate":
-            let waits = payload(StateInfo.self)?.state == "Waiting"
+            let state = payload(StateInfo.self)?.state
+            switch state {
             // However often it's said, a wait counts from its start.
-            if !waits { goesOnUntil = .distantPast } else if !isWaiting { goesOnUntil = .now + patience }
-            isWaiting = waits
+            case "Waiting": if !isWaiting { goesOnUntil = .now + patience }
+            // The command to play that comes with it only takes effect a little later.
+            case "Playing": goesOnUntil = min(goesOnUntil, .now + 5)
+            default: goesOnUntil = .distantPast
+            }
+            isWaiting = state == "Waiting"
         case "PlayQueue": if let info = payload(QueueInfo.self) { Task { await apply(info) } }
         default: break
         }
