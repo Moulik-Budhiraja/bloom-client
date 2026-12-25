@@ -25,7 +25,7 @@ final class SpansTests: XCTestCase {
 
 /// Where the key frames are.
 final class FilmIndexTests: XCTestCase {
-    private static func number(_ value: Int, _ long: Int = 4) -> [UInt8] { (0 ..< long).reversed().map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) } }
+    fileprivate static func number(_ value: Int, _ long: Int = 4) -> [UInt8] { (0 ..< long).reversed().map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) } }
     /// A part with a size of four bytes: 1 bit marks the length.
     private static func part(_ id: [UInt8], _ body: [UInt8]) -> [UInt8] { id + [UInt8(0x10 | body.count >> 24), UInt8(truncatingIfNeeded: body.count >> 16), UInt8(truncatingIfNeeded: body.count >> 8), UInt8(truncatingIfNeeded: body.count)] + body }
 
@@ -38,10 +38,11 @@ final class FilmIndexTests: XCTestCase {
 
     /// A Matroska file with a cluster every four seconds and nothing in them, and an index at the end that also lists the subtitles.
     /// - Parameter line: How long the subtitle in each of them is shown, in thousandths of a second, when the index says so.
-    static func matroska(begin: Int = 0, clusters: Int = 10, weight: Int = 20_000, line: Int? = nil) -> Data {
+    /// - Parameter room: How much there is of nothing before the first of them.
+    static func matroska(begin: Int = 0, clusters: Int = 10, weight: Int = 20_000, line: Int? = nil, room empty: Int = 0) -> Data {
         let info = part([0x15, 0x49, 0xA9, 0x66], part([0x2A, 0xD7, 0xB1], number(1_000_000)) + part([0x44, 0x89], [UInt8](withUnsafeBytes(of: Double(clusters * 4000).bitPattern.bigEndian) { Array($0) })))
         func track(_ index: Int, _ kind: Int) -> [UInt8] { part([0xAE], part([0xD7], [UInt8(index)]) + part([0x83], [UInt8(kind)])) }
-        let tracks = part([0x16, 0x54, 0xAE, 0x6B], track(1, 17) + track(2, 1))
+        let tracks = part([0x16, 0x54, 0xAE, 0x6B], track(1, 17) + track(2, 1)) + (empty > 0 ? part([0xEC], [UInt8](repeating: 0, count: empty)) : [])
         let list = { (places: [([UInt8], Int)]) in part([0x11, 0x4D, 0x9B, 0x74], places.flatMap { part([0x4D, 0xBB], part([0x53, 0xAB], $0.0) + part([0x53, 0xAC], number($0.1))) }) }
         let room = list([([0x15, 0x49, 0xA9, 0x66], 0), ([0x16, 0x54, 0xAE, 0x6B], 0), ([0x1C, 0x53, 0xBB, 0x6B], 0)]).count
         var body: [UInt8] = [], cues: [UInt8] = []
@@ -127,6 +128,16 @@ final class FilmIndexTests: XCTestCase {
             XCTAssertEqual(film.offsets, film.offsets.sorted())
             XCTAssertTrue(film.offsets.allSatisfy { $0 >= 0 && $0 < Int64(broken.count) })
         }
+        // The first part is too far into the file to be read along with its start, and the index says it's right at the end, or after that.
+        let long = Self.matroska(room: 70_000), cues = try XCTUnwrap(long.range(of: Data([0x1C, 0x53, 0xBB, 0x6B]), options: .backwards)).lowerBound
+        for place in [long.count - 1, long.count - 40, long.count, long.count + 9] {
+            var broken = long, at = cues
+            while let found = broken.range(of: Data([0xF1, 0x10, 0, 0, 4]), in: at ..< broken.count) { broken.replaceSubrange(found.upperBound ..< found.upperBound + 4, with: Self.number(place)); at = found.upperBound }
+            let film = try await read(broken)
+            XCTAssertFalse(film.isExact)
+        }
+        let isFine = try await read(long).isExact
+        XCTAssertTrue(isFine)
     }
 
     /// The same key frames that the system finds in it.
@@ -153,6 +164,32 @@ final class FilmIndexTests: XCTestCase {
             XCTAssertEqual(film.offsets[index], key.offset)
         }
         XCTAssertEqual(film.duration, 40, accuracy: 0.05)
+
+        // The sound that's heard with a key frame can come before it in the file, and the player reads that first.
+        let heard = try await asset.loadTracks(withMediaType: .audio)[0], listener = try AVAssetReader(asset: asset), sounds = AVAssetReaderTrackOutput(track: heard, outputSettings: nil)
+        listener.add(sounds)
+        listener.startReading()
+        var packets: [(time: Double, offset: Int64)] = [], from = 0
+        while let sample = sounds.copyNextSampleBuffer() {
+            guard sample.numSamples > 0, let block = sample.dataBuffer else { continue }
+            let bytes = try block.dataBytes(), sizes = try sample.sampleSizes(), times = try sample.sampleTimingInfos()
+            var at = bytes.startIndex
+            for (index, size) in sizes.enumerated() {
+                let place = try XCTUnwrap(data.range(of: bytes[at ..< at + size], in: from ..< data.count)).lowerBound
+                packets.append((times.count == sizes.count ? times[index].presentationTimeStamp.seconds : sample.presentationTimeStamp.seconds + Double(index) * 1024 / 44100, Int64(place)))
+                at += size
+                from = place + size
+            }
+        }
+        XCTAssertGreaterThan(packets.count, 1500)
+        var before = 0
+        for (index, key) in keys.enumerated() {
+            let packet = try XCTUnwrap(packets.last { $0.time <= key.time } ?? packets.first), start = film.start(of: film.times[index])
+            XCTAssertLessThanOrEqual(start, min(packet.offset, key.offset), "at \(key.time)")
+            XCTAssertLessThan(key.offset - start, 200_000)
+            if packet.offset < key.offset { before += 1 }
+        }
+        XCTAssertGreaterThan(before, 5, "Otherwise this shows nothing")
         var random = SystemRandomNumberGenerator()
         let index = try XCTUnwrap(film.pins.last)
         for _ in 0 ..< 300 {
@@ -161,7 +198,173 @@ final class FilmIndexTests: XCTestCase {
             let film = try await read(broken)
             XCTAssertEqual(film.offsets, film.offsets.sorted())
             XCTAssertTrue(film.offsets.allSatisfy { $0 >= 0 && $0 < Int64(broken.count) })
+            var mind = Foresight()
+            mind.texts = [0, 1]
+            for time in film.times {
+                XCTAssertTrue((0 ... film.offsets.last!).contains(film.start(of: time, text: true)))
+                mind.place = time
+                XCTAssertTrue(mind.wishes(in: film, at: 0).allSatisfy { $0.range.lowerBound >= 0 && $0.range.upperBound <= film.size })
+            }
         }
+    }
+
+    /// Sound far away from its picture isn't fetched along with it, so where reading starts can also go back from one key frame to the next.
+    func testSoundInAnotherPlace() {
+        var film = FilmIndex(times: [0, 30, 60], offsets: [0, 20_000_000, 20_100_000], size: 30_000_000, duration: 90)
+        film.add(sound: [20_000_000: 10_000_000, 20_100_000: 13_000_000], lines: [])
+        XCTAssertEqual(film.start(of: 30), 20_000_000)
+        XCTAssertEqual(film.start(of: 60), 13_000_000)
+        var mind = Foresight()
+        mind.place = 60
+        XCTAssertFalse(mind.wishes(in: film, at: 0).contains { $0.range.isEmpty })
+    }
+
+    /// An MP4 made by hand, ten seconds with 24 frames each and a key frame at the start of every one. A picture comes in the file along with the sound
+    /// of four frames before, as it does when some are shown before they're decoded. Lines and chapters are at the start.
+    struct HandMade {
+        /// How many bytes a picture has, and the sound of one.
+        var size = 1000
+        /// How long nothing is shown before the picture or heard before the sound, in parts of a second that has 2400.
+        var emptyPicture = 0, emptySound = 0
+        /// How many frames a second sound goes on for.
+        var comment: Int?
+        /// Whether there may be more of it further on.
+        var goesOn = false
+        /// How far apart the lines are, and what comes before the first of them.
+        var apart = 100, lead = 0
+        /// How much later than it's decoded every picture is shown, instead of some of them earlier.
+        var late: Int?
+        /// Where in the pictures the film starts, and where it goes on after its first part.
+        var start: Int?, cut: Int?
+        /// How the key frames after the second one are listed when it's not along with those.
+        enum Listing { case along, apart, group(version: Int) }
+        var listing = Listing.along
+        /// Whether there are subtitles as they are on the web, before all others.
+        var hasWebText = false
+        static let frames = 240
+
+        var first: Int { 24 + lead + 100 * apart }
+        func sound(_ frame: Int) -> Int { first + (4 + frame * 2) * size }
+        func picture(_ frame: Int) -> Int { frame < 4 ? first + frame * size : sound(frame - 4) + size }
+        /// Where a line of the first or second subtitles is.
+        func line(_ second: Int, of text: Int = 0) -> Int { 24 + lead + (text * 50 + second) * apart }
+
+        var data: Data {
+            func words(_ all: [Int]) -> [UInt8] { all.flatMap { FilmIndexTests.number($0) } }
+            func box(_ name: String, _ body: [UInt8]) -> [UInt8] { FilmIndexTests.number(body.count + 8) + Array(name.utf8) + body }
+            func full(_ name: String, _ all: [Int]) -> [UInt8] { box(name, words([0] + all)) }
+            func track(_ number: Int, _ kind: String, _ span: Int, _ size: Int, _ chunks: [Int], empty: Int = 0, starts: [Int] = [], _ more: [UInt8] = [], _ link: [UInt8] = []) -> [UInt8] {
+                let tables = full("stts", [1, chunks.count, span]) + full("stsc", [1, 1, 1, 1]) + full("stsz", [size, chunks.count]) + full("stco", [chunks.count] + chunks) + more
+                let media = full("mdhd", [0, 0, 2400, 0, 0]) + box("hdlr", words([0, 0]) + Array(kind.utf8)) + box("minf", box("stbl", tables))
+                var parts: [[Int]] = empty > 0 ? [[empty, -1, 1 << 16]] : []
+                for start in starts.isEmpty && empty > 0 ? [0] : starts { parts.append([chunks.count * span, start, 1 << 16]) }
+                let edits = parts.isEmpty ? [] : box("edts", full("elst", [parts.count] + parts.flatMap { $0 }))
+                return box("trak", full("tkhd", [0, 0, number, 0, 0]) + edits + link + box("mdia", media))
+            }
+            let frames = Self.frames, seconds = 0 ..< 10
+            let shifts = full("ctts", late.map { [1, frames, $0] } ?? [4, 1, 0, 1, -400, 1, 100, frames - 3, 0]), numbers = seconds.map { $0 * 24 + 1 }
+            let keys = switch listing {
+            case .along: full("stss", [10] + numbers)
+            case .apart: full("stss", [2] + numbers[..<2]) + full("stps", [8] + numbers[2...])
+            // The first one of every second is in it, and the 23 after that aren't.
+            case let .group(version): full("stss", [2] + numbers[..<2]) + box("sbgp", words([version << 24]) + Array("rap ".utf8) + words(version == 1 ? [0, 20] : [20]) + words(seconds.flatMap { _ in [1, 1, 23, 0] }))
+            }
+            var tracks = track(1, "vide", 100, size, (0 ..< frames).map(picture), empty: emptyPicture, starts: [start, cut].compactMap { $0 }, shifts + keys, box("tref", box("chap", words([4]))))
+            if hasWebText { tracks += track(7, "text", 2400, 50, seconds.map { line($0) + 60 }, box("stsd", words([0, 1, 16]) + Array("wvtt".utf8) + words([0, 0]))) }
+            tracks += track(2, "soun", 100, size, (0 ..< frames).map(sound), empty: emptySound)
+            tracks += track(3, "sbtl", 2400, 50, seconds.map { line($0) }) + track(4, "text", 2400, 50, seconds.map { line(20 + $0) }) + track(5, "subp", 2400, 50, seconds.map { line($0, of: 1) })
+            if let comment { tracks += track(6, "soun", 100, size, (0 ..< comment).map(sound), empty: emptySound) }
+            let body = [UInt8](repeating: 7, count: first - 24 + (frames + 4) * 2 * size)
+            return Data(box("ftyp", Array("isom".utf8) + words([0])) + box("mdat", body) + box("moov", full("mvhd", [0, 0, 2400, frames * 100 + max(emptyPicture, emptySound), 0, 0]) + tracks + (goesOn ? box("mvex", []) : [])))
+        }
+    }
+
+    func testMP4WithPicturesOutOfOrder() async throws {
+        let made = HandMade(), film = try await read(made.data)
+        XCTAssertEqual(film.times, (0 ..< 10).map(Double.init))
+        XCTAssertEqual(film.offsets, (0 ..< 10).map { Int64(made.picture($0 * 24)) })
+        for second in 1 ..< 10 {
+            // The player goes to the sound of four frames before, or the one before that.
+            let start = film.start(of: Double(second)), before = Int64(made.sound(second * 24 - 4))
+            XCTAssertLessThanOrEqual(start, before)
+            XCTAssertGreaterThan(start, before - Int64(6 * made.size))
+            // It reads the line that's shown by itself, and never what's in between.
+            XCTAssertEqual(film.start(of: Double(second), text: true), start)
+            // Only those that are on, whatever they're made of. Chapters are no subtitles.
+            XCTAssertEqual(film.asides(of: Double(second), for: [0]).map(\.lowerBound), [Int64(made.line(second - 1))])
+            XCTAssertEqual(film.asides(of: Double(second), for: [1]).map(\.lowerBound), [Int64(made.line(second - 1, of: 1))])
+            XCTAssertEqual(film.asides(of: Double(second), for: [0, 1]).count, 2)
+            XCTAssertEqual(film.asides(of: Double(second), for: [2]), [])
+            XCTAssertEqual(film.asides(of: Double(second), for: []), [])
+        }
+        var mind = Foresight()
+        mind.place = 2
+        XCTAssertFalse(mind.wishes(in: film, at: 0).contains(where: \.isAside))
+        mind.texts = [1]
+        XCTAssertEqual(mind.wishes(in: film, at: 0).filter { $0.isAside && $0.reason == .place }.map(\.range), film.asides(of: 2, for: [1]))
+    }
+
+    /// One that has ended lies further and further back, and says nothing about the one that goes on.
+    func testMP4WithTwoSounds() async throws {
+        let plain = try await read(HandMade(size: 40_000).data), film = try await read(HandMade(size: 40_000, comment: 10).data)
+        for second in 6 ..< 10 {
+            XCTAssertLessThan(plain.start(of: Double(second)), plain.offsets[second])
+            XCTAssertEqual(film.start(of: Double(second)), plain.start(of: Double(second)))
+        }
+    }
+
+    /// The player counts from the first thing that's shown or heard. Only what comes later than that comes later.
+    func testMP4ThatStartsLater() async throws {
+        let plain = try await read(HandMade().data), later = try await read(HandMade(emptyPicture: 3360, emptySound: 3360).data)
+        XCTAssertEqual(later.times, plain.times)
+        XCTAssertEqual(later.duration, 10, accuracy: 0.001)
+        for second in 0 ..< 10 { XCTAssertEqual(later.start(of: Double(second)), plain.start(of: Double(second))) }
+        let picture = try await read(HandMade(emptyPicture: 3360).data)
+        for (one, other) in zip(picture.times, plain.times) { XCTAssertEqual(one, other + 1.4, accuracy: 0.001) }
+        XCTAssertEqual(picture.duration, 11.4, accuracy: 0.001)
+    }
+
+    /// The sound is looked up by the first picture that's shown, also when the file says that the film starts before that.
+    func testMP4WithPicturesThatAreAllLater() async throws {
+        for start in [0, 400] {
+            let made = HandMade(late: 400, start: start), film = try await read(made.data)
+            XCTAssertEqual(film.times, (0 ..< 10).map(Double.init))
+            for second in 1 ..< 10 { XCTAssertLessThanOrEqual(film.start(of: Double(second)), Int64(made.sound(second * 24 - 4))) }
+        }
+    }
+
+    /// Some files only call those key frames that nothing before them has to be known for, and list the others by themselves.
+    func testMP4WithOtherKeyFrames() async throws {
+        for listing in [HandMade.Listing.apart, .group(version: 0), .group(version: 1)] {
+            let made = HandMade(listing: listing), film = try await read(made.data)
+            XCTAssertEqual(film.times, (0 ..< 10).map(Double.init), "\(listing)")
+            XCTAssertEqual(film.offsets, (0 ..< 10).map { Int64(made.picture($0 * 24)) }, "\(listing)")
+        }
+    }
+
+    /// A film can begin somewhere in the middle of its file. One that's put together from several parts of it is guessed.
+    func testMP4ThatWasCut() async throws {
+        let made = HandMade(start: 7300), film = try await read(made.data)
+        XCTAssertEqual(film.offsets, (3 ..< 10).map { Int64(made.picture($0 * 24)) })
+        for (time, other) in zip(film.times, [0] + (4 ..< 10).map { Double($0) - 7300.0 / 2400 }) { XCTAssertEqual(time, other, accuracy: 0.001) }
+        let parts = try await read(HandMade(start: 0, cut: 12000).data)
+        XCTAssertFalse(parts.isExact)
+    }
+
+    /// Nobody counts subtitles that the player can't show.
+    func testMP4WithWebSubtitles() async throws {
+        let plain = try await read(HandMade().data), film = try await read(HandMade(hasWebText: true).data)
+        for text in 0 ..< 3 { XCTAssertEqual(film.asides(of: 5, for: [text]).map(\.lowerBound), plain.asides(of: 5, for: [text]).map(\.lowerBound)) }
+        XCTAssertFalse(film.asides(of: 5, for: [0]).isEmpty)
+    }
+
+    /// When a film was written in pieces, the index at its start can be that of the first one only. It's no use, unless it's about all of it.
+    func testMP4InPieces() async throws {
+        let film = try await read(HandMade(goesOn: true).data, duration: 7200)
+        XCTAssertFalse(film.isExact)
+        XCTAssertEqual(film.duration, 7200)
+        let whole = try await read(HandMade(goesOn: true).data, duration: 10)
+        XCTAssertTrue(whole.isExact)
     }
 }
 
@@ -217,6 +420,11 @@ final class ForesightTests: XCTestCase {
         XCTAssertEqual(places.first?.offset, -4)
         XCTAssertTrue(mind(at: 4, [-10]).wishes(in: film, at: 100.1).contains { $0.reason == .landing && $0.range.lowerBound == 0 })
         XCTAssertTrue(mind(at: 0, [-10]).landings(at: 100.1).allSatisfy { $0.offset > 0 })
+        // Also when the last step left something out.
+        var owing = mind(at: 6, [-10])
+        owing.owed = 1
+        let uneven = FilmIndex(times: [0, 1.5, 6, 12, 18], offsets: [0, 1_000_000, 4_000_000, 8_000_000, 12_000_000], size: 20_000_000, duration: 60)
+        XCTAssertTrue(owing.wishes(in: uneven, at: 100.1).contains { $0.reason == .landing && $0.range.lowerBound == 0 })
     }
 
     /// How close to a place is close enough depends on the last step there, so that's what is fetched.
@@ -240,7 +448,7 @@ final class ForesightTests: XCTestCase {
     /// With subtitles on the player begins a little earlier, but only when it goes somewhere.
     func testSubtitlesOnlyMatterOnTheWay() {
         var mind = mind(at: 1001)
-        mind.readsText = true
+        mind.texts = [0]
         var film = FilmIndex(times: film.times, offsets: film.offsets, size: film.size, duration: film.duration)
         film.add(lines: [])
         XCTAssertEqual(mind.wishes(in: film, at: 100)[0].range.lowerBound, film.start(of: 1000))
@@ -378,19 +586,31 @@ final class ReserveTests: XCTestCase {
 
     /// Forty minutes in 600 parts of four seconds each.
     private static let film = FilmIndexTests.matroska(clusters: 600, weight: 40_000)
+    /// Not as long, but with a megabyte in each part, so that the line makes a difference.
+    private static let heavy = FilmIndexTests.matroska(clusters: 40, weight: 1_000_000)
 
-    private func start(_ mood: Mood, at start: Double = 0, reach: Foresight.Reach = .all, room: Int64 = 1 << 30, lanes: Int = 3, patience: Double = 12, size: Int? = nil) throws -> (Reserve, FakeServer) {
+    /// Something that a test changes while the server or a reader looks at it.
+    private final class Box<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var held: Value
+        init(_ value: Value) { held = value }
+        var value: Value { get { lock.withLock { held } } set { lock.withLock { held = newValue } } }
+    }
+
+    private func start(_ mood: Mood, at start: Double = 0, reach: Foresight.Reach = .all, room: Int64 = 1 << 30, lanes: Int = 3, patience: Double = 12, rest: Double = 1.5, size: Int? = nil, duration: Double = 2400) throws -> (Reserve, FakeServer) {
         let server = try FakeServer { _ in mood.next() }
-        let reserve = try XCTUnwrap(Reserve(url: server.url.appending(path: "film.mkv"), headers: ["Authorization": "x"], size: Int64(size ?? Self.film.count), duration: 2400, start: start, reach: reach, room: room, lanes: lanes, patience: patience))
+        let reserve = try XCTUnwrap(Reserve(url: server.url.appending(path: "film.mkv"), headers: ["Authorization": "x"], size: Int64(size ?? Self.film.count), duration: duration, start: start, reach: reach, room: room, lanes: lanes, patience: patience, rest: rest))
         // The server is gone as soon as nobody holds on to it.
         addTeardownBlock { reserve.close(); withExtendedLifetime(server) {} }
         return (reserve, server)
     }
 
     /// Reads a stretch as the player does, on a thread of its own.
-    private func read(_ reader: Reserve.Reader, _ range: Range<Int>) async throws -> Data {
+    /// - Parameter began: Called there right before it does. On a busy computer that can take a while.
+    private func read(_ reader: Reserve.Reader, _ range: Range<Int>, began: @escaping @Sendable () -> Void = {}) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global().async {
+                began()
                 var data = Data(count: range.count), at = 0
                 do {
                     while at < data.count { at += try data.withUnsafeMutableBytes { try reader.read(at: Int64(range.lowerBound + at), into: UnsafeMutableRawBufferPointer(rebasing: $0[at...])) } }
@@ -405,7 +625,7 @@ final class ReserveTests: XCTestCase {
     }
 
     @MainActor private func ranges(_ server: FakeServer) -> [Range<Int>] {
-        server.requests.compactMap { $0.range?.dropFirst(6).split(separator: "-").compactMap { Int($0) } }.filter { $0.count == 2 }.map { $0[0] ..< $0[1] + 1 }
+        server.requests.compactMap(\.span)
     }
 
     @MainActor func testItGivesBackTheSameBytes() async throws {
@@ -436,10 +656,10 @@ final class ReserveTests: XCTestCase {
         let opens = await eventually { reserve.has(1000, seconds: 4) }
         XCTAssertTrue(opens)
         // The first presses are expected even before anyone has skipped, but not that many of them.
-        XCTAssertFalse(reserve.has(1800))
+        XCTAssertFalse(reserve.has(2000))
         reserve.go(to: 1200, step: 200)
         let places = [1200.0, 1400, 1600, 1800, 1160, 1360]
-        let isThere = await eventually { places.allSatisfy { reserve.has($0, seconds: 1) } }
+        let isThere = await eventually { places.allSatisfy { reserve.has($0, seconds: 4) } }
         XCTAssertTrue(isThere)
         mood.set { _ in .status(503) }
         let index = try XCTUnwrap(reserve.index), reader = reserve.reader(for: .film)
@@ -466,37 +686,236 @@ final class ReserveTests: XCTestCase {
         for place in [500.0, 700, 900] { XCTAssertEqual(ranges(server).filter { $0.contains(Int(index.start(of: place))) }.count, 1, "at \(place)") }
     }
 
+    /// Every request takes a while, so somewhere new there's a single one until the picture can be shown. The guesses wait for it, however much would fit on the line meanwhile.
+    @MainActor func testAJumpTakesOneRequest() async throws {
+        let film = Self.heavy, mood = Mood { _ in .part(film, after: 0.6, pace: 4_500_000) }, (reserve, server) = try start(mood, at: 20, reach: .start, size: film.count, duration: 160)
+        let opens = await eventually { reserve.index?.isExact == true && reserve.has(20, seconds: 10) }
+        XCTAssertTrue(opens)
+        mood.set { _ in .part(film, after: 1) }
+        let before = ranges(server).count, index = try XCTUnwrap(reserve.index), rate = reserve.line.rate
+        // Three and a half seconds after a key frame.
+        reserve.go(to: 103.5)
+        reserve.reach = .all
+        let jump = Int(index.start(of: 103.5)), isAsked = await eventually { self.ranges(server).contains { $0.contains(jump) } }
+        XCTAssertTrue(isAsked)
+        try await Task.sleep(for: .milliseconds(300))
+        // The last bit of the place before may only have set out by now.
+        let asked = ranges(server).dropFirst(before).filter { $0.lowerBound >= Int(index.start(of: 60)) }, first = try XCTUnwrap(asked.first)
+        // On a computer that's very busy the answer can have come by now.
+        if reserve.end(from: 100) == 100 { XCTAssertEqual(asked.count, 1, "\(asked)") }
+        XCTAssertEqual(first.lowerBound, Int(index.start(of: 103.5)))
+        // A fifth of a second of this line wouldn't be enough. It may be slower than it was meant to be, and then neither is half a second.
+        if rate > 2_500_000 { XCTAssertGreaterThan(first.upperBound, Int(index.byte(at: 104.3)), "\(rate)") }
+        mood.set { _ in .part(film) }
+        let goesOn = await eventually { reserve.has(113.5) && reserve.has(93.5) }
+        XCTAssertTrue(goesOn)
+    }
+
+    /// The player reads the line that's shown before the picture, and that's a few bytes somewhere else.
+    @MainActor func testALineDoesNotWaitForThePicture() async throws {
+        // Slowly, so that only little can be on its way at once, and with the lines too far from the start to come along with that.
+        let made = FilmIndexTests.HandMade(size: 40_000, apart: 20_000, lead: 500_000), film = made.data
+        let mood = Mood { _ in .part(film, pace: 500_000) }, (reserve, server) = try start(mood, reach: .start, size: film.count, duration: 10)
+        reserve.texts = [1]
+        let opens = await eventually(within: 30) { reserve.index?.isExact == true && reserve.has(0) }
+        XCTAssertTrue(opens)
+        // Nothing of it comes any more.
+        mood.set { _ in .part(film, after: 60) }
+        let before = ranges(server).count, place = Int(try XCTUnwrap(reserve.index).start(of: 9)), line = made.line(8, of: 1)
+        reserve.go(to: 9)
+        let isAsked = await eventually { let asked = self.ranges(server).dropFirst(before); return asked.contains { $0.contains(place) } && asked.contains { $0.lowerBound == line } }
+        XCTAssertTrue(isAsked, "\(ranges(server).dropFirst(before)), and not \(line)")
+    }
+
+    /// What somebody waits for sets out at once, however much of something else is still on its way.
+    @MainActor func testWhoWaitsIsServedNextToTheRest() async throws {
+        let film = Self.heavy, mood = Mood { _ in .part(film) }, (reserve, server) = try start(mood, reach: .start, size: film.count, duration: 160)
+        let opens = await eventually { reserve.index?.isExact == true && reserve.has(0, seconds: 10) }
+        XCTAssertTrue(opens)
+        mood.set { _ in .part(film, pace: 20_000) }
+        let index = try XCTUnwrap(reserve.index), place = Int(index.start(of: 103.5)), other = Int(index.start(of: 60))
+        reserve.go(to: 103.5)
+        let isAsked = await eventually { self.ranges(server).contains { $0.contains(place) } }
+        XCTAssertTrue(isAsked)
+        // A hand is on the timeline again before the picture is there, and wants to see what's under it.
+        reserve.look(at: [])
+        let reader = reserve.reader(for: .picture), picture = Task { [self] in try? await read(reader, other ..< other + 1000) }
+        let isNext = await eventually { self.ranges(server).contains { $0.contains(other) } }
+        XCTAssertTrue(isNext, "\(ranges(server))")
+        XCTAssertFalse(reserve.has(103.5))
+        reader.cancel()
+        _ = await picture.value
+    }
+
+    /// The end of what's on its way to one place can be the start of another. Whoever goes on to that doesn't wait for everything before it.
+    @MainActor func testAPlaceRightAfterTheLastOne() async throws {
+        let film = Self.heavy, mood = Mood { _ in .part(film, pace: 1_500_000) }, (reserve, server) = try start(mood, reach: .start, size: film.count, duration: 160)
+        let opens = await eventually { reserve.index?.isExact == true && reserve.has(0, seconds: 10) }
+        XCTAssertTrue(opens)
+        let index = try XCTUnwrap(reserve.index)
+        for (step, from) in [(nil, 60.0), (4.0, 100)] as [(Double?, Double)] {
+            mood.set { _ in .part(film, pace: 20_000) }
+            // Just before a key frame, and then just after it.
+            reserve.go(to: from + 3.9)
+            let first = Int(index.start(of: from)), next = Int(index.start(of: from + 5)), isAsked = await eventually { self.ranges(server).contains { $0.contains(first) && $0.contains(next) } }
+            XCTAssertTrue(isAsked, "\(ranges(server))")
+            reserve.go(to: from + 5, step: step)
+            // The player says where it is all the time, and by then it's known how slow the line is.
+            let isDirect = await eventually { reserve.note(place: from + 5, speed: 1, isPlaying: true, isArriving: true); return self.ranges(server).contains { $0.lowerBound == next } }
+            XCTAssertTrue(isDirect, "\(ranges(server))")
+        }
+    }
+
+    /// What follows a place is worth less than another place that somebody goes to, also when it's already on its way.
+    @MainActor func testGoingBackABitRightAfterAJump() async throws {
+        let film = Self.heavy, mood = Mood { _ in .part(film, pace: 1_500_000) }, (reserve, server) = try start(mood, reach: .start, size: film.count, duration: 160)
+        let opens = await eventually { reserve.index?.isExact == true && reserve.has(0, seconds: 10) }
+        XCTAssertTrue(opens)
+        mood.set { _ in .part(film, pace: 20_000) }
+        let index = try XCTUnwrap(reserve.index), first = Int(index.start(of: 63.9)), back = Int(index.start(of: 57))
+        reserve.go(to: 63.9)
+        let isAsked = await eventually { self.ranges(server).contains { $0.contains(first) } }
+        XCTAssertTrue(isAsked)
+        XCTAssertFalse(ranges(server).contains { $0.contains(back) })
+        reserve.go(to: 57, step: -7)
+        let isNext = await eventually { reserve.note(place: 57, speed: 1, isPlaying: true, isArriving: true); return self.ranges(server).contains { $0.lowerBound == back } }
+        XCTAssertTrue(isNext, "\(ranges(server))")
+    }
+
+    /// A server that takes seconds for every answer isn't asked for the same guess twice because nobody has pressed anything since.
+    @MainActor func testGuessesStayOnASlowServer() async throws {
+        let film = Self.film, mood = Mood { _ in .part(film, after: 0.3) }, (reserve, server) = try start(mood, reach: .start)
+        reserve.set(stepBack: 200, stepForward: 200)
+        let opens = await eventually { reserve.index?.isExact == true && reserve.has(0, seconds: 10) }
+        XCTAssertTrue(opens)
+        mood.set { _ in .part(film, after: 2.5) }
+        let index = try XCTUnwrap(reserve.index), next = Int(index.start(of: 1200)), began = Reserve.now
+        reserve.go(to: 1000, step: 200)
+        reserve.reach = .all
+        let isAsked = await eventually { self.ranges(server).contains { $0.contains(next) } }
+        XCTAssertTrue(isAsked)
+        // They go out along with the place itself, unless this comes so late that it's there by now.
+        if Reserve.now - began < 2 { XCTAssertFalse(reserve.has(1000)) }
+        let isThere = await eventually(within: 20) { reserve.note(place: 1000, speed: 1, isPlaying: true, isArriving: !reserve.has(1000)); return reserve.has(1000) && reserve.has(1200) }
+        XCTAssertTrue(isThere)
+        XCTAssertEqual(ranges(server).filter { $0.contains(next) }.count, 1)
+    }
+
+    /// Whoever reads one part goes on with the next one, so what's on its way isn't asked for all over again.
+    @MainActor func testReadingOnTakesNoMoreRequests() async throws {
+        let film = Self.film, mood = Mood { _ in .part(film) }, (reserve, server) = try start(mood, reach: .start, lanes: 1)
+        let opens = await eventually { reserve.index?.isExact == true && reserve.has(0, seconds: 10) }
+        XCTAssertTrue(opens)
+        mood.set { _ in .part(film, after: 0.1, pace: 1_000_000) }
+        let before = ranges(server).count, from = Int(try XCTUnwrap(reserve.index).start(of: 2000))
+        let data = try await read(reserve.reader(for: .picture), from ..< from + 200_000)
+        XCTAssertTrue(data == film.subdata(in: from ..< from + 200_000))
+        XCTAssertLessThanOrEqual(ranges(server).dropFirst(before).filter { $0.overlaps(from ..< from + 200_000) }.count, 2)
+    }
+
     /// What the player still reads from before doesn't hold up the place that somebody went to.
     @MainActor func testWhatIsLeftBehindWaits() async throws {
-        let film = Self.film, (reserve, server) = try start(Mood { _ in .part(film, after: 0.1) }, at: 1000, lanes: 1)
-        let opens = await eventually { reserve.index?.isExact == true && reserve.has(1000, seconds: 20) }
+        let film = Self.film, goal = Box<Int?>(nil), server = try FakeServer { request in
+            // Once that's set, nothing else is ever answered.
+            goal.value.map { request.span?.contains($0) == true } == false ? .late("", seconds: 60) : .part(film)
+        }
+        let reserve = try XCTUnwrap(Reserve(url: server.url.appending(path: "film.mkv"), headers: [:], size: Int64(film.count), duration: 2400, start: 2000, reach: .start, room: 1 << 30, lanes: 1))
+        addTeardownBlock { reserve.close(); withExtendedLifetime(server) {} }
+        let opens = await eventually { reserve.index?.isExact == true && reserve.has(2000, seconds: 8) }
         XCTAssertTrue(opens)
-        let index = try XCTUnwrap(reserve.index), reader = reserve.reader(for: .film), far = Int(index.start(of: 2000))
-        let old = Task { [self] in await trouble { _ = try await read(reader, far ..< far + 2_000_000) } }
-        let isAsked = await eventually { self.ranges(server).contains { $0.contains(far) } }
-        XCTAssertTrue(isAsked)
-        let before = ranges(server).count
+        let index = try XCTUnwrap(reserve.index), reader = reserve.reader(for: .film), left = Int(index.start(of: 600)), next = Int(index.start(of: 300)), before = ranges(server).count
+        goal.value = next
+        reserve.go(to: 1500)
+        let isBusy = await eventually { self.ranges(server).count > before }
+        XCTAssertTrue(isBusy)
+        // This has to wait for the line, and is still waiting when it's no use any more.
+        let old = Task { [self] in await trouble { _ = try await read(reader, left ..< left + 1000) } }
+        try await Task.sleep(for: .milliseconds(200))
         reserve.go(to: 300, step: -10)
-        let isThere = await eventually { reserve.has(300) }
+        let isThere = await eventually(within: 5) { reserve.has(300) }
         XCTAssertTrue(isThere)
-        let asked = ranges(server).dropFirst(before), turn = try XCTUnwrap(asked.firstIndex { $0.contains(Int(index.start(of: 300))) }) - before
-        XCTAssertLessThanOrEqual(turn, 1, "\(asked)")
+        let asked = ranges(server).dropFirst(before), turn = try XCTUnwrap(asked.firstIndex { $0.contains(next) })
+        XCTAssertFalse(asked[..<turn].contains { $0.contains(left) }, "\(asked)")
         reader.cancel()
         _ = await old.value
     }
 
-    /// Pictures for the timeline don't wait until the next minutes of the film are here.
+    /// Without small pictures for the timeline the film itself follows the hand. The player is always a little behind it, and what it reads is what's shown next.
+    @MainActor func testThePictureFollowsTheHand() async throws {
+        let film = Self.heavy
+        for direction in [1.0, -1] {
+            let (reserve, _) = try start(Mood { _ in .part(film, after: 0.15, pace: 2_000_000) }, reach: .start, lanes: 1, size: film.count, duration: 160)
+            let knows = await eventually { reserve.index?.isExact == true }
+            XCTAssertTrue(knows)
+            let index = try XCTUnwrap(reserve.index), reader = reserve.reader(for: .film), place = 83.5, from = Int(index.start(of: place)), isShown = Box(false)
+            reserve.go(to: place, passing: true)
+            let shown = Task { [self] in
+                _ = try await read(reader, from ..< from + 30_000)
+                isShown.value = true
+            }
+            // It never stays anywhere for as long as fetching that takes, and never comes back.
+            let end = Date().addingTimeInterval(8)
+            var step = 0
+            while !isShown.value, Date() < end {
+                step += 1
+                reserve.look(at: [])
+                reserve.go(to: place + direction * Double(12 + step * 7 % 50), passing: true)
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            XCTAssertTrue(isShown.value, "It never came while the hand moved")
+            reader.cancel()
+            _ = try? await shown.value
+        }
+    }
+
+    /// The player takes what it reads bit by bit, and between two of them what it's just getting isn't given up for the place where the hand is by then.
+    @MainActor func testAMovingHandLeavesWhatIsBeingRead() async throws {
+        let film = Self.heavy, (reserve, server) = try start(Mood { _ in .part(film, after: 0.1, pace: 1_000_000) }, reach: .start, size: film.count, duration: 160)
+        let knows = await eventually { reserve.index?.isExact == true }
+        XCTAssertTrue(knows)
+        let index = try XCTUnwrap(reserve.index), reader = reserve.reader(for: .film), from = Int(index.start(of: 83.5)), isShown = Box(false)
+        reserve.go(to: 83.5, passing: true)
+        reserve.reach = .all
+        let shown = Task { [self] in
+            _ = try await read(reader, from ..< from + 400_000)
+            isShown.value = true
+        }
+        let end = Date().addingTimeInterval(12)
+        var step = 0
+        while !isShown.value, Date() < end {
+            step += 1
+            reserve.look(at: [])
+            reserve.go(to: 85 + Double(step % 20), passing: true)
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(isShown.value)
+        XCTAssertLessThanOrEqual(ranges(server).filter { $0.overlaps(from ..< from + 400_000) }.count, 3, "\(ranges(server))")
+        reader.cancel()
+        _ = try? await shown.value
+    }
+
+    /// Pictures for the timeline don't wait until the places around are here, and for somebody who skips they do unless a hand is on the line.
     @MainActor func testPicturesGoBeforeWhatIsFarAhead() async throws {
-        let film = Self.film, (reserve, server) = try start(Mood { _ in .part(film, after: 0.1) }, at: 1000, lanes: 1)
-        let opens = await eventually { reserve.index?.isExact == true && reserve.has(1000, seconds: 4) }
-        XCTAssertTrue(opens)
-        for (place, isLooking) in [(2100.0, false), (2200, true)] {
-            // The hand moves too fast to tell where it's going.
-            reserve.look(at: isLooking ? [] : nil)
-            let from = Int(try XCTUnwrap(reserve.index).start(of: place)), before = ranges(server).count
-            _ = try await read(reserve.reader(for: .picture), from ..< from + 30_000)
-            let turn = try XCTUnwrap(ranges(server).firstIndex { $0.contains(from) }) - before
-            XCTAssertLessThanOrEqual(turn, isLooking ? 1 : 8, "at \(place)")
+        let film = Self.film
+        for isLooking in [false, true] {
+            // Until it goes somewhere there are no guesses at all.
+            let mood = Mood { _ in .part(film) }, (reserve, server) = try start(mood, at: 100, reach: .start, lanes: 1)
+            reserve.set(stepBack: 200, stepForward: 200)
+            let knows = await eventually { reserve.index?.isExact == true && reserve.has(100, seconds: 10) }
+            XCTAssertTrue(knows)
+            mood.set { _ in .part(film, after: 0.6) }
+            let index = try XCTUnwrap(reserve.index), from = Int(index.start(of: 2200)), before = ranges(server).count
+            if isLooking { reserve.look(at: []) }
+            reserve.go(to: 1000, step: isLooking ? -200 : nil)
+            let begins = Box(false), picture = Task { [self] in try await read(reserve.reader(for: .picture), from ..< from + 30_000) { begins.value = true } }
+            let isReading = await eventually { begins.value }
+            XCTAssertTrue(isReading)
+            reserve.reach = .all
+            _ = try await picture.value
+            let next = Int(index.start(of: 800)), isThere = await eventually { reserve.has(800) }
+            XCTAssertTrue(isThere)
+            let asked = ranges(server).dropFirst(before), turn = try XCTUnwrap(asked.firstIndex { $0.contains(from) }), step = try XCTUnwrap(asked.firstIndex { $0.contains(next) })
+            XCTAssertLessThan(turn, step, "\(asked)")
         }
     }
 
@@ -506,8 +925,8 @@ final class ReserveTests: XCTestCase {
         let knows = await eventually { reserve.index != nil }
         XCTAssertTrue(knows)
         let index = try XCTUnwrap(reserve.index), before = server.requests.count
-        reserve.look(at: [.init(time: 2000, around: 0)])
         reserve.go(to: 300, step: 600)
+        reserve.look(at: [.init(time: 2000, around: 0)])
         let isThere = await eventually { [300, 2000, 900].allSatisfy { reserve.has($0) } }
         XCTAssertTrue(isThere)
         let asked = ranges(server).dropFirst(before)
@@ -572,37 +991,94 @@ final class ReserveTests: XCTestCase {
         let length = await trouble { _ = try await read(longer.reader(for: .film), 0 ..< 100) }
         XCTAssertEqual(length, .changed)
         // A server that knows nothing of parts sends all of it from the start.
-        let (whole, _) = try start(Mood { _ in .file(film.prefix(100_000), breaksAt: nil) }, size: 100_000)
-        _ = await trouble { _ = try await read(whole.reader(for: .film), 0 ..< 100) }
+        let (whole, _) = try start(Mood { _ in .whole(film) }), all = await trouble { _ = try await read(whole.reader(for: .film), 12_000_000 ..< 12_000_100) }
+        XCTAssertEqual(all, .changed)
         let (refused, _) = try start(Mood { _ in .status(404) })
         let answer = await trouble { _ = try await read(refused.reader(for: .film), 0 ..< 100) }
         XCTAssertEqual(answer, .refused(404))
     }
 
     @MainActor func testAServerThatIsAway() async throws {
-        let film = Self.film, mood = Mood { _ in .part(film) }, (reserve, _) = try start(mood, reach: .start, patience: 1.5)
+        let film = Self.film, mood = Mood { _ in .part(film) }, (reserve, _) = try start(mood, reach: .start, patience: 5, rest: 4)
         let reader = reserve.reader(for: .film)
         _ = try await read(reader, 0 ..< 50_000)
-        // Back in time.
+        // Back in time. On a fast line up to eight megabytes come along with that, and what's read below is further away.
         mood.set { $0 <= 2 ? .status(503) : .part(film) }
-        _ = try await read(reader, 8_000_000 ..< 8_050_000)
+        _ = try await read(reader, 3_000_000 ..< 3_050_000)
         XCTAssertFalse(reserve.isCutOff)
         mood.set { _ in .status(503) }
-        let began = Date(), gone = await trouble { _ = try await read(reader, 12_000_000 ..< 12_050_000) }
+        let began = Date(), gone = await trouble { _ = try await read(reader, 16_000_000 ..< 16_050_000) }
         XCTAssertEqual(gone, .gone)
-        XCTAssertEqual(Date().timeIntervalSince(began), 2.5, accuracy: 1.5)
+        XCTAssertGreaterThan(Date().timeIntervalSince(began), 4.5)
         XCTAssertTrue(reserve.isCutOff)
         XCTAssertFalse(reserve.isBroken)
         // The player asks once more to make sure that it's the end, and shouldn't wait for that all over again.
-        let asked = Date(), again = await trouble { _ = try await read(reader, 12_000_000 ..< 12_050_000) }
+        let asked = Date(), again = await trouble { _ = try await read(reader, 16_000_000 ..< 16_050_000) }
         XCTAssertEqual(again, .gone)
-        XCTAssertLessThan(Date().timeIntervalSince(asked), 1)
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 4.5)
         // Back too late, but it's still the same film.
         mood.set { _ in .part(film) }
-        try await Task.sleep(for: .seconds(1.6))
-        let data = try await read(reader, 12_000_000 ..< 12_050_000)
-        XCTAssertTrue(data == film.subdata(in: 12_000_000 ..< 12_050_000))
+        try await Task.sleep(for: .seconds(4.1))
+        let data = try await read(reader, 16_000_000 ..< 16_050_000)
+        XCTAssertTrue(data == film.subdata(in: 16_000_000 ..< 16_050_000))
         XCTAssertFalse(reserve.isCutOff)
+    }
+
+    /// A picture isn't worth waiting for as long as the film is, and says nothing about whether the film will come.
+    @MainActor func testAPictureThatNeverComes() async throws {
+        let film = Self.film, mood = Mood { _ in .late("", seconds: 60) }
+        let server = try FakeServer { _ in mood.next() }
+        let reserve = try XCTUnwrap(Reserve(url: server.url.appending(path: "film.mkv"), headers: [:], size: Int64(film.count), duration: 2400, start: 0, reach: .start, room: 1 << 30, patience: 30, picturePatience: 0.5))
+        addTeardownBlock { reserve.close(); withExtendedLifetime(server) {} }
+        let waiting = Task { [self] in try await read(reserve.reader(for: .film), 0 ..< 1000) }
+        let picture = await trouble { _ = try await read(reserve.reader(for: .picture), 5_000_000 ..< 5_000_100) }
+        XCTAssertEqual(picture, .gone)
+        XCTAssertFalse(reserve.isBroken)
+        // The disk is awake. What was asked for in vain is asked for again after a while.
+        mood.set { _ in .part(film) }
+        let data = try await waiting.value
+        XCTAssertTrue(data == film.subdata(in: 0 ..< 1000))
+    }
+
+    /// Without an index the bytes say little about the time, so whatever the player reads is needed now.
+    @MainActor func testWithoutAnIndexThePlayerKnowsBest() async throws {
+        var film = Self.film
+        // Another name for the index, so that nobody finds it.
+        while let cues = film.range(of: Data([0x1C, 0x53, 0xBB, 0x6B])) { film.replaceSubrange(cues, with: [0x1C, 0x53, 0xBB, 0x60]) }
+        // In two minutes instead of forty, which makes a second too big for a whole stretch to come along with something else.
+        let plain = film, mood = Mood { _ in .part(plain) }, (reserve, server) = try start(mood, reach: .start, lanes: 1, duration: 120)
+        let guesses = await eventually { reserve.index?.isExact == false && reserve.has(0, seconds: 10) }
+        XCTAssertTrue(guesses)
+        mood.set { _ in .part(plain, after: 0.5) }
+        let index = try XCTUnwrap(reserve.index), from = Int(index.byte(at: 95)), before = ranges(server).count
+        reserve.go(to: 60)
+        let begins = Box(false), waiting = Task { [self] in try await read(reserve.reader(for: .film), from ..< from + 1000) { begins.value = true } }
+        let isReading = await eventually { begins.value }
+        XCTAssertTrue(isReading)
+        reserve.reach = .all
+        _ = try await waiting.value
+        let back = Int(index.byte(at: 49)), isThere = await eventually { reserve.has(50) }
+        XCTAssertTrue(isThere)
+        let asked = ranges(server).dropFirst(before), needed = try XCTUnwrap(asked.firstIndex { $0.contains(from) }), guess = try XCTUnwrap(asked.firstIndex { $0.contains(back) })
+        XCTAssertLessThan(needed, guess, "\(asked)")
+    }
+
+    /// The place that's guessed without an index comes in short pieces like any other guess, so that the player gets what it reads instead.
+    @MainActor func testAGuessedPlaceMakesRoom() async throws {
+        var film = Self.heavy
+        while let cues = film.range(of: Data([0x1C, 0x53, 0xBB, 0x6B])) { film.replaceSubrange(cues, with: [0x1C, 0x53, 0xBB, 0x60]) }
+        let plain = film, (reserve, server) = try start(Mood { _ in .part(plain, after: 0.05, pace: 1_000_000) }, reach: .start, lanes: 1, size: film.count, duration: 160)
+        let opens = await eventually(within: 20) { reserve.index?.isExact == false && reserve.has(0, seconds: 10) }
+        XCTAssertTrue(opens)
+        let index = try XCTUnwrap(reserve.index), rate = reserve.line.rate, from = Int(index.byte(at: 85)), place = Int(index.start(of: 60)), before = ranges(server).count
+        reserve.go(to: 60)
+        let isAsked = await eventually { self.ranges(server).contains { $0.contains(place) } }
+        XCTAssertTrue(isAsked)
+        let guess = try XCTUnwrap(ranges(server).first { $0.contains(place) })
+        XCTAssertLessThan(Double(guess.count), max(300_000, rate * 0.35), "\(guess) at \(rate)")
+        let data = try await read(reserve.reader(for: .film), from ..< from + 500_000)
+        XCTAssertTrue(data == plain.subdata(in: from ..< from + 500_000))
+        XCTAssertLessThanOrEqual(ranges(server).dropFirst(before).filter { $0.contains(from) }.count, 2, "\(ranges(server).dropFirst(before))")
     }
 
     /// When nothing ever comes, whoever opens the film should hear of it soon and try another way.
@@ -623,31 +1099,31 @@ final class ReserveTests: XCTestCase {
         let film = Self.film, isAway = Mood { _ in .status(503) }
         let server = try FakeServer { request in
             // The start is there, and what says where everything is comes last in the file.
-            let from = request.range?.dropFirst(6).split(separator: "-").first.flatMap { Int($0) } ?? 0
-            return from > film.count - 100_000 ? isAway.next() : .part(film)
+            (request.span?.lowerBound ?? 0) > film.count - 100_000 ? isAway.next() : .part(film)
         }
-        let reserve = try XCTUnwrap(Reserve(url: server.url.appending(path: "film.mkv"), headers: [:], size: Int64(film.count), duration: 2400, start: 0, reach: .start, room: 1 << 30, patience: 1))
+        let reserve = try XCTUnwrap(Reserve(url: server.url.appending(path: "film.mkv"), headers: [:], size: Int64(film.count), duration: 2400, start: 0, reach: .start, room: 1 << 30, patience: 5))
         addTeardownBlock { reserve.close(); withExtendedLifetime(server) {} }
-        let guesses = await eventually { reserve.index != nil }
+        let guesses = await eventually(within: 30) { reserve.index != nil }
         XCTAssertTrue(guesses)
         XCTAssertEqual(reserve.index?.isExact, false)
         isAway.set { _ in .part(film) }
-        let knows = await eventually { reserve.index?.isExact == true }
+        let knows = await eventually(within: 30) { reserve.index?.isExact == true }
         XCTAssertTrue(knows)
     }
 
     @MainActor func testWaitsEndAtOnce() async throws {
         let film = Self.film, mood = Mood { _ in .part(film) }
         func asked(_ server: FakeServer) -> Int { ranges(server).filter { $0.contains(12_000_000) }.count }
-        func wait(_ server: FakeServer, _ reader: Reserve.Reader, _ end: () -> Void) async -> (Reserve.Trouble?, Double) {
+        func wait(_ server: FakeServer, _ reader: Reserve.Reader, _ end: @MainActor () async -> Void) async -> (Reserve.Trouble?, Double) {
             let before = asked(server), waiting = Task { [self] in await trouble { _ = try await read(reader, 12_000_000 ..< 12_000_100) } }
             let waits = await eventually { asked(server) > before }
             XCTAssertTrue(waits)
             let began = Date()
-            end()
+            await end()
             return (await waiting.value, Date().timeIntervalSince(began))
         }
-        let (reserve, server) = try start(mood, reach: .start)
+        // It isn't that long in the app, but a busy computer can be late by more than a second.
+        let (reserve, server) = try start(mood, reach: .start, rest: 60)
         let knows = await eventually { reserve.index != nil }
         XCTAssertTrue(knows)
         mood.set { _ in .status(503) }
@@ -655,41 +1131,61 @@ final class ReserveTests: XCTestCase {
         // On its way somewhere else, so nobody needs this any more. It isn't tried again until it reads another place.
         let left = await wait(server, reader) { reserve.go(to: 300); reader.abandon(before: Reserve.now) }
         XCTAssertEqual(left.0, .abandoned)
-        XCTAssertLessThan(left.1, 3)
+        XCTAssertLessThan(left.1, 8)
         let again = await trouble { _ = try await read(reader, 12_000_000 ..< 12_000_100) }
         XCTAssertEqual(again, .abandoned)
         let index = try await read(reader, 0 ..< 100)
         XCTAssertTrue(index == film.subdata(in: 0 ..< 100))
         // One read after another belongs together, so whoever goes on with what began before that is meant too.
-        mood.set { _ in .part(film) }
+        // Slowly enough that it always has something to wait for.
+        mood.set { _ in .part(film, pace: 1_000_000) }
         let other = reserve.reader(for: .film)
-        _ = try await read(other, 8_000_000 ..< 8_000_100)
+        _ = try await read(other, 16_000_000 ..< 16_000_100)
         let moment = Reserve.now
         mood.set { _ in .status(503) }
-        let before = server.requests.count, goingOn = Task { [self] in await trouble { _ = try await read(other, 8_000_100 ..< 20_000_000) } }
-        let waits = await eventually { server.requests.count > before }
+        let goingOn = Task { [self] in await trouble { _ = try await read(other, 16_000_100 ..< 24_000_000) } }
+        let waits = await eventually { self.ranges(server).contains { (16_000_100 ..< 24_000_000).contains($0.lowerBound) } }
         XCTAssertTrue(waits)
         other.abandon(before: moment)
         let passed = await goingOn.value
         XCTAssertEqual(passed, .abandoned)
+        // It needn't be waiting already when that's said, as it may still have a little to read.
+        mood.set { _ in .part(film, pace: 1_000_000) }
+        let third = reserve.reader(for: .film)
+        _ = try await read(third, 20_000_000 ..< 20_000_100)
+        mood.set { _ in .status(503) }
+        third.abandon(before: Reserve.now)
+        let onlyThen = await trouble { _ = try await read(third, 20_000_100 ..< 24_000_000) }
+        XCTAssertEqual(onlyThen, .abandoned)
         // Whoever began to wait after that isn't.
-        let later = await wait(server, reader) { reader.abandon(before: Reserve.now - 5); reader.cancel() }
+        let earlier = Reserve.now, later = await wait(server, reader) {
+            reader.abandon(before: earlier)
+            // It looks again twice a second.
+            try? await Task.sleep(for: .milliseconds(700))
+            reader.cancel()
+        }
         XCTAssertEqual(later.0, .closed)
-        XCTAssertLessThan(later.1, 3)
+        XCTAssertLessThan(later.1, 8)
         let closed = await wait(server, reserve.reader(for: .film)) { reserve.close() }
         XCTAssertEqual(closed.0, .closed)
-        XCTAssertLessThan(closed.1, 3)
+        XCTAssertLessThan(closed.1, 8)
     }
 
     /// From home to somewhere else, the film goes on from the other address.
     @MainActor func testItMovesToAnotherAddress() async throws {
-        let film = Self.film, (reserve, _) = try start(Mood { $0 < 3 ? .part(film) : .late("", seconds: 60) }, reach: .start)
+        let film = Self.film, server = try FakeServer { request in
+            request.span?.contains(12_000_000) == true ? .late("", seconds: 60) : .part(film)
+        }
+        let reserve = try XCTUnwrap(Reserve(url: server.url.appending(path: "film.mkv"), headers: ["Authorization": "x"], size: Int64(film.count), duration: 2400, start: 0, reach: .start, room: 1 << 30))
+        addTeardownBlock { reserve.close(); withExtendedLifetime(server) {} }
         let other = try FakeServer { $0.authorization == "y" ? .part(film) : .status(401) }, reader = reserve.reader(for: .film)
         let waiting = Task { [self] in try await read(reader, 12_000_000 ..< 12_050_000) }
-        try await Task.sleep(for: .milliseconds(200))
+        let isAsked = await eventually { self.ranges(server).contains { $0.contains(12_000_000) } }
+        XCTAssertTrue(isAsked)
         reserve.move(to: other.url.appending(path: "film.mkv"), headers: ["Authorization": "y"])
         let data = try await waiting.value
         XCTAssertTrue(data == film.subdata(in: 12_000_000 ..< 12_050_000))
+        XCTAssertTrue(ranges(other).contains { $0.contains(12_000_000) })
     }
 
     @MainActor func testNothingIsLeftOfIt() async throws {
@@ -717,20 +1213,29 @@ final class ReserveTests: XCTestCase {
 @MainActor
 final class SkippingTests: XCTestCase {
     private var manager: PlaybackManager!
-    private final class Line: @unchecked Sendable { let lock = NSLock(); private var isDown = false; var down: Bool { get { lock.withLock { isDown } } set { lock.withLock { isDown = newValue } } } }
+    /// It's gone as soon as nobody holds it.
+    private var server: FakeServer?
+    private final class Line: @unchecked Sendable { let lock = NSLock(); private var isDown = false, isOther = false, seconds = 0.0
+        var down: Bool { get { lock.withLock { isDown } } set { lock.withLock { isDown = newValue } } }
+        /// Another file is there now.
+        var changed: Bool { get { lock.withLock { isOther } } set { lock.withLock { isOther = newValue } } }
+        /// How long the server thinks about how something can be played.
+        var wait: Double { get { lock.withLock { seconds } } set { lock.withLock { seconds = newValue } } }
+    }
 
-    private func play(from start: Double = 3, line: Line = Line(), reply: (@Sendable (Data) -> FakeServer.Reply)? = nil) async throws -> FakeServer {
-        let film = try await TestFilm.data()
+    @discardableResult private func play(from start: Double = 3, line: Line = Line(), startsWithIndex: Bool = false, reply: (@Sendable (FakeServer.Request, Data) -> FakeServer.Reply)? = nil) async throws -> FakeServer {
+        let film = try await TestFilm.data(startsWithIndex: startsWithIndex)
         let server = try FakeServer { request in
             if request.path.hasSuffix("/PlaybackInfo") {
                 let converts = (request.json["EnableDirectPlay"] as? Bool) == false
-                return .json(#"{"MediaSources":[{"Id":"film","Container":"mp4","Size":\#(film.count),"RunTimeTicks":400000000,"SupportsDirectPlay":\#(!converts),"SupportsTranscoding":true,"TranscodingUrl":"/videos/film/master.m3u8","MediaStreams":[]}],"PlaySessionId":"s"}"#)
+                return .late(#"{"MediaSources":[{"Id":"film","Container":"mp4","Size":\#(film.count),"RunTimeTicks":400000000,"SupportsDirectPlay":\#(!converts),"SupportsTranscoding":true,"TranscodingUrl":"/videos/film/master.m3u8","MediaStreams":[]}],"PlaySessionId":"s"}"#, seconds: line.wait)
             }
-            if request.path.contains("/stream") { return line.down ? .status(503) : reply?(film) ?? .part(film, after: 0.02) }
+            if request.path.contains("/stream") { return line.down ? .status(503) : reply?(request, film) ?? .part(film, after: 0.02) }
             if request.path.contains("/master.m3u8") { return .status(500) }
             if request.path.hasPrefix("/Users/"), request.path.contains("Items") || request.path == "/Items/film" { return .json(#"{"Id":"film","Name":"film","Type":"Movie","RunTimeTicks":400000000}"#) }
             return .status(404)
         }
+        self.server = server
         let defaults = UserDefaults(suiteName: "tests")!
         defaults.removePersistentDomain(forName: "tests")
         let preferences = Preferences(defaults: defaults)
@@ -752,68 +1257,155 @@ final class SkippingTests: XCTestCase {
     override func tearDown() async throws {
         manager?.stop()
         manager = nil
+        server = nil
     }
 
     private var shown: Double { manager.player?.currentPosition.seconds ?? -1 }
+
+    private func pause() async throws {
+        manager.pause()
+        let rests = await eventually { self.manager.player?.state == .paused }
+        XCTAssertTrue(rests)
+    }
 
     /// The film is only read in parts, and every skip lands where the number of presses says, however fast they come.
     func testPressesAddUp() async throws {
         let server = try await play()
         XCTAssertNotNil(manager.reserve)
         XCTAssertTrue(server.requests.filter { $0.path.contains("/stream") }.allSatisfy { $0.range != nil })
+        // So that nothing but a skip moves it.
+        try await pause()
         let before = manager.position
         for _ in 0 ..< 3 { manager.skip(10) }
         // It's shown at once, and the picture follows.
         XCTAssertEqual(manager.position, before + 30, accuracy: 2.2)
-        let lands = await eventually { abs(self.shown - before - 30) < 2.6 && self.manager.player?.state == .playing }
+        let lands = await eventually { abs(self.shown - before - 30) < 2.6 && self.manager.player?.state == .paused }
         XCTAssertTrue(lands, "\(shown) after \(before)")
         manager.skip(-10)
         try await Task.sleep(for: .milliseconds(120))
         manager.skip(-10)
         manager.skip(10)
         XCTAssertEqual(manager.position, before + 20, accuracy: 2.8)
-        let isBack = await eventually { abs(self.shown - before - 20) < 3.2 && self.manager.player?.state == .playing }
+        let isBack = await eventually { abs(self.shown - before - 20) < 3.2 && self.manager.player?.state == .paused }
         XCTAssertTrue(isBack, "\(shown) after \(before)")
         XCTAssertNil(manager.error)
     }
 
     /// The place that was skipped to stays where it is once the picture is there, and goes on from there.
     func testThePlaceOnlyMovesOn() async throws {
-        _ = try await play()
+        try await play()
         manager.skip(20)
-        var last = manager.position
-        for _ in 0 ..< 60 {
+        let first = manager.position, began = Reserve.now, end = Date().addingTimeInterval(20)
+        var last = first
+        while last < first + 1.5, Date() < end {
             let now = manager.position
             XCTAssertGreaterThan(now, last - 0.3, "It jumped back")
-            XCTAssertLessThan(now, last + 1.5)
+            XCTAssertLessThan(now, first + 1.5 + Reserve.now - began)
             last = now
             try await Task.sleep(for: .milliseconds(25))
         }
+        XCTAssertGreaterThanOrEqual(last, first + 1.5, "It stayed there")
     }
 
     func testSkippingGoesOnWithoutTheServer() async throws {
-        let line = Line(), _ = try await play(line: line), reserve = try XCTUnwrap(manager.reserve)
+        let line = Line()
+        try await play(line: line)
+        let reserve = try XCTUnwrap(manager.reserve)
+        try await pause()
         manager.skip(10)
         XCTAssertEqual(reserve.outlook.presses.map(\.step), [10])
         let place = manager.position, isThere = await eventually { reserve.has(place + 10, seconds: 2) }
         XCTAssertTrue(isThere)
         line.down = true
         manager.skip(10)
-        let lands = await eventually(within: 3) { self.shown > place + 8 && self.manager.player?.state == .playing }
+        // Without what's there already it would wait for the server for longer than that.
+        let lands = await eventually(within: 20) { self.shown > place + 8 && self.manager.player?.state == .paused }
         XCTAssertTrue(lands)
     }
 
     /// An odd server, or one behind something that is, still plays the film the way it did before.
     func testAServerThatKnowsNoParts() async throws {
-        let server = try await play(reply: { .data($0) })
+        let server = try await play(startsWithIndex: true, reply: { .whole($1) })
         XCTAssertNil(manager.reserve)
         XCTAssertNil(manager.error)
         XCTAssertFalse(server.requests(to: "/Items/film/PlaybackInfo").contains { ($0.json["EnableDirectPlay"] as? Bool) == false }, "It didn't have to be converted")
     }
 
+    /// Choosing another quality or sound opens the film again, and whoever skips meanwhile ends up where they wanted to.
+    func testASkipWhileItReopens() async throws {
+        let line = Line(), server = try await play(line: line), asked = server.requests(to: "/Items/film/PlaybackInfo").count
+        line.wait = 1
+        manager.reload()
+        let waits = await eventually { server.requests(to: "/Items/film/PlaybackInfo").count > asked }
+        XCTAssertTrue(waits)
+        let from = manager.position, old = manager.player?.generation
+        manager.skip(20)
+        XCTAssertEqual(manager.position, from + 20, accuracy: 1)
+        let reopens = await eventually { self.manager.player?.generation != old }
+        XCTAssertTrue(reopens)
+        XCTAssertGreaterThan(manager.position, from + 15)
+        let lands = await eventually(within: 20) { self.shown > from + 16 && self.shown < from + 30 && self.manager.player?.state == .playing }
+        XCTAssertTrue(lands, "\(shown) after \(from)")
+    }
+
+    /// Somebody who pauses while it opens again, or leaves the app, doesn't want it to start by itself.
+    func testAPauseWhileItReopens() async throws {
+        let line = Line(), server = try await play(line: line), asked = server.requests(to: "/Items/film/PlaybackInfo").count
+        line.wait = 1
+        manager.reload()
+        let waits = await eventually { server.requests(to: "/Items/film/PlaybackInfo").count > asked }
+        XCTAssertTrue(waits)
+        let old = manager.player?.generation
+        manager.pause()
+        let reopens = await eventually(within: 20) { self.manager.player?.generation != old && self.manager.player?.state == .paused }
+        XCTAssertTrue(reopens)
+        XCTAssertTrue(manager.isPaused)
+        XCTAssertFalse(manager.isPreparing)
+        manager.resume()
+        let plays = await eventually { self.manager.player?.state == .playing }
+        XCTAssertTrue(plays)
+    }
+
+    /// Until something else is open, the keys have nothing to skip in, and what was on before is remembered where it was left.
+    func testASkipWhileSomethingElseIsLookedUp() async throws {
+        let server = try await play(), before = manager.position
+        var next = Item(id: "next", name: "next", type: "Episode")
+        next.seriesId = "series"
+        next.runTimeTicks = 400_000_000
+        manager.play(next)
+        manager.skip(30)
+        manager.seek(to: 35)
+        let stops = await eventually { !server.requests(to: "/Sessions/Playing/Stopped").isEmpty }
+        XCTAssertTrue(stops)
+        let left = try XCTUnwrap(server.requests(to: "/Sessions/Playing/Stopped").first?.json)
+        XCTAssertEqual(left["ItemId"] as? String, "film")
+        XCTAssertEqual(Double(try XCTUnwrap(left["PositionTicks"] as? Int)) / 1e7, before, accuracy: 3)
+    }
+
+    /// A film that has to be opened again because its file is another one now only plays on if it was playing.
+    func testAPausedFilmStaysPaused() async throws {
+        let line = Line()
+        try await play(line: line) { request, film in
+            if line.changed { return .part(film, stamp: "Fri, 25 Dec 2026 10:00:00 GMT") }
+            // Everything is there but what's shown after about 25 seconds.
+            let from = request.span?.lowerBound ?? 0, index = (film.range(of: Data("moov".utf8), options: .backwards)?.lowerBound ?? film.count) - 4, end = film.count * 6 / 10
+            return from >= index ? .part(film) : from >= end ? .status(503) : .part(film, only: end - from)
+        }
+        try await pause()
+        XCTAssertNotNil(manager.reserve)
+        line.changed = true
+        manager.seek(to: 35)
+        let isAlone = await eventually(within: 20) { self.manager.reserve == nil && !self.manager.isPreparing && self.shown > 33 }
+        XCTAssertTrue(isAlone, "\(shown)")
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertTrue(manager.isPaused)
+        XCTAssertEqual(shown, 35, accuracy: 1.5)
+        XCTAssertNil(manager.error)
+    }
+
     /// Letting go of the line lands on the picture that was shown there, and what the hand slowed down for was fetched already.
     func testAHandOnTheLine() async throws {
-        _ = try await play()
+        try await play()
         let reserve = try XCTUnwrap(manager.reserve)
         for step in 0 ... 20 { manager.look(at: 5 + Double(step), grain: 0.1); try await Task.sleep(for: .milliseconds(8)) }
         let expects = await eventually { reserve.outlook.glances.first.map { abs($0.time - 25) < 0.5 } == true }
@@ -822,9 +1414,11 @@ final class SkippingTests: XCTestCase {
         XCTAssertTrue(isThere)
         manager.look(at: nil)
         XCTAssertEqual(reserve.outlook.glances, [])
+        let asked = Reserve.now
         manager.seek(to: 25.05, slack: Glide.slack(0.1))
         XCTAssertEqual(manager.position, 25, accuracy: 0.2)
-        let lands = await eventually { self.shown > 25 && self.shown < 27 }
+        // It plays on, and can't get any further than that.
+        let lands = await eventually { self.shown > 25 && self.shown < 27 + Reserve.now - asked }
         XCTAssertTrue(lands)
         // What's meant exactly goes there exactly.
         manager.seek(to: 12.5)

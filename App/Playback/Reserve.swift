@@ -116,6 +116,8 @@ final class Reserve: @unchecked Sendable {
 
     /// When somebody last went somewhere.
     private var wentAt = 0.0
+    /// That was only on the way to somewhere else, with the picture following a hand.
+    private var isPassing = false
     /// A hand is on the timeline, whether or not it's clear where that's going.
     private var isLooking = false
     /// The player was told that there's nothing more, as the server was away for too long.
@@ -137,6 +139,10 @@ final class Reserve: @unchecked Sendable {
 
     /// How long somebody waits for a server that doesn't answer before giving up.
     private let patience: Double
+    /// Nobody sees a picture for the timeline that comes later than that.
+    private let picturePatience: Double
+    /// How long a place that the player gave up, or that never came, isn't tried again.
+    private let rest: Double
     private let lanes: Int
 
     private static let session: URLSession = {
@@ -158,7 +164,7 @@ final class Reserve: @unchecked Sendable {
     /// Nil when there's nowhere to keep anything.
     /// - Parameters:
     ///   - room: The most that's kept, in bytes. It's less when the device is short of space.
-    init?(url: URL, headers: [String: String], size: Int64, duration: Double, start: Double, reach: Foresight.Reach, room: Int64 = Reserve.usualRoom, lanes: Int = 3, patience: Double = 40) {
+    init?(url: URL, headers: [String: String], size: Int64, duration: Double, start: Double, reach: Foresight.Reach, room: Int64 = Reserve.usualRoom, lanes: Int = 3, patience: Double = 40, picturePatience: Double = 12, rest: Double = 1.5) {
         let allowed = Self.quickRoom(most: room)
         guard size > 0, allowed > 0 else { return nil }
         // Without a name it can't be left behind, whatever happens to the app.
@@ -172,6 +178,8 @@ final class Reserve: @unchecked Sendable {
         self.duration = duration
         self.lanes = lanes
         self.patience = patience
+        self.picturePatience = picturePatience
+        self.rest = rest
         mostRoom = room
         mind.place = start
         mind.reach = reach
@@ -305,11 +313,13 @@ final class Reserve: @unchecked Sendable {
     }
 
     /// Somebody went somewhere, by skipping or otherwise.
-    func go(to place: Double, step: Double? = nil, owed: Double = 0) {
+    /// - Parameter passing: Whether the hand is still moving, and the picture follows it as well as it can. The player is a little behind then, and what it reads is what's shown next.
+    func go(to place: Double, step: Double? = nil, owed: Double = 0, passing: Bool = false) {
         gate.withLock {
             guard !isClosed else { return }
             let now = Self.now
             wentAt = now
+            isPassing = passing
             notBefore = 0
             mind.place = place
             mind.isArriving = true
@@ -331,10 +341,10 @@ final class Reserve: @unchecked Sendable {
     }
 
     func set(stepBack: Double, stepForward: Double) { gate.withLock { mind.stepBack = stepBack; mind.stepForward = stepForward } }
-    /// Whether subtitles from the file are on.
-    var readsText: Bool {
-        get { gate.withLock { mind.readsText } }
-        set { gate.withLock { guard mind.readsText != newValue else { return }; mind.readsText = newValue; arrange() } }
+    /// Which of the subtitles in the file are on, counted from the first.
+    var texts: Set<Int> {
+        get { gate.withLock { mind.texts } }
+        set { gate.withLock { guard mind.texts != newValue else { return }; mind.texts = newValue; arrange() } }
     }
     var reach: Foresight.Reach {
         get { gate.withLock { mind.reach } }
@@ -352,7 +362,7 @@ final class Reserve: @unchecked Sendable {
 
     /// Whether a place can be shown at once.
     func has(_ time: Double, seconds: Double = 0.5) -> Bool {
-        gate.withLock { film.map { have.contains($0.start(of: time, text: mind.readsText) ..< min(size, $0.byte(at: time + seconds))) } ?? false }
+        gate.withLock { film.map { film in have.contains(film.start(of: time, text: mind.readsText) ..< min(size, film.byte(at: time + seconds))) && film.asides(of: time, for: mind.texts).allSatisfy(have.contains) } ?? false }
     }
 
     /// How much is kept right now, in bytes.
@@ -372,6 +382,8 @@ final class Reserve: @unchecked Sendable {
         private var run = (end: Int64(-1), since: 0.0)
         /// Nobody waits for this place any more, or it has waited for too long. It stays that way until the player reads somewhere else, or for a moment at most.
         private var abandoned: (offset: Int64, until: TimeInterval, why: Trouble)?
+        /// The player is about to move, and until it does, whatever it began to read before that isn't worth a wait.
+        private var leaving = (before: 0.0, until: 0.0)
         var byteCount: Int64 { reserve.size }
 
         fileprivate init(_ reserve: Reserve, _ purpose: Purpose) { self.reserve = reserve; self.purpose = purpose }
@@ -384,8 +396,8 @@ final class Reserve: @unchecked Sendable {
             // Little pieces would only make everybody come back all the time.
             let wanted = min(reserve.size, offset + Int64(min(buffer.count, 32768)))
             if offset != run.end { run = (offset, Reserve.now) }
-            // Nobody sees a picture that comes later than that.
-            let patience = purpose == .picture ? min(12, reserve.patience) : reserve.patience
+            let patience = purpose == .picture ? reserve.picturePatience : reserve.patience
+            var woke = 0.0
             while true {
                 if isCancelled { throw Trouble.closed }
                 if let one = abandoned {
@@ -397,7 +409,8 @@ final class Reserve: @unchecked Sendable {
                 }
                 let end = reserve.have.end(from: offset)
                 if end >= wanted {
-                    if reserve.needs.removeValue(forKey: me) != nil { reserve.arrange() }
+                    // Whoever reads one part goes on with the next one, so whatever is just bringing that stays.
+                    if reserve.needs.removeValue(forKey: me) != nil { reserve.arrange(drops: false) }
                     let count = pread(reserve.file, buffer.baseAddress, min(buffer.count, Int(end - offset)), off_t(offset))
                     guard count > 0 else { throw Trouble.noSpace }
                     run.end = offset + Int64(count)
@@ -407,29 +420,35 @@ final class Reserve: @unchecked Sendable {
                 if reserve.isClosed { throw Trouble.closed }
                 if let trouble = reserve.trouble { reserve.needs[me] = nil; throw trouble }
                 let now = Reserve.now
+                // Close by, it reads on instead of moving. And half an index would be worse than waiting for it.
+                if run.since < leaving.before, now < leaving.until, let film = reserve.film, !film.pins.contains(where: { $0.contains(offset) }),
+                   abs(film.start(of: reserve.mind.place, text: reserve.mind.readsText) - offset) > 1 << 20 {
+                    abandoned = (offset, now + reserve.rest, .abandoned)
+                    continue
+                }
                 if reserve.needs[me]?.offset != offset { reserve.needs[me] = Need(offset: offset, purpose: purpose, since: now); reserve.notBefore = 0; reserve.arrange() }
-                let since = max(reserve.needs[me]?.since ?? now, reserve.lastByte)
-                if now - since > patience || now - (reserve.needs[me]?.since ?? now) > patience * 1.5 {
+                let began = max(reserve.needs[me]?.since ?? now, woke)
+                if now - max(began, reserve.lastByte) > patience || now - began > patience * 1.5 {
                     reserve.needs[me] = nil
-                    abandoned = (offset, now + 1.5, .gone)
+                    abandoned = (offset, now + reserve.rest, .gone)
                     if purpose == .film { reserve.gaveUp = true }
                     // Nothing of it ever came, so there's no use in anyone else waiting as long.
-                    if reserve.have.count == 0 { reserve.trouble = .gone; gate.broadcast() }
+                    if reserve.have.count == 0, purpose != .picture { reserve.trouble = .gone; gate.broadcast() }
                     throw Trouble.gone
                 }
                 gate.wait(until: Date(timeIntervalSinceNow: 0.5))
+                // The system had stopped the app, along with everything it had asked for. That's not the server's fault.
+                if Reserve.now - now > 3 { woke = Reserve.now }
             }
         }
 
-        /// Ends a wait that began before a moment, because the player is on its way to another place and would only hold itself up.
+        /// Ends a wait for what was begun before a moment, because the player is on its way to another place and would only hold itself up.
+        /// It may read a little more of that before it gets to waiting.
         ///
         /// Only for when it's certain that it will move. Otherwise it would think that the film ends here.
         func abandon(before moment: TimeInterval) {
             reserve.gate.withLock {
-                // Close by, it reads on instead of moving. And half an index would be worse than waiting for it.
-                guard let need = reserve.needs[ObjectIdentifier(self)], run.since < moment, let film = reserve.film, !film.pins.contains(where: { $0.contains(need.offset) }),
-                      abs(film.start(of: reserve.mind.place, text: reserve.mind.readsText) - need.offset) > 1 << 20 else { return }
-                abandoned = (need.offset, Reserve.now + 1.5, .abandoned)
+                leaving = (moment, Reserve.now + reserve.rest)
                 reserve.gate.broadcast()
             }
         }
@@ -469,6 +488,8 @@ final class Reserve: @unchecked Sendable {
         var at: Int64
         let began = Reserve.now
         var hasAnswered = false
+        /// It set out next to something bigger that's no less important, and isn't counted when it comes to how busy the line is.
+        var isExtra = false
         var task: URLSessionDataTask!
 
         init(_ reserve: Reserve, _ range: Range<Int64>, _ reason: Int) {
@@ -489,14 +510,22 @@ final class Reserve: @unchecked Sendable {
     }
 
     /// The places that somebody waits for come first, and then what's likely. Always called while holding the gate.
-    private func arrange() {
+    /// - Parameter drops: Whether to give up what nobody seems to want any more.
+    private func arrange(drops: Bool = true) {
         let now = Self.now
         guard !isClosed, trouble == nil, now >= notBefore else { return }
         let rate = mind.rate
         // A request is about a fifth of a second long, so that whatever turns out to be more important never waits for long.
-        let piece = min(8 << 20, max(256 << 10, Int64(rate * 0.2)))
-        var wanted: [(range: Range<Int64>, reason: Int)] = []
-        func some(of need: Need) -> Range<Int64> { need.offset ..< min(size, need.offset + (need.purpose == .film ? piece : min(piece, 512 << 10))) }
+        // Several of them have to fit into what may be kept.
+        let biggest = min(8 << 20, max(256 << 10, mind.room / 16)), piece = min(biggest, max(256 << 10, Int64(rate * 0.2)))
+        // What the player is about to show comes in fewer, or it would wait for the server twice.
+        let long = max(piece, min(biggest, Int64(rate * 0.5)))
+        var wanted: [(range: Range<Int64>, reason: Int)] = [], asides: [Range<Int64>] = [], isHeld = false
+        // Less than this isn't worth a round trip. A film that may never be played, or a line that's paid for by the byte, makes do with less.
+        let little = mind.reach == .all ? piece / 2 : min(piece / 2, 256 << 10)
+        /// How much at once, for one that reads on from there. A key frame of a sharp picture is about half a megabyte.
+        func much(for purpose: Purpose) -> Int64 { switch purpose { case .film: piece; case .index: max(256 << 10, piece / 2); case .picture: max(512 << 10, piece / 4) } }
+        func some(of need: Need) -> Range<Int64> { need.offset ..< min(size, need.offset + much(for: need.purpose)) }
         func ahead(_ offset: Int64) -> Double { film.map { $0.time(at: offset) - mind.place } ?? 0 }
         // The player reads some seconds ahead of what it shows. It only waits for real when it has run through those.
         let near = film.map { mind.first(of: $0, at: now) } ?? 0
@@ -505,13 +534,17 @@ final class Reserve: @unchecked Sendable {
         let urgent = needs.values.filter { need in
             switch need.purpose {
             case .index: true
-            case .film: !isLeft(need) && !(film != nil && (near ... near + 40 * mind.speed).contains(ahead(need.offset)))
+            // Without an index it can't be told what's ahead.
+            case .film: isPassing || !isLeft(need) && !(film?.isExact == true && (near ... near + 40 * mind.speed).contains(ahead(need.offset)))
             case .picture: isLooking
             }
         }
+        // In this order: who waits (0), the place itself, what comes right after it, what's under a hand, the landings along with pictures and what was left behind, further ahead, and behind.
+        // Without an index the place is as much of a guess as the others, and what the player reads says where it really is.
+        func level(of wish: Foresight.Wish, isFirst: Bool = false) -> Int { wish.reason != .place ? wish.reason.rawValue + 2 : film?.isExact != true ? 4 : isFirst ? 1 : 2 }
         for need in urgent.sorted(by: { ($0.purpose == .picture ? 1 : 0) < ($1.purpose == .picture ? 1 : 0) }) {
             // Whoever reads one part goes on with the next one.
-            let most = need.offset + (need.purpose == .film ? piece * 4 : max(256 << 10, piece / 4))
+            let most = need.offset + much(for: need.purpose) * (need.purpose == .film ? 4 : 1)
             let some = film.map { max(need.offset + (128 << 10), $0.byte(at: $0.time(at: need.offset) + near)) } ?? most
             wanted.append((need.offset ..< min(size, most, some), 0))
         }
@@ -525,55 +558,81 @@ final class Reserve: @unchecked Sendable {
             if !isFilling { list.removeAll { $0.reason == .ahead } }
             // While the device is short of memory only the film itself is fetched.
             if isStrained { list.removeAll { $0.reason != .place && $0.reason != .glance } }
+            // They're what the player reads first there, and hardly count next to the picture.
+            asides = list.filter { $0.isAside && $0.reason == .place }.map(\.range)
+            list.removeAll { $0.isAside && $0.reason == .place }
+            // Somewhere new only the picture there counts, and a server that reads in several places at once is slower at each of them. The guesses wait until it has begun to send.
+            // Until then it's one request, for all it takes to show it. What follows comes along with that when it's little, as it takes no time compared to another one.
+            // Without an index nobody knows where the picture really is, and whoever skips needs the guesses no less.
+            if film.isExact, mind.isArriving, !isLooking, mind.presses.isEmpty, let here = list.first(where: { $0.reason == .place })?.range, have.end(from: here.lowerBound) == here.lowerBound {
+                let end = list.reduce(here.upperBound) { $1.reason == .place && $1.range.lowerBound == $0 ? $1.range.upperBound : $0 }
+                list = [Foresight.Wish(range: here.lowerBound ..< min(end, max(here.upperBound, here.lowerBound + long)), reason: .place)]
+                isHeld = true
+            }
             // A picture is wanted now, and what's ahead of the film takes minutes. Only somebody who skips on goes before it.
             let isSkipping = mind.isSkipping(at: now), first = list.first?.reason == .place ? 1 : 0
             let pictures = max(first, list.firstIndex { $0.reason > (isSkipping ? .landing : .glance) && $0.reason != .place } ?? list.count)
-            wanted += list[..<first].map { ($0.range, $0.reason.rawValue + 1) }
-            for need in needs.values where isLeft(need) { wanted.append((some(of: need), 3)) }
-            wanted += list[first ..< pictures].map { ($0.range, $0.reason.rawValue + 1) }
-            for need in needs.values where need.purpose == .picture { wanted.append((some(of: need), 3)) }
-            wanted += list[pictures...].map { ($0.range, $0.reason.rawValue + 1) }
+            wanted += list[..<first].map { ($0.range, level(of: $0, isFirst: true)) }
+            for need in needs.values where isLeft(need) { wanted.append((some(of: need), 4)) }
+            wanted += list[first ..< pictures].map { ($0.range, level(of: $0)) }
+            for need in needs.values where need.purpose == .picture { wanted.append((some(of: need), 4)) }
+            wanted += list[pictures...].map { ($0.range, level(of: $0)) }
         }
-        for need in needs.values { wanted.append((some(of: need), 3)) }
+        for need in needs.values { wanted.append((some(of: need), 4)) }
+        wanted.insert(contentsOf: asides.map { ($0, 1) }, at: 0)
 
         // Whatever nobody wants any more makes room on the line. The rest may be for something else by now than when it set out.
-        let real = Spans(wanted.map(\.range))
         for job in jobs where !job.rest.isEmpty {
-            if real.gaps(in: job.rest) == [job.rest] { drop(job) } else if let now = wanted.first(where: { $0.range.overlaps(job.rest) })?.reason { job.reason = now }
+            guard let reason = wanted.first(where: { $0.range.overlaps(job.rest) })?.reason else { if drops { drop(job) }; continue }
+            // While nothing may go, whoever has just read a bit of it comes back for the next one, and nothing else may take its place until then.
+            if drops || reason < job.reason { job.reason = reason }
+            // What's wanted now may only come at the end of it. It's there sooner when it's asked for by itself.
+            let wait = Spans(wanted.filter { $0.reason <= max(1, reason) }.map(\.range)).start(after: job.at, before: job.range.upperBound) - job.at
+            if drops, wait > max(piece, Int64(rate * mind.delay * 2)) { drop(job) }
         }
 
         var coming = have
         for job in jobs { coming.insert(job.range) }
-        var underway = jobs.reduce(0) { $0 + Int64($1.rest.count) }
+        var underway = self.underway
         // Two requests at once share the line, and the first one matters most. The next one only sets out early enough to arrive when that's done.
         let most = underwayLimit
-        isWaitingForLine = false
-        for (range, reason) in wanted {
+        isWaitingForLine = isHeld
+        for (index, (range, reason)) in wanted.enumerated() {
+            let isAside = index < asides.count
             for gap in coming.gaps(in: range) {
                 var at = gap.lowerBound
                 while at < gap.upperBound {
+                    var isExtra = isAside && jobs.count < lanes
                     // Somebody waits, or will in a moment: something less important has to go. What it has brought stays.
-                    if jobs.count >= lanes || underway >= most {
+                    if !isExtra, jobs.count >= lanes || underway >= most {
                         isWaitingForLine = true
-                        guard reason <= 2, let last = jobs.filter({ $0.reason > max(1, reason) && !$0.rest.isEmpty }).max(by: { ($0.reason, $0.rest.count) < ($1.reason, $1.rest.count) }) else { return }
-                        // A connection that's cut off has to be made again, so one that's nearly through may finish. And the film isn't in a hurry as long as it gets here in time.
-                        let left = Double(last.rest.count) / rate
-                        guard left > 0.1, reason != 1 || ahead(at) / mind.speed < left + mind.delay + 0.3 else { return }
-                        underway -= Int64(last.rest.count)
-                        coming.remove(last.rest)
-                        drop(last)
+                        if reason <= 3, let last = jobs.filter({ $0.reason > max(1, reason) && !$0.rest.isEmpty }).max(by: { ($0.reason, $0.rest.count) < ($1.reason, $1.rest.count) }) {
+                            // A connection that's cut off has to be made again, so one that's nearly through may finish. And the film isn't in a hurry as long as it gets here in time.
+                            let left = Double(last.rest.count) / rate
+                            guard left > 0.1, !(1 ... 2).contains(reason) || ahead(at) / mind.speed < left + mind.delay + 0.3 else { return }
+                            if !last.isExtra { underway -= Int64(last.rest.count) }
+                            coming.remove(last.rest)
+                            drop(last)
+                        } else {
+                            // Nothing else can go, and it could take seconds until the rest is through. Whoever waits for something that isn't on its way at all gets that next to it.
+                            guard reason == 0, at == range.lowerBound, jobs.count < lanes, !jobs.contains(where: { $0.isExtra && $0.reason == 0 }) else { return }
+                            isExtra = true
+                        }
                     }
-                    // What's wanted grows bit by bit while the film goes on, but a round trip for a few of them is a waste.
-                    let next = at ..< (gap.upperBound - at >= piece / 2 ? min(gap.upperBound, at + piece) : coming.start(after: at, before: min(size, at + piece / 2)))
-                    start(next, reason)
+                    let longest = reason > 2 || isExtra ? piece : isHeld ? size : long
+                    // What's wanted grows bit by bit while the film goes on.
+                    let next = at ..< (isAside || gap.upperBound - at >= little ? min(gap.upperBound, at + longest) : coming.start(after: at, before: min(size, at + little)))
+                    start(next, reason, isExtra: isExtra)
                     coming.insert(next)
-                    underway += Int64(next.count)
+                    if !isExtra { underway += Int64(next.count) }
                     at = next.upperBound
                 }
             }
         }
     }
 
+    /// How much is still to come.
+    private var underway: Int64 { jobs.reduce(0) { $1.isExtra ? $0 : $0 + Int64($1.rest.count) } }
     private var underwayLimit: Int64 { max(64 << 10, Int64(mind.rate * mind.delay * 1.2)) }
 
     private func drop(_ job: Job) {
@@ -581,15 +640,16 @@ final class Reserve: @unchecked Sendable {
         job.task.cancel()
     }
 
-    private func start(_ range: Range<Int64>, _ reason: Int) {
+    private func start(_ range: Range<Int64>, _ reason: Int, isExtra: Bool = false) {
         var request = URLRequest(url: url)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
         // Otherwise the bytes that are counted aren't those of the file.
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let job = Job(self, range, reason)
+        job.isExtra = isExtra
         job.task = Self.session.dataTask(with: request)
-        job.task.priority = reason <= 1 ? URLSessionTask.highPriority : reason <= 3 ? URLSessionTask.defaultPriority : URLSessionTask.lowPriority
+        job.task.priority = reason <= 2 ? URLSessionTask.highPriority : reason <= 4 ? URLSessionTask.defaultPriority : URLSessionTask.lowPriority
         job.task.delegate = job
         jobs.append(job)
         job.task.resume()
@@ -645,7 +705,7 @@ final class Reserve: @unchecked Sendable {
             failures = 0
             measure(count)
             if have.count > mind.room { tidy() }
-            if isWaitingForLine, jobs.count < lanes, jobs.reduce(0, { $0 + Int64($1.rest.count) }) < underwayLimit { arrange() }
+            if isWaitingForLine, jobs.count < lanes, underway < underwayLimit { arrange() }
             if !needs.isEmpty { gate.broadcast() }
         }
     }

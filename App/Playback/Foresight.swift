@@ -24,7 +24,10 @@ struct Foresight: Sendable {
         case place, glance, landing, ahead, behind
         static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
     }
-    struct Wish: Equatable, Sendable { var range: Range<Int64>, reason: Reason }
+    struct Wish: Equatable, Sendable { var range: Range<Int64>, reason: Reason
+        /// A few bytes somewhere else, which the player reads before anything there.
+        var isAside = false
+    }
 
     // What's going on.
     var place = 0.0
@@ -38,8 +41,9 @@ struct Foresight: Sendable {
     var owed = 0.0
     /// How soon that is, in seconds.
     static let makesUp = 4.0
-    /// Whether subtitles from the file are on, for which the player reads a little earlier.
-    var readsText = false
+    /// Which of the subtitles in the file are on, counted from the first. The player reads a little earlier for them.
+    var texts: Set<Int> = []
+    var readsText: Bool { !texts.isEmpty }
     /// The newest last.
     var presses: [Press] = []
     /// The likeliest first.
@@ -71,6 +75,9 @@ struct Foresight: Sendable {
     }
 
     // MARK: Skipping
+
+    /// What the next press still makes up for.
+    func owes(at now: TimeInterval) -> Double { presses.last.map { now - $0.at < Self.makesUp } == true ? owed : 0 }
 
     /// How long somebody waits between two presses. Nobody reacts to a picture in less than a quarter of a second, and only a few hold the key down.
     func pace(at now: TimeInterval) -> Double {
@@ -123,9 +130,10 @@ struct Foresight: Sendable {
         for count in 1 ... 3 { for sign in [1.0, -1] { shares[Int(sign * Double(count) * common), default: (0, 0)].all += 0.03 / Double(count) } }
         shares[0] = nil
         // Going back from the first seconds ends at the start, however far that would be.
-        var start = (offset: -place, share: 0.0, step: -back), found: [(offset: Double, share: Double, step: Double)] = []
-        for (offset, share) in shares where place + Double(offset) > -back {
-            if place + Double(offset) <= 0 { start.share += share.all } else { found.append((Double(offset), share.all, share.forward * 2 > share.all || share.forward == 0 && offset > 0 ? forward : -back)) }
+        let from = place + owes(at: now)
+        var start = (offset: -from, share: 0.0, step: -back), found: [(offset: Double, share: Double, step: Double)] = []
+        for (offset, share) in shares where from + Double(offset) > -back {
+            if from + Double(offset) <= 0 { start.share += share.all } else { found.append((Double(offset), share.all, share.forward * 2 > share.all || share.forward == 0 && offset > 0 ? forward : -back)) }
         }
         if start.share > 0, place > 0 { found.append(start) }
         return found.sorted { ($0.share, -abs($0.offset), $0.offset) > ($1.share, -abs($1.offset), $1.offset) }
@@ -142,6 +150,8 @@ struct Foresight: Sendable {
     /// How many seconds from this place come before anything else. While somebody skips on, that's only what it takes not to stop.
     func first(of film: FilmIndex, at now: TimeInterval) -> Double {
         let load = load(of: film), enough = enough(of: film)
+        // Somewhere new, every request takes a while and what it brings then comes quickly. A second one for the next bit would cost more than asking for too much.
+        if isArriving, !isSkipping(at: now) { return max(enough, min(6 * speed, rate * min(delay, 0.25) / 2 / film.bytesPerSecond)) }
         return isArriving ? enough : isSkipping(at: now) ? enough - 0.3 * speed : enough + speed * (1 + min(8, 8 * load))
     }
 
@@ -149,17 +159,23 @@ struct Foresight: Sendable {
     func wishes(in film: FilmIndex, at now: TimeInterval) -> [Wish] {
         var list: [Wish] = [], total: Int64 = 0
         let limit = room / 5 * 4
-        func add(_ range: Range<Int64>, _ reason: Reason) {
+        func add(_ range: Range<Int64>, _ reason: Reason, isAside: Bool = false) {
             let end = min(range.upperBound, film.size, range.lowerBound + limit - total)
             guard end > range.lowerBound else { return }
             let range = range.lowerBound ..< end
             total += Int64(range.count)
-            list.append(Wish(range: range, reason: reason))
+            list.append(Wish(range: range, reason: reason, isAside: isAside))
         }
         /// From the key frame that shows a time to some seconds after it. Once it's shown, the player never reads anything before that again.
         func part(_ time: Double, _ seconds: Double, _ slack: Slack = Slack(), isShown: Bool = false) -> Range<Int64> {
             let wanted = min(max(0, time), film.duration), key = Self.landing(at: wanted, slack, in: film), time = key ?? wanted, start = film.start(of: time, text: readsText && !isShown, exactly: key == nil)
             return start ..< max(start, film.byte(at: time + seconds) + (64 << 10))
+        }
+        /// The line that's still there at a place, when it's kept somewhere else.
+        func line(at time: Double, _ reason: Reason, _ slack: Slack = Slack()) {
+            guard readsText else { return }
+            let wanted = min(max(0, time), film.duration)
+            for aside in film.asides(of: Self.landing(at: wanted, slack, in: film) ?? wanted, for: texts) { add(aside, reason, isAside: true) }
         }
         let here = min(max(0, place), film.duration)
         let enough = enough(of: film), skips = isSkipping(at: now), first = first(of: film, at: now)
@@ -173,12 +189,14 @@ struct Foresight: Sendable {
         }
 
         stay(first)
+        if isArriving { line(at: here, .place) }
         // Enough to begin with, but no more than that of a film with a very sharp picture.
         if reach == .start { stay(min(12, max(3, 25_000_000 / film.bytesPerSecond))); return list }
 
         for (index, glance) in glances.prefix(reach == .all ? 4 : 1).enumerated() {
             let slack = Slack(before: glance.slack, after: glance.slack)
             add(part(glance.time, enough, slack), .glance)
+            line(at: glance.time, .glance, slack)
             guard index == 0, reach == .all else { continue }
             // A hand often ends up a little beside it, and stays there once it has let go.
             for share in [0.5, -0.5, 1, -1] { add(part(glance.time + glance.around * share, enough, slack), .glance) }
@@ -190,13 +208,14 @@ struct Foresight: Sendable {
         let likely = reach == .all || skips ? landings(at: now) : []
         // Every byte may cost something, so that's only the next one each way.
         let places = reach == .all ? Array(likely.prefix(skips ? 9 : 6)) : likely.indices.filter { index in likely.firstIndex { ($0.offset > 0) == (likely[index].offset > 0) } == index }.map { likely[$0] }
-        let owed = presses.last.map { now - $0.at < Self.makesUp } == true ? owed : 0
+        let owed = owes(at: now)
         for (index, landing) in places.enumerated() {
             let time = here + owed + landing.offset
             guard time < film.duration - 1 else { continue }
             // What's landed on moves along with the film.
             let slack = Self.slack(for: landing.step)
             add(part(time, enough, slack), .landing)
+            line(at: time, .landing, slack)
             if lead > 0 { add(part(time + lead, enough, slack), .landing) }
             if index % 2 == 1 { stay(first + 3 * speed * Double(index + 1) / 2) }
         }
@@ -205,7 +224,8 @@ struct Foresight: Sendable {
         stay(min(ahead, 15 * speed))
         if held < film.byte(at: here + ahead) { add(max(held, film.start(of: here)) ..< film.byte(at: here + ahead), .ahead) }
         // Usually it's there because it was just played. After a jump it isn't.
-        if reach == .all { add(film.start(of: max(0, here - max(30, 3 * stepBack))) ..< film.start(of: here), .behind) }
+        let back = film.start(of: max(0, here - max(30, 3 * stepBack))), begin = film.start(of: here)
+        if reach == .all, back < begin { add(back ..< begin, .behind) }
         return list
     }
 }

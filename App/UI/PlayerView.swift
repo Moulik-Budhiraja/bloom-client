@@ -67,6 +67,10 @@ final class PlayerControls {
 struct PlayerView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
+    #if os(macOS)
+    /// When the picture was last clicked, by the clock that events have.
+    @State private var lastClick = 0.0
+    #endif
     @Bindable var controls: PlayerControls
 
     private var playback: PlaybackManager { model.playback }
@@ -165,9 +169,13 @@ struct PlayerView: View {
 
     #if os(macOS)
     private func tap(_: CGPoint) {
+        let click = NSApp.currentEvent, last = lastClick
+        lastClick = click?.timestamp ?? 0
+        // The first of the two can have been on the button that opened this, and doesn't ask for anything here.
+        if click?.clickCount == 2, lastClick - last > NSEvent.doubleClickInterval * 2 { return }
         guard controls.tray == nil else { return controls.close() }
         guard playback.error == nil, !playback.asksStillWatching else { return }
-        if NSApp.currentEvent?.clickCount == 2 { playback.togglePlay(); return NSApp.keyWindow?.toggleFullScreen(nil) ?? () }
+        if click?.clickCount == 2 { playback.togglePlay(); return NSApp.keyWindow?.toggleFullScreen(nil) ?? () }
         playback.togglePlay()
         controls.wake()
     }

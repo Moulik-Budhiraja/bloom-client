@@ -1,4 +1,5 @@
 import ImageIO
+import os
 import XCTest
 @testable import Bloom
 
@@ -8,9 +9,12 @@ final class PlaybackTests: XCTestCase {
     private var manager: PlaybackManager!
 
     /// Items are named by their length in seconds: "song-3" is a three-second file. Ones starting with "broken" have no file.
-    private func server(sourceTicks: Int64? = nil) throws -> FakeServer {
-        try FakeServer { request in
+    /// - Parameter later: How long it thinks about how something can be played when it's asked again, and about the rest of a series.
+    private func server(sourceTicks: Int64? = nil, later: Double = 0) throws -> FakeServer {
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        return try FakeServer { request in
             let words = request.path.split(separator: "/").map(String.init)
+            if request.path.hasPrefix("/Shows/") { return .late(#"{"Items":[]}"#, seconds: later) }
             guard let id = words.first(where: { $0.contains("-") }) else { return request.path == "/GetUtcTime" ? .status(500) : .json("{}") }
             let seconds = Int(id.split(separator: "-").last ?? "") ?? 1
             let kind = id.hasPrefix("song") ? "Audio" : id.hasPrefix("episode") ? "Episode" : "Movie"
@@ -18,14 +22,15 @@ final class PlaybackTests: XCTestCase {
             if request.path.hasSuffix("/PlaybackInfo") {
                 let converts = (request.json["EnableDirectPlay"] as? Bool) == false
                 let ticks = sourceTicks ?? Int64(seconds) * 10_000_000
-                return .json(#"{"MediaSources":[{"Id":"\#(id)","Container":"wav","RunTimeTicks":\#(ticks),"SupportsDirectPlay":\#(!converts),"SupportsTranscoding":true,"TranscodingUrl":"/videos/\#(id)/master.m3u8","MediaStreams":[]}],"PlaySessionId":"s"}"#)
+                let isAgain = asked.withLock { $0 += 1; return $0 > 1 }
+                return .late(#"{"MediaSources":[{"Id":"\#(id)","Container":"wav","RunTimeTicks":\#(ticks),"SupportsDirectPlay":\#(!converts),"SupportsTranscoding":true,"TranscodingUrl":"/videos/\#(id)/master.m3u8","MediaStreams":[]}],"PlaySessionId":"s"}"#, seconds: isAgain ? later : 0)
             }
             if request.path.contains("/stream") { 
                 if id.hasPrefix("broken") { return .status(404) }
                 return id.contains("cut") ? .cut(silence(seconds: 120), after: 16000 * seconds) : .data(silence(seconds: seconds))
             }
             if request.path.contains("/master.m3u8") { return .status(500) }
-            if words.count <= 4, words.contains("Items") { return id.contains("late") ? .late(item, seconds: 1.5) : .json(item) }
+            if words.count <= 4, words.contains("Items") { return id.contains("late") ? .late(item, seconds: 3) : .json(item) }
             return .status(404)
         }
     }
@@ -174,10 +179,11 @@ final class PlaybackTests: XCTestCase {
         manager.play(item("movie-latemovedb-30"))
         let playsAgain = await eventually { self.manager.openedID == "movie-latemovedb-30" && self.manager.position > 0.1 && self.manager.position < 5 }
         XCTAssertTrue(playsAgain)
+        let moved = Reserve.now
         manager.seek(to: 3)
-        try await Task.sleep(for: .seconds(2))
+        try await Task.sleep(for: .seconds(3.5))
         XCTAssertGreaterThan(manager.position, 3)
-        XCTAssertLessThan(manager.position, 8)
+        XCTAssertLessThan(manager.position, 4 + Reserve.now - moved)
     }
 
     #if os(iOS)
@@ -291,6 +297,69 @@ final class PlaybackTests: XCTestCase {
         _ = await eventually { !server.requests(to: "/Sessions/Playing/Stopped").isEmpty }
         let place = try XCTUnwrap(server.requests(to: "/Sessions/Playing/Stopped").last?.json["PositionTicks"] as? Int64)
         XCTAssertLessThan(Double(place) / ticksPerSecond, 5)
+    }
+
+    /// The player that broke off says it's at the very end. Whoever goes back a bit while it's opened again means from where it broke off.
+    func testASkipWhileABrokenStreamReopens() async throws {
+        let server = try server(sourceTicks: 1_200_000_000, later: 4)
+        start(server)
+        manager.play([item("moviecut-6")])
+        let reopens = await eventually(within: 30) { self.manager.isPreparing && self.manager.player?.state == .ended }
+        XCTAssertTrue(reopens)
+        XCTAssertLessThan(manager.position, 7)
+        manager.skip(-3)
+        XCTAssertLessThan(manager.position, 4)
+        let opens = await eventually(within: 30) { !self.manager.isPreparing }
+        XCTAssertTrue(opens)
+        XCTAssertLessThan(manager.position, 7)
+        XCTAssertNil(manager.error)
+    }
+
+    /// Somebody can pause before the next one is there, and then it doesn't start by itself.
+    func testAPauseWhileTheNextIsLookedUp() async throws {
+        let server = try server(later: 1.5)
+        start(server)
+        manager.play([item("song-30"), item("songb-30")])
+        let plays = await eventually { self.manager.position > 0.3 }
+        XCTAssertTrue(plays)
+        manager.next()
+        let asks = await eventually { !server.requests(to: "/Items/songb-30/PlaybackInfo").isEmpty }
+        XCTAssertTrue(asks)
+        // What was on before is silent, and what comes will play until somebody says otherwise.
+        XCTAssertFalse(manager.isPaused)
+        XCTAssertTrue(manager.isPreparing)
+        manager.togglePlay()
+        XCTAssertTrue(manager.isPaused)
+        let opens = await eventually { self.manager.openedID == "songb-30" && self.manager.player?.state == .paused }
+        XCTAssertTrue(opens)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(manager.isPaused)
+        XCTAssertLessThan(manager.position, 1)
+        manager.togglePlay()
+        let goesOn = await eventually { self.manager.position > 0.3 }
+        XCTAssertTrue(goesOn)
+    }
+
+    /// An episode takes a moment to look up, and that has nothing to do with how long ago the song before it was opened, or with whoever presses play meanwhile.
+    func testWhatWasOnBeforeDoesNotComeBack() async throws {
+        let server = try server(later: 2)
+        start(server)
+        manager.play([item("song-30")])
+        let plays = await eventually { self.manager.position > 0.3 }
+        XCTAssertTrue(plays)
+        manager.pause()
+        manager.patience = 0.2
+        try await Task.sleep(for: .milliseconds(300))
+        var next = item("episode-30")
+        next.seriesId = "series"
+        manager.play(next)
+        manager.resume()
+        try await Task.sleep(for: .seconds(1))
+        manager.patience = 60
+        XCTAssertEqual(manager.player?.state, .paused, "The song plays")
+        let opens = await eventually { self.manager.openedID == "episode-30" && self.manager.position > 0.3 }
+        XCTAssertTrue(opens)
+        XCTAssertEqual(server.requests(to: "/Items/song-30/PlaybackInfo").count, 1)
     }
 
     /// Songs often say the wrong length, so an album goes on.
