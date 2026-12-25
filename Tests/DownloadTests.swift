@@ -261,7 +261,7 @@ final class DownloadTests: XCTestCase {
     private func slowServer(_ body: Data, saysLength: Bool = true, stopsAfter: Int? = nil) throws -> FakeServer {
         try FakeServer { request in
             guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":\#(body.count)}]}"#) }
-            return .pieces(body, of: body.count / 400, every: stopsAfter == nil ? 0.004 : 0.015, saysLength: saysLength, stopsAfter: stopsAfter)
+            return .pieces(body, of: body.count / 400, every: stopsAfter == nil ? 0.004 : 0.03, saysLength: saysLength, stopsAfter: stopsAfter)
         }
     }
 
@@ -284,6 +284,10 @@ final class DownloadTests: XCTestCase {
         XCTAssertGreaterThan(steps.count, 3)
         XCTAssertEqual(steps, steps.sorted())
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e1"))), body)
+        // What came in last would have been shown by now.
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(downloads.progress(for: "e1"))
+        XCTAssertFalse(downloads.isComing("e1"))
     }
 
     /// What's missing at the end can be less than what's worth showing.
