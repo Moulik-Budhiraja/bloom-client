@@ -9,7 +9,7 @@ import * as text from './text.js'
 import { Buttons, button, h, icon, picture, put } from './ui.js'
 import { ElementEngine, isStarting, isTV, PlaneEngine } from './engines.js'
 import { isPGS, isText, makeSession, neighbours, picked, report, startOf } from './session.js'
-import { Subtitles } from './subtitles.js'
+import { readAhead, Subtitles } from './subtitles.js'
 import { Behind } from './title.js'
 
 // Getting ready: the server's answer for titles that may be played next, and one of them opened up to its first picture.
@@ -34,7 +34,7 @@ export function ready(item, opens, isQuiet) {
   const key = keyOf(item), start = startOf(item), answer = answerFor(item).catch(() => null)
   if (!opens || (warm && warm.key === key && warm.start === start)) return
   drop()
-  const mine = warm = { key, start, engine: null, session: null }
+  const mine = warm = { key, start, engine: null, session: null, words: null }
   answer.then(async (session) => {
     // Something the server has to change would keep it busy for nothing.
     if (warm !== mine || !session || !session.isDirect || (isQuiet && !/^SDR$/.test((session.video || {}).VideoRangeType))) return
@@ -42,7 +42,8 @@ export function ready(item, opens, isQuiet) {
     await still(900)
     if (warm !== mine) return
     mine.session = session
-    mine.engine = makeEngine({ ready() {}, playing() {}, waiting() {}, ended() {}, failed() { if (warm === mine) drop() } })
+    // Its subtitles come over the same line, so the video goes first.
+    mine.engine = makeEngine({ ready() { if (warm === mine) mine.words = readAhead(session, start) }, playing() {}, waiting() {}, ended() {}, failed() { if (warm === mine) drop() } })
     mine.engine.open(session.url, { start, is4K: session.is4K })
   })
 }
@@ -54,6 +55,7 @@ let leaving = null
 export function drop(isAtOnce) {
   const old = warm
   warm = null
+  if (old && old.words) old.words.close()
   if (old && old.engine) {
     leave()
     const { engine } = old
@@ -131,8 +133,8 @@ export class Player {
     this.time = options.from != null ? options.from : this.isLive ? 0 : startOf(this.item)
     try {
       const isPlain = !Object.keys(options).some((x) => !['from', 'queue'].includes(x)), key = keyOf(this.item)
-      let engine = null
-      if (isPlain && warm && warm.key === key && warm.engine && warm.engine.state !== 'failed') { engine = warm.engine; this.session = warm.session; warm = null } else drop()
+      let engine = null, words = null
+      if (isPlain && warm && warm.key === key && warm.engine && warm.engine.state !== 'failed') { ({ engine, words } = warm); this.session = warm.session; warm = null } else drop()
       const session = engine ? this.session : isPlain && !this.isLive ? await answerFor(this.item) : await makeSession(this.item, options)
       answers.delete(key)
       if (!isMine()) { if (engine) engine.close(); return }
@@ -158,7 +160,7 @@ export class Player {
       }
       if (this.isMine(round)) this.engine.play()
       this.subtitles.delay = this.delay
-      if (!session.isBurnedIn) this.useSubtitle(session.subtitle)
+      if (!session.isBurnedIn) this.useSubtitle(session.subtitle, words)
       this.drawOptions()
       this.drawTime()
     } catch (error) {
@@ -429,13 +431,14 @@ export class Player {
 
   // Tracks and the rest of the options
 
-  useSubtitle(stream) {
+  /** `words` is what was read of it ahead. */
+  useSubtitle(stream, words) {
     this.subtitles.use(this.session, stream, () => {
       if (this.isGone || this.session.subtitle !== stream) return
       // The server can still draw it into the video, if it's one that was asked for.
       if (this.isChosen && !this.session.isBurnedIn) this.again({ subtitle: stream.Index, isDrawn: true })
       else { this.session.subtitle = null; this.drawOptions() }
-    })
+    }, words)
   }
   pickSubtitle(stream) {
     const { session } = this
