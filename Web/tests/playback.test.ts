@@ -561,6 +561,43 @@ test("a paused film doesn't bring its old place back over what was watched elsew
     assert.deepEqual([sentTo('/Sessions/Playing/Stopped').length, changes], [0, known + 1])
   } finally { playback.onLibraryChange = () => {} }
 })
+test('what is playing goes on with the new sign-in when the same person signs in anew', async () => {
+  const again = (token: string) => { accounts.add({ User: { Id: 'ada', Name: 'Ada' }, AccessToken: token } as never); playback.renew() }
+  const tokens = (path: string) => sentTo(path).map((one) => /Token="([^"]+)"/.exec(one.headers.Authorization)?.[1])
+  server([film('one'), channel('two')])
+  await pauseAt(film('one'), 600, 100)
+  playback.resume()
+  again('token-a')
+  await wait(20)
+  assert.equal(asks('one').length, 1, 'nothing changed, and it was opened again')
+  again('token-b')
+  await until(() => asks('one').length === 2)
+  await wait(20)
+  video.arrives()
+  await until(() => sentTo('/Sessions/Playing').length === 2)
+  assert.deepEqual([video.paused, playback.now(), video.src.includes('token-b')], [false, 100, true])
+  playback.stop()
+  await wait(20)
+  assert.deepEqual([tokens('/Sessions/Playing'), tokens('/Sessions/Playing/Stopped')], [['token-a', 'token-b'], ['token-b']])
+  // A channel that's open for them stays the same one, and is let go with the new sign-in.
+  playback.playList([channel('two')])
+  await until(() => asks('two').length)
+  await wait(20)
+  again('token-c')
+  await until(() => asks('two').length === 2)
+  await wait(20)
+  playback.stop()
+  await wait(20)
+  assert.deepEqual([streams, closed(), tokens('/LiveStreams/Close')], [1, ['stream1'], ['token-c']])
+  // Before the first answer is there, it's asked for again.
+  slowness = 60
+  playback.playList([film('one')])
+  await wait(20)
+  again('token-d')
+  await until(() => playback.source.value)
+  assert.equal(playback.error.value, null)
+  assert.equal(tokens('/Items/one/PlaybackInfo').at(-1), 'token-d')
+})
 test('music goes on by itself once the server is back, unless someone stopped it', async () => {
   const songs = ['one', 'two', 'three'].map((Id) => ({ ...film(Id), Type: 'Audio' }) as Item), sound = engine.audio as unknown as Media
   let isAway = false

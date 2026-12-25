@@ -525,7 +525,7 @@ async function connect() {
   socket?.stop()
   socket = null
   const isSame = openedFor !== null && openedFor === account?.userId
-  if (isSame && owner) dropLayer('sign-in')
+  if (isSame && owner) { dropLayer('sign-in'); playback.renew() }
   if (!isSame) {
     playback.leave()
     devices.choose(null)
@@ -549,7 +549,8 @@ async function connect() {
   await loadUser()
   if (client.value !== owner) return
   socket = new Socket(owner)
-  let isFirst = true
+  // Someone who signed in anew had a connection before, and the server took them out of their group with it.
+  let isFirst = !isSame
   socket.onConnect = () => {
     const announced = owner.announce().catch(() => {})
     if (!isFirst) sync.reconnect(announced)

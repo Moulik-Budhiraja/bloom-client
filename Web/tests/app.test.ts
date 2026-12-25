@@ -132,6 +132,15 @@ test('a connection that comes back brings its group back', async () => {
   await until(() => asked.some((one) => one.path === '/SyncPlay/Join'))
   assert.deepEqual(asked.filter((one) => one.path === '/SyncPlay/Join').map((one) => one.body), [{ GroupId: 'group' }])
 })
+test('someone who signs in anew is still in their group', async () => {
+  const lines = Line.all.length, before = asked.filter((one) => one.path === '/SyncPlay/Join').length
+  Line.all.at(-1)!.say('SyncPlayGroupUpdate', { Type: 'GroupJoined', Data: { GroupId: 'group', GroupName: 'Group', Participants: ['Ada', 'Leo'] } })
+  accounts.add({ User: { Id: 'ada', Name: 'Ada' }, AccessToken: 'token-b' } as never)
+  await until(() => asked.filter((one) => one.path === '/SyncPlay/Join').length > before)
+  assert.deepEqual([Line.all.length, sync.isActive.value], [lines + 1, true])
+  assert.match(asked.findLast((one) => one.path === '/SyncPlay/Join')!.headers.Authorization, /token-b/)
+  sync.reset()
+})
 test("the last person's page isn't there for a moment when someone else comes in", async () => {
   open({ page: 'search' })
   await wait(20)
