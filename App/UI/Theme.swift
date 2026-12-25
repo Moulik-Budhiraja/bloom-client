@@ -148,6 +148,25 @@ struct PlainPress: ButtonStyle {
     }
 }
 
+/// An icon the way every button shows it.
+struct IconFace: View {
+    let symbol: String
+    var size: CGFloat = 19
+    var box: CGFloat = 40
+    var weight = Font.Weight.medium
+    let isBright: Bool
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: size, weight: weight))
+            .contentTransition(.symbolEffect(.replace.offUp.byLayer, options: .speed(2)))
+            .foregroundStyle(Theme.ink)
+            .opacity(isBright ? 1 : 0.8)
+            .artShadow(0.5)
+            .frame(width: box, height: box)
+    }
+}
+
 struct IconButton: View {
     let symbol: String
     let label: String
@@ -169,23 +188,15 @@ struct IconButton: View {
     }
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: size, weight: weight))
-                .contentTransition(.symbolEffect(.replace.offUp.byLayer, options: .speed(2)))
-                .foregroundStyle(Theme.ink)
-                .opacity(hovering || isOn ? 1 : 0.8)
-                .artShadow(0.5)
-                .frame(width: box, height: box)
-        }
-        .buttonStyle(PlainPress(scale: 0.93))
-        // The checkmark symbol calls itself selected whether it's on or not.
-        .accessibilityRemoveTraits(isOn ? [] : .isSelected)
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.18), value: hovering)
-        .help(label)
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(isOn ? .isSelected : [])
+        Button(action: action) { IconFace(symbol: symbol, size: size, box: box, weight: weight, isBright: hovering || isOn) }
+            .buttonStyle(PlainPress(scale: 0.93))
+            // The checkmark symbol calls itself selected whether it's on or not.
+            .accessibilityRemoveTraits(isOn ? [] : .isSelected)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.18), value: hovering)
+            .help(label)
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }
 
