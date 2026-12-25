@@ -443,7 +443,7 @@ private struct DownloadRow: View {
 
     /// How far it is and how fast it's going. A phone has room for them only one under the other.
     @ViewBuilder private func coming(_ progress: Double, at date: Date) -> some View {
-        let share = "\(Int(progress * 100))% of \(entry.size == nil ? Format.bytes(entry.bytes) : "about " + Format.aboutBytes(entry.bytes))"
+        let share = DownloadWords.share(progress, of: entry.bytes, isAbout: entry.size != nil)
         let speed = Downloads.shared.speed(of: entry, at: date).map { [Format.speed($0.bytes), $0.left.map(Format.left)].compactMap { $0 } } ?? []
         if metrics.isCompact {
             VStack(alignment: .leading, spacing: 1) { line(share); line(speed.isEmpty ? " " : speed.joined(separator: " · ")) }
@@ -452,7 +452,7 @@ private struct DownloadRow: View {
 
     private func status(_ progress: Double?) -> String {
         if let failed = entry.failed { return failed }
-        if progress != nil { return waits ? "Goes on after the video" : "Waiting" }
+        if progress != nil { return waits ? DownloadWords.afterVideo : DownloadWords.waiting }
         return [entry.item.subtitle, entry.size == nil ? "" : entry.conversion?.name ?? "", Format.bytes(entry.bytes)].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }

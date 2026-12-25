@@ -64,7 +64,7 @@ final class Downloads {
     /// The ones that stop where they are, to go on over another address of the server.
     @ObservationIgnored private var moving = Set<String>()
     @ObservationIgnored private var waiting: [String] = []
-    @ObservationIgnored private var client: JellyfinClient?
+    @ObservationIgnored private(set) var client: JellyfinClient?
     @ObservationIgnored private var preparing: Task<Void, Never>?
     /// How often each was tried without getting any further.
     @ObservationIgnored private var attempts: [String: Int] = [:]
@@ -587,15 +587,34 @@ final class Downloads {
         var left: Double?
         var isOver: Bool
         var isVideo: Bool
-        /// Everything that's left is made smaller on this device, and whether that waits for now.
-        var onlyConverts = false, isPaused = false
+        /// Everything that's left is made smaller on this device.
+        var onlyConverts = false
+        /// What has to happen before it goes on.
+        var waits: Wait?
+        var isPaused: Bool { waits != nil }
+        /// The size of all of it, or 0 while that isn't known, and whether it's an estimate.
+        var bytes: Int64 = 0, isAbout = false
+        /// What comes in each second now. None while it stands still.
+        var speed: Double?
+        /// The one whose pictures stand for all of them.
+        var item: Item?
+        enum Wait { case app, video, server }
     }
 
     /// Whoever they belong to: the app may have been woken before anyone is signed in.
     private var current: Date { all.compactMap(\.batch).max() ?? .distantPast }
 
-    var overview: Overview? {
-        let all = all.filter { $0.batch == current }, line = all.filter { $0.failed == nil }
+    var overview: Overview? { overview(of: all.filter { $0.batch == current }, pace) }
+
+    /// Only what this device makes smaller, which the system shows by itself.
+    var conversions: Overview? {
+        let batch = converts?.batch ?? current
+        return overview(of: all.filter { $0.batch == batch && $0.size != nil }, converting.flatMap { paces[$0.id] } ?? Pace())
+    }
+
+    private func overview(of all: [Entry], _ pace: Pace) -> Overview? {
+        // What the connection broke off goes on by itself, so it hasn't failed.
+        let line = all.filter { $0.failed == nil || $0.isInterrupted == true }, rest = line.filter { !$0.isComplete }
         guard !all.isEmpty else { return nil }
         let sizes = line.map(\.bytes).filter { $0 > 0 }, usual = sizes.isEmpty ? 1 : sizes.reduce(0, +) / Int64(sizes.count)
         var total = 0.0, done = 0.0
@@ -604,11 +623,13 @@ final class Downloads {
             total += size
             done += entry.isComplete ? size : size * (running[entry.id] ?? 0)
         }
-        let finished = line.filter(\.isComplete).count, isOver = finished == line.count
-        let onlyConverts = !isOver && line.allSatisfy { $0.isComplete || $0.size != nil }, isPaused = onlyConverts && !pauses.isEmpty
-        return Overview(title: Self.name(all.map(\.item)), done: finished, count: all.count, failed: all.count - line.count, share: total > 0 ? done / total : 0,
-                        left: isOver || isPaused || sizes.isEmpty ? nil : pace.perSecond.map { (total - done) / $0 }, isOver: isOver, isVideo: all.allSatisfy { $0.item.isVideo },
-                        onlyConverts: onlyConverts, isPaused: isPaused)
+        let onlyConverts = !rest.isEmpty && rest.allSatisfy { $0.size != nil }
+        let waits: Overview.Wait? = rest.isEmpty ? nil : rest.allSatisfy { $0.failed != nil } ? .server : !onlyConverts || pauses.isEmpty ? nil : pauses.contains(.away) ? .app : .video
+        let speed = rest.isEmpty || waits != nil ? nil : pace.perSecond(at: .now)
+        return Overview(title: Self.name(all.map(\.item)), done: line.count - rest.count, count: all.count, failed: all.count - line.count, share: total > 0 ? done / total : 0,
+                        left: sizes.isEmpty ? nil : speed.map { (total - done) / $0 }, isOver: rest.isEmpty, isVideo: all.allSatisfy { $0.item.isVideo },
+                        onlyConverts: onlyConverts, waits: waits, bytes: sizes.count == line.count ? sizes.reduce(0, +) : 0, isAbout: rest.contains { $0.size != nil }, speed: speed,
+                        item: all.first { !$0.fileName.isEmpty }?.item)
     }
 
     /// What several titles are called together: the show or album they're all from, or how many there are.

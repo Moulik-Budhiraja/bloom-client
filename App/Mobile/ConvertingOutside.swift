@@ -22,7 +22,6 @@ final class ConvertingOutside {
         let isWorking = downloads.convertsNow && downloads.pauses.isEmpty
         if isWorking {
             if task == nil, !isAsked, UIApplication.shared.applicationState == .active { ask() }
-            tell()
         } else { finish(!downloads.convertsNow || !isAway) }
         keepAwake(isWorking && task == nil)
     }
@@ -50,29 +49,28 @@ final class ConvertingOutside {
             }
         }
         guard isRegistered else { return }
-        let request = BGContinuedProcessingTaskRequest(identifier: name, title: title, subtitle: "Making it smaller")
+        let overview = downloads.conversions
+        let request = BGContinuedProcessingTaskRequest(identifier: name, title: overview?.title ?? "Download", subtitle: overview?.summary ?? DownloadWords.waiting)
         request.strategy = .fail
         do { try BGTaskScheduler.shared.submit(request) } catch { NSLog("Bloom: converting stays inside the app: %@", error.localizedDescription) }
     }
-
-    private var title: String { downloads.converts?.item.title ?? "Download" }
 
     private func begin(_ new: BGTask) {
         guard downloads.convertsNow else { return new.setTaskCompleted(success: true) }
         task = new
         new.expirationHandler = { MainActor.assumeIsolated { ConvertingOutside.shared.expired() } }
         if isAway { downloads.pause(.away, false) }
-        tell()
+        Task { while task === new { tell(); try? await Task.sleep(for: .seconds(1)) } }
         keepAwake(false)
     }
 
-    /// Without news it would be taken for stuck.
+    /// The system draws its card by itself, from a title, a line of text and how much is done. Without news it would be taken for stuck.
     private func tell() {
-        guard #available(iOS 26.0, *), let task = task as? BGContinuedProcessingTask, let entry = downloads.converts else { return }
-        let share = downloads.progress(for: entry.item.id) ?? 0
-        task.progress.totalUnitCount = 1000
-        task.progress.completedUnitCount = Int64(share * 1000)
-        if task.title != entry.item.title { task.updateTitle(entry.item.title, subtitle: "Making it smaller") }
+        guard #available(iOS 26.0, *), let task = task as? BGContinuedProcessingTask, let overview = downloads.conversions else { return }
+        // A long season moves on by very little each second.
+        task.progress.totalUnitCount = 100_000
+        task.progress.completedUnitCount = Int64(overview.share * 100_000)
+        if (task.title, task.subtitle) != (overview.title, overview.summary) { task.updateTitle(overview.title, subtitle: overview.summary) }
     }
 
     private func expired() {
@@ -81,6 +79,8 @@ final class ConvertingOutside {
     }
 
     private func finish(_ isDone: Bool) {
+        // The last word stays on the card.
+        tell()
         task?.setTaskCompleted(success: isDone)
         task = nil
         if isDone { isAsked = false }
