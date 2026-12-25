@@ -25,7 +25,7 @@ export function keepDrawing(isMoving: () => boolean, draw: () => void) {
   const now = () => {
     stop()
     // Before the drawing, which may stop it.
-    if (isMoving()) frame = requestAnimationFrame(now); else timer = setTimeout(now, 200)
+    if (isMoving()) frame = requestAnimationFrame(now); else timer = window.setTimeout(now, 200)
     draw()
   }
   frame = requestAnimationFrame(now)

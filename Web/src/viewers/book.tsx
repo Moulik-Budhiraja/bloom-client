@@ -4,7 +4,7 @@ import { title } from '../api/item'
 import { ServerError, type Client } from '../api/client'
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
-import { book, closeBook, isPlayed, setPlayed, userData } from '../state/app'
+import { book, closeBook, isPlayed, setPlayed } from '../state/app'
 import { placeIn, savedPlace, savePlace } from '../state/reading'
 import { EmptyMessage, Spinner } from '../ui/pieces'
 import { ChapterReader } from './chapters'
@@ -65,8 +65,6 @@ export function BookViewer() {
     return () => {
       stop.abort()
       if (made?.kind === 'pdf') made.pdf.close()
-      // The page under it says whether there's a place to carry on from, which is only written down by now.
-      setTimeout(() => { userData.value = { ...userData.value } })
     }
   }, [])
 

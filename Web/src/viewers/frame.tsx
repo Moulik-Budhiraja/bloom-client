@@ -25,7 +25,9 @@ export function Viewer({ label, class: extra = '', onKey, onMove, onFocus, child
       setTimeout(() => { if (before instanceof HTMLElement && before !== document.body && document.activeElement === document.body) before.focus({ preventScroll: true }) })
     }
   }, [])
-  return <section ref={root} class={`viewer ${extra}`} role="dialog" aria-modal aria-label={label} tabIndex={-1} onPointerMove={onMove} onFocusCapture={(event) => { if (event.target !== event.currentTarget) onFocus?.() }}>{children}</section>
+  // A button that was clicked would keep the keyboard, and Space would press it again.
+  const clicked = (event: MouseEvent) => { if (event.detail > 0 && document.activeElement?.matches('.viewer button')) root.current?.focus({ preventScroll: true }) }
+  return <section ref={root} class={`viewer ${extra}`} role="dialog" aria-modal aria-label={label} tabIndex={-1} onClick={clicked} onPointerMove={onMove} onFocusCapture={(event) => { if (event.target !== event.currentTarget) onFocus?.() }}>{children}</section>
 }
 
 /** Gives the keyboard to what's being read, so that Up, Down and Space scroll it, unless someone is at one of the buttons with it. */

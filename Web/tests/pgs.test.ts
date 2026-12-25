@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { momentAt, momentsOf, placeOf, Reader, screenAt, type Moment } from '../src/player/pgs'
+import { momentAt, momentsOf, placeOf, Reader, screenAt } from '../src/player/pgs'
 
 const word = (value: number) => [value >> 8 & 255, value & 255]
 const segment = (kind: number, data: number[]) => [kind, ...word(data.length), ...data]

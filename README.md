@@ -1,6 +1,6 @@
 # Bloom
 
-A Jellyfin client for the Mac, iPhone, iPad and Samsung TVs. The Mac and iOS apps are written in Swift and SwiftUI and play files with mpv through the system's own video output. The TV app is a small web app that plays files with the TV's own player. All of them ask the server to convert a file only when they can't play it or you pick a lower quality.
+A Jellyfin client for the Mac, iPhone, iPad, web browsers and Samsung TVs. The Mac and iOS apps are written in Swift and SwiftUI and play files with mpv through the system's own video output. The web version looks like the Mac app and plays files with the browser's own player. The TV app is a small web app that plays files with the TV's own player. All of them ask the server to convert a file only when they can't play it or you pick a lower quality.
 
 It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or later. It works with Jellyfin 10.8 and later, and I tested it against 10.8.10 and 12.4.0.
 
@@ -17,6 +17,8 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - More than one address for a server, such as one at home and one from outside. The app measures them when it opens and when the network changes, and uses the quickest one that takes your sign-in.
 - On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x
 
+The web version has everything here except several servers, more than one address, and downloads that play without a connection. Download saves the original file there. A browser plays fewer kinds of files than mpv, so the server repackages or converts more of them.
+
 The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. Downloads, SyncPlay and playback speed aren't in it either.
 
 ## Building
@@ -30,6 +32,29 @@ The TV app has films, shows, collections, live TV and recordings, but no music, 
 `build.sh` signs the debug build with the identity in `SIGN_IDENTITY`, and the app it makes has its own settings and accounts. `test.sh` runs the unit tests, including playback against a small server that runs inside them. `build-ios.sh` does the same for the iPhone and iPad app in the simulator. To put that app on a device, open `Bloom.xcodeproj`, pick your team for the `BloomMobile` target and run the `Bloom iOS` scheme. `release.sh` leaves an unsigned release build of the Mac app in `build`.
 
 Pushing a tag like `v1.2.3` on `main` releases both apps to [apps.moulik.dev](https://apps.moulik.dev). `release.yml` signs them and `apps.json` describes the builds, using `release.sh` for the Mac and `release-ios.sh` for iOS. The tag's message is the release notes. Installed copies on the Mac, iPhone and iPad then offer the new version.
+
+## Web
+
+    ./build-web.sh
+    ./build-web.sh test
+    ./deploy-web.sh
+    ./deploy-web.sh back
+
+These need Node. `build-web.sh` puts the pages in `build/web`. To work on them, run `JELLYFIN=http://your-server:8096 npm run dev` in `Web` and open `http://localhost:8100`.
+
+Before the first deploy, set the SSH command, the directory on the web server and the Jellyfin address the container can reach. For example,
+
+    git config --local bloom.webSSH 'ssh deploy@web.example.org'
+    git config --local bloom.webFolder /srv/bloom-web
+    git config --local bloom.webJellyfin http://jellyfin.example.org:8096
+
+You can override these for a single deploy or rollback with `BLOOM_WEB_SSH`, `BLOOM_WEB_FOLDER` and `BLOOM_WEB_JELLYFIN`.
+
+The web version has to be on the same address as the Jellyfin server. `Web/server` has an nginx server for that, which runs beside the reverse proxy in Docker. The proxy sends it `/`, `/bloom/` and the first page of `/web/`, and sends everything else to Jellyfin as before. `deploy-web.sh` builds the pages, puts them on that machine and checks that they come up, and `deploy-web.sh back` returns to the version before.
+
+People sign in with their Jellyfin account. Administrators find "Admin dashboard" in the menu under their picture, which opens Jellyfin's own dashboard at `/web/`. Everything else at `/web/` leads to Bloom, so old bookmarks and links still work. `/web/?native` opens Jellyfin's own pages until the tab is closed. Jellyfin's apps get their own pages too.
+
+I tested it in Chrome, and in the WebKit and Firefox builds that Playwright has.
 
 ## Samsung TV
 
@@ -52,9 +77,12 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 - `Activity` draws the downloads on the Lock Screen and in the Dynamic Island.
 - `App/Convert` makes smaller copies of videos while they download.
 - `App/Support` has accounts, settings, recent searches, downloads, the artwork cache and what is fetched ahead of time.
+- `Web/src` is the web version, and `Web/server` is what serves it. Its folders have the same parts as the apps: `api`, `player`, `pages`, `ui`, and `state` for accounts and settings. `Web/src/viewers` opens books, photos and trailers.
 - `TV/src` is the TV app, and `TV/install` signs it and puts it on a TV.
 - `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, and a way to take single pictures from a file.
 
 ## Licences
 
 MPVUI is under the MIT licence. The libmpv build it downloads is under the GPL, which also covers any copy of the app given to other people. Instrument Sans is under the SIL Open Font License.
+
+The web version contains hls.js and PDF.js, which are under the Apache License 2.0, Preact, fflate and libarchive.js, which are under the MIT licence, and libass as JASSUB builds it, which is under the LGPL 2.1 or later. The Liberation Sans font that comes with it is under the SIL Open Font License.
