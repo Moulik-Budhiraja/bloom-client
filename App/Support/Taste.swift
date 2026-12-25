@@ -3,7 +3,7 @@ import Foundation
 /// Works out what someone would like next from what they've watched. Nothing here asks a server for anything, so all of it can be tested.
 ///
 /// The numbers were settled by hiding every title that was already watched, one at a time, and seeing how far up it came back. These put
-/// nine of ten back in the first thirty, where Jellyfin's own suggestions manage fewer than two.
+/// 66 of 78 back in the first thirty, where drawing from the same titles by chance would manage 20.
 enum Taste {
     // MARK: Comparing titles
 
