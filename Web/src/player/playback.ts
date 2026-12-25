@@ -312,7 +312,7 @@ function askFor(owner: Client, target: Item, { version, from, audio, subtitle, s
 }
 
 function streamOf(owner: Client, target: Item, found: MediaSource, id?: string): { url: string; how: Method } {
-  if (found.SupportsDirectPlay && fallback < 1 && !found.TranscodingUrl) {
+  if (found.SupportsDirectPlay && fallback < 1) {
     const ending = found.Container?.split(',')[0]
     return { url: owner.mediaUrl(`/${isAudio(target) ? 'Audio' : 'Videos'}/${target.Id}/stream${ending ? `.${ending}` : ''}`, { static: true, mediaSourceId: found.Id, tag: found.ETag, playSessionId: id, liveStreamId: found.LiveStreamId, deviceId: owner.deviceId }), how: 'DirectPlay' }
   }
