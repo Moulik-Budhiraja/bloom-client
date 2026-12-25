@@ -178,6 +178,19 @@ private struct Listener: View {
         XCTAssertTrue(pull.canBePrevented(by: further))
     }
 
+    /// The second finger is there to zoom, so what's being pulled comes back. A page isn't zoomed, and goes on.
+    func testASecondFingerStopsPullingACover() {
+        let view = UIView(), pull = PullRecognizer(), finger = Finger(on: pull, NSObject(), "description")
+        view.addGestureRecognizer(pull)
+        pull.ways = [.down]
+        finger.pull(0, 60, letsGo: false)
+        XCTAssertFalse(pull.gestureRecognizer(pull, shouldReceive: UITouch()))
+        pull.goesFirst = true
+        XCTAssertTrue(pull.gestureRecognizer(pull, shouldReceive: UITouch()))
+        pull.touchesBegan([UITouch()], with: UIEvent())
+        XCTAssertEqual(finger.state, .cancelled)
+    }
+
     // MARK: Going back
 
     private func model() -> AppModel {

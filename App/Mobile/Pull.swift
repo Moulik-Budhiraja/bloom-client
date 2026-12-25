@@ -66,7 +66,8 @@ final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate 
     // MARK: What it may have
 
     func gestureRecognizer(_: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        // A second finger is let in only so that this can give up.
+        // A second finger is let in only so that this can give up. A page can't be zoomed, so once that's being pulled another finger changes nothing.
+        if [.began, .changed].contains(state) { return goesFirst }
         if finger != nil { return state == .possible }
         guard state == .possible, mayPull() else { return false }
         let place = touch.location(in: view)
@@ -102,7 +103,8 @@ final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate 
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         // Two fingers pinch. And a list must never wait for a thumb that only rests on the screen while another finger scrolls.
-        guard finger == nil, touches.count == 1 else { return state = .failed }
+        // What's being pulled already comes back, because the second finger is there to zoom.
+        guard state == .possible, finger == nil, touches.count == 1 else { return state = state == .possible ? .failed : .cancelled }
         finger = touches.first
         super.touchesBegan(touches, with: event)
     }
