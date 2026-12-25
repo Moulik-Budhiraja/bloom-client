@@ -282,6 +282,8 @@ final class PagesController: UIViewController {
         switch swipe.state {
         case .began:
             finishTurning()
+            // A picture that's still on its way back into the page is there at once.
+            if model.enlarged != nil { model.enlarged = nil }
             guard model.stack.count > 1 else { return }
             let page = model.stack[model.stack.count - 2]
             // A page that was opened from outside may never have been on the screen.
