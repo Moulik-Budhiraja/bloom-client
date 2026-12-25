@@ -125,6 +125,43 @@ test('Back from the sign-in page leads to the passcode it was opened from', asyn
   accounts.returnToLast()
   assert.deepEqual([accounts.locked.value?.userId, token()], ['leo', undefined])
 })
+test('Back from a page that asks for someone else leads to whoever was here', async () => {
+  const kid = { User: { Id: 'kid', Name: 'Kid' }, AccessToken: 'token-k' }, find = (id: string) => accounts.accounts.value.find((one) => one.userId === id)!
+  const back = () => { accounts.returnToLast(); return token() ?? accounts.locked.value?.userId }
+  accounts.add(kid)
+  accounts.expire()
+  accounts.add(ada)
+  // The password, as the server has ended their sign-in.
+  accounts.open(find('kid'))
+  assert.deepEqual([accounts.expired.value?.userId, accounts.canReturn.value], ['kid', true])
+  assert.equal(back(), 'token-a')
+  // It's the last one who was here, and not someone from before.
+  accounts.showSignIn()
+  accounts.add(leo)
+  accounts.open(find('kid'))
+  assert.equal(back(), 'token-l')
+  // The passcode, and then someone else after all.
+  await accounts.setPasscode('1234')
+  accounts.open(find('ada'))
+  accounts.open(find('leo'))
+  accounts.showSignIn()
+  assert.equal(back(), 'token-a')
+  accounts.showSignIn()
+  accounts.open(find('leo'))
+  accounts.showSignIn()
+  assert.equal(back(), 'token-a')
+})
+test('a new tab belongs to whoever was in the tab it was opened from', async () => {
+  accounts.followOtherTabs()
+  accounts.add(ada)
+  kept.set('bloom.accounts', JSON.stringify([...accounts.accounts.value, { userId: 'leo', userName: 'Leo', token: 'token-l' }]))
+  kept.set('bloom.current', JSON.stringify('leo'))
+  tell('focus')
+  // It has nothing of its own yet.
+  own.clear()
+  await accounts.start()
+  assert.equal(accounts.current.value?.userId, 'ada')
+})
 test("another tab's changes stay when this one makes its own", async () => {
   accounts.add(ada)
   // The other tab set a passcode, and this one hasn't heard of it yet.

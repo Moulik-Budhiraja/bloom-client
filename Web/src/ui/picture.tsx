@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { isChannel } from '../api/item'
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
+import { returns } from '../state/pages'
 import { lookUpMissing, type AnyArt } from './art'
 import { blurUrl } from './blurhash'
 import { Icon, type IconName } from './icons'
@@ -20,10 +21,16 @@ export function useArt(art: AnyArt | null): { url: string | null; isLooking: boo
     let isOver = false
     lookUpMissing(art, client.value).then((url) => { if (!isOver) setFound({ key, url }) })
     return () => { isOver = true }
-  }, [key])
+  }, [key, returns.value])
   if (!art) return { url: null, isLooking: false }
   if (art.url !== undefined) return { url: art.url, isLooking: false }
   return found?.key === key ? { url: found.url, isLooking: false } : { url: null, isLooking: true }
+}
+
+/** Whether a picture couldn't be loaded, and a way to say so. It holds until the connection was gone and is back. */
+export function useFailure(url: string | null): [boolean, () => void] {
+  const [failed, setFailed] = useState(''), key = `${returns.value} ${url}`
+  return [failed === key, () => setFailed(key)]
 }
 
 interface PictureProps { url: string | null; /** A smaller version to look at until the whole one is in. */ first?: string | null; hash?: string; fit?: 'cover' | 'contain'; position?: string; isEager?: boolean; onFailure?: () => void; onReady?: (image: HTMLImageElement) => void }
@@ -31,7 +38,7 @@ interface PictureProps { url: string | null; /** A smaller version to look at un
 export function Picture({ url, first, hash, fit = 'cover', position, isEager = false, onFailure, onReady }: PictureProps) {
   const [ready, setReady] = useState<string | null>(null), [early, setEarly] = useState<string | null>(null)
   const wasSeen = !!url && seen.has(url), isReady = wasSeen || ready === url, blur = fit === 'cover' ? blurUrl(hash) : null
-  const image = useRef<HTMLImageElement>(null)
+  const image = useRef<HTMLImageElement>(null), [hasFailed, fail] = useFailure(url)
   const done = (from: HTMLImageElement) => { if (!url || !from.naturalWidth) return; remember(url); setReady(url); onReady?.(from) }
   useEffect(() => { const element = image.current; if (element?.complete && element.naturalWidth) done(element) }, [url])
   const style = { objectFit: fit, objectPosition: position }
@@ -39,10 +46,10 @@ export function Picture({ url, first, hash, fit = 'cover', position, isEager = f
     <>
       {blur && <img class="layer blur" src={blur} alt="" aria-hidden />}
       {first && first !== url && !wasSeen && <img class={`layer fade ${early === first ? 'on' : ''}`} key={first} src={first} alt="" decoding="async" style={style} onLoad={() => setEarly(first)} />}
-      {url && (
+      {url && !hasFailed && (
         <img
           key={url} ref={image} class={`layer ${wasSeen ? '' : `fade ${isReady ? 'on' : ''}`}`} src={url} alt="" decoding="async" loading={isEager ? 'eager' : 'lazy'} style={style} draggable={false}
-          referrerpolicy="no-referrer" onLoad={(event) => done(event.currentTarget)} onError={() => onFailure?.()}
+          referrerpolicy="no-referrer" onLoad={(event) => done(event.currentTarget)} onError={() => { fail(); onFailure?.() }}
         />
       )}
     </>
@@ -65,12 +72,12 @@ export function symbolOf(item: Item): IconName {
 interface CoverProps { item: Item; art: AnyArt | null; hash?: string; fit?: 'cover' | 'contain'; position?: string; isEager?: boolean; children?: ComponentChildren }
 /** An item's picture over a plain tile, or a symbol when it has none. */
 export function Cover({ item, art, hash, fit, position, isEager }: CoverProps) {
-  const { url, isLooking } = useArt(art), [failed, setFailed] = useState<string | null>(null)
-  const has = isLooking || (!!url && failed !== url), channel = isChannel(item) ? item.ChannelNumber ?? item.Number : undefined
+  const { url, isLooking } = useArt(art), [hasFailed, fail] = useFailure(url)
+  const has = isLooking || (!!url && !hasFailed), channel = isChannel(item) ? item.ChannelNumber ?? item.Number : undefined
   return (
     <span class={`cover ${fit === 'contain' ? 'inset' : ''}`}>
       {!has && (channel ? <span class="number">{channel}</span> : <Icon name={symbolOf(item)} size={34} />)}
-      {url && failed !== url && <Picture url={url} hash={hash} fit={fit} position={position} isEager={isEager} onFailure={() => setFailed(url)} />}
+      {url && !hasFailed && <Picture url={url} hash={hash} fit={fit} position={position} isEager={isEager} onFailure={fail} />}
     </span>
   )
 }

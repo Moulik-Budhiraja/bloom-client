@@ -88,9 +88,9 @@ export function change(edit: Partial<Settings>) {
   settings.value = { ...settings.value, ...edit }
   write('settings', settings.value)
 }
-/** Another tab of Bloom changed something. */
+/** Another tab of Bloom changed something. How loud it is stays each tab's own, or the music in this one would go quiet because a video was muted there. */
 export function followOtherTabs() {
-  addEventListener('storage', (event) => { if (event.key === 'bloom.settings') settings.value = merged(read('settings')) })
+  addEventListener('storage', (event) => { if (event.key === 'bloom.settings') { const { volume, muted } = settings.value; settings.value = { ...merged(read('settings')), volume, muted } } })
 }
 
 export const SUBTITLE_SIZES = [30, 300] as const, SUBTITLE_HEIGHTS = [0, 60] as const

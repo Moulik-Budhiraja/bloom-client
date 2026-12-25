@@ -5,7 +5,10 @@ import { playTheme, stopTheme } from '../src/player/theme'
 import { change } from '../src/state/preferences'
 
 const made: Media[] = []
-globalThis.Audio = class extends Media { constructor(url: string) { super(); this.src = url; made.push(this) } } as never
+/** An iPhone puts the volume back to what its buttons say. */
+let isPhone = false
+globalThis.Audio = class extends Media { constructor(url: string) { super(); this.src = url; made.push(this); if (isPhone) Object.defineProperty(this, 'volume', { get: () => 1, set() {} }) } } as never
+const until = async (isSo: () => unknown) => { for (let i = 0; i < 300 && !isSo(); i++) await wait(10); assert.ok(isSo(), `it never came to ${isSo}`) }
 test("one title's music ends when another's begins", async () => {
   change({ backdropMusicVolume: 40 })
   playTheme('/one')
@@ -19,4 +22,12 @@ test("one title's music ends when another's begins", async () => {
   stopTheme()
   await wait(700)
   assert.equal(made[1].paused, true)
+})
+test('it ends on an iPhone too, where a page has no say in the volume', async () => {
+  isPhone = true
+  playTheme('/three')
+  await wait(20)
+  stopTheme()
+  await until(() => made[2].paused)
+  assert.equal(made[2].src, '')
 })

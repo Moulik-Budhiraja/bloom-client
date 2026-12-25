@@ -7,6 +7,8 @@ import { useItemMenu } from '../ui/card'
 import { openAt } from '../ui/menu'
 import { Avatar, Field, IconButton, PageTitle, RowTitle, SolidButton, Spinner, TextOption } from '../ui/pieces'
 
+const isAway = (error: unknown) => error instanceof ServerError && error.kind === 'unreachable'
+
 export function SignInPage() {
   const again = expired.value, [users, setUsers] = useState<User[]>([]), [canQuickConnect, setCanQuickConnect] = useState(false), [disclaimer, setDisclaimer] = useState('')
   const [name, setName] = useState(again?.userName ?? ''), [password, setPassword] = useState(''), [chosen, setChosen] = useState<User | null>(null)
@@ -15,11 +17,23 @@ export function SignInPage() {
 
   useEffect(() => {
     const guest = new Client()
-    guest.publicUsers().then((found) => { setUsers(found); if (again) setChosen(found.find((one) => one.Id === again.userId) ?? null) }, (error) => setFailure(error.message))
-    guest.quickConnectEnabled().then(setCanQuickConnect)
-    guest.branding().then((found) => setDisclaimer(found.LoginDisclaimer ?? ''), () => {})
+    let timer = 0, isOver = false, said: string | null = null
+    const look = () => {
+      guest.publicUsers().then((found) => {
+        setUsers(found)
+        if (again) setChosen(found.find((one) => one.Id === again.userId) ?? null)
+        setFailure((shown) => (shown === said ? null : shown))
+      }, (error) => {
+        setFailure(said = error.message)
+        // It may only be starting, and there's nothing else here that would find out when it's back.
+        if (isAway(error) && !isOver) timer = window.setTimeout(look, 3000)
+      })
+      guest.quickConnectEnabled().then(setCanQuickConnect)
+      guest.branding().then((found) => setDisclaimer(found.LoginDisclaimer ?? ''), () => {})
+    }
+    look()
     if (again) secret.current?.focus()
-    return () => { quick.current++ }
+    return () => { isOver = true; clearTimeout(timer); quick.current++ }
   }, [])
 
   const back = () => {
@@ -58,7 +72,13 @@ export function SignInPage() {
       while (mine === quick.current) {
         await new Promise((resolve) => setTimeout(resolve, 2000))
         if (mine !== quick.current) return
-        if ((await guest.quickConnectState(start.Secret)).Authenticated) return finish(await guest.signInWithSecret(start.Secret))
+        try {
+          const { Authenticated } = await guest.quickConnectState(start.Secret)
+          if (mine === quick.current && Authenticated) return finish(await guest.signInWithSecret(start.Secret))
+        } catch (error) {
+          // The code still holds after a moment without a connection.
+          if (!isAway(error)) throw error
+        }
       }
     } catch { if (mine === quick.current) { setCode(null); setFailure("Quick Connect didn't finish. Try again.") } }
   }

@@ -7,7 +7,7 @@ import { playTheme, stopTheme } from '../player/theme'
 import { playback } from '../player/playback'
 import { client } from '../state/accounts'
 import { canDownload, chosenSeason, dataOf, download, isFavorite, isPlayed, libraryChanged, openTrailer, play, setFavorite, setPlayed, user } from '../state/app'
-import { revision, useIsActive, useLoaded, usePageTitle } from '../state/pages'
+import { returns, revision, useIsActive, useLoaded, usePageTitle } from '../state/pages'
 import { settings } from '../state/preferences'
 import { savedPlace } from '../state/reading'
 import { openingSeason, titleRequest, type TitleData } from '../state/requests'
@@ -131,15 +131,16 @@ function playTitle(item: Item, target: Item): string {
   return ticks > 0 && runtime(target) > 0 ? `Resume, ${left(runtime(target) - ticks / TICKS)}` : 'Play'
 }
 
+/** Logos that couldn't be loaded, each with the connection it was tried on. */
 const failed = new Set<string>()
 /** The title as its logo when the server has one, and as large type when it doesn't. */
 function TitleArt({ item }: { item: Item }) {
   const { width, height, isCompact, isTall } = metrics.value, owner = client.value, { url, isLooking } = useArt(owner && settings.value.showsLogos ? logo(item, owner) : null), [, redraw] = useState(0)
-  const isEpisode = item.Type === 'Episode', hasLogo = !!url && !failed.has(url), name = title(item)
+  const isEpisode = item.Type === 'Episode', attempt = `${returns.value} ${url}`, hasLogo = !!url && !failed.has(attempt), name = title(item)
   const size = isEpisode ? Math.min(56, Math.max(isCompact ? 30 : 34, width * 0.032)) : Math.min(132, Math.max(isCompact ? 46 : 54, width * 0.07)) * (name.length > 26 ? 0.68 : 1)
   return (
     <div class="title-art">
-      {hasLogo ? <img class="logo" key={url} src={url} alt={item.SeriesName ?? name} style={{ maxWidth: Math.min(width * (isCompact ? 0.72 : 0.4), 760), maxHeight: Math.min(height * (isTall ? 0.16 : 0.27), 300) }} onLoad={(event) => event.currentTarget.classList.add('on')} ref={(image) => { if (image?.complete && image.naturalWidth) image.classList.add('on') }} onError={() => { failed.add(url!); redraw((n) => n + 1) }} />
+      {hasLogo ? <img class="logo" key={url} src={url} alt={item.SeriesName ?? name} style={{ maxWidth: Math.min(width * (isCompact ? 0.72 : 0.4), 760), maxHeight: Math.min(height * (isTall ? 0.16 : 0.27), 300) }} onLoad={(event) => event.currentTarget.classList.add('on')} ref={(image) => { if (image?.complete && image.naturalWidth) image.classList.add('on') }} onError={() => { failed.add(attempt); redraw((n) => n + 1) }} />
         : isEpisode && item.SeriesName && !isLooking && <div class="series">{item.SeriesName}</div>}
       {(isEpisode || !hasLogo && !isLooking) ? <h1 style={{ fontSize: size, maxWidth: isCompact ? undefined : width * 0.72 }}>{name}</h1> : <h1 class="unseen">{name}</h1>}
     </div>
