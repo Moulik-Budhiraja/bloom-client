@@ -116,9 +116,10 @@ struct CardView: View {
     @Environment(\.metrics) private var metrics
     @Environment(\.softInk) private var soft
     let card: Card
+    let titles: SeenTitles
     @State private var hovering = false
 
-    init(_ card: Card) { self.card = card }
+    init(_ card: Card, in titles: SeenTitles) { self.card = card; self.titles = titles }
 
     var body: some View {
         let item = card.item, shape = card.shape ?? Artwork.shape(item), radius = Theme.radius
@@ -170,8 +171,9 @@ struct CardView: View {
         .frame(width: card.width)
         .opacity(card.isDim ? 0.5 : 1)
         .onHover { hovering = $0; model.prefetcher.point(at: item, $0) }
-        .onAppear { model.prefetcher.shown(item) }
-        .onDisappear { model.prefetcher.hidden(item) }
+        .onAppear { titles.set(item, at: item.id) }
+        .onDisappear { titles.set(nil, at: item.id) }
+        .onChange(of: item.id) { old, _ in titles.set(nil, at: old); titles.set(item, at: item.id) }
         .contextMenu { if card.hasMenu { ItemMenu(items: card.menuItems(model), canSelect: card.canSelect, plays: card.plays && !card.isCurrent, extra: card.extra) } }
         .draggable(item.title)
     }
@@ -276,6 +278,28 @@ extension AppModel {
 
 // MARK: - Rows
 
+extension View {
+    /// Has the pages of the titles in a row or grid fetched ahead of time, while they're on the screen.
+    func fetchesPages(of titles: SeenTitles, isRow: Bool = false) -> some View { modifier(PageFetching(titles: titles, isRow: isRow)) }
+}
+
+private struct PageFetching: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(\.isActivePage) private var isActive
+    let titles: SeenTitles
+    let isRow: Bool
+    @State private var isInView = false
+
+    func body(content: Content) -> some View {
+        Group {
+            // The rows of a page are all made at once, and most are further down. A grid only makes what can be seen.
+            if isRow { content.onScrollVisibilityChange(threshold: 0.05) { isInView = $0 } } else { content.onAppear { isInView = true } }
+        }
+        .onChange(of: isActive && isInView) { _, isSeen in titles.seen(by: isSeen ? model.prefetcher : nil) }
+        .onDisappear { isInView = false; titles.seen(by: nil) }
+    }
+}
+
 /// A titled line of cards that scrolls sideways.
 struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: Identifiable, Data.Index == Int {
     @Environment(\.metrics) private var metrics
@@ -290,6 +314,7 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
     @State private var reach = RowReach()
     /// Goes up in every frame while an arrow's glide runs, which makes the row again. Without that, SwiftUI jumps there on every other click and stops one margin too far.
     @State private var frame = 0
+    @State private var titles = SeenTitles()
 
     /// Worked out here, because a lazy row only guesses its length until every card has been on screen.
     private var length: CGFloat { CGFloat(data.count) * (cellWidth + metrics.gap) - metrics.gap + 2 * metrics.margin }
@@ -307,7 +332,7 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
             .frame(height: 34)
 
             ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: metrics.gap) { ForEach(data) { element in CardView(cell(element)).id(element.id) } }
+                LazyHStack(alignment: .top, spacing: metrics.gap) { ForEach(data) { element in CardView(cell(element), in: titles).id(element.id) } }
                     .scrollTargetLayout()
                     .padding(.vertical, 8)
             }
@@ -326,6 +351,7 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
             .onChange(of: length, initial: true) { reach.length = length }
             .onAppear { if let start, start != data.first?.id { position.scrollTo(id: start, anchor: .leading) } }
             .onChange(of: start) { _, new in if let new { position.scrollTo(id: new, anchor: .leading) } }
+            .fetchesPages(of: titles, isRow: true)
         }
     }
 
@@ -463,10 +489,12 @@ struct CardGrid: View {
     let cell: (Int) -> Card
     #if os(macOS)
     @Environment(\.metrics) private var metrics
+    @State private var titles = SeenTitles()
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: width), spacing: metrics.gap, alignment: .top)], alignment: .leading, spacing: metrics.gridSpacing) {
-            ForEach(Array(ids.enumerated()), id: \.element) { index, _ in CardView(cell(index)) }
+            ForEach(Array(ids.enumerated()), id: \.element) { index, _ in CardView(cell(index), in: titles) }
         }
+        .fetchesPages(of: titles)
     }
     #else
     var body: some View { CardBlock(ids: ids, minimum: width, cell: cell) }
@@ -486,6 +514,7 @@ struct GridPage<Header: View>: View {
     /// The card at a place, or nothing while it's on its way.
     let cell: (Int) -> Card?
     #if os(macOS)
+    @State private var titles = SeenTitles()
     var body: some View {
         ScrollViewReader { reader in
             PageScroll {
@@ -496,6 +525,7 @@ struct GridPage<Header: View>: View {
                             if let ids { ForEach(Array(ids.enumerated()), id: \.element) { index, _ in place(index) } }
                             else { ForEach(0 ..< count, id: \.self) { place($0) } }
                         }
+                        .fetchesPages(of: titles)
                     }
                 }
                 .padding(.horizontal, metrics.margin)
@@ -505,7 +535,7 @@ struct GridPage<Header: View>: View {
         }
     }
 
-    @ViewBuilder private func place(_ index: Int) -> some View { if let card = cell(index) { CardView(card) } else { Placeholder(shape: shape) } }
+    @ViewBuilder private func place(_ index: Int) -> some View { if let card = cell(index) { CardView(card, in: titles) } else { Placeholder(shape: shape) } }
     #else
     var body: some View { CardPage(count: count, ids: ids, minimum: width, shape: shape, goTo: goTo, header: header, cell: cell) }
     #endif
