@@ -6,6 +6,8 @@ import Observation
 final class SyncPlay {
     private(set) var groupName: String?
     private(set) var participants: [String] = []
+    /// The groups that can be joined, as of the last time someone looked.
+    private(set) var groups: [SyncGroup] = []
     private(set) var isWaiting = false
     /// Closed the video but stayed in the group, which carries on without this device.
     private(set) var isAway = false
@@ -14,7 +16,7 @@ final class SyncPlay {
     var canRejoin: Bool { isAway && lastQueue != nil }
 
     @ObservationIgnored weak var manager: PlaybackManager?
-    @ObservationIgnored var client: JellyfinClient? { didSet { if oldValue !== client { reset() } } }
+    @ObservationIgnored var client: JellyfinClient? { didSet { if oldValue !== client { reset(); groups = [] } } }
     @ObservationIgnored private var playlist: [String] = []
     @ObservationIgnored private var offset = 0.0
     @ObservationIgnored private var clockTask: Task<Void, Never>?
@@ -50,6 +52,11 @@ final class SyncPlay {
     private var currentEntry: String? { manager.flatMap { playlist[safe: $0.index] } }
 
     // MARK: Joining and leaving
+
+    func lookUp() async {
+        let client = client, found = (try? await client?.syncGroups()) ?? []
+        if self.client === client { groups = found }
+    }
 
     func create(name: String) async throws { try await client?.syncPlay("New", ["groupName": name]) }
     func join(_ group: SyncGroup) async throws { try await client?.syncPlay("Join", ["groupId": group.id]) }

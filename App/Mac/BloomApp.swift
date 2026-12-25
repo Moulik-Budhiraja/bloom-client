@@ -224,8 +224,8 @@ struct WindowSetup: NSViewRepresentable {
                 return true
             }
             if closeTop() { return true }
-            if model.barMenu == nil, model.sizes == nil, model.selection.isEmpty, let part = model.unfolded.last { part.close(); return true }
-            if model.barMenu != nil || model.sizes != nil || model.canGoBack || !model.selection.isEmpty { model.back(); return true }
+            if model.sizes == nil, model.selection.isEmpty, let part = model.unfolded.last { part.close(); return true }
+            if model.sizes != nil || model.canGoBack || !model.selection.isEmpty { model.back(); return true }
             return false
         }
 
