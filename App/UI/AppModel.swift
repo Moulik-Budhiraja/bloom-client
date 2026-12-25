@@ -498,7 +498,9 @@ final class AppModel {
         case "Season":
             guard let series = item.seriesId else { return open(.detail(item)) }
             Task { if let full = try? await client?.item(series) { open(.detail(full)) } }
-        default: open(.detail(item))
+        default:
+            prefetcher.opening(item)
+            open(.detail(item))
         }
     }
 
