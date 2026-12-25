@@ -36,9 +36,17 @@ struct PulledDown: ViewModifier {
         case .began, .changed:
             height = max(1, size.height)
             depth = pull.moved
-        case .ended where pull.leaves(of: height): settle(at: height, pull.speed) { isGone = true; close() }
+        case .ended where pull.leaves(of: height): settle(at: height, pull.speed, leave)
         default: settle(at: 0, pull.speed) {}
         }
+    }
+
+    /// It's off the screen already, so it goes at once. Something that's opened while it was still fading would get this one back, as far down as it had been pulled.
+    private func leave() {
+        isGone = true
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still, close)
     }
 
     private func settle(at end: CGFloat, _ speed: CGFloat, _ done: @escaping () -> Void) {
