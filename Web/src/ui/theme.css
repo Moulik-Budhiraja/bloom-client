@@ -153,6 +153,10 @@ ul, ol { list-style: none }
 .bar > * { pointer-events: auto }
 .bar .places .option { font-size: var(--nav); padding-inline: 12px; --dim: .66; text-shadow: var(--shade) }
 .bar .icons { display: flex; align-items: center; gap: 4px; margin-left: auto; flex: none }
+/* A finger gets more room than there is to see. */
+.touch .avatar-button, .touch .fold, .touch .row-link, .touch .word-link { position: relative }
+.touch .avatar-button::after, .touch .fold::after, .touch .row-link::after, .touch .word-link::after { content: ""; position: absolute; inset: -9px 0 }
+.touch .avatar-button::after { inset: -7px }
 .bar .icons .avatar-button { margin-left: 8px; border-radius: 50%; transition: transform .15s ease-out }
 .bar .icons .avatar-button:active { transform: scale(.93) }
 .bar .leave { margin-right: -2px }
@@ -189,7 +193,13 @@ ul, ol { list-style: none }
 
 /* Messages */
 .notice { position: absolute; inset: auto 0 0; z-index: 30; display: flex; justify-content: center; pointer-events: none; animation: rise .24s ease-out; --edge: calc(34px + var(--under)); --under: var(--footer) }
-.notice::before { content: ""; position: absolute; inset: -130px 0 calc(max(0px, var(--under) - 14px)); background: linear-gradient(transparent, rgba(0, 0, 0, .1) 18%, rgba(0, 0, 0, .46) 34%, rgba(0, 0, 0, .8) 50%, rgba(0, 0, 0, .93) 66%, rgba(0, 0, 0, .93)); z-index: -1 }
+.notice::before { content: ""; position: absolute; inset: -130px 0 calc(max(0px, var(--under) - 14px)); --way: to bottom; background: linear-gradient(var(--way), transparent, rgba(0, 0, 0, .1) 32px, rgba(0, 0, 0, .46) 61px, rgba(0, 0, 0, .8) 89px, rgba(0, 0, 0, var(--full, .93)) 118px, rgba(0, 0, 0, var(--full, .93))); z-index: -1 }
+/* A question can lie right on the big button of a title's page, whose words mustn't show through. */
+.compact .notice.asks { --full: 1 }
+/* A title's page on a phone has its buttons at the foot, so there the line comes in from the top. */
+.notice.at-top { inset: 0 0 auto; animation-name: sink }
+.notice.at-top::before { inset: 0 0 -130px; --way: to top }
+.notice.at-top > div { margin: var(--bar) 0 0 }
 .notice.over-bar::before { -webkit-mask-image: linear-gradient(#000 82%, transparent); mask-image: linear-gradient(#000 82%, transparent) }
 .notice.immersive { --under: var(--page-footer) }
 .notice.playing { --under: 110px }
@@ -201,6 +211,7 @@ ul, ol { list-style: none }
 .compact .notice { --edge: calc(18px + var(--under)) }
 .compact .notice > div { flex-direction: column; gap: 2px }
 .compact .notice .field { margin: 0; text-align: center }
+@keyframes sink { from { opacity: 0; transform: translateY(-12px) } }
 @keyframes rise { from { opacity: 0; transform: translateY(12px) } }
 
 /* Signing in */
@@ -252,7 +263,7 @@ ul, ol { list-style: none }
 .title-art .logo { display: block; width: auto; height: auto; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 2px 11px rgba(0, 0, 0, .45)); opacity: 0; transition: opacity var(--arrive); -webkit-user-drag: none }
 .title-art .logo.on { opacity: 1 }
 /* A filter, because the box that cuts a long title short would cut a text shadow off too. */
-.title-art h1:not(.unseen) { font-weight: 660; letter-spacing: -.032em; line-height: 1.02; padding-bottom: .06em; filter: drop-shadow(0 1px 6px rgba(0, 0, 0, .45)); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; text-wrap: balance }
+.title-art h1:not(.unseen) { font-weight: 660; letter-spacing: -.032em; line-height: 1.02; padding: 0 .06em .06em 0; filter: drop-shadow(0 1px 6px rgba(0, 0, 0, .45)); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; text-wrap: balance }
 .title-art .series { font-size: var(--heading); font-weight: 620; text-shadow: var(--shade) }
 .facts { display: flex; gap: 18px; padding: 22px 0 20px; font-size: clamp(17px, 1.25vw, 22px); font-weight: 550; white-space: nowrap; text-shadow: var(--shade); min-height: calc(42px + 1.3em) }
 .actions { display: flex; align-items: center; gap: 6px; min-height: 66px; max-width: 100% }
@@ -270,9 +281,9 @@ ul, ol { list-style: none }
 .compact .actions .spread > .icon-button:has(+ .action-line) { flex: none }
 .compact .action-line { margin-right: calc(-1 * var(--margin)) }
 .rest { display: flex; flex-direction: column; padding-top: 3vh }
-.about { padding-inline: var(--margin); max-width: calc(var(--reading) * 43 + 2 * var(--margin)); font-size: var(--reading); font-weight: 480; line-height: 1.45; text-wrap: pretty; white-space: pre-line; overflow-wrap: anywhere }
-.about .tagline { font-weight: 640; margin-bottom: 14px }
-.about:empty { display: none }
+.title-page .about { padding-inline: var(--margin); max-width: calc(var(--reading) * 43 + 2 * var(--margin)); font-size: var(--reading); font-weight: 480; line-height: 1.45; text-wrap: pretty; white-space: pre-line; overflow-wrap: anywhere }
+.title-page .about .tagline { font-weight: 640; margin-bottom: 14px }
+.title-page .about:empty { display: none }
 .episodes > .row { animation: arrive var(--arrive) }
 .details { padding-inline: var(--margin) }
 .fold { display: inline-flex; align-items: center; gap: 9px }
@@ -288,9 +299,8 @@ ul, ol { list-style: none }
 /* A library */
 .library-top { display: flex; flex-direction: column; gap: 22px; margin-bottom: 22px; min-width: 0 }
 .library-line { display: flex; align-items: baseline; gap: 18px; min-height: 38px; min-width: 0 }
-.library-line .page-title { flex: 0 1 auto; min-width: 3em }
+.library-line .page-title { flex: none; max-width: 60% }
 .library-line .amount { font-size: var(--nav); font-weight: 500; color: var(--soft) }
-.library-line > .fading { align-self: center }
 .tools { display: flex; align-items: center; margin-left: auto; margin-right: -11px; flex: none; min-width: 0 }
 .filter-panel { padding-bottom: 14px; animation: arrive var(--arrive) }
 .filter-panel .direction { margin-left: 18px }

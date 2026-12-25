@@ -3,8 +3,8 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import type { RemoteSession, SyncGroup } from '../api/types'
 import { playback } from '../player/playback'
 import { sync } from '../player/syncplay'
-import { accounts, current, open as openAccount, openDashboard, showSignIn, signOut } from '../state/accounts'
-import { devices, go, hasBrightArt, isAdmin, isImmersive, place, placeOf, selection, selectionActions, show, showsBack, user, visibleLibraries } from '../state/app'
+import { accounts, current, open as openAccount, openDashboard, signOut } from '../state/accounts'
+import { addAccount, devices, go, hasBrightArt, isAdmin, isImmersive, place, placeOf, selection, selectionActions, show, showsBack, user, visibleLibraries } from '../state/app'
 import { thisDevice } from '../state/device'
 import { settings } from '../state/preferences'
 import { back, hashOf, page, pages, route, same, type Route } from '../state/router'
@@ -22,7 +22,7 @@ export function accountParts(): Part[] {
   const now = current.value
   return [
     { entries: [{ title: 'Settings', run: () => go({ page: 'settings' }) }, ...(isAdmin.value ? [{ title: 'Admin dashboard', run: openDashboard }] : [])] },
-    { entries: [...accounts.value.map((account): Entry => ({ id: account.userId, title: account.userName, isOn: account.userId === now?.userId, run: () => { if (account.userId !== now?.userId) openAccount(account) } })), { title: 'Add account', run: showSignIn }] },
+    { entries: [...accounts.value.map((account): Entry => ({ id: account.userId, title: account.userName, isOn: account.userId === now?.userId, run: () => { if (account.userId !== now?.userId) openAccount(account) } })), { title: 'Add account', run: addAccount }] },
     { entries: [{ title: 'Sign out', run: () => { if (now) signOut(now) } }] },
   ]
 }
@@ -39,13 +39,13 @@ export function deviceParts(isLooking = false): Part[] {
   })
   return [
     { title: 'Play on', entries: [{ id: 'here', title: thisDevice, isOn: !target, run: () => devices.choose(null) }] },
-    { entries: entries.length ? inOrder(entries) : [{ title: isLooking ? 'Looking for devices…' : 'No other devices' }] },
+    { entries: entries.length ? inOrder(entries) : [{ title: isLooking ? 'Looking for devices…' : 'Open Jellyfin on another device to control it here' }] },
   ]
 }
 
 export function togetherParts(isLooking = false): Part[] {
   if (sync.isActive.value) {
-    const leave: Entry[] = [...(sync.canRejoin.value ? [{ title: 'Back to the video', run: () => { sync.rejoin() } }] : []), { title: 'Leave', run: sync.leave }]
+    const leave: Entry[] = [...(sync.canRejoin.value ? [{ title: 'Back to the video', run: () => { playback.unlock(); sync.rejoin() } }] : []), { title: 'Leave', run: sync.leave }]
     const people = sync.participants.value
     return people.length ? [{ title: sync.groupName.value ?? '', entries: people.map((name, i) => ({ id: `${name} ${i}`, title: name })) }, { entries: leave }] : [{ title: sync.groupName.value ?? '', entries: leave }]
   }
@@ -56,10 +56,12 @@ export function togetherParts(isLooking = false): Part[] {
   return parts
 }
 async function startGroup() {
+  // The group starts the film later on, when this touch is long forgotten.
+  playback.unlock()
   const name = `${current.value?.userName ?? 'My'}’s group`
   try { await sync.create(name); show(`Started ${name}. Anything you play now, everyone sees.`) } catch { show("The server couldn't start a group.") }
 }
-async function join(group: SyncGroup) { try { await sync.join(group) } catch { show("That group couldn't be joined.") } }
+async function join(group: SyncGroup) { playback.unlock(); try { await sync.join(group) } catch { show("That group couldn't be joined.") } }
 
 // MARK: The icons
 
@@ -67,8 +69,8 @@ interface MenuButtonProps { icon: IconName; label: string; isOn?: boolean; size?
 export function MenuButton({ icon, label, isOn, size = 23, box = 40, parts, lookUp }: MenuButtonProps) {
   const button = useRef<HTMLSpanElement>(null), isOpen = menu.value?.owner != null && menu.value.owner === button.current?.firstElementChild
   return (
-    <span ref={button} class="menu-button" aria-haspopup="menu">
-      <IconButton icon={icon} label={label} size={size} box={box} isOn={isOn} expanded={isOpen} onClick={(event) => openUnder(event.currentTarget, parts(!!lookUp), { label, isEnd: true, later: lookUp && (async () => { await lookUp(); return parts(false) }) })} />
+    <span ref={button} class="menu-button">
+      <IconButton icon={icon} label={label} size={size} box={box} isOn={isOn} expanded={isOpen} hasMenu onClick={(event) => openUnder(event.currentTarget, parts(!!lookUp), { label, isEnd: true, later: lookUp && (async () => { await lookUp(); return parts(false) }) })} />
     </span>
   )
 }
@@ -127,7 +129,7 @@ export function TopBar() {
     <header class={`top ${immersive && hasBrightArt.value ? 'bright' : ''}`}>
       <div class="glass" style={{ opacity: immersive ? 0 : isSelecting && isImmersive.value ? 1 : glass.value }} />
       <div class="bar">
-        {showsBack.value && !(isSelecting && compact) && <IconButton icon="back" label="Back" size={26} box={compact ? 44 : 40} class="leave" onClick={() => back()} />}
+        {showsBack.value && !(isSelecting && compact) && <IconButton icon="back" label="Back" size={26} box={compact ? 44 : 40} class="leave" onClick={() => { if (isSelecting) selection.value = []; else back() }} />}
         {isSelecting ? <SelectionLine /> : immersive ? null : compact
           ? <>{isPlace ? <Places hasHome={false} /> : title && <h1 class={`place-title ${showsBack.value ? 'deeper' : ''}`}>{title}</h1>}{now.page === 'home' && <BarIcons showsSearch={false} />}</>
           : <><Places hasHome /><BarIcons /></>}
@@ -136,16 +138,28 @@ export function TopBar() {
   )
 }
 
+/** Where each of a phone's places was left. */
+const left = new Map<string, { to: Route; key: number }>()
 export function TabBar() {
-  const now = currentPlace(), last = settings.value.lastLibrary[current.value?.userId ?? ''], library = visibleLibraries.value.find((one) => one.Id === last) ?? visibleLibraries.value[0]
+  const now = currentPlace(), account = current.value?.userId ?? '', last = settings.value.lastLibrary[account], all = visibleLibraries.value
+  // Something to watch, before anyone has chosen.
+  const library = all.find((one) => one.Id === last) ?? all.find((one) => ['movies', 'tvshows'].includes(one.CollectionType ?? '')) ?? all[0]
   const isSearch = pages.value.some((one) => one.at <= page.value.at && one.route.page === 'search') && !now
-  const tab = (title: string, icon: IconName, to: Route, isOn: boolean) => <a class={isOn ? 'on' : ''} href={hashOf(to)} aria-current={isOn ? 'page' : undefined} onClick={(event) => { event.preventDefault(); go(to) }}><Icon name={icon} size={25} />{title}</a>
+  const lit = isSearch ? 'Search' : !now ? '' : now.page === 'home' ? 'Home' : 'Library'
+  // The place that's open goes to its first page, or to the top of it. The others are as they were left.
+  const press = (title: string, to: Route) => {
+    if (title === lit) return go(to)
+    if (lit) left.set(`${account}/${lit}`, { to: page.value.route, key: page.value.key })
+    const there = left.get(`${account}/${title}`)
+    if (there) go(there.to, there.key); else go(to)
+  }
+  const tab = (title: string, icon: IconName, to: Route) => <a class={title === lit ? 'on' : ''} href={hashOf(to)} aria-current={title === lit ? 'page' : undefined} onClick={(event) => { event.preventDefault(); press(title, to) }}><Icon name={icon} size={25} />{title}</a>
   return (
     <footer class={`tabs ${isImmersive.value ? 'away' : ''}`}>
       <nav>
-        {tab('Home', 'home', { page: 'home' }, now?.page === 'home')}
-        {tab('Library', 'library', library ? place(library) : { page: 'favorites' }, !!now && now.page !== 'home')}
-        {tab('Search', 'search', { page: 'search' }, isSearch)}
+        {tab('Home', 'home', { page: 'home' })}
+        {tab('Library', 'library', library ? place(library) : { page: 'favorites' })}
+        {tab('Search', 'search', { page: 'search' })}
       </nav>
     </footer>
   )

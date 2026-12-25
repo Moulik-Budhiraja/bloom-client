@@ -23,10 +23,11 @@ export class PagedItems {
     this.fetch = fetch
     this.loading.clear()
     this.fresh.clear()
+    let isKnown = isSame
     if (!isSame || this.count.value === null) {
       let saved = store.get<ItemsResult>(key)
       if (!saved && this.count.value === null) { saved = await disk.read<ItemsResult>(key); if (current !== this.generation) return; if (saved) store.set(key, saved, 0) }
-      if (saved) this.show(saved, false)
+      if (saved) { this.show(saved, false); isKnown = true }
     }
     this.key = key
     if (this.count.value !== null && store.get(key) !== undefined && store.age(key) < 60) { for (const at of Object.keys(this.items.value)) this.fresh.add(Math.floor(Number(at) / PAGE)); return }
@@ -38,7 +39,11 @@ export class PagedItems {
       this.fresh.add(0)
       store.set(key, first)
       disk.write(key, first)
-    } catch (error) { if (current === this.generation) this.failure.value = (error as Error).message }
+    } catch (error) {
+      if (current !== this.generation) return
+      // What another question brought isn't the answer to this one.
+      batch(() => { if (!isKnown) { this.items.value = {}; this.count.value = null } this.failure.value = (error as Error).message })
+    }
   }
 
   private show(first: ItemsResult, keeps: boolean) {

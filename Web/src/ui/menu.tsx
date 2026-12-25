@@ -1,6 +1,6 @@
 // The one menu of the app: under the icons in the bar, and wherever something is clicked with the right button.
 import { signal } from '@preact/signals'
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { canHover } from '../state/device'
 import type { Action } from '../state/app'
 import { Icon } from './icons'
@@ -11,6 +11,14 @@ export interface Part { title?: string; entries: Entry[] }
 interface Open { key: number; parts: Part[]; anchor: DOMRect; isEnd: boolean; owner?: Element | null; label: string }
 
 export const menu = signal<Open | null>(null)
+
+/** A press beside an open menu only closes it, and what's under it doesn't hear of it. */
+function swallowClick() {
+  let timer = 0
+  const over = () => { clearTimeout(timer); for (const [name, run] of all) removeEventListener(name, run, true) }
+  const all: [string, (event: Event) => void][] = [['click', (event) => { event.preventDefault(); event.stopPropagation(); over() }], ['pointerdown', over], ['pointercancel', over], ['pointerup', () => { timer = window.setTimeout(over, 400) }]]
+  for (const [name, run] of all) addEventListener(name, run, true)
+}
 let keys = 0, closedAt = 0, closedOwner: Element | null = null
 
 export function closeMenu(returnsFocus = false) {
@@ -58,7 +66,13 @@ export function MenuLayer() {
   const now = menu.value
   useEffect(() => {
     if (!now) return
-    const away = (event: Event) => { if (!(event.target as Element).closest?.('.menu')) closeMenu() }
+    const away = (event: Event) => {
+      const target = event.target as Element
+      if (target.closest?.('.menu')) return
+      closeMenu()
+      // The other icons in the bar open their own menu right away.
+      if (event.type === 'pointerdown' && (event as PointerEvent).button === 0 && !target.closest?.('[aria-haspopup]')) swallowClick()
+    }
     const gone = () => closeMenu()
     addEventListener('pointerdown', away, true)
     addEventListener('scroll', away, true)
@@ -82,7 +96,7 @@ function Panel({ open }: { open: Open }) {
     <>
       <List
         key={isNarrow && child ? 'child' : 'root'} parts={parts} place={open.anchor} isEnd={open.isEnd} isUnder={!!open.owner} label={open.label} reference={element} hasBack={isNarrow && !!child}
-        opened={isNarrow ? null : at} choose={(entry, box, index) => { if (!entry.children) return pick(entry); setPath(path && idOf(path) === idOf(entry) ? null : entry); setAt(index); side = box }}
+        opened={isNarrow ? null : at} choose={(entry, box, index) => { if (!entry.children) return pick(entry); setPath(entry); setAt(index); side = box }}
         hover={(entry, box, index) => { if (isNarrow) return; if (entry.children) { setPath(entry); setAt(index); side = box } else if (path) { setPath(null); setAt(null) } }} left={() => { setPath(null); setAt(null) }}
       />
       {!isNarrow && child?.children && side && <List parts={[{ entries: child.children }]} place={side} isEnd={false} isUnder={false} isBeside label={child.title} choose={pick} left={() => { setPath(null); setAt(null); element.current?.focus() }} takesFocus={keyboard} />}
@@ -110,6 +124,7 @@ function List({ parts, place, isEnd, isUnder, isBeside, label, hasBack, referenc
     element.style.top = `${Math.max(edge, y)}px`
   }, [parts, place])
   useEffect(() => { if (takesFocus) box.current?.focus({ preventScroll: true }) }, [])
+  const id = useId()
   const row = (index: number) => box.current?.querySelectorAll<HTMLElement>('.line')[index]
   const move = (by: number) => {
     for (let i = 1; i <= entries.length; i++) { const to = (active + by * i + entries.length * 2 + (active < 0 && by < 0 ? 1 : 0)) % entries.length; if (entries[to].run || entries[to].children) { setActive(to); row(to)?.scrollIntoView({ block: 'nearest' }); return } }
@@ -136,7 +151,7 @@ function List({ parts, place, isEnd, isUnder, isBeside, label, hasBack, referenc
   }
   let index = -1
   return (
-    <div class="menu" ref={box} role="menu" aria-label={label} tabIndex={-1} onKeyDown={onKeyDown} onContextMenu={(event) => event.preventDefault()} onPointerLeave={() => setActive(-1)}>
+    <div class="menu" ref={box} role="menu" aria-label={label} aria-activedescendant={active >= 0 ? `${id}-${active}` : undefined} tabIndex={-1} onKeyDown={onKeyDown} onContextMenu={(event) => event.preventDefault()} onPointerLeave={() => setActive(-1)}>
       {parts.map((part, i) => (
         <div class="part" role="group" aria-label={part.title} key={i}>
           {part.title && <div class="caption">{part.title}</div>}
@@ -144,7 +159,7 @@ function List({ parts, place, isEnd, isUnder, isBeside, label, hasBack, referenc
             const place = ++index, isBack = hasBack && place === 0, can = !!(entry.run || entry.children)
             return (
               <button
-                key={idOf(entry)} class={`line ${active === place || opened === place ? 'lit' : ''} ${isBack ? 'title' : ''}`} type="button" tabIndex={-1} disabled={!can} role={entry.isOn != null && hasMarks ? 'menuitemradio' : 'menuitem'} aria-checked={entry.isOn} aria-haspopup={entry.children ? 'menu' : undefined}
+                key={idOf(entry)} id={`${id}-${place}`} class={`line ${active === place || opened === place ? 'lit' : ''} ${isBack ? 'title' : ''}`} type="button" tabIndex={-1} disabled={!can} role={entry.isOn != null && hasMarks ? 'menuitemradio' : 'menuitem'} aria-checked={entry.isOn} aria-haspopup={entry.children ? 'menu' : undefined}
                 onPointerMove={(event) => { if (event.pointerType !== 'mouse' || active === place) return; keyboard = false; setActive(place); hover?.(entry, event.currentTarget.getBoundingClientRect(), place) }}
                 onClick={(event) => { keyboard = false; if (isBack) return left(); choose(entry, event.currentTarget.getBoundingClientRect(), place) }}
               >

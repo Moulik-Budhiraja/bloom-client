@@ -82,7 +82,7 @@ function merged(saved: Partial<Settings> | null): Settings {
   return all
 }
 
-export const settings = signal<Settings>(typeof localStorage === 'undefined' ? usual : merged(read('settings')))
+export const settings = signal<Settings>(merged(read('settings')))
 
 export function change(edit: Partial<Settings>) {
   settings.value = { ...settings.value, ...edit }

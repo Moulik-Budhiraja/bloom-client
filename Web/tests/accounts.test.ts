@@ -1,4 +1,4 @@
-import { kept, serve, wait } from './setup'
+import { kept, own, serve, tell, wait } from './setup'
 import assert from 'node:assert/strict'
 import { beforeEach, test } from 'node:test'
 import * as accounts from '../src/state/accounts'
@@ -18,6 +18,7 @@ beforeEach(async () => {
   for (const one of [...accounts.accounts.value]) accounts.signOut(one)
   await wait()
   kept.clear()
+  own.clear()
   server({})
   await accounts.start()
 })
@@ -66,7 +67,7 @@ test('a passcode hides the sign-in', async () => {
   accounts.add(ada)
   await accounts.setPasscode('1234')
   assert.ok(![...kept.values()].some((one) => one.includes('token-a')), 'the token can still be read')
-  sessionStorage.removeItem('bloom.open/ada')
+  own.clear()
   await accounts.start()
   assert.equal(token(), undefined)
   assert.equal(accounts.locked.value?.userId, 'ada')
@@ -83,4 +84,70 @@ test('a sign-in that the server ended asks for the password, and nothing of it i
   assert.equal(accounts.expired.value?.userName, 'Ada')
   assert.equal(accounts.client.value, null)
   assert.ok(![...kept.values()].some((one) => one.includes('token-a')))
+})
+test('someone with a passcode is asked for it again after someone else was in front', async () => {
+  accounts.add(leo)
+  accounts.add(ada)
+  await accounts.setPasscode('1234')
+  await accounts.start()
+  assert.equal(token(), 'token-a', 'reloading asked for it')
+  accounts.open(accounts.accounts.value.find((one) => one.userId === 'leo')!)
+  assert.equal(token(), 'token-l')
+  accounts.open(accounts.accounts.value.find((one) => one.userId === 'ada')!)
+  assert.equal(token(), undefined)
+  assert.equal(accounts.locked.value?.userId, 'ada')
+  assert.ok(![...kept.values(), ...own.values()].some((one) => one.includes('token-a')))
+})
+test('a sign-in that ended keeps nobody else out', () => {
+  accounts.add(ada)
+  accounts.add(leo)
+  accounts.expire()
+  assert.equal(accounts.expired.value?.userId, 'leo')
+  assert.equal(accounts.canReturn.value, true)
+  accounts.returnToLast()
+  assert.equal(token(), 'token-a')
+  accounts.expire()
+  assert.equal(accounts.canReturn.value, false)
+})
+test("another tab's changes stay when this one makes its own", async () => {
+  accounts.add(ada)
+  // The other tab set a passcode, and this one hasn't heard of it yet.
+  const sealed = await accounts.seal('token-a', '1234')
+  kept.set('bloom.accounts', JSON.stringify([{ userId: 'ada', userName: 'Ada', sealed }]))
+  accounts.add(leo)
+  assert.deepEqual(accounts.accounts.value.map((one) => [one.userId, one.token, !!one.sealed]), [['ada', undefined, true], ['leo', 'token-l', false]])
+  assert.ok(!kept.get('bloom.accounts')!.includes('token-a'))
+})
+test('what happens to an account in another tab happens here too', async () => {
+  const other = (all: unknown[]) => { kept.set('bloom.accounts', JSON.stringify(all)); tell('storage', { key: 'bloom.accounts' }) }
+  accounts.followOtherTabs()
+  accounts.add(ada)
+  // Signed in anew there, which ends the sign-in that this tab has.
+  other([{ userId: 'ada', userName: 'Ada', token: 'token-b' }])
+  assert.equal(token(), 'token-b')
+  other([{ userId: 'ada', userName: 'Ada', sealed: await accounts.seal('token-b', '1234') }])
+  assert.equal(token(), 'token-b')
+  await accounts.start()
+  assert.equal(token(), 'token-b', 'the tab that was open asked for the passcode')
+  other([])
+  assert.equal(token(), undefined)
+  assert.equal(accounts.current.value, null)
+})
+test('a tab stays with its person after a reload', async () => {
+  accounts.add(leo)
+  accounts.add(ada)
+  kept.set('bloom.current', JSON.stringify('leo'))
+  await accounts.start()
+  assert.equal(accounts.current.value?.userId, 'ada')
+})
+test('a browser that keeps nothing still lets people in', async () => {
+  const [local, session] = [globalThis.localStorage, globalThis.sessionStorage], refuse = { get() { throw new Error('denied') }, configurable: true }
+  Object.defineProperties(globalThis, { localStorage: refuse, sessionStorage: refuse })
+  try {
+    await accounts.start()
+    accounts.add(ada)
+    assert.equal(token(), 'token-a')
+    accounts.signOut(accounts.current.value!)
+    assert.equal(token(), undefined)
+  } finally { Object.defineProperties(globalThis, { localStorage: { value: local, configurable: true, writable: true }, sessionStorage: { value: session, configurable: true, writable: true } }) }
 })

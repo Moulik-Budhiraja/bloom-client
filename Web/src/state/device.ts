@@ -1,4 +1,6 @@
 // What this browser is called on the server, and what it can do.
+import { local } from './storage'
+
 declare const VERSION: string
 export const version = typeof VERSION === 'string' ? VERSION : '0.0.0'
 
@@ -25,10 +27,10 @@ export const thisDevice = isIPhone || (isAndroid && /Mobile/.test(agent)) ? 'Thi
 /** Jellyfin's own pages keep this device's ID under the same name. */
 const KEY = '_deviceId2'
 export function deviceId(): string {
-  let id = localStorage.getItem(KEY)
+  let id = local.get(KEY)
   if (!id) {
     id = crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('')
-    localStorage.setItem(KEY, id)
+    local.set(KEY, id)
   }
   return id
 }

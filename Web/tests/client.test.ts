@@ -26,3 +26,15 @@ test('addresses are put together safely', () => {
   assert.equal(withQuery('/a', { one: 'x&y=z', two: null, three: undefined, four: 0, five: false }), '/a?one=x%26y%3Dz&four=0&five=false')
   assert.equal(withQuery('/a?b=1', { c: 2 }), '/a?b=1&c=2')
 })
+test('someone is told when a sign-in that worked before is refused', async () => {
+  const refused: Client[] = [], mine = new Client('t', 'u', 'd')
+  Client.onRefused = (one) => { refused.push(one) }
+  serve(({ path }) => new Response('{}', { status: path === '/Users/Me' ? 401 : 200 }))
+  await mine.me().catch(() => {})
+  assert.deepEqual(refused, [mine])
+  // Someone who isn't signed in yet only got the password wrong.
+  serve(() => new Response(null, { status: 401 }))
+  await new Client().signIn('ada', 'no').catch(() => {})
+  assert.equal(refused.length, 1)
+  Client.onRefused = () => {}
+})

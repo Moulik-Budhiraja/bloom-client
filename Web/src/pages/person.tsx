@@ -14,15 +14,16 @@ import { IconButton, PageTitle } from '../ui/pieces'
 import { Row } from '../ui/rows'
 import { PageScroll } from '../ui/scroll'
 import { watch } from './home'
+import { NotThere } from './library'
 
 function life(item: Item): string {
   const born = date(item.PremiereDate), died = date(item.EndDate)
   return !born ? '' : died ? `${longDate(born)} to ${longDate(died)}` : `Born ${longDate(born)}`
 }
 export function PersonPage({ id }: { id: string }) {
-  const { value } = useLoaded(personRequest(id)), item = value?.item ?? lookUp(id), all = metrics.value, owner = client.value, width = all.poster * 1.15
+  const { value, failure } = useLoaded(personRequest(id)), item = value?.item ?? lookUp(id), all = metrics.value, owner = client.value, width = all.poster * 1.15
   usePageTitle(item?.Name)
-  if (!item) return null
+  if (!item) return <NotThere failure={failure} />
   return (
     <PageScroll>
       <div class="stack">

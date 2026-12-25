@@ -1,14 +1,14 @@
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useContext, useEffect, useRef, useState } from 'preact/hooks'
 import type { Client } from '../api/client'
 import { episodeCode, isAudio, isChannel, isProgram, title } from '../api/item'
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
 import { open, play, playAll, type Action } from '../state/app'
 import { canHover } from '../state/device'
-import { useIsActive, useLoaded, usePageTitle } from '../state/pages'
+import { revision, useIsActive, useLoaded, usePageTitle } from '../state/pages'
 import * as remembered from '../state/remembered'
 import { prefetch, suggestionsRequest, titlesRequest } from '../state/requests'
-import { topRequests } from '../state/router'
+import { memoryOf, remember, topRequests } from '../state/router'
 import { artOf, pixels, poster, shapeOf } from '../ui/art'
 import { openItemMenu, useItemMenu } from '../ui/card'
 import { Icon } from '../ui/icons'
@@ -18,7 +18,7 @@ import { Cover } from '../ui/picture'
 import { EmptyMessage, IconButton, RowTitle, TextOption } from '../ui/pieces'
 import { programCard } from '../ui/program'
 import { CardGrid, Row } from '../ui/rows'
-import { PageScroll } from '../ui/scroll'
+import { KeyContext, PageScroll } from '../ui/scroll'
 
 export interface Group { title: string; items: Item[] }
 const plain = (text: string) => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
@@ -38,25 +38,23 @@ export function bestFirst(groups: Group[], term: string): Group[] {
 }
 const KINDS = [['Movies', 'Movie'], ['Shows', 'Series'], ['Episodes', 'Episode'], ['Collections', 'BoxSet'], ['Videos', 'Video,MusicVideo'], ['Albums', 'MusicAlbum'], ['Songs', 'Audio'], ['Artists', ''], ['Playlists', 'Playlist'], ['Books', 'Book,AudioBook'], ['On TV', 'LiveTvProgram'], ['Channels', 'LiveTvChannel'], ['People', '']] as const
 async function ask(from: Client, searchTerm: string, signal: AbortSignal): Promise<Group[]> {
-  const found = await Promise.all(KINDS.map(async ([name, includeItemTypes]): Promise<Group> => {
+  const failures: Error[] = [], found = await Promise.all(KINDS.map(async ([name, includeItemTypes]): Promise<Group> => {
     const items = name === 'People' ? from.people(searchTerm, 12, signal) : name === 'Artists' ? from.artists(undefined, false, { searchTerm, limit: 12 }).then((all) => all.Items)
-      : from.items({ searchTerm, includeItemTypes, recursive: true, limit: 24, enableTotalRecordCount: false, minEndDate: name === 'On TV' ? new Date().toISOString() : undefined }, signal).then((all) => all.Items)
-    return { title: name, items: await items.catch(() => []) }
+      : from.items({ searchTerm, includeItemTypes, recursive: true, limit: 24, enableTotalRecordCount: false, ...(name === 'On TV' ? { minEndDate: new Date().toISOString(), sortBy: 'StartDate', fields: 'ChannelInfo,PrimaryImageAspectRatio' } : {}) }, signal).then((all) => all.Items)
+    return { title: name, items: await items.catch((error) => { failures.push(error); return [] }) }
   }))
+  if (failures.length === KINDS.length) throw failures[0]
   return found.filter((one) => one.items.length)
 }
 
 const WIDE = ['Episodes', 'Videos', 'On TV'], SQUARE = ['Albums', 'Artists', 'Songs', 'Playlists', 'Channels']
-/** What was being looked for, for when someone comes back to a page that had to be made again. */
-let lastText = ''
 
 export function SearchPage() {
-  const [text, write] = useState(lastText), [results, setResults] = useState<Group[]>([]), [searched, setSearched] = useState(''), field = useRef<HTMLInputElement>(null)
+  const page = useContext(KeyContext), [text, write] = useState(() => memoryOf(page).words ?? ''), [failure, setFailure] = useState<string | null>(null), now = revision.value, [results, setResults] = useState<Group[]>([]), [searched, setSearched] = useState(''), field = useRef<HTMLInputElement>(null)
   const { isCompact, poster: posterWidth, person, width } = metrics.value, isActive = useIsActive(), owner = client.value, term = text.trim()
   const suggestions = useLoaded(suggestionsRequest, { age: 60, stays: true }).value, titles = useLoaded(titlesRequest).value
   usePageTitle('Search')
-  const setText = (now: string) => { lastText = now; write(now) }
-  useEffect(() => () => { lastText = '' }, [])
+  const setText = (words: string) => { remember(page, { words }); write(words) }
   useEffect(() => { if (!isActive) { field.current?.blur(); return } remembered.refresh(); if (!canHover) return; const timer = setTimeout(() => field.current?.focus({ preventScroll: true }), 150); return () => clearTimeout(timer) }, [isActive])
   const asked = topRequests.value, wasAsked = useRef(asked)
   useEffect(() => { if (asked !== wasAsked.current && isActive) field.current?.focus({ preventScroll: true }); wasAsked.current = asked }, [asked])
@@ -64,9 +62,23 @@ export function SearchPage() {
     if (!term || !owner) return setResults([])
     const known = matches(term, titles ?? [])
     if (known.length) setResults(known)
-    const stop = new AbortController(), timer = setTimeout(async () => { const found = await ask(owner, term, stop.signal); if (stop.signal.aborted) return; setResults(bestFirst(found, term)); setSearched(term) }, 180)
+    const stop = new AbortController(), timer = setTimeout(async () => {
+      try {
+        const found = await ask(owner, term, stop.signal)
+        if (stop.signal.aborted) return
+        setResults(bestFirst(found, term))
+        setFailure(null)
+      } catch (error) {
+        if (stop.signal.aborted) return
+        // The titles that are here already still say something.
+        setResults(known)
+        setFailure((error as Error).message)
+      }
+      setSearched(term)
+    }, 180)
     return () => { stop.abort(); clearTimeout(timer) }
-  }, [term, owner])
+    // It asks again by itself once the server is back.
+  }, [term, owner, failure ? now : 0])
 
   // Keeps what was opened, which says more than the words that led to it.
   const note = (item: Item) => { if (!isProgram(item)) remembered.opened(item, term) }
@@ -96,7 +108,7 @@ export function SearchPage() {
         ) : results.length ? results.map((group) => {
           const shape = WIDE.includes(group.title) ? 'wide' : SQUARE.includes(group.title) ? 'square' : 'poster', size = group.title === 'People' ? person : cardWidth(shape)
           return <Row key={group.title} title={group.title} items={group.items} width={size} card={(item) => (isProgram(item) ? programCard(item, size) : { item, shape, width: size, plays: item.Type === 'Episode' || isChannel(item), isNamed: true, isFromTop: group.title === 'People', context: () => (isAudio(item) ? [item] : []), opened: () => note(item) })} />
-        }) : searched === term && <div class="inset-x"><EmptyMessage text={`Nothing found for “${term}”.`} /></div>}
+        }) : searched === term && <div class="inset-x"><EmptyMessage text={failure ?? `Nothing found for “${term}”.`} /></div>}
       </div>
     </PageScroll>
   )

@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { Client, ServerError } from '../api/client'
 import type { AuthResult, User } from '../api/types'
-import { accounts, add, canReturn, expired, locked, open, returnToLast, server, showSignIn, unlock } from '../state/accounts'
+import { accounts, add, canReturn, expired, locked, open, server, showSignIn, signOut, unlock, type Account } from '../state/accounts'
+import { leaveSignIn } from '../state/app'
+import { useItemMenu } from '../ui/card'
+import { openAt } from '../ui/menu'
 import { Avatar, Field, IconButton, PageTitle, RowTitle, SolidButton, Spinner, TextOption } from '../ui/pieces'
 
 export function SignInPage() {
   const again = expired.value, [users, setUsers] = useState<User[]>([]), [canQuickConnect, setCanQuickConnect] = useState(false), [disclaimer, setDisclaimer] = useState('')
   const [name, setName] = useState(again?.userName ?? ''), [password, setPassword] = useState(''), [chosen, setChosen] = useState<User | null>(null)
   const [code, setCode] = useState<string | null>(null), [isBusy, setBusy] = useState(false), [failure, setFailure] = useState<string | null>(null)
-  const secret = useRef<HTMLInputElement>(null), quick = useRef(0), others = accounts.value
+  const secret = useRef<HTMLInputElement>(null), quick = useRef(0), others = accounts.value.filter((one) => one.userId !== again?.userId)
 
   useEffect(() => {
     const guest = new Client()
@@ -24,8 +27,8 @@ export function SignInPage() {
     setFailure(null)
     if (code) return setCode(null)
     if (chosen && !again) return setChosen(null)
-    expired.value = null
-    if (canReturn.value) returnToLast()
+    // With nobody to go back to, it's the page that anyone can sign in on.
+    if (canReturn.value) leaveSignIn(); else expired.value = null
   }
   const finish = (result: AuthResult) => add(result)
   const signIn = async (who: string, words: string) => {
@@ -62,7 +65,7 @@ export function SignInPage() {
 
   return (
     <div class="scroll">
-      {(code || (chosen && !again) || canReturn.value) && <div class="top"><div class="bar"><IconButton icon="back" label="Back" size={26} class="leave" onClick={back} /></div></div>}
+      {(code || chosen || again || canReturn.value) && <div class="top"><div class="bar"><IconButton icon="back" label="Back" size={26} class="leave" onClick={back} /></div></div>}
       <main class="sign-in">
         <div>
           {code ? (
@@ -74,9 +77,9 @@ export function SignInPage() {
             </>
           ) : (
             <>
-              {others.length > 0 && !again && !chosen && <section class="accounts"><RowTitle text="Accounts" />{others.map((account) => <button type="button" key={account.userId} onClick={() => open(account)}>{account.userName}</button>)}</section>}
+              {others.length > 0 && (again || !chosen) && <section class="accounts"><RowTitle text="Accounts" />{others.map((account) => <AccountName key={account.userId} account={account} />)}</section>}
               <PageTitle text={server.value.ServerName ?? 'Sign in'} />
-              {users.length > 0 && !chosen && <div class="people">{users.map((user) => <button type="button" key={user.Id} onClick={() => choose(user)}><Avatar name={user.Name ?? ''} user={null} size={92} /><span>{user.Name}</span></button>)}</div>}
+              {users.length > 0 && !chosen && <div class="people">{users.map((user) => <button type="button" key={user.Id} onClick={() => choose(user)}><Avatar name={user.Name ?? ''} user={user} size={92} /><span>{user.Name}</span></button>)}</div>}
               <form onSubmit={(event) => { event.preventDefault(); if (!chosen && !password && document.activeElement !== secret.current) return secret.current?.focus(); signIn(chosen?.Name ?? name, password) }}>
                 {chosen ? <><div class="chosen-name">{chosen.Name}</div><input type="hidden" name="username" autocomplete="username" value={chosen.Name} /></> : <Field value={name} onInput={setName} placeholder="Name" name="username" complete="username" isFocused={!again && !others.length} />}
                 <Field value={password} onInput={setPassword} placeholder="Password" name="password" complete="current-password" isSecret reference={secret} />
@@ -94,6 +97,11 @@ export function SignInPage() {
       </main>
     </div>
   )
+}
+
+function AccountName({ account }: { account: Account }) {
+  const { swallow, ...holds } = useItemMenu((x, y) => openAt(x, y, [{ entries: [{ title: 'Remove', run: () => signOut(account) }] }], account.userName))
+  return <button type="button" {...holds} onClick={() => { if (!swallow()) open(account) }}>{account.userName}</button>
 }
 
 /** Stands between a locked account and its library. */

@@ -23,7 +23,7 @@ export function LiveTVPage({ id }: { id: string }) {
   usePageTitle(library && title(library))
   // The guide has a frame of its own, so the tabs are made anew. The keyboard stays on the one that was chosen.
   useLayoutEffect(() => { if (wasOnTab.current) page.current?.querySelector<HTMLElement>('[role=tab][aria-selected=true]')?.focus({ preventScroll: true }) }, [tab])
-  if (!library) return failure ? <PageScroll><div class="inset-x"><EmptyMessage text={failure} /></div></PageScroll> : null
+  if (!library) return failure ? <PageScroll><div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div></PageScroll> : null
   const choose = (next: Tab) => { wasOnTab.current = document.activeElement?.getAttribute('role') === 'tab'; setTab(next) }
   const top = (
     <div class="live-top">
@@ -62,7 +62,7 @@ function OnNow() {
   // Programs change while the page is open.
   const { value, failure } = useLoaded(onNowRequest, { age: 0, every: 60 }), { square, still } = metrics.value
   useNow()
-  if (!value || !value.length) return value || failure ? <div class="inset-x"><EmptyMessage text={value ? 'There are no channels on this server.' : failure!} /></div> : null
+  if (!value || !value.length) return value || failure ? <div class="inset-x"><EmptyMessage text={value ? 'There are no channels on this server.' : failure!} button={value ? undefined : 'Try again'} onClick={libraryChanged} /></div> : null
   return (
     <div class="stack">
       {value.map(({ name, items }) => {
@@ -83,7 +83,7 @@ function Recordings() {
   }
   return (
     <div class="inset-x">
-      {value?.length ? <CardGrid count={value.length} width={still} shape="wide" card={(i) => card(value[i])} /> : value ? <EmptyMessage text="Nothing has been recorded yet." /> : failure && <EmptyMessage text={failure} />}
+      {value?.length ? <CardGrid count={value.length} width={still} shape="wide" card={(i) => card(value[i])} /> : value ? <EmptyMessage text="Nothing has been recorded yet." /> : failure && <EmptyMessage text={failure} button="Try again" onClick={libraryChanged} />}
     </div>
   )
 }
@@ -101,7 +101,7 @@ const startOf = (timer: RecordingTimer) => date(timer.StartDate)?.toLocaleString
 function Scheduled() {
   // A line goes as soon as it's cancelled. The server answers only when it has gone through every episode of a series.
   const { value, failure } = useLoaded(timersRequest, { age: 0, every: 10 }), [gone, setGone] = useState<string[]>([])
-  if (!value) return failure ? <div class="inset-x"><EmptyMessage text={failure} /></div> : null
+  if (!value) return failure ? <div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div> : null
   const isGone = (id?: string) => !!id && gone.includes(id), single = value.single.filter((one) => !isGone(one.Id) && !isGone(one.SeriesTimerId)), series = value.series.filter((one) => !isGone(one.Id))
   const cancel = async (id: string, isSeries: boolean) => {
     setGone((old) => [...old, id])

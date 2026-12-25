@@ -29,11 +29,12 @@ export function parse(hash: string): Route {
 
 export const same = (a: Route, b: Route) => hashOf(a) === hashOf(b)
 
-export interface Page { key: number; at: number; route: Route; scroll: number }
-interface Entry { bloom: true; at: number; layer: number }
+export interface Page { key: number; at: number; route: Route }
+interface Entry { bloom: true; at: number; layer: number; /** The page's own, so that one that has to be made again finds what was kept about it. */ key?: number }
 
 let count = 0
-const make = (route: Route, at: number): Page => ({ key: ++count, at, route, scroll: 0 })
+const make = (route: Route, at: number, key = count + 1): Page => { count = Math.max(count, key); return { key, at, route } }
+const entryFor = ({ at, key }: Page, layer = 0): Entry => ({ bloom: true, at, layer, key })
 
 /** The pages that are kept alive: the one in front, and those that Back goes to, just as they were left. */
 export const pages = signal<Page[]>([make({ page: 'home' }, 0)])
@@ -46,6 +47,16 @@ export const topRequests = signal(0)
 export const pageTitle = signal('')
 
 const KEPT = 6
+/** What's remembered about pages, for when Back makes one again: how far it had scrolled, and what was chosen or typed on it. */
+export interface Memory { top?: number; tab?: string; words?: string }
+const memories = new Map<number, Memory>()
+export const memoryOf = (key: number): Memory => memories.get(key) ?? {}
+export function remember(key: number, part: Memory) {
+  const all = { ...memories.get(key), ...part }
+  memories.delete(key)
+  memories.set(key, all)
+  if (memories.size > 80) memories.delete(memories.keys().next().value!)
+}
 /** Things that lie over the pages, such as the player. Back closes them first. */
 let layers: { name: string; close: () => void }[] = []
 let waiting: (() => void)[] = []
@@ -55,22 +66,23 @@ export const onTurn = (turned: () => void) => { hooks = { turned } }
 
 const state = (): Entry | null => (history.state?.bloom ? history.state : null)
 
-function show(route: Route, place: number) {
+function show(next: Page) {
   batch(() => {
-    const kept = pages.value.filter((one) => one.at < place && one.at > place - KEPT)
-    pages.value = [...kept, make(route, place)]
-    at.value = place
+    pages.value = [...pages.value.filter((one) => one.at < next.at && one.at > next.at - KEPT), next]
+    at.value = next.at
   })
   hooks.turned()
 }
 
 export function startRouter() {
   history.scrollRestoration = 'manual'
-  const entry = state(), place = entry?.at ?? 0, first = parse(location.hash)
-  history.replaceState({ bloom: true, at: place, layer: 0 } satisfies Entry, '', hashOf(first))
-  pages.value = [make(first, place)]
-  at.value = place
+  const entry = state(), route = parse(location.hash), first = make(route, entry?.at ?? 0, entry?.key), layer = entry?.layer ?? 0
+  history.replaceState(entryFor(first, layer), '', hashOf(route))
+  pages.value = [first]
+  at.value = first.at
   addEventListener('popstate', arrive)
+  // What lay over the page is gone after a reload, and Back shouldn't stop at it.
+  if (layer) history.go(-layer)
 }
 
 function arrive() {
@@ -78,26 +90,30 @@ function arrive() {
   if (!entry) {
     // Someone typed an address or followed a link, which made an entry of its own.
     closeLayers(0)
-    const route = parse(location.hash), place = at.value + 1
-    history.replaceState({ bloom: true, at: place, layer: 0 } satisfies Entry, '', hashOf(route))
-    return show(route, place)
+    const route = parse(location.hash), next = make(route, at.value + 1)
+    history.replaceState(entryFor(next), '', hashOf(route))
+    return show(next)
   }
   closeLayers(entry.layer)
   if (entry.at !== at.value) {
     const there = pages.value.find((one) => one.at === entry.at)
-    if (there && same(there.route, parse(location.hash))) { batch(() => { pages.value = pages.value.filter((one) => one.at <= entry.at); at.value = entry.at }); hooks.turned() } else show(parse(location.hash), entry.at)
+    if (there && same(there.route, parse(location.hash))) { batch(() => { pages.value = pages.value.filter((one) => one.at <= entry.at); at.value = entry.at }); hooks.turned() } else show(make(parse(location.hash), entry.at, entry.key))
   }
+  // Forward leads to a film or a picture that was closed, which isn't there to go to anymore.
+  if (entry.layer > layers.length) return history.go(layers.length - entry.layer)
   const done = waiting
   waiting = []
   for (const go of done) go()
 }
 
-export function open(next: Route) {
+/** `like` is a page that was left earlier, which the new one takes up again. */
+export function open(next: Route, like?: number) {
   if (same(route.value, next)) { topRequests.value++; return }
   leaveLayers().then(() => {
-    const place = at.value + 1
-    history.pushState({ bloom: true, at: place, layer: 0 } satisfies Entry, '', hashOf(next))
-    show(next, place)
+    const made = make(next, at.value + 1)
+    if (like != null) remember(made.key, memoryOf(like))
+    history.pushState(entryFor(made), '', hashOf(next))
+    show(made)
   })
 }
 
@@ -110,26 +126,33 @@ export function back() {
 
 /** Puts another page in the place of this one, which Back then skips. */
 export function replace(next: Route) {
-  history.replaceState({ bloom: true, at: at.value, layer: 0 } satisfies Entry, '', hashOf(next))
-  show(next, at.value)
+  const made = make(next, at.value)
+  history.replaceState(entryFor(made), '', hashOf(next))
+  show(made)
 }
 
 /** After changing accounts nothing of the last one's pages is left. */
 export function restart(next: Route = { page: 'home' }) {
+  const depth = layers.length, made = make(next, at.value), write = () => history.replaceState(entryFor(made), '', hashOf(next))
   closeLayers(0)
-  batch(() => { pages.value = []; replace(next) })
+  batch(() => { pages.value = []; show(made) })
+  if (!depth) return write()
+  waiting.push(write)
+  history.go(-depth)
 }
 
 // MARK: Layers
 
 export function addLayer(name: string, close: () => void) {
   layers.push({ name, close })
-  history.pushState({ bloom: true, at: at.value, layer: layers.length } satisfies Entry, '', location.hash || '#/')
+  history.pushState(entryFor(page.value, layers.length), '', location.hash || '#/')
 }
 /** Takes a layer's entry out of the history once it has been closed on the page. */
 export function dropLayer(name: string) {
   if (layers.at(-1)?.name === name) history.back()
 }
+/** Runs once nothing lies over the page anymore. */
+export function uncovered(run: () => void) { if (layers.length) waiting.push(run); else run() }
 function closeLayers(to: number) { while (layers.length > to) layers.pop()!.close() }
 
 /** Closes what lies over the page, and waits until the browser has gone back from it. */

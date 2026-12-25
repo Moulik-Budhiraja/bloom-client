@@ -1,18 +1,18 @@
 // What the whole app knows and does: libraries, what's been watched, messages at the foot of the window, and what can be done to an item.
 import { batch, computed, effect, signal } from '@preact/signals'
-import { type Client, ServerError } from '../api/client'
+import { Client, ServerError } from '../api/client'
 import { isAudio, isBook, isChannel, isPhoto, isPlayableFolder, isVideo, progress, title, versionNames } from '../api/item'
 import { Socket, type Message } from '../api/socket'
 import { TICKS, type Item, type RemoteSession, type User, type UserData } from '../api/types'
 import { contents, sent } from '../player/queue'
 import { playback } from '../player/playback'
 import { sync } from '../player/syncplay'
-import { client, current, expire, openDashboard, update } from './accounts'
+import { beforeSignOut, client, current, expire, openDashboard, returnToLast, showSignIn, update } from './accounts'
 import { settings } from './preferences'
 import { fetchAhead, revision, store } from './pages'
 import * as remembered from './remembered'
 import { showsMissing, suggestionsRequest, titlesRequest } from './requests'
-import { addLayer, dropLayer, leaveLayers, note, onTurn, open as openRoute, page, pageTitle, replace, restart, routeOf, route, type Route } from './router'
+import { addLayer, back, dropLayer, leaveLayers, note, onTurn, open as openRoute, pageTitle, restart, routeOf, route, uncovered, type Route } from './router'
 import { disk } from './storage'
 
 export const libraries = signal<Item[]>([])
@@ -61,17 +61,18 @@ const isPlace = (one: Route) => one.page === 'home' || one.page === 'favorites' 
 
 /** What was found by searching has no place in the bar. Everything else belongs to the place it was opened from. */
 export function placeOf(routes: Route[]): Route | null {
-  for (const one of routes.toReversed()) { if (one.page === 'search') return null; if (isPlace(one)) return one }
+  for (const one of [...routes].reverse()) { if (one.page === 'search') return null; if (isPlace(one)) return one }
   return null
 }
 export const showsBack = computed(() => !isPlace(route.value) && route.value.page !== 'search')
 /** Pages that are about one thing hide the bar and leave the art alone. */
 export const isImmersive = computed(() => route.value.page === 'title' || route.value.page === 'playing')
 
-export function go(to: Route) {
+/** `like` is a page that was left earlier, to go on there. */
+export function go(to: Route, like?: number) {
   selection.value = []
   if (to.page === 'library' || to.page === 'livetv') if (libraries.value.some((one) => one.Id === to.id) && current.value) rememberLibrary(to.id)
-  openRoute(to)
+  openRoute(to, like)
 }
 const rememberLibrary = (id: string) => import('./preferences').then(({ change }) => change({ lastLibrary: { ...settings.value.lastLibrary, [current.value!.userId]: id } }))
 
@@ -246,7 +247,7 @@ export function actionsFor(item: Item, { onPage = false, plays = false, extra = 
 export const selectionActions = computed((): Action[] => {
   const items = selection.value, after = (run: () => void) => () => { run(); selection.value = [] }
   const list: Action[] = [
-    { title: 'Play', run: after(() => playAll(items)) },
+    { title: 'Play', run: after(() => playInside(items)) },
     { title: 'Mark as watched', run: after(() => items.forEach((item) => setPlayed(true, item))) },
     { title: 'Mark as unwatched', run: after(() => items.forEach((item) => setPlayed(false, item))) },
     { title: 'Add to favorites', run: after(() => items.forEach((item) => setFavorite(true, item))) },
@@ -265,6 +266,13 @@ const setChoices = (items: Item[]): Action[] => [...collections.value.map((set) 
 async function inside(item: Item): Promise<Item[]> {
   if (!client.value) return []
   return item.IsFolder || isPlayableFolder(item) ? contents(client.value, item).catch(() => []) : [item]
+}
+
+/** Plays several things one after the other, with everything in each. */
+async function playInside(items: Item[]) {
+  playback.unlock()
+  const all = (await Promise.all(items.map(inside))).flat()
+  if (all.length) playAll(all); else show("There's nothing to play here.")
 }
 
 async function addTo(list: Item, items: Item[]) {
@@ -296,7 +304,7 @@ export function confirmDelete(items: Item[]) {
         const done = await Promise.allSettled(items.map((item) => client.value!.delete(item.Id))), failed = done.filter((one) => one.status === 'rejected').length
         selection.value = []
         const now = route.value
-        if ('id' in now && !failed && items.some((item) => item.Id === now.id)) history.back()
+        if ('id' in now && !failed && items.some((item) => item.Id === now.id)) back()
         libraryChanged()
         show(failed ? `The server didn't delete ${failed === items.length ? 'that' : `${failed} of them`}.` : 'Deleted')
       },
@@ -330,6 +338,15 @@ export async function download(items: Item[]) {
   }
   if (all.length < 4) start(); else show(`Download ${all.length} files?`, [{ title: 'Download', run: start }, { title: 'Cancel', run: dismissNotice }])
 }
+
+// MARK: Accounts
+
+/** The sign-in page lies over the others, so Back returns to whoever was here. */
+export function addAccount() {
+  addLayer('sign-in', () => { if (!client.value) returnToLast() })
+  showSignIn()
+}
+export function leaveSignIn() { returnToLast(); dropLayer('sign-in') }
 
 // MARK: Other screens and speakers
 
@@ -380,8 +397,17 @@ let socket: Socket | null = null, reload = 0
 /** Reloads open pages soon. Changes arrive in bursts, so this waits for a quiet moment. */
 export function libraryChanged() {
   clearTimeout(reload)
-  reload = window.setTimeout(() => { store.expire(); revision.value++; loadLibraries(); loadLists() }, 400)
+  reload = window.setTimeout(() => {
+    store.expire()
+    batch(() => { if (hasMissed) userData.value = {}; hasMissed = false; revision.value++ })
+    loadLibraries()
+    loadLists()
+    if (!user.value) loadUser()
+  }, 400)
 }
+let hasMissed = false
+/** The connection was gone for a while. What's on the screen is from before, and what changed in the meantime was never heard of. */
+function catchUp() { hasMissed = true; libraryChanged(); remembered.refresh() }
 
 async function loadLibraries() {
   const owner = client.value, account = current.value
@@ -403,6 +429,15 @@ async function loadLibraries() {
   }
 }
 
+/** Who's signed in, with what they may do and what they set for all their devices. */
+async function loadUser() {
+  const owner = client.value, me = await owner?.me().catch(() => null), account = current.value
+  if (!me || !account || client.value !== owner) return
+  user.value = me
+  showsMissing.value = me.Configuration?.DisplayMissingEpisodes === true
+  if (me.Name !== account.userName || me.PrimaryImageTag !== account.imageTag || isAdmin.value !== account.isAdmin) update({ isAdmin: isAdmin.value, userName: me.Name ?? account.userName, imageTag: me.PrimaryImageTag })
+}
+
 async function loadLists() {
   const owner = client.value
   if (!owner) return
@@ -421,6 +456,7 @@ async function connect() {
   socket?.stop()
   socket = null
   const isSame = openedFor !== null && openedFor === account?.userId
+  if (isSame && owner) dropLayer('sign-in')
   if (!isSame) {
     playback.leave()
     devices.choose(null)
@@ -438,15 +474,13 @@ async function connect() {
   }
   await loadLibraries()
   if (client.value !== owner) return
-  const me = await owner.me().catch(() => null)
+  await loadUser()
   if (client.value !== owner) return
-  if (me) { user.value = me; showsMissing.value = me.Configuration?.DisplayMissingEpisodes === true; if (me.Name !== account.userName || me.PrimaryImageTag !== account.imageTag || isAdmin.value !== account.isAdmin) update({ isAdmin: isAdmin.value, userName: me.Name ?? account.userName, imageTag: me.PrimaryImageTag }) }
   socket = new Socket(owner)
   let isFirst = true
   socket.onConnect = () => {
     owner.announce().catch(() => {})
-    // What's on the screen is from before it went away.
-    if (!isFirst || isOffline.value) { libraryChanged(); remembered.refresh() }
+    if (!isFirst || isOffline.value) catchUp()
     isFirst = false
   }
   socket.onMessage = handle
@@ -457,20 +491,27 @@ async function connect() {
 }
 
 export function startApp() {
+  // What's playing says where it stopped before the sign-in it was opened with ends.
+  beforeSignOut(() => playback.leave())
   effect(() => { client.value; queueMicrotask(connect) })
   onTurn(() => { selection.value = []; hasBrightArt.value = false; pageTitle.value = '' })
   playback.onStart = (item) => { remembered.unhide(item); withdrawn.value = withdrawn.value.filter((one) => one.item !== item.Id) }
   playback.onLibraryChange = libraryChanged
+  playback.configuration = () => user.peek()?.Configuration
+  // The device was removed or the password changed while this was open. Asking for the libraries again finds out for sure.
+  let isChecking = false
+  Client.onRefused = (refused) => { if (refused !== client.value || isChecking) return; isChecking = true; loadLibraries().finally(() => { isChecking = false }) }
   effect(() => { const text = playback.message.value; if (text) { show(text); playback.message.value = null } })
   // The page about the current song has nothing to show once the music is over or a video took its place.
-  effect(() => { if (!(playback.isActive.value && playback.isAudio.value) && route.value.page === 'playing') queueMicrotask(() => { if (page.value.at > 0) history.back(); else replace({ page: 'home' }) }) })
+  const hasNothing = () => !(playback.isActive.value && playback.isAudio.value) && !playback.showsPlayer.value && route.value.page === 'playing'
+  effect(() => { if (hasNothing()) queueMicrotask(() => { if (hasNothing()) uncovered(() => { if (hasNothing()) back() }) }) })
   let away = 0
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { away = Date.now(); return }
     // Time passed, and the connection may have been cut without anyone noticing.
-    if (away && Date.now() - away > 60_000) { socket?.restart(); remembered.refresh(); libraryChanged() }
+    if (away && Date.now() - away > 60_000) { socket?.restart(); catchUp() }
   })
-  addEventListener('online', () => { socket?.restart(); libraryChanged() })
+  addEventListener('online', () => { socket?.restart(); catchUp() })
 }
 /** True when the art behind the back arrow is too bright for a light arrow. */
 export const hasBrightArt = signal(false)

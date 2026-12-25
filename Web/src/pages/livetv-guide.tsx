@@ -116,7 +116,7 @@ export function Guide() {
   return (
     <div class="guide" role="tabpanel" aria-label="Guide">
       <div class="guide-days"><Choices options={days} value={day} onChange={choose} size={nav} label="Day" /></div>
-      {failure ? <div class="inset-x"><EmptyMessage text={failure} /></div> : channels.value && !list.length && <div class="inset-x"><EmptyMessage text="There are no channels on this server." /></div>}
+      {failure ? <div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div> : channels.value && !list.length && <div class="inset-x"><EmptyMessage text="There are no channels on this server." /></div>}
       <div class="guide-scroll" ref={scroller} tabIndex={-1} onScroll={look} style={{ '--edge': `${edge}px`, scrollPadding: `${HEAD + 6}px 12px ${room + 12}px ${edge + 12}px` }}>
         <div class="guide-sheet" style={{ width: edge + HOURS * HOUR + margin, paddingBottom: `calc(${80 + room}px + var(--footer))` }}>
           <div class="guide-times">
