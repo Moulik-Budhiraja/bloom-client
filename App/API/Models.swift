@@ -302,6 +302,15 @@ struct UserPolicy: Codable, Hashable, Sendable {
     var enableRemoteControlOfOtherUsers: Bool?
     var enableSharedDeviceControl: Bool?
     var syncPlayAccess: String?
+    var enableAllFolders: Bool?
+    var blockedMediaFolders: [String]?
+    var maxParentalRating: Int?
+    var blockedTags: [String]?
+    var allowedTags: [String]?
+    var blockUnratedItems: [String]?
+
+    /// Whether nothing on the server is kept from them.
+    var seesAll: Bool { enableAllFolders == true && maxParentalRating == nil && [blockedMediaFolders, blockedTags, allowedTags, blockUnratedItems].allSatisfy { ($0 ?? []).isEmpty } }
 }
 
 struct UserConfiguration: Codable, Hashable, Sendable {

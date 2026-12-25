@@ -102,13 +102,7 @@ struct RequestButton: View {
     private func play(_ owned: Item, _ standing: Standing) {
         if !owned.isListed { return start(owned) }
         // It has only just arrived.
-        Task {
-            await model.requests.loadLibrary()
-            let owned = model.requests.resolve(item)
-            if !owned.isListed { return start(owned) }
-            if case let .there(id?) = standing, let found = try? await model.client?.item(id) { return start(found) }
-            model.show("\(item.title) isn't in your library yet.")
-        }
+        Task { do { start(try await model.requests.ownCopy(of: item)) } catch is CancellationError {} catch { model.show(error.localizedDescription) } }
     }
 
     private func start(_ owned: Item) { owned.type == "Series" ? model.open(owned) : model.play(owned) }
@@ -120,7 +114,7 @@ struct RequestButton: View {
         return HStack(spacing: 10) {
             if !standing.isDownloading { Image(systemName: standing == .failed ? "exclamationmark.circle" : "clock").font(.system(size: size * 0.95, weight: .semibold)) }
             // A number that grows shouldn't move the words around it.
-            TimelineView(.periodic(from: .now, by: 15)) { time in Text(standing.text(release: release, now: time.date)).monospacedDigit().contentTransition(.numericText()) }.font(.ui(size, 640)).lineLimit(1)
+            TimelineView(.periodic(from: .now, by: 15)) { time in Text(standing.text(release: release, now: time.date)).monospacedDigit().contentTransition(.numericText()) }.font(.ui(size, 640)).lineLimit(1).minimumScaleFactor(0.85)
         }
         .foregroundStyle(Theme.ink)
         .padding(.leading, standing.isDownloading ? 26 : 22).padding(.trailing, 26)

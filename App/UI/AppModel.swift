@@ -264,18 +264,22 @@ final class AppModel {
     }
 
     private func loadAccount() async {
-        guard let client, let account = accounts.current else { return }
+        guard let client else { return }
         await loadLibraries()
         guard self.client === client else { return }
-        user = try? await client.me()
-        if let user {
-            var changed = account
-            changed.userName = user.name ?? account.userName
-            changed.userImageTag = user.primaryImageTag
-            if changed != accounts.current { accounts.update(changed) }
-        }
+        await loadUser()
+        guard self.client === client else { return }
         connect(client)
         await loadLists()
+    }
+
+    /// Whoever was there before stays when the server can't say.
+    private func loadUser() async {
+        guard let client, let found = try? await client.me(), self.client === client, var account = accounts.current else { return }
+        user = found
+        account.userName = found.name ?? account.userName
+        account.userImageTag = found.primaryImageTag
+        if account != accounts.current { accounts.update(account) }
     }
 
     func loadLibraries() async {
@@ -479,7 +483,7 @@ final class AppModel {
     func open(_ item: Item) {
         // What came from Seerr may have arrived in the meantime.
         let item = requests.resolve(item)
-        if case let .there(id?) = requests.standing(item) { return open(id: id, name: item.title, type: item.type ?? "Movie") }
+        if let id = requests.place(of: item) { return open(id: id, name: item.title, type: item.type ?? "Movie") }
         switch item.type {
         case "MusicAlbum", "Playlist": open(.album(item))
         case "MusicArtist": open(.artist(item))
@@ -671,6 +675,7 @@ final class AppModel {
             revision += 1
             // The first playlist or collection adds a library of its own.
             await loadLibraries()
+            if user == nil, !isOffline { await loadUser() }
             await loadLists()
             if hasNewTitles { hasNewTitles = false; await requests.libraryChanged() }
         }

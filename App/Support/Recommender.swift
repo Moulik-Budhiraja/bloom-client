@@ -21,8 +21,8 @@ actor Recommender {
     private var account = ""
     private var shelf = Taste.Shelf([])
     private var library: [TitleID: Item] = [:]
-    /// When something was last watched, by the ID of the film or show.
-    private var history: [String: Date] = [:]
+    /// What was watched, by the ID of the film or show.
+    private var history: [String: Taste.Seen] = [:]
     private var pool = Pool()
     private var hasRead = false
     private var reading: Task<Pool?, Never>?
@@ -56,14 +56,14 @@ actor Recommender {
 
     /// What was played, the latest first.
     func use(history items: [Item]) {
-        var dates: [String: Date] = [:]
+        var seen: [String: Taste.Seen] = [:]
         for item in items {
-            guard let date = item.userData?.lastPlayedDate.flatMap(parseDate) else { continue }
-            let id = item.seriesId ?? item.id
-            dates[id] = max(dates[id] ?? .distantPast, date)
+            let date = item.userData?.lastPlayedDate.flatMap(parseDate) ?? .distantPast, id = item.seriesId ?? item.id
+            seen[id, default: .init()].count += 1
+            seen[id]!.date = max(seen[id]!.date, date)
         }
-        guard dates != history else { return }
-        history = dates
+        guard seen != history else { return }
+        history = seen
         tell()
     }
 
@@ -103,9 +103,11 @@ actor Recommender {
 
     /// What's in the library and says something about someone, the most recent first.
     private var watched: [Item] {
-        shelf.items.filter { Taste.isLiked($0) && $0.titleID != nil }
-            .sorted { (history[$0.id] ?? .distantPast, $1.id) > (history[$1.id] ?? .distantPast, $0.id) }
+        shelf.items.filter { Taste.isLiked($0, history[$0.id]) && $0.titleID != nil }
+            .sorted { (lastWatched($0) ?? .distantPast, $1.id) > (lastWatched($1) ?? .distantPast, $0.id) }
     }
+
+    private func lastWatched(_ item: Item) -> Date? { history[item.id].flatMap { $0.date == .distantPast ? nil : $0.date } }
 
     private func recommended(with id: TitleID) -> Wanted { Wanted(key: "with" + id.path, path: id.path + "/recommendations", days: 21) }
 
@@ -237,7 +239,7 @@ actor Recommender {
     /// What to watch next from the library.
     func suggestions() async -> [Item] {
         await read()
-        return Taste.suggestions(shelf, links: links)
+        return Taste.suggestions(shelf, links: links, history: history)
     }
 
     private func profile(_ asked: [(TitleID, Date?)]) -> Taste.Profile {
@@ -246,7 +248,7 @@ actor Recommender {
             return .init(id: id, name: item?.title ?? known?.called ?? "", weight: weight, genres: names.isEmpty ? known?.genreIds ?? [] : names, language: item?.originalLanguage ?? known?.originalLanguage)
         }
         var all: [TitleID: Taste.Profile.Liked] = [:]
-        for item in watched { if let id = item.titleID { all[id] = liked(id, item, Taste.Profile.weight(history[item.id])) } }
+        for item in watched { if let id = item.titleID { all[id] = liked(id, item, Taste.Profile.weight(lastWatched(item))) } }
         for (id, date) in asked where all[id] == nil { all[id] = liked(id, library[id], Taste.Profile.weight(date)) }
         // Someone who has just started hasn't said much yet, so what they keep has to do.
         if all.count < 8 { for (id, item) in library where all[id] == nil { all[id] = liked(id, item, 0.25) } }
@@ -284,7 +286,7 @@ actor Recommender {
 
         // The last thing they watched, and two from the days before that change from day to day.
         var because: [TitleRow] = []
-        let recent = Array(watched.filter { history[$0.id] != nil }.prefix(9)), turns = recent.dropFirst().sorted { Taste.chance($0.id, day) > Taste.chance($1.id, day) }
+        let recent = Array(watched.filter { lastWatched($0) != nil }.prefix(9)), turns = recent.dropFirst().sorted { Taste.chance($0.id, day) > Taste.chance($1.id, day) }
         for item in recent.prefix(1) + turns where because.count < 3 {
             guard let id = item.titleID else { continue }
             let close = (links[id] ?? []).compactMap { pool.titles[$0] }.filter { isNew($0) && isOut($0) && Taste.quality($0) > 6 }

@@ -57,8 +57,17 @@ enum Taste {
         return item.runtime > 0 && item.resumePosition / item.runtime > 0.3
     }
 
-    /// What says something about someone's taste.
-    static func isLiked(_ item: Item) -> Bool { isWatched(item) || item.isFavorite }
+    /// When something was last watched, and how many times or how many episodes. It goes back only so far.
+    struct Seen: Equatable, Sendable { var date = Date.distantPast; var count = 0 }
+
+    /// What says something about someone's taste. One episode of a show can have been a try.
+    static func isLiked(_ item: Item, _ seen: Seen? = nil) -> Bool { isWatched(item) || item.isFavorite || item.type == "Series" && max(seen?.count ?? 0, episodes(item)) > 2 }
+
+    /// How many episodes of a show were watched. The server only says how many there are and how many are left.
+    private static func episodes(_ item: Item) -> Int {
+        guard let all = item.recursiveItemCount, let left = item.userData?.unplayedItemCount else { return 0 }
+        return all - left
+    }
 
     private static func isStarted(_ item: Item) -> Bool { item.isPlayed || (item.progress ?? 0) > 0 || (item.userData?.playCount ?? 0) > 1 || (item.userData?.playedPercentage ?? 0) > 0 }
 
@@ -80,9 +89,11 @@ enum Taste {
     // MARK: From the library
 
     /// The titles nobody has started, the likeliest first.
-    /// - Parameter links: what TMDB recommends with each title. Without any, titles are compared by what they're about.
-    static func suggestions(_ shelf: Shelf, links: [TitleID: [TitleID]], day: Int = day(), limit: Int = 48) -> [Item] {
-        let watched = shelf.items.indices.filter { isLiked(shelf.items[$0]) }
+    /// - Parameters:
+    ///   - links: what TMDB recommends with each title. Without any, titles are compared by what they're about.
+    ///   - history: what was watched, by the ID of the film or show.
+    static func suggestions(_ shelf: Shelf, links: [TitleID: [TitleID]], history: [String: Seen] = [:], day: Int = day(), limit: Int = 48) -> [Item] {
+        let watched = shelf.items.indices.filter { isLiked(shelf.items[$0], history[shelf.items[$0].id]) }
         var known = [Double](repeating: 0, count: shelf.items.count)
         for list in links.values { for id in list { if let place = shelf.places[id] { known[place] += 1 } } }
         // One that's recommended with everything says less.
@@ -97,7 +108,10 @@ enum Taste {
                 if counts.contains(target) { linked[index] += worth(place) / fame[target] }
             }
         }
-        let ranked = shelf.items.indices.filter { !isWatched(shelf.items[$0]) && !isStarted(shelf.items[$0]) }.map { index -> (index: Int, score: Double) in
+        func isOld(_ item: Item) -> Bool { isWatched(item) || isStarted(item) || history[item.id] != nil }
+        // A film can be there twice, and then it has only been watched in one of the places.
+        let old = Set(shelf.items.filter(isOld).compactMap(\.titleID))
+        let ranked = shelf.items.indices.filter { !isOld(shelf.items[$0]) && !(shelf.items[$0].titleID.map(old.contains) ?? false) }.map { index -> (index: Int, score: Double) in
             let closest = watched.map { shelf.likeness(index, $0) }.sorted(by: >).prefix(6)
             let content = closest.isEmpty ? 0 : closest.reduce(0, +) / Double(closest.count), item = shelf.items[index]
             let score = 0.6 * log1p(linked[index]) + 5 * content + 0.08 * ((item.communityRating ?? 6.5) - 6.5)
@@ -203,16 +217,31 @@ enum Taste {
     /// Words that say nothing about which series a title is from.
     private static let small: Set<Substring> = ["a", "an", "the", "of", "and", "in", "on", "to", "for", "with", "my", "is"]
 
-    /// Whether two titles are parts of one thing, going by their names alone: the same words before a colon, one that starts with all of the other, or the same name at the start of both, such as Harry Potter.
+    private static let numerals: Set<Substring> = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix"]
+
+    /// Whether two titles are parts of one thing, going by their names alone: the same words before a colon or a number, one that starts with all of the other, or the same name before an "and", such as Harry Potter's.
     static func isSameSeries(_ a: String, _ b: String) -> Bool {
         func stem(_ name: String) -> String {
             let end = [":", "–", " - "].compactMap { name.range(of: $0)?.lowerBound }.min() ?? name.endIndex
             return name[..<end].trimmingCharacters(in: .whitespaces)
         }
-        let a = a.lowercased(), b = b.lowercased()
-        if stem(a) == stem(b) { return true }
-        let shared = zip(a.split(separator: " "), b.split(separator: " ")).prefix { $0 == $1 }.map(\.0).filter { !small.contains($0) }
-        if shared.count > 1, shared.reduce(0, { $0 + $1.count }) > 7 { return true }
+        // Toy Story 2 and 3, or The Godfather Part II and III.
+        func unnumbered(_ name: String) -> String {
+            var words = name.split(separator: " ")
+            guard words.count > 1, let last = words.last, numerals.contains(last) else { return name }
+            words.removeLast()
+            if words.count > 1, let last = words.last, ["part", "vol.", "vol", "volume", "chapter"].contains(last) { words.removeLast() }
+            return words.joined(separator: " ").trimmingCharacters(in: [","])
+        }
+        let a = a.lowercased(), b = b.lowercased(), first = stem(a), second = stem(b)
+        if first == second { return true }
+        let name = unnumbered(first)
+        if name.count > 3, name == unnumbered(second) { return true }
+        let shared = zip(a.split(separator: " "), b.split(separator: " ")).prefix { $0 == $1 }.map(\.0)
+        if let end = shared.firstIndex(where: { $0 == "and" || $0 == "&" }) {
+            let name = shared[..<end].filter { !small.contains($0) }
+            if name.count > 1, name.reduce(0, { $0 + $1.count }) > 7 { return true }
+        }
         let (short, long) = a.count < b.count ? (a, b) : (b, a)
         guard short.count > 3, long.hasPrefix(short) else { return false }
         return long.dropFirst(short.count).first.map { !$0.isLetter && !$0.isNumber } ?? true
