@@ -36,7 +36,7 @@ E2
     print 'mkdir new/web; cp before/index.html* new/web/; cp before/COMMIT compose.yml bloom.conf.template new/'
   else
     print "base64 -di <<'DATA' | tar -xz -C new"
-    COPYFILE_DISABLE=1 tar -cz -C $stage . | base64 -b 76
+    COPYFILE_DISABLE=1 tar --no-xattrs -cz -C $stage . | base64 -b 76
     print DATA
   fi
   cat <<'E2'
