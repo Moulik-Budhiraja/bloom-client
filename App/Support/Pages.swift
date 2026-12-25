@@ -222,7 +222,7 @@ extension PageRequest where Value == ArtistPage.Music {
 extension PageRequest where Value == [Item] {
     /// Every film, show and collection there is, also the films a server shows as one collection, for searching without waiting, for knowing what's there already and for working out what someone might like.
     static func titles(user: String) -> Self {
-        .init(key: "catalog/" + user) { try await $0.items(["includeItemTypes": "Movie,Series,BoxSet", "recursive": "true", "sortBy": "SortName", "collapseBoxSetItems": "false", "enableTotalRecordCount": "false", "fields": "PrimaryImageAspectRatio,OriginalTitle,ProviderIds,Genres,Tags,Studios,DateCreated"]).items }
+        .init(key: "catalog/" + user) { try await $0.items(["includeItemTypes": "Movie,Series,BoxSet", "recursive": "true", "sortBy": "SortName", "collapseBoxSetItems": "false", "enableTotalRecordCount": "false", "fields": "PrimaryImageAspectRatio,OriginalTitle,ProviderIds,Genres,Tags,Studios,DateCreated,RecursiveItemCount"]).items }
     }
 
     /// What was played, the latest first.

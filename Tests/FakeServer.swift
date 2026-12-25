@@ -15,6 +15,8 @@ final class FakeServer: @unchecked Sendable {
         case late(String, seconds: Double)
         /// Any other answer, after a while.
         indirect case after(Double, Reply)
+        /// Hangs up without a word, as if it weren't there.
+        case gone
         /// Promises everything and goes away after so many bytes.
         case cut(Data, after: Int)
         /// A file as Jellyfin sends it for downloading, which breaks off at some point if it's told to.
@@ -80,6 +82,7 @@ final class FakeServer: @unchecked Sendable {
         case let .signed(text, cookie): return make(200, "application/json", Data(text.utf8), "Set-Cookie: \(cookie); Path=/; HttpOnly\r\n")
         case let .refusal(code, text): return make(code, "application/json", Data(text.utf8))
         case let .status(code): return make(code, "text/html", Data())
+        case .gone: return Data()
         case let .after(_, reply): return response(reply, range: range)
         case let .cut(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0

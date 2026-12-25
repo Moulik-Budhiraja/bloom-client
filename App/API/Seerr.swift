@@ -195,12 +195,14 @@ final class SeerrClient: Sendable {
         return page.results
     }
 
-    /// Everything that's wanted and isn't there yet, also what others asked for or what was added without a request.
-    func underway() async throws -> [SeerrMedia] {
+    /// Everything that's wanted and isn't there yet, also what others asked for or what was added without a request. Says whether that's all of it.
+    func underway() async throws -> (media: [SeerrMedia], isWhole: Bool) {
         struct Page: Decodable { var results: [SeerrMedia] }
-        async let coming: Page = get("/media", ["filter": "processing", "sort": "modified", "take": "300"])
-        async let waiting: Page = get("/media", ["filter": "pending", "sort": "modified", "take": "100"])
-        return try await coming.results + waiting.results
+        let most = (coming: 300, waiting: 100)
+        async let first: Page = get("/media", ["filter": "processing", "sort": "modified", "take": "\(most.coming)"])
+        async let second: Page = get("/media", ["filter": "pending", "sort": "modified", "take": "\(most.waiting)"])
+        let (coming, waiting) = try await (first.results, second.results)
+        return (coming + waiting, coming.count < most.coming && waiting.count < most.waiting)
     }
 
     func request(_ title: TitleID, seasons: [Int]) async throws -> SeerrRequest {
@@ -287,6 +289,8 @@ struct SeerrMedia: Codable, Hashable, Sendable {
     var mediaType: String?
     var status: Int?
     var jellyfinMediaId: String?
+    /// Which Radarr or Sonarr has it. Nothing until that has taken it.
+    var serviceId: Int?
     var downloadStatus: [SeerrDownload]?
     var seasons: [Season]?
     var requests: [SeerrRequest]?
@@ -314,8 +318,6 @@ struct SeerrRequest: Codable, Hashable, Sendable {
     var media: SeerrMedia?
     var seasons: [Season]?
     var requestedBy: SeerrUser?
-    /// Whether it has been handed on to Radarr or Sonarr and can be taken out of there. Taking back the request itself is another matter.
-    var canRemove: Bool?
 
     var titleID: TitleID? { media?.tmdbId.map { TitleID(isShow: (type ?? media?.mediaType) == "tv", id: $0) } }
     var seasonNumbers: [Int] { (seasons ?? []).compactMap(\.seasonNumber).sorted() }

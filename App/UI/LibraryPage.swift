@@ -578,8 +578,9 @@ struct SearchPage: View {
         }
         if results.isEmpty, searched == wanted {
             // Not having it is the reason to look further.
-            if scope == .library { EmptyMessage(text: "“\(words)” isn't in your library.", button: "Search everything") { choose(.everything) }.padding(.horizontal, metrics.margin) }
-            else { EmptyMessage(text: failure ?? "Nothing found for “\(words)”.").padding(.horizontal, metrics.margin) }
+            if let failure { EmptyMessage(text: failure).padding(.horizontal, metrics.margin) }
+            else if scope == .library { EmptyMessage(text: "“\(words)” isn't in your library.", button: "Search everything") { choose(.everything) }.padding(.horizontal, metrics.margin) }
+            else { EmptyMessage(text: "Nothing found for “\(words)”.").padding(.horizontal, metrics.margin) }
         }
     }
 
@@ -633,25 +634,31 @@ struct SearchPage: View {
         guard !Task.isCancelled else { return }
         let groups = [("Movies", "Movie"), ("Shows", "Series"), ("Episodes", "Episode"), ("Collections", "BoxSet"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"),
                       ("Songs", "Audio"), ("Playlists", "Playlist"), ("Books", "Book,AudioBook"), ("On TV", "LiveTvProgram"), ("Channels", "LiveTvChannel")]
-        let found = await withTaskGroup(of: (Int, String, [Item]).self) { group in
+        let answers = await withTaskGroup(of: (Int, String, [Item]?).self) { group in
             for (index, entry) in groups.enumerated() {
                 group.addTask {
                     let items = try? await client.items(["searchTerm": term, "includeItemTypes": entry.1, "recursive": "true", "limit": "24", "enableTotalRecordCount": "false", "minEndDate": entry.1 == "LiveTvProgram" ? isoString(.now) : nil, "sortBy": entry.1 == "LiveTvProgram" ? "StartDate" : nil, "fields": entry.1 == "LiveTvProgram" ? "ChannelInfo,PrimaryImageAspectRatio" : nil]).items
-                    return (index, entry.0, items ?? [])
+                    return (index, entry.0, items)
                 }
             }
-            group.addTask { (20, "People", (try? await client.people(search: term)) ?? []) }
-            group.addTask { (6, "Artists", (try? await client.artists(parent: nil, albumArtistsOnly: false, query: ["searchTerm": term, "limit": "12"]).items) ?? []) }
-            var all: [(Int, String, [Item])] = []
-            for await entry in group where !entry.2.isEmpty { all.append(entry) }
+            group.addTask { (20, "People", try? await client.people(search: term)) }
+            group.addTask { (6, "Artists", try? await client.artists(parent: nil, albumArtistsOnly: false, query: ["searchTerm": term, "limit": "12"]).items) }
+            var all: [(Int, String, [Item]?)] = []
+            for await entry in group { all.append(entry) }
             return all.sorted { $0.0 < $1.0 }
         }
         guard !Task.isCancelled else { return }
+        // What the app remembers of the library is all there is while the server can't be reached.
+        if answers.allSatisfy({ $0.2 == nil }) {
+            withAnimation(Motion.arrive) { results = known; failure = "Can't reach \(model.accounts.current?.serverName ?? "the server")."; searched = search }
+            return
+        }
+        let found = answers.compactMap { answer in answer.2.flatMap { $0.isEmpty ? nil : (answer.0, answer.1, $0) } }
         // A group with an exact match goes first.
         let exact = found.first { $0.2.contains { $0.title.localizedCaseInsensitiveCompare(term) == .orderedSame } }
         withAnimation(Motion.arrive) {
             results = ([exact].compactMap { $0 } + found.filter { $0.1 != exact?.1 }).map { ($0.1, $0.2) }
-            searched = search
+            failure = nil; searched = search
         }
     }
 
