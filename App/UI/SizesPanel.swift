@@ -20,6 +20,9 @@ struct SizesPanel: View {
                             Theme.background
                         }
                     }
+                    #if os(iOS)
+                    .modifier(PulledDown(behind: .nothing) { model.closeSizes() })
+                    #endif
                     .accessibilityElement(children: .contain).accessibilityAddTraits(.isModal)
                     .transition(.opacity.combined(with: .offset(y: 14)))
                     .id(choice.id)

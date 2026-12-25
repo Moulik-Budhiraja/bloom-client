@@ -21,12 +21,18 @@ private struct Zoomable: ViewModifier {
     var tap: (() -> Void)?
     var dismiss: (() -> Void)?
     @State private var zoom = Zoom()
+    #if os(iOS)
+    @Environment(\.coverHold) private var hold
+    #endif
 
     func body(content: Content) -> some View {
         content
             .scaleEffect(zoom.scale).offset(zoom.offset)
             .modifier(ZoomGestures(zoom: $zoom, doubleTap: doubleTap, dragged: Platform.isMac ? nil : dragged, tap: tap))
             .onChange(of: page) { zoom = Zoom() }
+            #if os(iOS)
+            .onChange(of: zoom.scale > 1) { _, isZoomed in hold?.isOn = isZoomed }
+            #endif
     }
 
     private func dragged(_ way: CGSize, _ thrown: CGSize?) {
