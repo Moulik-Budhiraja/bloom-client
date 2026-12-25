@@ -37,6 +37,7 @@ export function* inside(bytes, from, to) {
 }
 const number = (bytes, e) => { let n = 0; for (let i = 0; i < e.size; i++) n = n * 256 + bytes[e.start + i]; return n }
 const words = (bytes) => new TextDecoder('utf-8').decode(bytes)
+const join = (a, b) => { const all = new Uint8Array(a.length + b.length); all.set(a); all.set(b, a.length); return all }
 
 /** The server couldn't be reached, or has trouble of its own and says so with a `status`. That's no word about what's in the file. */
 export class Away extends Error { constructor(status) { super('The server can’t answer now'); this.status = status } }
@@ -54,12 +55,16 @@ export class FileSubtitles {
     this.lines = []
     this.pages = []
     this.size = 0
+    this.stops = new Set()
     this.isOpen = true
   }
 
   async fetch(from, length) {
-    // It has ten seconds, and one more for every 20 KB. Sets from before 2020 can't stop a request.
+    // Sets from before 2020 can't stop a request, but no other follows it.
+    if (!this.isOpen) throw new Away()
+    // It has ten seconds, and one more for every 20 KB.
     const stop = window.AbortController ? new AbortController() : null, ms = 10000 + length / 20
+    if (stop) this.stops.add(stop)
     try {
       const answer = await within(ms, fetch(this.url, { headers: { Range: `bytes=${from}-${from + length - 1}` }, signal: stop ? stop.signal : undefined }))
       if (answer.status >= 500) throw new Away(answer.status)
@@ -67,19 +72,22 @@ export class FileSubtitles {
       const total = /\/(\d+)$/.exec(answer.headers.get('Content-Range') || '')
       if (total) this.size = Number(total[1])
       return new Uint8Array(await within(ms, answer.arrayBuffer()))
-    } catch (e) { if (stop) stop.abort(); throw e }
+    } catch (e) { if (stop) stop.abort(); throw e } finally { this.stops.delete(stop) }
   }
-  /** Everything in one of the big parts at the start or the end of the file. */
-  async part(at, id) {
-    let bytes = await this.fetch(at, 65536)
+  /** Everything in one of the big parts at the start or the end of the file. `known` is the start of it, which often has the part already. */
+  async part(at, id, known) {
+    // The index is the last thing in most files. Then it's fetched in one go.
+    const left = this.size - at
+    let bytes = at + 16 < known.length ? known.subarray(at) : await this.fetch(at, left > 0 && left < 4000000 ? left : 65536)
     const head = element(bytes, 0)
     if (!head || head.id !== id || head.size > 40000000) throw new Error('The file’s index can’t be read')
-    if (head.head + head.size > bytes.length) bytes = await this.fetch(at, head.head + head.size)
+    if (head.head + head.size > bytes.length) bytes = join(bytes, await this.fetch(at + bytes.length, head.head + head.size - bytes.length))
     return { bytes, from: head.start, to: head.start + head.size }
   }
 
-  /** Reads the index. Says whether this track is in it. */
-  async open() {
+  /** Reads the index, once. Says whether this track is in it. */
+  open() { if (!this.opened) this.opened = this.look(); return this.opened }
+  async look() {
     const bytes = await this.fetch(0, 65536), places = {}
     let scale = 1000000, segment = null
     for (const e of inside(bytes, 0, bytes.length)) if (e.id === ID.segment) { segment = e; break }
@@ -96,16 +104,16 @@ export class FileSubtitles {
       }
     }
     if (!places[ID.tracks] || !places[ID.cues]) return false
-    if (places[ID.info]) { const info = await this.part(places[ID.info], ID.info); for (const x of inside(info.bytes, info.from, info.to)) if (x.id === ID.scale) scale = number(info.bytes, x) }
+    if (places[ID.info]) { const info = await this.part(places[ID.info], ID.info, bytes); for (const x of inside(info.bytes, info.from, info.to)) if (x.id === ID.scale) scale = number(info.bytes, x) }
     this.tick = scale / 1e9
-    const tracks = await this.part(places[ID.tracks], ID.tracks), list = Array.from(inside(tracks.bytes, tracks.from, tracks.to)).filter((x) => x.id === ID.track).map((x) => this.track(tracks.bytes, x))
+    const tracks = await this.part(places[ID.tracks], ID.tracks, bytes), list = Array.from(inside(tracks.bytes, tracks.from, tracks.to)).filter((x) => x.id === ID.track).map((x) => this.track(tracks.bytes, x))
     const track = list[this.place]
     if (!track || track.type !== 17 || track.isEncrypted) return false
     this.info = track
     if (/^S_HDMV\/PGS/.test(track.codec)) this.isPictures = true
     else if (!/^S_TEXT\/(UTF8|ASS|SSA)|^S_ASS|^S_SSA/.test(track.codec)) return false
-    const cues = await this.part(places[ID.cues], ID.cues)
-    this.cues = this.index(cues, track.number)
+    const cues = await this.part(places[ID.cues], ID.cues, bytes)
+    this.cues = await this.index(cues, track.number)
     return this.cues.length > 0 && this.isOpen
   }
 
@@ -131,9 +139,12 @@ export class FileSubtitles {
   }
 
   /** Where each of a track's subtitles is: `{ time, duration, cluster, relative }`. */
-  index({ bytes, from, to }, wanted) {
+  async index({ bytes, from, to }, wanted) {
     const list = []
+    let count = 0, began = Date.now()
     for (const cue of inside(bytes, from, to)) {
+      // With many tracks this takes older sets a second or more, so buttons pressed meanwhile are heard in between.
+      if (++count % 200 === 0 && Date.now() - began > 40) { await new Promise((resolve) => setTimeout(resolve, 0)); if (!this.isOpen) return []; began = Date.now() }
       if (cue.id !== ID.cue) continue
       let time = 0
       for (const x of inside(bytes, cue.start, cue.start + cue.size)) {
@@ -158,10 +169,10 @@ export class FileSubtitles {
     if (this.isBusy || !this.isOpen || Date.now() < this.restsUntil) return
     // Pictures build on each other, so they start further back.
     const back = this.isPictures ? 20 : 12
-    const next = this.cues.find((x) => !x.isDone && x.time >= time - back && x.time <= time + 90)
-    if (!next) return
+    // What's on screen now comes first, and then the nearest.
+    const last = this.cues.filter((x) => x.time <= time).pop(), away = (x) => (x === last || (x.time <= time && x.time + x.duration > time) ? 0 : Math.abs(x.time - time)), batch = this.cues.filter((x) => !x.isDone && x.time >= time - back && x.time <= time + 90).sort((a, b) => away(a) - away(b)).slice(0, 6)
+    if (!batch.length) return
     this.isBusy = true
-    const batch = this.cues.filter((x) => !x.isDone && x.time >= next.time && x.time <= time + 90).slice(0, 6)
     Promise.all(batch.map((cue) => this.read(cue).then(() => { cue.isDone = true }, (e) => {
       // Without a line it's asked for again in a second, and in ten when the server says there's no such file. What's wrong in the file stays wrong.
       if (e instanceof Away) this.restsUntil = Date.now() + 1000
@@ -198,7 +209,7 @@ export class FileSubtitles {
     while (!(bytes[block.start] & (0x80 >> (head - 1)))) head++
     let data = bytes.subarray(block.start + head + 3, block.start + block.size)
     if (this.info.isZipped) data = unzlibSync(data)
-    else if (this.info.prefix) { const whole = new Uint8Array(this.info.prefix.length + data.length); whole.set(this.info.prefix); whole.set(data, this.info.prefix.length); data = whole }
+    else if (this.info.prefix) data = join(this.info.prefix, data)
     if (!this.isOpen) return
     if (this.isPictures) { this.pages.push({ time: cue.time, data }); this.pages.sort((a, b) => a.time - b.time); this.version = (this.version || 0) + 1; return }
     let line = words(data)
@@ -227,6 +238,6 @@ export class FileSubtitles {
     if (this.pages.length > 200) this.keep(Math.min(time - 110, this.pages[first].time - 1), time + 110)
     return page.picture
   }
-  close() { this.isOpen = false; this.lines = []; this.pages = [] }
+  close() { this.isOpen = false; this.stops.forEach((x) => x.abort()); this.lines = []; this.pages = [] }
 }
 const same = (a, b) => (!a && !b) || (!!a && !!b && a.parts.length === b.parts.length && a.parts.every((x, i) => x.x === b.parts[i].x && x.y === b.parts[i].y && x.pixels.length === b.parts[i].pixels.length))

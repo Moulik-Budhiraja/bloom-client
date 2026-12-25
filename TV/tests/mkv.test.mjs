@@ -27,7 +27,7 @@ function film(codec, blocks, encodings = []) {
   const seek = (at) => el(0x114d9b74, el(0x4dbb, el(0x53ab, 0x1c, 0x53, 0xbb, 0x6b), el(0x53ac, number(at, 4))))
   const clusterAt = seek(0).length + info.length + tracks.length
   let relative = clock.length
-  const cues = el(0x1c53bb6b, ...blocks.map((x, i) => { const cue = el(0xbb, el(0xb3, number(x.time, 4)), el(0xb7, el(0xf7, 3), el(0xf1, number(clusterAt, 4)), el(0xf0, number(relative, 4)))); relative += groups[i].length; return cue }))
+  const cues = el(0x1c53bb6b, ...blocks.map((x, i) => { const cue = el(0xbb, el(0xb3, number(x.time, 4)), el(0xb7, el(0xf7, 3), el(0xf1, number(clusterAt, 4)), el(0xf0, number(relative, 4)), ...(x.isSaid ? [el(0xb2, number(x.duration, 2))] : []))); relative += groups[i].length; return cue }))
   return bytes(el(0x1a45dfa3, el(0x4282, 'matroska')), el(0x18538067, seek(clusterAt + cluster.length), info, tracks, cluster, cues))
 }
 /** `trouble` can answer a request in its place, or hold it up. */
@@ -355,4 +355,181 @@ test('lines that can be read aren’t drawn by the server', async (t) => {
   await tv.go(1000)
   assert.equal(app.player.subtitles.words, 'Line 3')
   assert.equal(tv.plane.calls.filter((x) => x === 'open').length, 1)
+})
+
+// Reading ahead, before OK
+
+for (const stream of [SHOWN, DRAWN]) test(`${isPictures(stream) ? 'pictures' : 'lines'} of a film that was opened ahead are there with the film`, async (t) => {
+  const tv = set(t, { stream })
+  player.ready(tv.item(), true)
+  await tv.go(5)
+  assert.ok(tv.plane.isSeeking)
+  assert.deepEqual(tv.asked, [], 'the film goes first')
+  await tv.go(5)
+  assert.equal(tv.plane.state, 'READY')
+  assert.ok(tv.asked.length > 0)
+  tv.hold()
+  player.play(tv.item())
+  await tv.go(200)
+  // Nothing has been answered since.
+  assert.equal(tv.plane.state, 'PLAYING')
+  const { subtitles } = app.player
+  assert.ok(isPictures(stream) ? subtitles.picture : subtitles.words === 'Line 3')
+  assert.equal(tv.opened, 1)
+})
+test('titles that are only passed have nothing read, and one that’s left is let go', async (t) => {
+  const tv = set(t)
+  for (const id of ['a', 'b', 'c']) { app.pressedAt = Date.now(); player.ready(tv.item(id), true); await tv.go(400) }
+  assert.deepEqual(tv.asked, [])
+  tv.hold()
+  await tv.go(600)
+  assert.equal(tv.asked.length, 1)
+  assert.equal(tv.signals[0].aborted, false)
+  player.ready(tv.item('d'), true)
+  assert.equal(tv.signals[0].aborted, true)
+  await tv.release()
+  // Only the next one's.
+  await tv.go(5)
+  assert.equal(tv.opened, 1)
+  await tv.go(50)
+  assert.equal(tv.opened, 2)
+  const all = tv.asked.length
+  await tv.go(20000)
+  assert.equal(tv.asked.length, all, 'nothing more until it’s played')
+})
+test('OK while the subtitles are being read waits for them and doesn’t ask again', async (t) => {
+  const tv = set(t)
+  tv.hold()
+  player.ready(tv.item(), true)
+  await tv.go(1000)
+  assert.deepEqual(tv.asked, [65536])
+  player.play(tv.item())
+  await tv.go(400)
+  assert.equal(app.player.subtitles.words, '')
+  await tv.release()
+  await tv.go(400)
+  assert.equal(app.player.subtitles.words, 'Line 3')
+  assert.equal(tv.opened, 1)
+})
+test('leaving the film stops what’s being read of it', async (t) => {
+  const { AbortController } = globalThis
+  for (const [isAhead, canStop] of [[true, true], [false, true], [true, false]]) {
+    const tv = set(t)
+    // Sets from before 2020 can't stop a request.
+    globalThis.AbortController = canStop ? AbortController : undefined
+    tv.hold()
+    if (isAhead) { player.ready(tv.item(), true); await tv.go(1000) }
+    player.play(tv.item())
+    await tv.go(400)
+    assert.deepEqual(tv.asked, [65536])
+    app.player.leave()
+    if (canStop) assert.equal(tv.signals[0].aborted, true)
+    await tv.release()
+    await tv.go(20000)
+    assert.deepEqual(tv.asked, [65536])
+    await tv.end()
+  }
+  globalThis.AbortController = AbortController
+})
+test('a line that was gone while a title’s page was open isn’t held against the subtitles', async (t) => {
+  let isGone = true
+  const tv = set(t, { isGone: () => (isGone ? TROUBLE['is refused']() : null) })
+  player.ready(tv.item(), true)
+  await tv.go(20000)
+  assert.equal(tv.asked.length, 1, 'it isn’t tried again for a title nobody plays')
+  isGone = false
+  player.play(tv.item())
+  await tv.go(400)
+  assert.equal(app.player.subtitles.words, 'Line 3')
+})
+test('what was read ahead is used from another place in the film too', async (t) => {
+  const tv = set(t)
+  player.ready(tv.item(), true)
+  await tv.go(1000)
+  assert.equal(tv.opened, 1)
+  player.play(tv.item(), { from: 201 })
+  await tv.go(600)
+  assert.equal(app.player.subtitles.words, 'Line 20')
+  assert.equal(tv.opened, 1)
+})
+test('nothing is read ahead where nothing is opened, without subtitles, or for those that aren’t in the film', async (t) => {
+  const none = async (change, opens = true, isQuiet = false) => {
+    const tv = set(t, change)
+    player.ready(tv.item(), opens, isQuiet)
+    await tv.go(2000)
+    assert.deepEqual(tv.asked, [], JSON.stringify([change, opens, isQuiet]))
+    await tv.end()
+  }
+  await none({}, false)
+  await none({ video: 'HDR10' }, true, true)
+  await none({ usual: 0 })
+  await none({ container: 'mp4' })
+  picked.isOff = true
+  await none({})
+  picked.isOff = false
+  // The language of the last episode counts more than the server's usual one.
+  picked.subtitle = { Language: 'eng' }
+  const tv = set(t, { usual: 0 })
+  player.ready(tv.item(), true)
+  await tv.go(2000)
+  assert.ok(tv.asked.length > 0)
+})
+
+test('the index is read in two requests, and the nearest lines first', async (t) => {
+  byHand(t)
+  // The first line is as long as everything else in a film, and someone speaks every two seconds.
+  const asked = serve(film('S_TEXT/UTF8', Array.from({ length: 100 }, (x, i) => ({ time: i * 2000, duration: 1500, data: i ? `Line ${i}` : 'x'.repeat(200000) })))), subtitles = new FileSubtitles(session, { Index: 3 })
+  assert.equal(await subtitles.open(), true)
+  assert.equal(asked.length, 2)
+  assert.equal(asked[0], 65536)
+  assert.ok(asked[1] < 65536)
+  subtitles.near(102)
+  await settle()
+  assert.equal(subtitles.lines.length, 6)
+  for (const at of [98, 100, 102, 104, 106]) assert.ok(subtitles.lines.some((x) => x.start === at), `the line at ${at}`)
+})
+test('what’s on screen comes before six that are nearer', async (t) => {
+  byHand(t)
+  const soon = [1000, 1100, 2500, 2600, 4000, 4100].map((x) => ({ time: 60000 + x, duration: 50 })), long = { time: 55000, duration: 8000, data: 'Still here' }
+  for (const [codec, blocks, words] of [
+    ['S_TEXT/UTF8', [long], ['Still here']],
+    // Two at once, where the index says how long they stay.
+    ['S_TEXT/UTF8', [Object.assign({ isSaid: true }, long), { time: 59500, duration: 900, data: 'And this' }], ['Still here', 'And this']],
+    ['S_HDMV/PGS', [Object.assign({}, long, { data: shown })], []],
+  ]) {
+    const asked = serve(film(codec, blocks.concat(soon.map((x) => Object.assign({ data: words.length ? 'Soon' : gone }, x))))), subtitles = new FileSubtitles(session, { Index: 3 })
+    await subtitles.open()
+    subtitles.near(60)
+    await settle()
+    if (words.length) assert.deepEqual(subtitles.lines.filter((x) => x.start < 60).map((x) => x.words).sort(), words.slice().sort())
+    else assert.ok(subtitles.pictureAt(60))
+    assert.ok(asked.length <= 2 + 1 + 6, `${asked.length} requests`)
+  }
+})
+test('a list of tracks that goes on after the start of the file is put together', async (t) => {
+  byHand(t)
+  const asked = serve(film('S_TEXT/UTF8', everyTen(5, (i) => `Line ${i}`), [el(0x63a2, 'x'.repeat(90000))])), subtitles = new FileSubtitles(session, { Index: 3 })
+  assert.equal(await subtitles.open(), true)
+  assert.equal(asked.length, 3)
+  assert.ok(asked[1] < 40000, 'only what’s missing')
+  subtitles.near(1)
+  await settle()
+  assert.equal(subtitles.lines[0].words, 'Line 0')
+})
+test('a long index leaves room for buttons, and is left in the middle', async (t) => {
+  byHand(t)
+  serve(film('S_TEXT/UTF8', Array.from({ length: 9000 }, (x, i) => ({ time: i * 1000, duration: 500, data: 'x' }))))
+  const subtitles = new FileSubtitles(session, { Index: 3 }), other = new FileSubtitles(session, { Index: 3 })
+  let found = null, foundOther = null
+  // A slow set, on which every look at the clock comes ten milliseconds later.
+  let ms = 1e12
+  t.mock.method(Date, 'now', () => ms += 10)
+  subtitles.open().then((x) => { found = x })
+  other.open().then((x) => { foundOther = x })
+  await settle()
+  assert.equal(found, null)
+  other.close()
+  for (let i = 0; i < 100 && !found; i++) { t.mock.timers.tick(1); await settle() }
+  assert.deepEqual([found, foundOther], [true, false])
+  assert.equal(subtitles.cues.length, 9000)
 })
