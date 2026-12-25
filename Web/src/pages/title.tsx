@@ -20,7 +20,7 @@ import { frostAt } from '../ui/frost'
 import { Icon } from '../ui/icons'
 import { plain } from '../ui/long-text'
 import { cardWidth, metrics } from '../ui/metrics'
-import { useArt } from '../ui/picture'
+import { useArt, useFailure } from '../ui/picture'
 import { EmptyMessage, FadingLine, IconButton, SolidButton, TextOption } from '../ui/pieces'
 import { Row } from '../ui/rows'
 import { PageScroll } from '../ui/scroll'
@@ -89,7 +89,7 @@ function About({ item }: { item: Item }) {
 
 function Front({ item, data, onlyCover, isEmpty }: { item: Item; data?: TitleData; onlyCover: boolean; isEmpty: boolean }) {
   const { width, height, isTall, isCompact } = metrics.value, owner = client.value, [showsMore, setShowsMore] = useState(false)
-  const cover = useArt(onlyCover && owner ? poster(item, owner, 900) : null).url
+  const cover = useArt(onlyCover && owner ? poster(item, owner, 900) : null).url, [hasFailed, fail] = useFailure(cover)
   const isShow = item.Type === 'Series', target = isShow ? data?.upNext ?? item : item, trailers = item.RemoteTrailers ?? []
   const words = isShow && !data ? 'Play' : playTitle(item, target)
   const main = !isMissing(item) && <SolidButton title={words} icon={isBook(item) ? 'book' : 'play'} isWide={isCompact} onClick={() => play(target)} />
@@ -104,7 +104,7 @@ function Front({ item, data, onlyCover, isEmpty }: { item: Item; data?: TitleDat
   )
   return (
     <section class="first" style={isEmpty ? undefined : { height }}>
-      {cover && <img class="only-cover appears" src={cover} alt="" style={{ maxWidth: width * (isTall ? 0.6 : 0.4), maxHeight: height * 0.42 }} />}
+      {cover && !hasFailed && <img class="only-cover appears" src={cover} alt="" style={{ maxWidth: width * (isTall ? 0.6 : 0.4), maxHeight: height * 0.42 }} onError={fail} />}
       <TitleArt item={item} />
       <ul class="facts">{facts(item, data).map((one) => <li key={one}>{one}</li>)}</ul>
       {isCompact

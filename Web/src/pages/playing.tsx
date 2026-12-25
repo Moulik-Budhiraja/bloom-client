@@ -8,7 +8,7 @@ import { TICKS, type Item, type LyricLine } from '../api/types'
 import { playback, type QueueEntry, type SleepTimer } from '../player/playback'
 import { client } from '../state/accounts'
 import { isFavorite, setFavorite } from '../state/app'
-import { usePageTitle } from '../state/pages'
+import { returns, usePageTitle } from '../state/pages'
 import { settings } from '../state/preferences'
 import { back } from '../state/router'
 import { hashOf as blurOf, pixels, poster, wide } from '../ui/art'
@@ -84,7 +84,7 @@ function Behind({ item }: { item: Item }) {
       image.decode().then(() => image.decode()).then(() => { const frost = makeFrost(image)?.url; if (frost) { made.set(url, frost); if (made.size > 40) made.delete(made.keys().next().value!) } put(frost ?? null) }, () => put(null))
     }
     return () => { isOver = true; clearTimeout(timer) }
-  }, [url])
+  }, [url, returns.value])
   return <div class="playing-behind" aria-hidden>{!shown.length && url && hash && <img class="layer" src={hash} alt="" style={{ filter: 'brightness(.42)' }} />}{shown.map((one) => <img class="layer appears" key={one} src={one} alt="" />)}</div>
 }
 
