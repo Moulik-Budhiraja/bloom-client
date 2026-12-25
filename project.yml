@@ -92,6 +92,8 @@ targets:
       base:
         PRODUCT_NAME: Bloom
         PRODUCT_BUNDLE_IDENTIFIER: dev.moulik.Bloom
+        # The app's own part of the keychain and that of its extension, where it leaves the pictures for the Lock Screen. New things go to the first.
+        CODE_SIGN_ENTITLEMENTS: App/Mobile/Bloom.entitlements
         TARGETED_DEVICE_FAMILY: "1,2"
         UPDATE_FEED: ""
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -105,6 +107,7 @@ targets:
     sources:
       - Activity
       - App/Mobile/DownloadStatus.swift
+      - App/Mobile/DownloadPictures.swift
       - { path: App/Fonts, type: folder }
     dependencies:
       - { sdk: WidgetKit.framework }

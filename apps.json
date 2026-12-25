@@ -15,6 +15,7 @@
       "kind": "native",
       "command": "./release-ios.sh",
       "archive": "build/Bloom-iOS.xcarchive",
+      "entitlements": "App/Mobile/Bloom.entitlements",
       "ipaName": "Bloom"
     }
   }

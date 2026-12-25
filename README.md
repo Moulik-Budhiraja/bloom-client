@@ -10,7 +10,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Audio and subtitle tracks, a second subtitle track, timing for both, subtitle search and subtitle files
 - Chapters, pictures along the timeline for every file, skip intro and credits, the next episode, a sleep timer and speeds from 0.25x to 4x
 - Picture in picture, AirPlay, SyncPlay, and remote control in both directions
-- Downloads that play without a connection, show their speed, and carry on while the iPhone app is closed
+- Downloads that play without a connection, show their speed, and carry on while the iPhone app is closed. The Lock Screen and the Dynamic Island show how far they are.
 - Smaller downloads from 480p to 4K, with an estimate of the space each one takes. The device makes them itself, so the server needs no transcoding. HDR stays HDR at 4K and 1440p, and smaller sizes are SDR.
 - Recent searches, and a way to take something out of Continue watching or Next up without marking it as watched. Both are kept with your account on the server, so every device shows the same.
 - Several servers and accounts, Quick Connect, and a passcode for an account
@@ -49,6 +49,7 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 - `App/Playback` has the queue, the player and what the server is told about them.
 - `App/UI` has the pages, which the Mac, iPhone and iPad share.
 - `App/Mac` and `App/Mobile` have what only one of them needs: windows, menus and updates on the Mac, and the tab bar and touch controls on iOS.
+- `Activity` draws the downloads on the Lock Screen and in the Dynamic Island.
 - `App/Convert` makes smaller copies of videos while they download.
 - `App/Support` has accounts, settings, recent searches, downloads, the artwork cache and what is fetched ahead of time.
 - `TV/src` is the TV app, and `TV/install` signs it and puts it on a TV.
