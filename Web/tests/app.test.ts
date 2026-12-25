@@ -5,7 +5,7 @@ import type { Item } from '../src/api/types'
 import { playback } from '../src/player/playback'
 import { sync } from '../src/player/syncplay'
 import * as accounts from '../src/state/accounts'
-import { addAccount, book, closePhoto, isPlayed, leaveSignIn, photo, play, playAll, setPlayed, startApp, userData } from '../src/state/app'
+import { addAccount, ask, book, closePhoto, isPlayed, leaveSignIn, notice, photo, play, playAll, setPlayed, show as say, startApp, userData, withdrawing } from '../src/state/app'
 import { memoryOf, open, page, remember, route, startRouter } from '../src/state/router'
 
 class Line {
@@ -22,8 +22,9 @@ globalThis.WebSocket = Line as never
 const until = async (isSo: () => unknown) => { for (let i = 0; i < 500 && !isSo(); i++) await wait(10); assert.ok(isSo(), `it never came to ${isSo}`) }
 
 const show: Item = { Id: 'show', Type: 'Series', Name: 'Show', IsFolder: true, UserData: { Played: false, UnplayedItemCount: 2 } }
-let album: Item[] = [], asked: Asked[] = []
+let album: Item[] = [], asked: Asked[] = [], isRefusing = false
 asked = serve(({ path, query, method }) => {
+  if (isRefusing && path.includes('/UserPlayedItems/')) return new Response(null, { status: 500 })
   if (path === '/Users/Me') return { Id: 'ada', Name: 'Ada', Policy: {} }
   if (method !== 'GET') return new Response(null, { status: 204 })
   if (path !== '/Items') return { Items: [] }
@@ -110,4 +111,34 @@ test("the last person's page isn't there for a moment when someone else comes in
   assert.deepEqual(route.value, { page: 'home' })
   await wait(40)
   assert.deepEqual([entries[current].hash, entries[current].state.layer], ['#/', 0])
+})
+test("an Undo or a question doesn't outlast the person it was for", async () => {
+  const leo = { User: { Id: 'leo', Name: 'Leo' }, AccessToken: 'token-l' } as never, ada = { User: { Id: 'ada', Name: 'Ada' }, AccessToken: 'token-a' } as never
+  const film: Item = { Id: 'film', Type: 'Movie', UserData: { PlaybackPositionTicks: 500 } }, places = () => asked.filter((one) => one.path === '/UserItems/film/UserData').map((one) => [one.headers.Authorization.includes('token-a'), one.body.PlaybackPositionTicks])
+  withdrawing(film, 'Continue watching')[0].run!()
+  const [undo] = notice.value!.answers, said = () => notice.value?.text ?? null
+  assert.equal(undo.title, 'Undo')
+  accounts.add(leo)
+  assert.equal(said(), null)
+  // Someone who was quicker still changes only their own.
+  undo.run()
+  await wait(20)
+  assert.deepEqual(places(), [[true, 0], [true, 500]])
+  ask('New playlist', 'Name', () => {})
+  accounts.showSignIn()
+  assert.equal(said(), null)
+  // A message that only says something stays.
+  accounts.add(ada)
+  say('Your sign-in has expired.')
+  accounts.expire()
+  assert.equal(said(), 'Your sign-in has expired.')
+})
+test("what one person couldn't save doesn't end up with the next one", async () => {
+  accounts.add({ User: { Id: 'ada', Name: 'Ada' }, AccessToken: 'token-a' } as never)
+  isRefusing = true
+  const saving = setPlayed(true, { Id: 'film', Type: 'Movie', UserData: { Played: false, PlaybackPositionTicks: 500 } })
+  accounts.add({ User: { Id: 'leo', Name: 'Leo' }, AccessToken: 'token-l' } as never)
+  await saving
+  isRefusing = false
+  assert.equal('film' in userData.value, false)
 })
