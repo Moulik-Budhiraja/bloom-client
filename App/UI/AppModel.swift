@@ -216,6 +216,8 @@ final class AppModel {
     var client: JellyfinClient? { accounts.client }
     var page: Page { _ = moves; return stack[stack.count - 1] }
     var canGoBack: Bool { stack.count > 1 }
+    /// Whether there's a page or something open over it to go back from.
+    var goesBack: Bool { canGoBack || enlarged?.isLeaving == false || sizes != nil || requests.seasons != nil || !selection.isEmpty }
     /// The bar already says where you are on its own places, and an arrow there would push them all aside.
     var showsBack: Bool {
         if usesTabs { return canGoBack }
@@ -416,7 +418,7 @@ final class AppModel {
     /// The page has already been swiped away by hand.
     func finishSwipe() {
         guard canGoBack else { return }
-        move(nil) { hasBrightArt = false; stack.removeLast() }
+        move(nil) { leavePage(); stack.removeLast() }
     }
 
     func select(_ new: Tab) {
