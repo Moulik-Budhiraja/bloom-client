@@ -38,6 +38,14 @@ export function* inside(bytes, from, to) {
 const number = (bytes, e) => { let n = 0; for (let i = 0; i < e.size; i++) n = n * 256 + bytes[e.start + i]; return n }
 const words = (bytes) => new TextDecoder('utf-8').decode(bytes)
 
+/** The server couldn't be reached, or has trouble of its own and says so with a `status`. That's no word about what's in the file. */
+export class Away extends Error { constructor(status) { super('The server can’t answer now'); this.status = status } }
+/** Waits for an answer, but not for good: when the line goes, some never come. */
+const within = (ms, promise) => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Away()), ms)
+  promise.then((x) => { clearTimeout(timer); resolve(x) }, () => { clearTimeout(timer); reject(new Away()) })
+})
+
 export class FileSubtitles {
   constructor(session, stream) {
     this.url = fileURL(app.client, session.item, session.source)
@@ -50,11 +58,16 @@ export class FileSubtitles {
   }
 
   async fetch(from, length) {
-    const answer = await fetch(this.url, { headers: { Range: `bytes=${from}-${from + length - 1}` } })
-    if (answer.status !== 206) throw new Error('This server sends whole files only')
-    const total = /\/(\d+)$/.exec(answer.headers.get('Content-Range') || '')
-    if (total) this.size = Number(total[1])
-    return new Uint8Array(await answer.arrayBuffer())
+    // It has ten seconds, and one more for every 20 KB. Sets from before 2020 can't stop a request.
+    const stop = window.AbortController ? new AbortController() : null, ms = 10000 + length / 20
+    try {
+      const answer = await within(ms, fetch(this.url, { headers: { Range: `bytes=${from}-${from + length - 1}` }, signal: stop ? stop.signal : undefined }))
+      if (answer.status >= 500) throw new Away(answer.status)
+      if (answer.status !== 206) throw Object.assign(new Error('This isn’t a part of the file'), { status: answer.status })
+      const total = /\/(\d+)$/.exec(answer.headers.get('Content-Range') || '')
+      if (total) this.size = Number(total[1])
+      return new Uint8Array(await within(ms, answer.arrayBuffer()))
+    } catch (e) { if (stop) stop.abort(); throw e }
   }
   /** Everything in one of the big parts at the start or the end of the file. */
   async part(at, id) {
@@ -142,24 +155,37 @@ export class FileSubtitles {
 
   /** Fetches what's shown from a bit before a moment until a minute and a half after it. */
   near(time) {
-    if (this.isBusy || !this.isOpen) return
+    if (this.isBusy || !this.isOpen || Date.now() < this.restsUntil) return
     // Pictures build on each other, so they start further back.
     const back = this.isPictures ? 20 : 12
     const next = this.cues.find((x) => !x.isDone && x.time >= time - back && x.time <= time + 90)
     if (!next) return
     this.isBusy = true
     const batch = this.cues.filter((x) => !x.isDone && x.time >= next.time && x.time <= time + 90).slice(0, 6)
-    Promise.all(batch.map((cue) => this.read(cue).then(() => { cue.isDone = true }, () => { cue.misses = (cue.misses || 0) + 1; if (cue.misses > 2) cue.isDone = true }))).then(() => {
+    Promise.all(batch.map((cue) => this.read(cue).then(() => { cue.isDone = true }, (e) => {
+      // Without a line it's asked for again in a second, and in ten when the server says there's no such file. What's wrong in the file stays wrong.
+      if (e instanceof Away) this.restsUntil = Date.now() + 1000
+      else if (e.status) this.restsUntil = Date.now() + 10000
+      else { cue.misses = (cue.misses || 0) + 1; if (cue.misses > 2) cue.isDone = true }
+    }))).then(() => {
       this.isBusy = false
-      // Only what's near is kept.
-      this.lines = this.lines.filter((x) => x.start > time - 300)
+      if (!this.isPictures) this.keep(time - 300, Infinity)
     })
+  }
+  /** Only what's near is kept. The rest is fetched again when someone goes back to it. */
+  keep(from, to) {
+    this.lines = this.lines.filter((x) => x.start > from && x.start < to)
+    this.pages = this.pages.filter((x) => x.time > from && x.time < to)
+    for (const cue of this.cues) if (cue.time <= from || cue.time >= to) cue.isDone = false
   }
 
   async read(cue) {
     const at = this.base + cue.cluster
     this.heads = this.heads || {}
-    if (!this.heads[cue.cluster]) this.heads[cue.cluster] = this.fetch(at, 64).then((bytes) => { const head = element(bytes, 0); if (!head || head.id !== ID.cluster) throw new Error('Not a cluster'); return head.head })
+    if (!this.heads[cue.cluster]) {
+      this.heads[cue.cluster] = this.fetch(at, 64).then((bytes) => { const head = element(bytes, 0); if (!head || head.id !== ID.cluster) throw new Error('Not a cluster'); return head.head })
+      this.heads[cue.cluster].catch(() => { delete this.heads[cue.cluster] })
+    }
     const start = at + (await this.heads[cue.cluster]) + cue.relative
     let bytes = await this.fetch(start, this.isPictures ? 49152 : 2048)
     const outer = element(bytes, 0)
@@ -197,7 +223,8 @@ export class FileSubtitles {
     for (let i = first; i <= last; i++) picture = pgs.read(this.pages[i].data)
     page.version = this.version
     if (page.picture === undefined || !same(page.picture, picture)) page.picture = picture
-    if (this.pages.length > 200) this.pages.splice(0, 100)
+    // What's on screen can be older than that, and so can what it builds on.
+    if (this.pages.length > 200) this.keep(Math.min(time - 110, this.pages[first].time - 1), time + 110)
     return page.picture
   }
   close() { this.isOpen = false; this.lines = []; this.pages = [] }
