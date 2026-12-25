@@ -489,6 +489,17 @@ extension Item {
         return albumArtist ?? ""
     }
 
+    /// The artists in that line with the IDs of their pages, as long as they make up the same line.
+    var linkedArtists: [NamedID] {
+        for list in [artistItems, albumArtists] {
+            if let list, !list.isEmpty, list.compactMap(\.name).joined(separator: ", ") == artistLine { return list }
+        }
+        // Names that are written differently: the whole line leads to the first of them.
+        guard !artistLine.isEmpty, var first = artistItems?.first ?? albumArtists?.first else { return [] }
+        first.name = artistLine
+        return [first]
+    }
+
     var yearLine: String? {
         guard let start = productionYear else { return nil }
         guard type == "Series" else { return String(start) }
