@@ -26,6 +26,11 @@ final class SyncPlay {
     private var lastQueue: QueueInfo?
     @ObservationIgnored private var lastQueueUpdate = Date.distantPast
     @ObservationIgnored private var waitingForReady = false
+    /// Until when the group can be expected to go on without anyone here doing anything. That has an end because the server doesn't always
+    /// say when a wait is over, for one when the last person who was still loading leaves a paused film.
+    @ObservationIgnored private var goesOnUntil = Date.distantPast
+    @ObservationIgnored var patience = 300.0
+    var goesOn: Bool { goesOnUntil > .now }
 
     private struct Command: Decodable, Equatable {
         var playlistItemId: String?
@@ -104,6 +109,7 @@ final class SyncPlay {
         participants = []
         playlist = []
         isWaiting = false
+        goesOnUntil = .distantPast
         isAway = false
         waitingForReady = false
         lastQueue = nil
@@ -138,7 +144,11 @@ final class SyncPlay {
         case "LibraryAccessDenied":
             manager?.message = "You don't have access to what this group is watching."
             reset()
-        case "StateUpdate": isWaiting = payload(StateInfo.self)?.state == "Waiting"
+        case "StateUpdate":
+            let waits = payload(StateInfo.self)?.state == "Waiting"
+            // However often it's said, a wait counts from its start.
+            if !waits { goesOnUntil = .distantPast } else if !isWaiting { goesOnUntil = .now + patience }
+            isWaiting = waits
         case "PlayQueue": if let info = payload(QueueInfo.self) { Task { await apply(info) } }
         default: break
         }
@@ -165,6 +175,8 @@ final class SyncPlay {
         let starts = ["NewPlaylist", "SetCurrentItem", "NextItem", "PreviousItem"].contains(info.reason ?? "NewPlaylist")
         if starts || previous != playlist[info.playingItemIndex] {
             waitingForReady = true
+            // The server waits for everyone to open this, but only says so once it's over.
+            goesOnUntil = .now + patience
             await load(info, at: start)
             await sendReady(at: start)
         } else {
@@ -236,7 +248,11 @@ final class SyncPlay {
     func requestPlay() { send("Unpause") }
     func requestPause() { send("Pause") }
     func requestSeek(_ time: Double) { send("Seek", ["positionTicks": Int64(time * ticksPerSecond)]) }
-    func requestNext(automatic: Bool = false) { if let id = currentEntry { send("NextItem", ["playlistItemId": id]) } }
+    func requestNext(automatic: Bool = false) {
+        // After the last one the server has nothing more to say.
+        if automatic { goesOnUntil = manager?.nextEntry == nil ? .distantPast : .now + patience }
+        if let id = currentEntry { send("NextItem", ["playlistItemId": id]) }
+    }
     func requestPrevious() { if let id = currentEntry { send("PreviousItem", ["playlistItemId": id]) } }
 
     private struct StateBody: Encodable, Sendable { let when: String; let positionTicks: Int64; let isPlaying: Bool; let playlistItemId: String }
