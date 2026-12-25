@@ -456,6 +456,42 @@ final class ForesightTests: XCTestCase {
         XCTAssertEqual(Set(calm.prefix(2).map(\.offset)), [10, -10])
     }
 
+    /// A server that turns slow makes more of a place count as enough. A guess that has set out by then would be called back, and asked for again a moment later.
+    func testGuessesAreNotCalledBack() {
+        var mind = self.mind()
+        func hold(_ from: Double, _ end: Double, upTo most: Double = 6) -> Double? {
+            mind.hold(film.byte(at: from) ..< film.byte(at: from + 6), upTo: film.byte(at: from + most), until: film.byte(at: from + end), in: film).map { film.time(at: $0.upperBound) - from }
+        }
+        mind.go(to: 2000)
+        XCTAssertNotNil(hold(2000, 0))
+        XCTAssertNotNil(hold(2000, 0.5))
+        XCTAssertNil(hold(2000, 1))
+        mind.delay = 1.5
+        XCTAssertGreaterThan(mind.enough(of: film), 2)
+        XCTAssertNil(hold(2000, 1))
+        // Somewhere else it's a new question.
+        mind.go(to: 3000)
+        XCTAssertNotNil(hold(3000, 1))
+        XCTAssertNil(hold(3000, 3))
+    }
+
+    /// The same goes for how much is worth asking for at once, which would drop the end of it and take it back.
+    func testWhatIsAskedForFirstStaysTheSame() throws {
+        var mind = self.mind()
+        func hold(_ from: Double, upTo most: Double) throws -> Double {
+            try film.time(at: XCTUnwrap(mind.hold(film.byte(at: from) ..< film.byte(at: from + 6), upTo: film.byte(at: from + most), until: film.byte(at: from), in: film)).upperBound) - from
+        }
+        mind.go(to: 2000)
+        for most in [8.0, 12, 6, 9] { XCTAssertEqual(try hold(2000, upTo: most), 8, accuracy: 0.01) }
+        mind.go(to: 3000)
+        XCTAssertEqual(try hold(3000, upTo: 7), 7, accuracy: 0.01)
+        // It has to be enough all the same.
+        mind.go(to: 4000)
+        XCTAssertEqual(try hold(4000, upTo: 1), 1, accuracy: 0.01)
+        mind.delay = 1.5
+        XCTAssertEqual(try hold(4000, upTo: 1), mind.enough(of: film), accuracy: 0.01)
+    }
+
     /// Forward and back again ends up on a multiple of what both steps have in common.
     func testCombinationsAreExpected() {
         let places = Set(mind([30]).landings(at: 100.1).map(\.offset))
@@ -756,6 +792,30 @@ final class ReserveTests: XCTestCase {
         XCTAssertEqual(first.lowerBound, Int(index.start(of: 103.5)))
         // A fifth of a second of this line wouldn't be enough. It may be slower than it was meant to be, and then neither is half a second.
         if rate > 2_500_000 { XCTAssertGreaterThan(first.upperBound, Int(index.byte(at: 104.3)), "\(rate)") }
+        mood.set { _ in .part(film) }
+        let goesOn = await eventually { reserve.has(113.5) && reserve.has(93.5) }
+        XCTAssertTrue(goesOn)
+    }
+
+    /// A server that reads in several places at once sends each of them more slowly, so the guesses aren't asked for before the picture is there.
+    @MainActor func testGuessesWaitForThePicture() async throws {
+        // The line was fast until now, so that there's room on it for all of them. Otherwise that alone would hold them back.
+        let film = Self.heavy, mood = Mood { _ in .part(film, after: 0.2, pace: 40_000_000) }, (reserve, server) = try start(mood, at: 20, reach: .start, size: film.count, duration: 160)
+        let opens = await eventually { reserve.index?.isExact == true && reserve.has(20, seconds: 10) }
+        XCTAssertTrue(opens)
+        mood.set { _ in .part(film, after: 0.1, pace: 700_000) }
+        let before = ranges(server).count, index = try XCTUnwrap(reserve.index)
+        reserve.go(to: 103.5)
+        reserve.reach = .all
+        var began = 0
+        for _ in 0 ..< 2000 {
+            // Its first bytes are there, but not yet all it takes.
+            let asked = ranges(server).dropFirst(before).filter { $0.lowerBound >= Int(index.start(of: 60)) }, isComing = reserve.has(103.5, seconds: -3.4)
+            if reserve.has(103.5, seconds: 0.7) { break }
+            if isComing { began += 1; XCTAssertEqual(asked.count, 1, "\(asked)") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertGreaterThan(began, 0, "Otherwise this shows nothing")
         mood.set { _ in .part(film) }
         let goesOn = await eventually { reserve.has(113.5) && reserve.has(93.5) }
         XCTAssertTrue(goesOn)

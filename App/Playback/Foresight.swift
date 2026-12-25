@@ -35,6 +35,10 @@ struct Foresight: Sendable {
     var isPlaying = true
     /// Whether the picture of this place has yet to appear.
     var isArriving = true
+    /// What it takes to show this place has come in since somebody went there.
+    private(set) var hasEnough = false
+    /// Up to where the film is fetched before anything else, until then.
+    private var held: Int64 = 0
     var stepBack = 10.0
     var stepForward = 10.0
     /// How much further the last skip should have gone. It landed on a key frame close by, and the next one makes up for that if it comes soon.
@@ -146,6 +150,30 @@ struct Foresight: Sendable {
 
     /// How many seconds of a place have to be there to show it and carry on for a moment. With less than that it's worth nothing.
     func enough(of film: FilmIndex) -> Double { speed * (0.7 + delay + min(3, load(of: film))) }
+
+    /// What comes before any guess, as long as there isn't enough to show the picture. Nothing once there is.
+    ///
+    /// The speed of the line changes with every answer of the server, and what's enough and worth asking for along with it. Nothing that has set out is called back for that, or it would be asked for again and again.
+    /// - Parameters:
+    ///   - most: Up to where one request may go.
+    ///   - end: Up to where the film has come in.
+    mutating func hold(_ here: Range<Int64>, upTo most: Int64, until end: Int64, in film: FilmIndex) -> Range<Int64>? {
+        guard !hasEnough else { return nil }
+        let needed = min(here.upperBound, film.byte(at: place + enough(of: film)))
+        hasEnough = end >= needed
+        guard !hasEnough else { return nil }
+        held = max(held == 0 ? most : held, needed)
+        return here.lowerBound ..< held
+    }
+
+    /// Somebody went somewhere, and nothing is known to be there.
+    mutating func go(to place: Double, owed: Double = 0) {
+        self.place = place
+        self.owed = owed
+        isArriving = true
+        hasEnough = false
+        held = 0
+    }
 
     /// How many seconds from this place come before anything else. While somebody skips on, that's only what it takes not to stop.
     func first(of film: FilmIndex, at now: TimeInterval) -> Double {

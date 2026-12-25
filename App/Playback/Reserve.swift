@@ -321,9 +321,7 @@ final class Reserve: @unchecked Sendable {
             wentAt = now
             isPassing = passing
             notBefore = 0
-            mind.place = place
-            mind.isArriving = true
-            mind.owed = owed
+            mind.go(to: place, owed: owed)
             if let step { mind.presses.append(.init(step: step, at: now)); if mind.presses.count > 12 { mind.presses.removeFirst() } } else { mind.presses = [] }
             isFilling = true
             arrange()
@@ -561,13 +559,15 @@ final class Reserve: @unchecked Sendable {
             // They're what the player reads first there, and hardly count next to the picture.
             asides = list.filter { $0.isAside && $0.reason == .place }.map(\.range)
             list.removeAll { $0.isAside && $0.reason == .place }
-            // Somewhere new only the picture there counts, and a server that reads in several places at once is slower at each of them. The guesses wait until it has begun to send.
+            // Somewhere new only the picture there counts, and a server that reads in several places at once is slower at each of them. The guesses wait until there's enough to show it.
             // Until then it's one request, for all it takes to show it. What follows comes along with that when it's little, as it takes no time compared to another one.
             // Without an index nobody knows where the picture really is, and whoever skips needs the guesses no less.
-            if film.isExact, mind.isArriving, !isLooking, mind.presses.isEmpty, let here = list.first(where: { $0.reason == .place })?.range, have.end(from: here.lowerBound) == here.lowerBound {
+            if film.isExact, mind.isArriving, !isLooking, mind.presses.isEmpty, let here = list.first(where: { $0.reason == .place })?.range {
                 let end = list.reduce(here.upperBound) { $1.reason == .place && $1.range.lowerBound == $0 ? $1.range.upperBound : $0 }
-                list = [Foresight.Wish(range: here.lowerBound ..< min(end, max(here.upperBound, here.lowerBound + long)), reason: .place)]
-                isHeld = true
+                if let only = mind.hold(here, upTo: min(end, max(here.upperBound, here.lowerBound + long)), until: have.end(from: here.lowerBound), in: film) {
+                    list = [Foresight.Wish(range: only, reason: .place)]
+                    isHeld = true
+                }
             }
             // A picture is wanted now, and what's ahead of the film takes minutes. Only somebody who skips on goes before it.
             let isSkipping = mind.isSkipping(at: now), first = list.first?.reason == .place ? 1 : 0
