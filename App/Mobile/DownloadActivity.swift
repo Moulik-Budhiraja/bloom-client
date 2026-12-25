@@ -184,7 +184,7 @@ final class DownloadActivity {
     }
 
     static func state(_ overview: Downloads.Overview, isAwake: Bool = true, now: Date = .now) -> State {
-        let phase: DownloadStatus.Phase = overview.isOver ? (overview.failed > 0 && overview.done == 0 ? .failed : .over) : overview.waits == nil ? .coming : .waiting
+        let phase: DownloadStatus.Phase = overview.hasFailed ? .failed : overview.isOver ? .over : overview.waits == nil ? .coming : .waiting
         let progress = overview.progress, contents = overview.contents
         var state = State(title: overview.title, now: isAwake && progress != contents ? progress : nil, lasting: contents, done: overview.done, share: overview.isOver || overview.waits == .server ? nil : overview.share, phase: phase)
         // The last bytes take a moment to be put in their place.

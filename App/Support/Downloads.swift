@@ -64,14 +64,38 @@ final class Downloads {
     /// The ones that stop where they are, to go on over another address of the server.
     @ObservationIgnored private var moving = Set<String>()
     @ObservationIgnored private var waiting: [String] = []
-    @ObservationIgnored private(set) var client: JellyfinClient?
+    /// Who reaches the server for each account. The others' downloads go on while someone else is signed in.
+    @ObservationIgnored private var clients: [String: JellyfinClient] = [:]
+    var client: JellyfinClient? { clients[account ?? ""] }
+    private func client(of entry: Entry) -> JellyfinClient? {
+        let id = entry.account ?? account ?? ""
+        if clients[id] == nil { clients[id] = knows?(id) }
+        return clients[id]
+    }
+    /// Who would be asked for an account that hasn't reached its server yet.
+    @ObservationIgnored var knows: ((String) -> JellyfinClient?)?
+    /// The system asks for the app whether a server has a file ready.
+    @ObservationIgnored private var questions: [String: URLSessionDownloadTask] = [:]
+    nonisolated private static let question = "ready?"
     @ObservationIgnored private var preparing: Task<Void, Never>?
     /// How often each was tried without getting any further.
     @ObservationIgnored private var attempts: [String: Int] = [:]
     @ObservationIgnored private var retries: [String: Task<Void, Never>] = [:]
+    /// The ones whose server is being asked for the file. Each keeps its place meanwhile, or those that haven't begun would all get ahead of it.
+    @ObservationIgnored private var asking = Set<String>()
+    private func stopTrying(_ id: String) { retries.removeValue(forKey: id)?.cancel(); asking.remove(id) }
     /// Tests don't wait for real.
     @ObservationIgnored var waits: [Double] = [2, 10, 30, 60, 120]
     @ObservationIgnored private var received: [String: Int64] = [:]
+    /// How many seconds of a video have ever been made smaller. The same few again and again are no progress.
+    @ObservationIgnored private var reached: [String: Double] = [:]
+    /// Goes up whenever one of them gets further than it ever was.
+    @ObservationIgnored private(set) var steps = 0
+    /// The ones the video hardware gives up on although nobody took it away, so mpv makes them.
+    @ObservationIgnored private var withoutHardware = Set<String>()
+    /// The ones that couldn't be made while the app was away. The others don't wait for them, and they're tried again on the screen.
+    @ObservationIgnored private var aside = Set<String>()
+    @ObservationIgnored private var isClosing = false
     @ObservationIgnored private var pace = Pace()
     /// The same for each one on its own.
     @ObservationIgnored private var paces: [String: Pace] = [:]
@@ -82,13 +106,16 @@ final class Downloads {
     @ObservationIgnored var caughtUp: (() -> Void)?
     @ObservationIgnored private var isSendingPlaces = false
     @ObservationIgnored private var gathering: Task<Void, Never>?
+    @ObservationIgnored private var gathersAgain = false
     /// Only one is made smaller at a time, because each takes all that the encoder can do.
     @ObservationIgnored private var converting: (id: String, converter: Converter)?
     /// Why nothing is converted now, such as a film that's playing.
     private(set) var pauses = Set<Pause>()
     enum Pause { case playing, away }
+    /// A film that's playing has little in store and needs the connection for itself.
+    @ObservationIgnored private var isHeld = false
     /// The app isn't on the screen, and what it converts goes on anyway.
-    @ObservationIgnored var isAway = false
+    @ObservationIgnored var isAway = false { didSet { if !isAway, !aside.isEmpty { aside = []; startNext() } } }
     /// Whether it's known what the system is still doing.
     @ObservationIgnored private var isPickedUp: Bool
     @ObservationIgnored let folder: URL
@@ -130,12 +157,19 @@ final class Downloads {
     /// Finds the downloads the system kept going while the app wasn't running.
     private func pickUp() {
         for entry in all where !entry.isComplete && entry.failed == nil { running[entry.id] = 0 }
-        let unfinished = all.filter { !$0.isComplete && $0.failed == nil && $0.size == nil }.map(\.id)
         session.getAllTasks { found in
             let found = found.compactMap { task in (task as? URLSessionDownloadTask).flatMap { task in task.taskDescription.map { ($0, task) } } }
             Task { @MainActor in
-                for (id, task) in found where unfinished.contains(id) {
+                // One that's over is still listed until it has been reported.
+                for (id, task) in found where task.state == .running || task.state == .suspended {
+                    if id.hasPrefix(Self.question) { self.questions[String(id.dropFirst(Self.question.count))] = task; continue }
+                    guard let entry = self.all.first(where: { $0.id == id }), !entry.isComplete, entry.size == nil else { continue }
+                    // Whatever was said about it before, it's on its way.
+                    self.change(id) { $0.failed = nil; $0.isInterrupted = nil }
+                    self.running[id] = self.running[id] ?? 0
                     self.tasks[id] = task
+                    // The app may have ended while a film needed the connection.
+                    if !self.isHeld { task.resume() }
                     if task.countOfBytesReceived > 0 { self.received(id, task.countOfBytesReceived, of: task.countOfBytesExpectedToReceive) }
                 }
                 // Whatever ended meanwhile is reported in the first moments. What nobody has heard of is asked for again.
@@ -188,7 +222,7 @@ final class Downloads {
     }
 
     func add(_ items: [Item], size: DownloadSize? = nil, client: JellyfinClient) {
-        self.client = client
+        clients[account ?? ""] = client
         // One that failed in another size has nothing to go on from.
         for item in items { if let old = entry(for: item.id), old.failed != nil, old.size != size { remove(old) } }
         let batch = isBusy ? current : Date()
@@ -203,7 +237,7 @@ final class Downloads {
             all.append(entry)
             running[entry.id] = running[entry.id] ?? 0
             attempts[entry.id] = nil
-            if !entry.fileName.isEmpty, entry.size == nil { waiting.append(entry.id) }
+            if !entry.fileName.isEmpty, entry.size == nil { goOn(entry.id, "The server can't be reached.") }
         }
         save()
         startNext()
@@ -212,24 +246,68 @@ final class Downloads {
 
     /// The server can be reached: what was waiting for it goes on.
     func connect(_ client: JellyfinClient) {
+        // Nobody has to wait any longer to try again.
+        for entry in entries {
+            stopTrying(entry.id)
+            // While the app is asleep, the system is the one that asks.
+            if !isAsleep { questions.removeValue(forKey: entry.id)?.cancel() }
+        }
         // What's on its way goes on over the server's new address, from where it was.
-        if let old = self.client, old.base != client.base, old.userID == client.userID { converting?.converter.stop() }
-        self.client = client
+        if let old = self.client, old.base != client.base, old.userID == client.userID { converting?.converter.stop(); gathering?.cancel() }
+        clients[account ?? ""] = client
+        // The others on this server are somewhere else now as well.
+        for (id, old) in clients where id != account ?? "" { if let now = knows?(id), now.base != old.base || now.token != old.token { clients[id] = now } }
         guard isPickedUp else { return }
-        for entry in entries where !moving.contains(entry.id) {
-            guard let task = tasks[entry.id], let url = task.originalRequest?.url, url != file(of: entry, on: client) else { continue }
+        for entry in all where !moving.contains(entry.id) {
+            guard let task = tasks[entry.id], let url = task.originalRequest?.url, let own = self.client(of: entry), url != file(of: entry, on: own) else { continue }
             moving.insert(entry.id)
             // How far it got comes with the news that it stopped.
             task.cancel { _ in }
         }
-        for entry in entries where !entry.isComplete && (entry.failed == nil || entry.isInterrupted == true) && tasks[entry.id] == nil && converting?.id != entry.id && !waiting.contains(entry.id) && retries[entry.id] == nil {
+        // Another account's originals go on as well, as long as it's known how to reach its server.
+        for entry in all where isOpen(entry) && (entry.account == account || isOriginal(entry) && self.client(of: entry) != nil) && tasks[entry.id] == nil && converting?.id != entry.id && !waiting.contains(entry.id) && retries[entry.id] == nil {
             change(entry.id) { $0.failed = nil; $0.isInterrupted = nil }
             attempts[entry.id] = nil
             running[entry.id] = running[entry.id] ?? 0
-            if !entry.fileName.isEmpty, entry.size == nil { waiting.append(entry.id) }
+            if isOriginal(entry) { waiting.append(entry.id) }
         }
+        save()
         startNext()
         prepare()
+    }
+
+    /// Returns once it's known what the system still does, and what moves to another address of the server has let go of the old one.
+    func pickedUp() async { for _ in 0 ..< 50 where !isPickedUp || !moving.isEmpty { try? await Task.sleep(for: .milliseconds(100)) } }
+
+    /// The app can stand still from any moment on. What it would have tried again itself, the system does, and what it had given up on for now as well.
+    func handOver() {
+        guard runsInBackground else { return }
+        for entry in all where isOpen(entry) && isOriginal(entry) && tasks[entry.id] == nil && questions[entry.id] == nil && client(of: entry) != nil {
+            stopTrying(entry.id)
+            change(entry.id) { $0.failed = nil; $0.isInterrupted = nil }
+            running[entry.id] = running[entry.id] ?? 0
+            if !waiting.contains(entry.id) { waiting.append(entry.id) }
+        }
+        save()
+        startNext(after: Self.rest)
+    }
+
+    /// Whether it isn't done yet and can go on at some point.
+    private func isOpen(_ entry: Entry) -> Bool { !entry.isComplete && (entry.failed == nil || entry.isInterrupted == true) }
+    /// Whether it comes as it is, and it's known what it's called.
+    private func isOriginal(_ entry: Entry) -> Bool { entry.size == nil && !entry.fileName.isEmpty }
+
+    /// Whether an original is on its way, whoever it belongs to.
+    var isLoading: Bool { !tasks.isEmpty }
+
+    /// Keeps what there is of the originals for the next start. On a phone the system has it.
+    func close() async {
+        guard !runsInBackground, !isClosing else { return }
+        isClosing = true
+        for (id, task) in tasks {
+            guard let data = await task.cancelByProducingResumeData(), let entry = all.first(where: { $0.id == id }) else { continue }
+            try? data.write(to: rest(of: entry), options: .atomic)
+        }
     }
 
     #if os(iOS)
@@ -253,24 +331,26 @@ final class Downloads {
         preparing = Task {
             #if os(iOS)
             // Looking up a whole season takes a few seconds, which the app may not be on the screen for.
-            let time = UIApplication.shared.beginBackgroundTask(withName: "Downloads")
-            defer { UIApplication.shared.endBackgroundTask(time) }
+            let time = Moment()
+            defer { time.end() }
             #endif
-            while self.client === client, let entry = entries.first(where: { $0.fileName.isEmpty && $0.failed == nil && !$0.isComplete }) { await lookUp(entry, client) }
+            while self.client === client, let entry = entries.first(where: needsLookUp) { await lookUp(entry, client) }
             preparing = nil
-            gather(client)
+            if let now = self.client { gather(now) }
             // Something else can have been added, or someone else signed in, in the last moment.
-            if entries.contains(where: { $0.failed == nil && !$0.isComplete && $0.fileName.isEmpty }) { prepare() }
+            if entries.contains(where: needsLookUp) { prepare() }
         }
     }
 
+    private func needsLookUp(_ entry: Entry) -> Bool { entry.fileName.isEmpty && entry.failed == nil && !entry.isComplete && retries[entry.id] == nil }
+
     /// Gets what belongs beside them, one after the other.
     private func gather(_ client: JellyfinClient) {
-        guard gathering == nil else { return }
+        guard gathering == nil else { gathersAgain = true; return }
         gathering = Task {
             #if os(iOS)
-            let time = UIApplication.shared.beginBackgroundTask(withName: "Downloads")
-            defer { UIApplication.shared.endBackgroundTask(time) }
+            let time = Moment()
+            defer { time.end() }
             #endif
             var tried = Set<String>()
             while self.client === client, let entry = entries.first(where: { $0.lacksExtras == true && $0.failed == nil && !$0.fileName.isEmpty && !tried.contains($0.id) }) {
@@ -278,15 +358,20 @@ final class Downloads {
                 await fetchExtras(entry, client)
             }
             gathering = nil
+            // The server was found again meanwhile, maybe at another address.
+            if gathersAgain { gathersAgain = false; if let now = self.client { gather(now) } }
         }
     }
 
     private func lookUp(_ entry: Entry, _ client: JellyfinClient) async {
         let full: Item
         do { full = try await client.item(entry.item.id) } catch {
-            guard !(error is CancellationError) else { return end(entry.id, "The server can't be reached.", isInterrupted: true) }
-            let isAway = [.unreachable, .blocked].contains(error as? JellyfinError)
-            return end(entry.id, isAway ? "The server can't be reached." : error.localizedDescription, isInterrupted: isAway)
+            // A server that's starting says that it's busy, and one that can't be reached can be back in a minute.
+            let isExpired = (error as? JellyfinError) == .unauthorized, isPassing = error is CancellationError || (error as? JellyfinError)?.isPassing == true, isBusy = if case .server = error as? JellyfinError { true } else { false }
+            // It's asked again at the address that was found meanwhile.
+            if self.client !== client, isPassing || isExpired { return }
+            let reason = isPassing && !isBusy ? "The server can't be reached." : error.localizedDescription
+            return isPassing && isAway ? brokeOff(entry.id, reason, rest: nil) : end(entry.id, reason, isInterrupted: isPassing || isExpired)
         }
         // It can have been removed meanwhile.
         guard all.contains(where: { $0.id == entry.id }) else { return }
@@ -315,30 +400,39 @@ final class Downloads {
     /// Subtitles and the picture. The video doesn't wait for them, because the system carries on with that by itself.
     private func fetchExtras(_ entry: Entry, _ client: JellyfinClient) async {
         let name = (entry.fileName as NSString).deletingPathExtension
+        /// It can have been removed, and added again in another size.
+        func isHere() -> Bool { all.contains { $0.id == entry.id && $0.fileName == entry.fileName } }
         var picture: String?
         if let url = entry.item.isAudio || entry.item.isBook ? Artwork.poster(entry.item, client: client, width: 480) : Artwork.wide(entry.item, client: client, width: 800),
-           let data = await ImageLoader.shared.data(url) {
+           let data = await ImageLoader.shared.data(url), ImageLoader.decode(data, maxPixels: 64) != nil, isHere() {
             picture = name + ".picture"
             try? data.write(to: folder.appending(path: name + ".picture"), options: .atomic)
         }
         if let picture { change(entry.id) { $0.picture = picture }; save() }
+        // One that has none is done. Otherwise the server is only away.
+        var isAll = true
+        if picture == nil, entry.picture == nil, (try? await client.item(entry.item.id)) == nil { isAll = false }
         for stream in Self.subtitles(of: entry) {
             guard let index = stream.index, let source = entry.source?.id, entry.subtitles?[index] == nil else { continue }
             let format = stream.fileFormat
             // The server reads the whole film to take them out of it.
             var request = client.request("GET", "/Videos/\(entry.item.id)/\(source)/Subtitles/\(index)/0/Stream.\(format)")
             request.timeoutInterval = 1800
-            guard let (data, response) = try? await URLSession.shared.data(for: request) else {
-                // It asks again once the server is back.
-                if all.contains(where: { $0.id == entry.id }) { continue } else { return }
+            let answer = try? await URLSession.shared.data(for: request), status = (answer?.1 as? HTTPURLResponse)?.statusCode ?? 0
+            // A network that wants a sign-in first answers with its own page.
+            let isPage = status == 200 && answer?.1.mimeType == "text/html"
+            guard isHere() else { return }
+            guard status == 200, !isPage, let data = answer?.0, !data.isEmpty else {
+                // It asks again once the server is back. One it can't take out of the film answers with 500 every time.
+                if isPage || [0, 401, 408, 429, 502, 503, 504].contains(status) { isAll = false }
+                continue
             }
-            guard (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty, all.contains(where: { $0.id == entry.id }) else { continue }
             let file = "\(name).\(index).\(format)"
             try? data.write(to: folder.appending(path: file), options: .atomic)
             change(entry.id) { $0.subtitles = ($0.subtitles ?? [:]).merging([index: file]) { $1 } }
             save()
         }
-        change(entry.id) { $0.lacksExtras = nil }
+        if isAll, isHere() { change(entry.id) { $0.lacksExtras = nil } }
         save()
     }
 
@@ -363,30 +457,51 @@ final class Downloads {
         if isOn { pauses.insert(reason); converting?.converter.stop() } else { pauses.remove(reason); startNext() }
     }
 
+    /// Leaves the connection to a film that's playing until it has enough in store again. It takes seconds, so nothing has to start over.
+    func hold(_ isOn: Bool) {
+        guard isOn != isHeld else { return }
+        isHeld = isOn
+        for task in tasks.values { if isOn { task.suspend() } else { task.resume() } }
+        converting?.converter.hold(isOn)
+        if !isOn { startNext() }
+    }
+
+    /// Whether anything still has to be made smaller, even if it waits for the connection right now.
+    var hasToConvert: Bool { entries.contains { $0.size != nil && !$0.isComplete && $0.failed == nil && !aside.contains($0.id) } }
+    /// What can go on without anyone looking, whoever it belongs to while nobody is signed in.
+    private var open: [Entry] { (account == nil ? all : entries).filter { isOpen($0) && !aside.contains($0.id) } }
+    var hasMore: Bool { !open.isEmpty }
+    /// Whether any of that is made smaller, which keeps the processor busy.
+    var hasHardWork: Bool { open.contains { $0.size != nil } }
     /// Whether something is being made smaller, or would be if nothing were in the way.
     var convertsNow: Bool { nextToConvert != nil || converting != nil }
-    /// The one it's at.
-    var converts: Entry? { converting.flatMap { now in all.first { $0.id == now.id } } ?? nextToConvert }
-    private var nextToConvert: Entry? { entries.first { $0.size != nil && !$0.isComplete && $0.failed == nil && !$0.fileName.isEmpty && retries[$0.id] == nil } }
+    /// The one it's at, or that it goes on with once the server is back.
+    var converts: Entry? { converting.flatMap { now in all.first { $0.id == now.id } } ?? nextToConvert ?? entries.first { $0.size != nil && !$0.isComplete && $0.failed == nil && !aside.contains($0.id) } }
+    private var nextToConvert: Entry? { entries.first { $0.size != nil && !$0.isComplete && $0.failed == nil && !$0.fileName.isEmpty && retries[$0.id] == nil && !aside.contains($0.id) } }
 
     private func convertNext() {
-        guard converting == nil, pauses.isEmpty, let client, let entry = nextToConvert, let source = entry.source, let conversion = entry.conversion else { return }
+        guard converting == nil, pauses.isEmpty, !isHeld, let entry = nextToConvert, let client, let source = entry.source, let conversion = entry.conversion else { return }
         let url = client.url("/Videos/\(entry.item.id)/stream\(source.fileExtension)", ["static": "true", "mediaSourceId": source.id, "tag": source.eTag, "deviceId": client.deviceID])
         let seconds = source.runTimeTicks.map { Double($0) / ticksPerSecond } ?? entry.item.runtime, bytes = entry.bytes
         let job = Converter.Job(url: url, headers: "Authorization: MediaBrowser Token=\"\(client.token ?? "")\"", conversion: conversion, track: conversion.track(in: source),
-                                file: folder.appending(path: entry.fileName), seconds: seconds)
-        let converter = Converter()
+                                file: folder.appending(path: entry.fileName), seconds: seconds, waits: Array(waits.prefix(3)))
+        let converter = Converter(usesHardware: !withoutHardware.contains(entry.id))
         converting = (entry.id, converter)
         Task {
-            var start: Double?
+            var before = reached[entry.id], furthest = 0.0
             let end = await converter.run(job) { [weak self] place in
                 guard let self, converting?.converter === converter, seconds > 0 else { return }
                 let tried = attempts[entry.id]
                 received(entry.id, Int64(min(0.999, place / seconds) * Double(bytes)), of: 0)
                 // What was already there says nothing about whether it works now.
-                if start == nil || place < start! + 2 { start = start ?? place; attempts[entry.id] = tried }
+                before = before ?? place
+                if place > max(before!, furthest) { steps += 1 }
+                furthest = max(furthest, place)
+                if place < before! + 2 { attempts[entry.id] = tried }
             }
             converting = nil
+            // Added again after it was removed, it begins anew.
+            reached[entry.id] = FileManager.default.fileExists(atPath: job.file.path) ? max(before ?? 0, furthest) : nil
             // It can have been removed, which leaves the file to the converter until it lets go.
             guard let now = all.first(where: { $0.id == entry.id }), now.size == entry.size else {
                 if !all.contains(where: { $0.fileName == entry.fileName }) { try? FileManager.default.removeItem(at: job.file) }
@@ -396,7 +511,9 @@ final class Downloads {
             case .finished: converted(entry.id, job.file)
             case .stopped: startNext()
             case let .brokeOff(reason): brokeOff(entry.id, reason, rest: nil)
-            case let .failed(reason): if isAway { brokeOff(entry.id, reason, rest: nil) } else { self.end(entry.id, reason) }
+            case .takenAway: brokeOff(entry.id, "It was interrupted.", rest: nil, isTakenAway: true)
+            // Outside the screen it can be the hardware as well, and only the next try on the screen shows which.
+            case let .failed(reason): if isAway { brokeOff(entry.id, reason, rest: nil, isTakenAway: true, isAlone: true) } else { self.end(entry.id, reason) }
             }
         }
     }
@@ -405,6 +522,9 @@ final class Downloads {
         running[id] = nil
         received[id] = nil
         paces[id] = nil
+        reached[id] = nil
+        withoutHardware.remove(id)
+        steps += 1
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? nil
         change(id) { $0.isComplete = true; $0.failed = nil; $0.bytes = size ?? $0.bytes }
         save()
@@ -416,16 +536,22 @@ final class Downloads {
 
     private func file(of entry: Entry, on client: JellyfinClient) -> URL { client.url("/Items/\(entry.item.id)/Download") }
 
-    /// The system goes on with a download only at the address it began with, which is written in what it keeps of it.
-    static func moved(_ rest: Data, to url: URL) -> Data {
+    /// The system goes on with a download only at the address it began with and with the same sign-in, which are written in what it keeps of it.
+    static func moved(_ rest: Data, to url: URL, as sign: String? = nil) -> Data {
         // The same on every address: /Items/{id}/Download.
         let end = "/" + url.pathComponents.suffix(3).joined(separator: "/")
+        func again(_ text: String) -> String {
+            guard let start = text.range(of: "YnBsaXN0")?.lowerBound, let data = Data(base64Encoded: String(text[start...]), options: .ignoreUnknownCharacters) else { return text }
+            return text[..<start] + self.moved(data, to: url, as: sign).base64EncodedString()
+        }
         func moved(_ value: Any) -> Any {
             switch value {
-            case let text as String: text.hasPrefix("http") && text.hasSuffix(end) ? url.absoluteString : text
+            // The headers that are really sent are in there once more, as text that has to be decoded first.
+            case let text as String where text.contains("YnBsaXN0"): again(text)
+            case let text as String: text.hasPrefix("http") && text.hasSuffix(end) ? url.absoluteString : text.hasPrefix("MediaBrowser ") ? sign ?? text : text
             case let list as [Any]: list.map(moved)
             case let fields as [String: Any]: fields.mapValues(moved)
-            case let data as Data where data.starts(with: Data("bplist".utf8)): self.moved(data, to: url)
+            case let data as Data where data.starts(with: Data("bplist".utf8)): self.moved(data, to: url, as: sign)
             default: value
             }
         }
@@ -433,21 +559,104 @@ final class Downloads {
         return (try? PropertyListSerialization.data(fromPropertyList: moved(fields), format: .binary, options: 0)) ?? rest
     }
 
-    private func startNext() {
-        // The system does its own queueing, and must have all of them before the app goes away.
-        while runsInBackground || tasks.count < 2 {
-            guard let place = waiting.firstIndex(where: { id in all.contains { $0.id == id && (client != nil && $0.account == account || FileManager.default.fileExists(atPath: rest(of: $0).path)) } }) else { break }
+    /// Goes on with what's already there of an original once the server has its file ready. Any other answer has the system forget what's there.
+    private func goOn(_ id: String, after wait: Double = 0, _ reason: String) {
+        stopTrying(id)
+        /// What's there, and who can be asked about it.
+        func known() -> (entry: Entry, client: JellyfinClient)? {
+            guard let entry = all.first(where: { $0.id == id }), isOriginal(entry), FileManager.default.fileExists(atPath: rest(of: entry).path), let own = client(of: entry) else { return nil }
+            return (entry, own)
+        }
+        // The app can be put to sleep again before it hears anything.
+        if isAsleep, let known = known() { return ask(known.entry, known.client, after: wait) }
+        // Only one of the two asks. The app would take no notice of what the system hears, and nobody would ask again.
+        questions.removeValue(forKey: id)?.cancel()
+        if wait == 0, known() != nil { asking.insert(id) }
+        retries[id] = Task {
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            guard !Task.isCancelled else { return }
+            if let known = known() {
+                asking.insert(id)
+                let status = await known.client.fileStatus(of: known.entry.item.id)
+                guard !Task.isCancelled else { return }
+                retries[id] = nil
+                asking.remove(id)
+                return hear(id, status, reason)
+            }
+            retries[id] = nil
+            asking.remove(id)
+            guard let entry = all.first(where: { $0.id == id }) else { return }
+            if entry.fileName.isEmpty { return prepare() }
+            // Without anyone signed in, it waits in the line.
+            if entry.size == nil { waiting.append(id) }
+            startNext()
+        }
+    }
+
+    /// The same while the app is asleep. The system asks, and wakes the app with the answer.
+    private func ask(_ entry: Entry, _ client: JellyfinClient, after wait: Double) {
+        let request = client.firstByte(of: entry.item.id)
+        if let old = questions[entry.id] { if old.originalRequest?.url == request.url { return } else { old.cancel() } }
+        let task = session.downloadTask(with: request)
+        task.taskDescription = Self.question + entry.id
+        if wait > 0 { task.earliestBeginDate = .now + wait }
+        questions[entry.id] = task
+        task.resume()
+    }
+
+    fileprivate func answered(_ id: String, _ task: URLSessionTask, _ status: Int?) {
+        // The app was opened meanwhile and went on by itself.
+        if let known = questions[id], known !== task { return }
+        questions[id] = nil
+        guard let entry = all.first(where: { $0.id == id }), !entry.isComplete, entry.failed == nil, tasks[id] == nil, retries[id] == nil, !waiting.contains(id) else { return }
+        hear(id, status, "The server can't be reached.")
+    }
+
+    /// - Parameter status: What the server said about the file. Nothing if it couldn't be asked.
+    private func hear(_ id: String, _ status: Int?, _ reason: String) {
+        switch status {
+        case 200, 206:
+            waiting.insert(id, at: 0)
+            startNext(ready: id)
+        case 401: end(id, "Your sign-in has expired.", isInterrupted: true)
+        // The disk it's on can be away, or the title is really gone. What's there stays until someone decides.
+        case let status? where !JellyfinError.server(status, "").isPassing: end(id, "The server returned error \(status).", isInterrupted: true)
+        default:
+            brokeOff(id, reason, rest: nil)
+            // The others don't wait for this one.
+            startNext()
+        }
+    }
+
+    /// - Parameters:
+    ///   - wait: How many seconds the system waits with them.
+    ///   - ready: The one whose file the server has just been asked for.
+    private func startNext(after wait: Double = 0, ready: String? = nil) {
+        // The system does its own queueing, and must have all of them before the app goes away. While a film needs the connection, they wait here.
+        let isHanded = wait > 0
+        while !isClosing, !isHeld || isHanded, runsInBackground || tasks.count + asking.count < 2 {
+            guard let place = waiting.firstIndex(where: { id in
+                guard let entry = all.first(where: { $0.id == id }), client(of: entry) != nil else { return false }
+                // It takes them in this order, so what's partly there already comes first.
+                return !runsInBackground || asking.isEmpty || isHanded || id == ready || FileManager.default.fileExists(atPath: rest(of: entry).path)
+            }) else { break }
             let id = waiting.remove(at: place)
-            guard let entry = all.first(where: { $0.id == id }) else { continue }
+            guard let entry = all.first(where: { $0.id == id }), let own = client(of: entry) else { continue }
+            // One that hasn't been tried yet has no reason to wait.
+            let wait = attempts[id] == nil ? 0 : wait
             let task: URLSessionDownloadTask
             if let data = try? Data(contentsOf: rest(of: entry)) {
+                guard id == ready else {
+                    if isHanded { ask(entry, own, after: wait) } else { goOn(id, "The server can't be reached.") }
+                    continue
+                }
                 try? FileManager.default.removeItem(at: rest(of: entry))
-                let own = entry.account == account ? client : nil
-                task = session.downloadTask(withResumeData: own.map { Self.moved(data, to: file(of: entry, on: $0)) } ?? data)
-            } else if let client { task = session.downloadTask(with: client.request("GET", "/Items/\(entry.item.id)/Download")) } else { continue }
+                task = session.downloadTask(withResumeData: Self.moved(data, to: file(of: entry, on: own), as: own.authorization))
+            } else { task = session.downloadTask(with: own.request("GET", "/Items/\(entry.item.id)/Download")) }
             task.taskDescription = id
+            if wait > 0 { task.earliestBeginDate = .now + wait }
             tasks[id] = task
-            task.resume()
+            if !isHeld { task.resume() }
         }
         convertNext()
         changed()
@@ -459,13 +668,16 @@ final class Downloads {
 
     func remove(_ entry: Entry) {
         tasks.removeValue(forKey: entry.id)?.cancel()
+        questions.removeValue(forKey: entry.id)?.cancel()
         moving.remove(entry.id)
         if converting?.id == entry.id { converting?.converter.stop() }
         waiting.removeAll { $0 == entry.id }
-        retries.removeValue(forKey: entry.id)?.cancel()
+        stopTrying(entry.id)
         received[entry.id] = nil
         paces[entry.id] = nil
         running[entry.id] = nil
+        reached[entry.id] = nil
+        withoutHardware.remove(entry.id)
         // The folder itself is what a download that hasn't been looked up yet would name.
         for file in [entry.fileName, entry.fileName + ".rest"] + (entry.subtitles ?? [:]).values + [entry.picture].compactMap({ $0 }) where !entry.fileName.isEmpty { try? FileManager.default.removeItem(at: folder.appending(path: file)) }
         all.removeAll { $0.id == entry.id }
@@ -537,32 +749,60 @@ final class Downloads {
         startNext()
     }
 
+    /// What's done about one that broke off.
+    enum Next: Equatable {
+        case again(after: Double)
+        /// It goes on once the app is back on the screen, or the system gives it another chance.
+        case rests
+        case ends
+    }
+
+    /// - Parameters:
+    ///   - tried: How often it has been tried again without getting any further.
+    ///   - isAway: Nobody is looking, so what only has to wait mustn't end as if it had failed.
+    nonisolated static func next(tried: Int, isAway: Bool, isTakenAway: Bool, waits: [Double]) -> Next {
+        // The system can keep the video hardware from an app that isn't on the screen. Asking for it anew is often enough.
+        if isTakenAway { return tried == 0 ? .again(after: 0) : tried < 3 ? .again(after: waits[min(tried, waits.count) - 1]) : isAway ? .rests : .ends }
+        return tried < waits.count ? .again(after: waits[tried]) : isAway ? .again(after: waits.last ?? 60) : .ends
+    }
+
     /// The connection broke, or the system was told to stop because the app was closed by hand. It goes on from where it was, by itself.
-    fileprivate func brokeOff(_ id: String, _ reason: String, rest: Data?) {
+    /// - Parameter isAlone: It can be the video itself, so the others don't have to wait with it.
+    fileprivate func brokeOff(_ id: String, _ reason: String, rest: Data?, isTakenAway: Bool = false, isAlone: Bool = false) {
         let isMoving = moving.remove(id) != nil
         tasks[id] = nil
         paces[id] = nil
         guard let entry = all.first(where: { $0.id == id }), !entry.isComplete else { return startNext() }
         if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
-        if isMoving { waiting.insert(id, at: 0); return startNext() }
+        if isMoving { waiting.insert(id, at: 0); return startNext(ready: id) }
         let tried = attempts[id] ?? 0
-        // The system can keep the encoder from an app that isn't on the screen. It goes on once the app is back.
-        if entry.size != nil, tried > 0, isAway { attempts[id] = nil; pause(.away, true); return startNext() }
-        guard tried < waits.count else { return end(id, reason, isInterrupted: true) }
-        attempts[id] = tried + 1
-        retries[id] = Task {
-            #if os(iOS)
-            // Woken for this moment only: the system waits for the connection by itself.
-            let isAway = runsInBackground && UIApplication.shared.applicationState == .background
-            #else
-            let isAway = false
-            #endif
-            if !isAway || entry.size != nil { try? await Task.sleep(for: .seconds(waits[tried])) }
-            guard !Task.isCancelled else { return }
-            retries[id] = nil
-            if entry.size == nil { waiting.append(id) }
+        switch Self.next(tried: tried, isAway: isAway || isAsleep, isTakenAway: isTakenAway, waits: waits) {
+        case .ends: end(id, reason, isInterrupted: true)
+        case .rests:
+            attempts[id] = nil
+            if isAlone { aside.insert(id) } else { pause(.away, true) }
             startNext()
+        case let .again(wait):
+            attempts[id] = tried + 1
+            // Nobody takes it away from an app on the screen again and again.
+            if isTakenAway, !isAway, tried > 0 { withoutHardware.insert(id) }
+            // Woken for this moment only, the app can't wait itself. The system does it instead.
+            if entry.size == nil, !entry.fileName.isEmpty, isAsleep { waiting.append(id); return startNext(after: Self.rest) }
+            goOn(id, after: wait, reason)
+            changed()
         }
+    }
+
+    /// How many seconds the system waits before it tries again. A server that starts again takes about as long.
+    private static let rest = 60.0
+
+    /// Whether the system only woke the app for a moment.
+    private var isAsleep: Bool {
+        #if os(iOS)
+        runsInBackground && UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
     }
 
     fileprivate func end(_ id: String, _ reason: String, isInterrupted: Bool = false) {
@@ -598,6 +838,8 @@ final class Downloads {
         var speed: Double?
         /// The one whose pictures stand for all of them.
         var item: Item?
+        /// None of it came in. Anything less isn't told as a failure.
+        var hasFailed: Bool { isOver && failed > 0 && done == 0 }
         enum Wait { case app, video, server }
     }
 
@@ -608,8 +850,14 @@ final class Downloads {
 
     /// Only what this device makes smaller, which the system shows by itself.
     var conversions: Overview? {
-        let batch = converts?.batch ?? current
-        return overview(of: all.filter { $0.batch == batch && $0.size != nil }, converting.flatMap { paces[$0.id] } ?? Pace())
+        let all = all.filter { $0.size != nil }, batch = converts?.batch ?? all.compactMap(\.batch).max()
+        return overview(of: all.filter { $0.batch == batch }, converting.flatMap { paces[$0.id] } ?? Pace())
+    }
+
+    /// How far one is, down to the last byte. What's shown in the app moves in bigger steps.
+    private func share(of entry: Entry) -> Double {
+        guard let share = running[entry.id] else { return 0 }
+        return entry.bytes > 0 ? max(share, min(1, Double(received[entry.id] ?? 0) / Double(entry.bytes))) : share
     }
 
     private func overview(of all: [Entry], _ pace: Pace) -> Overview? {
@@ -621,7 +869,7 @@ final class Downloads {
         for entry in line {
             let size = Double(entry.bytes > 0 ? entry.bytes : usual)
             total += size
-            done += entry.isComplete ? size : size * (running[entry.id] ?? 0)
+            done += entry.isComplete ? size : size * share(of: entry)
         }
         let onlyConverts = !rest.isEmpty && rest.allSatisfy { $0.size != nil }
         let waits: Overview.Wait? = rest.isEmpty ? nil : rest.allSatisfy { $0.failed != nil } ? .server : !onlyConverts || pauses.isEmpty ? nil : pauses.contains(.away) ? .app : .video
@@ -674,20 +922,34 @@ final class Downloads {
         init(owner: Downloads) { self.owner = owner }
 
         nonisolated func urlSession(_: URLSession, downloadTask task: URLSessionDownloadTask, didWriteData _: Int64, totalBytesWritten done: Int64, totalBytesExpectedToWrite total: Int64) {
-            let id = task.taskDescription ?? ""
+            let id = task.taskDescription ?? "", status = JellyfinClient.status(of: task.response)
+            if id.hasPrefix(Downloads.question) {
+                // A server that knows nothing of parts would send all of it.
+                guard status == 200, total < 0 || total > 1000 else { return }
+                MainActor.assumeIsolated { owner?.answered(String(id.dropFirst(Downloads.question.count)), task, status) }
+                return task.cancel()
+            }
+            // The page that comes with an error isn't part of the file.
+            guard status == 200 || status == 206 else { return }
             MainActor.assumeIsolated { owner?.received(id, done, of: total) }
         }
 
         nonisolated func urlSession(_: URLSession, downloadTask task: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-            let id = task.taskDescription ?? "", status = (task.response as? HTTPURLResponse)?.statusCode ?? 200
+            let id = task.taskDescription ?? "", status = JellyfinClient.status(of: task.response)
+            if id.hasPrefix(Downloads.question) {
+                return MainActor.assumeIsolated { owner?.answered(String(id.dropFirst(Downloads.question.count)), task, status) }
+            }
             // The system deletes the file when this returns, so the move has to happen now.
             MainActor.assumeIsolated {
                 switch status {
+                case nil: owner?.brokeOff(id, "Something else answered instead of the server.", rest: nil)
                 // The second is the rest of one that broke off.
                 case 200, 206: owner?.finished(id, file: location)
                 case 403: owner?.end(id, "Your account can't download.")
-                case 500...: owner?.brokeOff(id, "The server returned error \(status).", rest: nil)
-                default: owner?.end(id, "The server returned error \(status).")
+                // It goes on once someone is signed in again.
+                case 401: owner?.end(id, "Your sign-in has expired.", isInterrupted: true)
+                case let status? where JellyfinError.server(status, "").isPassing: owner?.brokeOff(id, "The server returned error \(status).", rest: nil)
+                case let status?: owner?.end(id, "The server returned error \(status).")
                 }
             }
         }
@@ -700,8 +962,23 @@ final class Downloads {
 
         nonisolated func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             guard let error else { return }
+            if let id = task.taskDescription, id.hasPrefix(Downloads.question) {
+                guard (error as? URLError)?.code != .cancelled else { return }
+                return MainActor.assumeIsolated { owner?.answered(String(id.dropFirst(Downloads.question.count)), task, nil) }
+            }
             let id = task.taskDescription ?? "", text = error.localizedDescription, rest = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
             MainActor.assumeIsolated { owner?.brokeOff(id, text, rest: rest) }
         }
     }
 }
+
+#if os(iOS)
+/// A little time to finish something after the app was left. The system closes an app that doesn't give it back before it's over,
+/// and with it everything else that was still going on.
+@MainActor
+private final class Moment {
+    private var id = UIBackgroundTaskIdentifier.invalid
+    init() { id = UIApplication.shared.beginBackgroundTask(withName: "Downloads") { [weak self] in MainActor.assumeIsolated { self?.end() } } }
+    func end() { if id != .invalid { UIApplication.shared.endBackgroundTask(id); id = .invalid } }
+}
+#endif
