@@ -99,8 +99,9 @@ struct Backdrop: View {
     private struct Seen: Equatable { let url: URL; let frame: CGSize; let isFullScreen, isAtRest: Bool }
 
     var body: some View {
-        if let client = model.client, let url = Artwork.behind(item, client: client), url != missing {
-            picture(url, client)
+        // On the Mac the page goes by the small one, so it stays when the whole one can't be had, and by the whole one when only the small one can't. On iOS `art` sees to that.
+        if let client = model.client, let whole = Artwork.behind(item, client: client), case let url = Platform.isMac && missing == nil ? Artwork.behindAtFirst(item, client: client) ?? whole : whole, url != missing {
+            picture(whole, client)
             .clipped()
             .task(id: Seen(url: url, frame: frame, isFullScreen: model.isFullScreen, isAtRest: isAtRest)) {
                 // A small one says just as well how bright it is, and is here sooner. The whole one says it when there's no small one, and on iOS `art` says when neither comes.

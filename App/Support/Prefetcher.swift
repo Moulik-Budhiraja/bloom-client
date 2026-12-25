@@ -176,7 +176,8 @@ final class Prefetcher {
     private func have<Value>(_ request: PageRequest<Value>, _ client: JellyfinClient) async -> Bool {
         guard !PageStore.shared.has(request.key) else { return true }
         if let saved: Value = await DiskCache.shared.read(request.key) { PageStore.shared.set(saved, request.key, date: .distantPast); return true }
-        guard let fresh = try? await request.fetch(client), self.client === client else { return false }
+        // One that was given up halfway has only a part of what's on the page.
+        guard let fresh = try? await request.fetch(client), !Task.isCancelled, self.client === client else { return false }
         PageStore.shared.set(fresh, request.key)
         await DiskCache.shared.write(fresh, request.key)
         return true
@@ -214,8 +215,8 @@ final class Prefetcher {
     func opening(_ item: Item) {
         guard let client, !isSaving, !isResting else { return }
         let full = page(item, client.userID)?.item ?? item
-        guard !Artwork.hasOnlyCover(full, client: client), let small = Artwork.behindAtFirst(full, client: client), ImageLoader.cached(small) != nil, let whole = Artwork.behind(full, client: client) else { return }
-        Task { await ImageLoader.shared.fetch([whole], .next) }
+        guard !Artwork.hasOnlyCover(full, client: client), let small = Artwork.behindAtFirst(full, client: client), let whole = Artwork.behind(full, client: client) else { return }
+        Task { if await ImageLoader.shared.has(small) { await ImageLoader.shared.fetch([whole], .next) } }
     }
 
     /// The picture that fills the window, ready to be shown.
