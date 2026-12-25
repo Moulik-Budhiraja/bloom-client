@@ -682,6 +682,8 @@ final class Downloads {
         running[entry.id] = nil
         reached[entry.id] = nil
         withoutHardware.remove(entry.id)
+        // What's there of one that broke off is a file of the system's, which only goes when a download of it is cancelled.
+        if isPartlyThere(entry), let data = try? Data(contentsOf: rest(of: entry)) { session.downloadTask(withResumeData: data).cancel() }
         // The folder itself is what a download that hasn't been looked up yet would name.
         for file in [entry.fileName, entry.fileName + ".rest"] + (entry.subtitles ?? [:]).values + [entry.picture].compactMap({ $0 }) where !entry.fileName.isEmpty { try? FileManager.default.removeItem(at: folder.appending(path: file)) }
         all.removeAll { $0.id == entry.id }
