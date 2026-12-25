@@ -33,8 +33,8 @@ final class OutsideTests: XCTestCase {
             if request.path.contains("/other/stream") { return .status(503) }
             if request.path.contains("/stream") { return isBroken.isSet ? .data(Data(repeating: 1, count: 300_000)) : .status(503) }
             if request.path.contains("/Images/") { return .status(404) }
-            let id = ["other", "endless"].first { request.path.hasSuffix($0) } ?? "film", length = id == "endless" ? "40000000000000000" : "400000000"
-            return .json(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie","RunTimeTicks":\#(length),"MediaSources":[{"Id":"\#(id)","Container":"mkv","Size":900000000,"RunTimeTicks":\#(length),"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":1280,"Height":720,"AverageFrameRate":24}]}]}"#)
+            let id = request.path.hasSuffix("other") ? "other" : "film"
+            return .json(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie","RunTimeTicks":400000000,"MediaSources":[{"Id":"\#(id)","Container":"mkv","Size":900000000,"RunTimeTicks":400000000,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":1280,"Height":720,"AverageFrameRate":24}]}]}"#)
         }
     }
 
@@ -257,16 +257,17 @@ final class OutsideTests: XCTestCase {
 
     /// One that can't be made doesn't stop the others, and doesn't make those a failure.
     func testOneThatCannotBeMadeIsLeftOut() async throws {
-        isBroken.isSet = true
         let (downloads, outside, system) = try await start(["film", "other"]), permission = Permission()
         system.given?(permission)
         leave(outside)
+        isBroken.isSet = true
         // The other one is only begun once the first is out of the way.
         let isNext = await eventually(within: 40) { [server] in server?.requests.contains { $0.path.contains("/other/stream") } == true }
         XCTAssertTrue(isNext)
         try await Task.sleep(for: .seconds(0.5))
         XCTAssertTrue(downloads.hasToConvert)
         XCTAssertEqual(downloads.converts?.item.id, "other", "the card says what it waits for")
+        XCTAssertNil(downloads.entries.first { $0.item.id == "film" }?.failed, "nobody looks, so it isn't a failure yet")
         XCTAssertNil(permission.ended)
         XCTAssertTrue(downloads.pauses.isEmpty)
         permission.takeBack?()
@@ -279,25 +280,25 @@ final class OutsideTests: XCTestCase {
 
     /// The phone runs out of space, or it's not known whether the film or the system is to blame. Nothing happens until the app is open.
     func testWhatIsTriedAgainOnTheScreen() async throws {
-        isBroken.isSet = true
         let (downloads, outside, system) = try await start(), permission = Permission()
         system.given?(permission)
         leave(outside)
+        isBroken.isSet = true
         let hasEnded = await eventually(within: 40) { permission.ended != nil }
         XCTAssertTrue(hasEnded)
         XCTAssertEqual(permission.ended, true)
         XCTAssertEqual(permission.subtitles.last, "Open Bloom to continue")
         XCTAssertEqual(downloads.overview?.waits, .app)
+        XCTAssertNil(downloads.entries.first?.failed)
         downloads.remove(item: "film")
     }
 
     /// One that failed earlier is still in the list, and another one is cancelled. The card said that the first had failed just now.
     func testACancelledOneSaysNothingAboutOthers() async throws {
+        isBroken.isSet = true
         let (downloads, _, system) = try await start(), client = try XCTUnwrap(downloads.client)
-        downloads.remove(item: "film")
-        downloads.add([Item(id: "endless", type: "Movie")], size: .sd, client: client)
-        let hasFailed = await eventually { downloads.entries.first?.failed != nil }
-        XCTAssertTrue(hasFailed, "there's no room for it")
+        let hasFailed = await eventually(within: 30) { downloads.entries.first?.failed != nil }
+        XCTAssertTrue(hasFailed)
         XCTAssertEqual(downloads.conversions?.hasFailed, true)
         downloads.add([Item(id: "other", type: "Movie")], size: .sd, client: client)
         let isGoing = await eventually { downloads.entries.last?.fileName.isEmpty == false }
@@ -308,7 +309,7 @@ final class OutsideTests: XCTestCase {
         XCTAssertEqual(permission.ended, true)
         XCTAssertEqual(Set(permission.titles), ["other"])
         XCTAssertFalse(permission.subtitles.contains("Couldn't be downloaded"))
-        downloads.remove(item: "endless")
+        downloads.remove(item: "film")
     }
 
     /// Only what really can't be done is a failure.
