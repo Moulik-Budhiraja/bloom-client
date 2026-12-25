@@ -149,27 +149,34 @@ function TextCaptions({ track, isSecond }: { track: Track; isSecond?: boolean })
 export const lift = () => (controls.isVisible.value ? Math.max(isTouchPlayer() ? 96 : 150, controls.tray.value ? controls.trayHeight.value + 24 : 0) : 0)
 const isTouchPlayer = () => document.documentElement.classList.contains('touch')
 
+type OwnPlayer = HTMLVideoElement & { webkitDisplayingFullscreen?: boolean }
+const isInOwnPlayer = () => !!(engine.video as OwnPlayer).webkitDisplayingFullscreen || playback.isSmall.peek()
+/** Whether an iPhone's own player or the small window has the picture now. */
+function useOwnPlayer() {
+  const [isOn, setOn] = useState(isInOwnPlayer)
+  useEffect(() => {
+    const look = () => setOn(isInOwnPlayer()), names = ['webkitbeginfullscreen', 'webkitendfullscreen'], stop = playback.isSmall.subscribe(look)
+    for (const name of names) engine.video.addEventListener(name, look)
+    return () => { stop(); for (const name of names) engine.video.removeEventListener(name, look) }
+  }, [])
+  return isOn
+}
+
 /** An iPhone's own player and the small window know nothing of this page, so they get the lines in their own way. */
 function useNativeCaptions(cues: Cue[]) {
+  const isOn = useOwnPlayer()
   useEffect(() => {
-    const video = engine.video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean }
+    const video = engine.video as OwnPlayer
     if (!cues.length || !('webkitDisplayingFullscreen' in video) || typeof VTTCue === 'undefined') return
     const list = [...video.textTracks].find((one) => one.label === 'Bloom') ?? video.addTextTrack('subtitles', 'Bloom')
-    const look = () => { list.mode = video.webkitDisplayingFullscreen || playback.isSmall.value ? 'showing' : 'hidden' }
-    list.mode = 'hidden'
+    list.mode = isInOwnPlayer() ? 'showing' : 'hidden'
     for (const one of cues) list.addCue(new VTTCue(one.start, one.end, one.text))
-    look()
-    video.addEventListener('webkitbeginfullscreen', look)
-    video.addEventListener('webkitendfullscreen', look)
-    const stop = playback.isSmall.subscribe(look)
-    return () => {
-      stop()
-      video.removeEventListener('webkitbeginfullscreen', look)
-      video.removeEventListener('webkitendfullscreen', look)
-      for (const one of [...list.cues ?? []]) list.removeCue(one)
-      list.mode = 'disabled'
-    }
+    return () => { for (const one of [...list.cues ?? []]) list.removeCue(one); list.mode = 'disabled' }
   }, [cues])
+  useEffect(() => {
+    const list = [...engine.video.textTracks].find((one) => one.label === 'Bloom')
+    if (list && cues.length) list.mode = isOn ? 'showing' : 'hidden'
+  }, [isOn, cues])
 }
 
 // MARK: Drawn
@@ -199,10 +206,10 @@ function DrawnCaptions({ track, kind, embedded, onReady, onFailure }: { track: T
   return null
 }
 
-/** The words alone are read out of the video's file in a moment, and stand in until the server has the whole file with its looks. */
+/** The words alone are read out of the video's file in a moment, and stand in until the server has the whole file with its looks. They're also all that an iPhone's own player can show. */
 function StyledCaptions({ track, onFailure }: { track: Track; onFailure: () => void }) {
-  const [isReady, setReady] = useState(false)
-  return <><DrawnCaptions track={track} kind="ass" onReady={() => setReady(true)} onFailure={onFailure} />{!isReady && track.file && <TextCaptions track={track} />}</>
+  const [isReady, setReady] = useState(false), isElsewhere = useOwnPlayer()
+  return <><DrawnCaptions track={track} kind="ass" onReady={() => setReady(true)} onFailure={onFailure} />{((!isReady && track.file) || isElsewhere) && <TextCaptions track={track} />}</>
 }
 
 function PictureCaptions({ track }: { track: Track }) {

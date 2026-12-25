@@ -7,6 +7,7 @@ import { client } from '../state/accounts'
 import { change, settings } from '../state/preferences'
 import { isIOS } from '../state/device'
 import { Engine } from './engine'
+import { STUCK } from './pulse'
 import { abilities, canDraw, deviceProfile } from './profile'
 import { build, shuffled as shuffle } from './queue'
 import { sync } from './syncplay'
@@ -81,7 +82,7 @@ const hasNext = computed(() => !!next.value || repeat.value === 'RepeatAll'), ha
 let session: string | null = null, original: QueueEntry[] = []
 let generation = 0, openedId: string | null = null, openedAt = 0
 let autoplayed = 0, hasReported = false, lastReport = 0, lastPosition = 0
-let fallback = 0, isRecovering = false, brokeOffAt: number | null = null
+let fallback = 0, wasReopened = false, isRecovering = false, brokeOffAt: number | null = null
 let skipped = new Set<string>()
 /** The tracks someone picked, carried over to the next episode. */
 let picked: { audio?: MediaStream; subtitle?: MediaStream; noSubtitles?: boolean } | null = null
@@ -162,7 +163,7 @@ async function load(at: number, { position: wanted, source: version, audio, subt
   if (!owner || !target) return
   const mine = ++generation, changes = at !== index.value || openedId !== target.Id || !source.value, isSong = isAudio(target)
   if (changes) engine.pause()
-  if (!keepsFallback) fallback = 0
+  if (!keepsFallback) { fallback = 0; wasReopened = false }
   batch(() => {
     index.value = at
     isPreparing.value = true
@@ -611,6 +612,9 @@ engine.on.small = (isOn) => {
   if (isActive.value && isFilm.value) showsPlayer.value = !isOn
 }
 
+/** Asks for the same thing again, just as it was. */
+const reopen = (place: number) => load(index.value, { position: isLive.value ? undefined : place, source: source.value?.Id, audio: audioIndex.value ?? undefined, subtitle: subtitleIndex.value ?? -1, keepsFallback: true })
+
 /** Asks the server for something easier, and then for the easiest there is, before giving up. */
 function recover(reason: string) {
   if (isRecovering || !isActive.value) return
@@ -621,7 +625,7 @@ function recover(reason: string) {
   fallback = method.value === 'DirectPlay' ? 1 : 2
   const place = Math.max(lastPosition, now())
   stopEncoding()
-  load(index.value, { position: isLive.value ? undefined : place, source: source.value?.Id, audio: audioIndex.value ?? undefined, subtitle: subtitleIndex.value ?? -1, keepsFallback: true })
+  reopen(place)
 }
 
 /** Whether it stopped well before the end. Lengths are often a little off, so the last stretch counts as the end. */
@@ -636,7 +640,7 @@ function finished() {
     // The browser gives up on a server that stays away and calls it the end. It mustn't count as watched.
     if (brokeOffAt == null || reached >= brokeOffAt + 30) {
       brokeOffAt = reached
-      load(index.value, { position: Math.max(0, reached - 2), source: source.value?.Id, audio: audioIndex.value ?? undefined, subtitle: subtitleIndex.value ?? -1, keepsFallback: true })
+      reopen(Math.max(0, reached - 2))
       return
     }
     // Songs with a wrong length are common, and the next one can play.
@@ -668,8 +672,12 @@ function startBeating() { clearInterval(beat); beat = window.setInterval(tick, 2
 
 function tick() {
   if (!isActive.value) return
-  // A server that can't convert something may only ever answer with errors, which the player keeps trying to get past.
-  if (isPreparing.value && !error.value && openedAt && openedId === item.value?.Id && Date.now() - openedAt > 75_000) { openedAt = 0; recover("The server didn't send anything to play.") }
+  if (isPreparing.value && !error.value && openedAt && openedId === item.value?.Id) {
+    const waited = Date.now() - openedAt
+    if (waited > STUCK && method.value === 'DirectStream' && !wasReopened) { wasReopened = true; openedAt = 0; stopEncoding(); return void reopen(lastPosition) }
+    // A server that can't convert something may only ever answer with errors, which the player keeps trying to get past.
+    if (waited > 75_000) { openedAt = 0; recover("The server didn't send anything to play.") }
+  }
   const time = now()
   if (openedId === item.value?.Id && !engine.element.seeking && !engine.isEnded && time > 0) lastPosition = time
   batch(() => {
@@ -680,6 +688,7 @@ function tick() {
     if (isLive.value && Date.now() - minute.value > 15_000) { minute.value = Date.now(); if ((date(program.value?.EndDate)?.getTime() ?? Infinity) < Date.now()) refreshProgram() }
   })
   if (isPreparing.value) return
+  if (engine.watch() && !error.value) { stopEncoding(); return void reopen(Math.max(lastPosition, time)) }
   if (!engine.isPaused && hasReported && Date.now() - lastReport >= 10_000) report()
   if (engine.isPaused || sync.isActive.value) return
   const passing = segments.value.find((one) => time >= start(one) && time < end(one) - 1 && !skipped.has(one.Id ?? '') && settings.value.segmentActions[one.Type ?? ''] === 'skip')
