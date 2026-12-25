@@ -13,9 +13,10 @@ struct DownloadWidget: Widget {
                 .widgetURL(DownloadStatus.link)
         } dynamicIsland: { context in
             let state = context.state, isLate = state.isLate(isOld: context.isStale)
+            // The system cuts off what's in the round corners.
             return DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) { Thumbnail(state: state, width: 92, height: 52, radius: 8).padding(.leading, 4) }
-                DynamicIslandExpandedRegion(.trailing) { TimeLeft(state: state, isLate: isLate).frame(height: 52).padding(.trailing, 4) }
+                DynamicIslandExpandedRegion(.leading) { Thumbnail(state: state, width: 92, height: 52, radius: 8).padding(.leading, 8).padding(.top, 2) }
+                DynamicIslandExpandedRegion(.trailing) { TimeLeft(state: state, isLate: isLate).frame(height: 52).padding(.trailing, 8).padding(.top, 2) }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 0) {
                         Text(state.title).font(text(17, .semibold)).foregroundStyle(ink)
@@ -24,7 +25,7 @@ struct DownloadWidget: Widget {
                     }
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 8)
                     .padding(.bottom, 4)
                     .accessibilityElement(children: .combine)
                 }
