@@ -1,6 +1,4 @@
 // The bar at the top, the places at the foot of a phone, and the menus under the icons.
-import { signal } from '@preact/signals'
-import type { ComponentChildren } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import type { RemoteSession, SyncGroup } from '../api/types'
 import { playback } from '../player/playback'
@@ -119,22 +117,19 @@ function SelectionLine() {
   )
 }
 
-/** Leaves the bar where it is and puts something else in its right half, such as a page's own controls. */
-export const barExtra = signal<ComponentChildren>(null)
-
 export function TopBar() {
   const isSelecting = selection.value.length > 0, immersive = isImmersive.value && !isSelecting, compact = isCompact.value, now = route.value
   if (now.page === 'playing' && !isSelecting) return null
   // On a phone the libraries and favourites are one place, with the other ones beside it.
   const isPlace = !showsBack.value && now.page !== 'home' && now.page !== 'search'
-  const title = now.page === 'home' ? 'Home' : null
+  const title = now.page === 'home' ? 'Home' : now.page === 'settings' ? 'Settings' : null
   return (
     <header class={`top ${immersive && hasBrightArt.value ? 'bright' : ''}`}>
       <div class="glass" style={{ opacity: immersive ? 0 : isSelecting && isImmersive.value ? 1 : glass.value }} />
       <div class="bar">
         {showsBack.value && !(isSelecting && compact) && <IconButton icon="back" label="Back" size={26} box={compact ? 44 : 40} class="leave" onClick={() => back()} />}
         {isSelecting ? <SelectionLine /> : immersive ? null : compact
-          ? <>{isPlace ? <Places hasHome={false} /> : title && <h1 class="place-title">{title}</h1>}{now.page === 'home' && <BarIcons showsSearch={false} />}</>
+          ? <>{isPlace ? <Places hasHome={false} /> : title && <h1 class={`place-title ${showsBack.value ? 'deeper' : ''}`}>{title}</h1>}{now.page === 'home' && <BarIcons showsSearch={false} />}</>
           : <><Places hasHome /><BarIcons /></>}
       </div>
     </header>

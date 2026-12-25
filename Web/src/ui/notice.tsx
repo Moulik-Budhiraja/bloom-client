@@ -3,6 +3,7 @@ import { playback } from '../player/playback'
 import { dismissNotice, isImmersive, notice, type Notice } from '../state/app'
 import { Field, TextOption } from './pieces'
 import { showsFooter } from './bar'
+import { isCompact } from './metrics'
 
 /** What the app has to say, at the foot of the window. */
 export function NoticeLine() {
@@ -14,7 +15,7 @@ function Line({ notice: { text, answers, placeholder, submit, isSecret } }: { no
   const [value, setValue] = useState('')
   const finish = () => { const words = value.trim(); if (!words) return; dismissNotice(); submit?.(words) }
   return (
-    <div class={`notice ${playback.showsPlayer.value ? 'playing' : isImmersive.value ? 'immersive' : ''} ${showsFooter() ? 'over-bar' : ''}`} role={answers.length || placeholder ? 'dialog' : 'status'} aria-label={text}>
+    <div class={`notice ${playback.showsPlayer.value ? 'playing' : isImmersive.value ? 'immersive' : ''} ${showsFooter() || (isCompact.value && !isImmersive.value) ? 'over-bar' : ''}`} role={answers.length || placeholder ? 'dialog' : 'status'} aria-label={text}>
       <div>
         <span>{text}</span>
         {placeholder && <form style={{ display: 'contents' }} onSubmit={(event) => { event.preventDefault(); finish() }}><Field value={value} onInput={setValue} placeholder={placeholder} isSecret={isSecret} isFocused /></form>}

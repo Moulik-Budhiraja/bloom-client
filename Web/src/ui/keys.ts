@@ -38,4 +38,8 @@ function press(event: KeyboardEvent): boolean {
     default: return false
   }
 }
-export function startKeys() { addEventListener('keydown', (event) => { if (!event.defaultPrevented && press(event)) event.preventDefault() }) }
+export function startKeys() {
+  addEventListener('keydown', (event) => { if (!event.defaultPrevented && press(event)) event.preventDefault() })
+  // A button that was clicked keeps the keyboard, and the next key would then light it up or press it again.
+  addEventListener('click', (event) => { const on = document.activeElement; if (event.detail > 0 && on instanceof HTMLElement && on !== document.body && on.matches('button, a, [role=slider]') && event.target instanceof Node && on.contains(event.target)) on.blur() })
+}

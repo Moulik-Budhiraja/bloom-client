@@ -17,9 +17,10 @@ import { page, pages, pageTitle, type Page } from './state/router'
 import { title } from './api/item'
 import { TabBar, TopBar, useFooter } from './ui/bar'
 import { later } from './ui/later'
-import { MenuLayer } from './ui/menu'
+import { closeMenu, MenuLayer } from './ui/menu'
 import { isCompact } from './ui/metrics'
 import { NoticeLine } from './ui/notice'
+import { usePresence } from './ui/pieces'
 import { PlaceContext } from './ui/scroll'
 
 const SettingsPage = later(() => import('./pages/settings').then((one) => one.SettingsPage))
@@ -73,24 +74,33 @@ function Pages() {
   return <>{[...all, ...(leaving ? [leaving] : [])].map((one) => <PageLayer key={one.key} page={one} motion={one === leaving ? 'leaving' : one.key === arriving ? 'arriving' : ''} />)}</>
 }
 
+/** Fades out when a video is closed. */
+function Player() {
+  const isOn = playback.isActive.value && !playback.isAudio.value, { isThere } = usePresence(isOn, 250)
+  return isThere ? <div class={isOn ? '' : 'player leaving'}>{isOn && <PlayerView />}</div> : null
+}
+
 export function App() {
   useFooter()
   useSignalEffect(() => {
     const now = playback.item.value, name = playback.showsPlayer.value && now ? title(now) : current.value ? pageTitle.value : ''
     document.title = name ? `${name} · Bloom` : 'Bloom'
   })
-  const isIn = !!client.value, hasMusic = playback.isActive.value && playback.isAudio.value
-  if (!isIn) return <>{locked.value ? <PasscodePage key={locked.value.userId} /> : <SignInPage />}<NoticeLine /><MenuLayer /></>
+  useSignalEffect(() => { if (isCovered.value) closeMenu() })
+  if (!client.value) return <>{locked.value ? <PasscodePage key={locked.value.userId} /> : <SignInPage />}<NoticeLine /><MenuLayer /></>
   return (
     <div class="fill" key={current.value?.userId}>
       <Pages />
-      <TopBar />
-      {isCompact.value && <TabBar />}
-      <PlayingBar />
+      {/* A film that someone else starts can cover all this at any time, and it must not keep the keyboard then. */}
+      <div class="bars" inert={isCovered.value}>
+        <TopBar />
+        {isCompact.value && <TabBar />}
+        <PlayingBar />
+      </div>
       {photo.value && <PhotoViewer />}
       {book.value && <BookViewer key={book.value.Id} />}
       {trailer.value && <TrailerViewer />}
-      {playback.isActive.value && !hasMusic && <PlayerView />}
+      <Player />
       <NoticeLine />
       <MenuLayer />
     </div>

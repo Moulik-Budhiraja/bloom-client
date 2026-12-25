@@ -18,6 +18,7 @@ import { Backdrop } from '../ui/backdrop'
 import type { CardProps } from '../ui/card'
 import { frostAt } from '../ui/frost'
 import { Icon } from '../ui/icons'
+import { plain } from '../ui/long-text'
 import { cardWidth, metrics } from '../ui/metrics'
 import { useArt } from '../ui/picture'
 import { EmptyMessage, FadingLine, IconButton, SolidButton, TextOption } from '../ui/pieces'
@@ -81,8 +82,6 @@ function About({ item }: { item: Item }) {
   if (!tagline && !item.Overview) return <div class="about" />
   return <div class="about">{tagline && <p class="tagline">{tagline}</p>}{item.Overview && <p class="selectable">{plain(item.Overview)}</p>}</div>
 }
-/** Some sources write their descriptions in HTML. */
-const plain = (text: string) => (/[<&]/.test(text) ? new DOMParser().parseFromString(text.replace(/<br\s*\/?>/gi, '\n'), 'text/html').body.textContent ?? text : text)
 
 // MARK: The first screen
 

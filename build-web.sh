@@ -1,0 +1,10 @@
+#!/bin/zsh
+# Builds the web version into build/web, or checks its types and runs its tests with `./build-web.sh test`.
+# It's built outside Documents, which macOS doesn't let its compiler read without asking.
+set -e
+cd ${0:A:h}
+build=~/Library/Caches/Bloom-web
+mkdir -p $build
+rsync -a --delete --exclude node_modules --exclude build Web/ $build
+(cd $build && npm ci --silent --no-fund --no-audit && if [[ $1 == test ]]; then npm run --silent check && npm test --silent; else npm run --silent build; fi)
+[[ $1 == test ]] || rsync -a --delete $build/build/web/ build/web

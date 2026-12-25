@@ -1,7 +1,7 @@
 // Plays a queue of videos or music, and keeps the server informed.
 import { batch, computed, effect, signal } from '@preact/signals'
 import type { Client } from '../api/client'
-import { audioOf, date, isAudio, isChannel, isVideo, resumePosition, runtime, subtitlesOf } from '../api/item'
+import { audioOf, date, isAudio, isChannel, isVideo, resumePosition, runtime, subtitlesOf, videoOf } from '../api/item'
 import { TICKS, type Chapter, type Item, type Lyrics, type MediaSource, type MediaStream, type PlaybackInfo, type Segment } from '../api/types'
 import { client } from '../state/accounts'
 import { change, settings } from '../state/preferences'
@@ -204,7 +204,7 @@ async function load(at: number, { position: wanted, source: version, audio, subt
     // Asked how to play a file, the server names the first sound the browser can play, whatever its language. The item itself has the right one.
     const itself = full?.MediaSources?.find((one) => one.Id === found!.Id) ?? found
     const tracks = chooseTracks(found, itself, audio, subtitle)
-    const drawn = subtitlesOf(found).find((one) => one.Index === tracks.subtitle), mustBurn = !!drawn && (!canDraw(drawn.Codec) || settings.value.burnInSubtitles)
+    const drawn = subtitlesOf(found).find((one) => one.Index === tracks.subtitle), mustBurn = !!drawn && !isDrawn(found, drawn)
     // A subtitle nobody chose isn't worth making the server draw it into every picture.
     if (mustBurn && subtitle == null && !picked?.subtitle && !settings.value.burnInSubtitles) tracks.subtitle = null
     const burns = mustBurn && tracks.subtitle != null
@@ -244,6 +244,9 @@ async function load(at: number, { position: wanted, source: version, audio, subt
 }
 /** Whether the subtitles are part of the picture. */
 let burnt = false
+/** Those that turned out to be more than this browser can draw. */
+const undrawable = new Set<string>()
+const isDrawn = (from: MediaSource, stream: MediaStream) => canDraw(stream.Codec) && !settings.value.burnInSubtitles && !undrawable.has(`${from.Id}/${stream.Index}`)
 
 function ask(owner: Client, target: Item, { version, from, audio, subtitle }: { version?: string; from: number; audio?: number; subtitle?: number }): Promise<PlaybackInfo> {
   const { musicBitrate, homeBitrate, awayBitrate, audioChannels, burnInSubtitles } = settings.value
@@ -267,7 +270,13 @@ function streamOf(owner: Client, target: Item, found: MediaSource, id?: string):
   let url = found.TranscodingUrl
   // For live channels the server forgets that a copy of the video was no use.
   if (fallback > 1 && !/AllowVideoStreamCopy/i.test(url)) url += '&AllowVideoStreamCopy=false'
-  return { url, how: found.SupportsDirectStream && fallback < 2 ? 'DirectStream' : 'Transcode' }
+  return { url, how: copiesVideo(url) && fallback < 2 ? 'DirectStream' : 'Transcode' }
+}
+
+/** Whether the picture stays as it is, and only what's around it or the sound is made anew. The server writes its reasons into the address. */
+export function copiesVideo(url: string) {
+  const reasons = new URLSearchParams(url.split('?')[1]).get('TranscodeReasons')?.split(',') ?? []
+  return !reasons.some((one) => one !== 'VideoCodecTagNotSupported' && /Video|Bitrate(?!NotSupported)|Subtitle|RefFrames|DirectPlayError/.test(one))
 }
 
 const describe = (code: string) => ({
@@ -315,9 +324,18 @@ function selectSubtitle(at: number | null) {
   if (at === subtitleIndex.value || !source.value) return
   const chosen = subtitlesOf(source.value).find((one) => one.Index === at)
   subtitleIndex.value = at
+  if (secondSubtitleIndex.value === at) secondSubtitleIndex.value = null
   picked = { ...picked, subtitle: chosen, noSubtitles: at == null }
   // Those that are part of the picture need a new one, to come and to go.
-  if (burnt || (chosen && (!canDraw(chosen.Codec) || settings.value.burnInSubtitles))) reload(); else report()
+  if (burnt || (chosen && !isDrawn(source.value, chosen))) reload(); else report()
+}
+
+/** Has the server draw the subtitles into the video, because they couldn't be drawn here. */
+function burnSubtitle() {
+  if (subtitleIndex.value == null || !source.value || burnt) return
+  undrawable.add(`${source.value.Id}/${subtitleIndex.value}`)
+  picked = { ...picked, subtitle: subtitlesOf(source.value).find((one) => one.Index === subtitleIndex.value) }
+  reload()
 }
 
 /** Reads the item's streams again after subtitles were added on the server. Says whether there was a new one to show. */
@@ -409,6 +427,13 @@ function applySeek(target: number) {
   engine.seek(target)
 }
 const skip = (seconds: number) => seek(now() + seconds)
+/** One picture forward or back, and stays there. */
+function step(direction: 1 | -1) {
+  if (isLive.value || !isFilm.value) return
+  if (!isPaused.value) pause()
+  const picture = videoOf(source.value ?? undefined)
+  applySeek(Math.min(duration.value, Math.max(0, now() + direction / (picture?.RealFrameRate || picture?.AverageFrameRate || 24))))
+}
 
 function goNext() {
   if (sync.isActive.value) return sync.requestNext()
@@ -419,6 +444,8 @@ function previous() {
   if (sync.isActive.value) return sync.requestPrevious()
   if ((now() > 5 && !isLive.value) || index.value === 0) seek(0); else advance(index.value - 1)
 }
+/** The button always goes to the one before. Keys and headphones go to the start first. */
+function goPrevious() { if (sync.isActive.value) sync.requestPrevious(); else if (index.value > 0) { engine.unlock(); advance(index.value - 1) } else seek(0) }
 function jump(key: number) { const at = queue.value.findIndex((one) => one.key === key); if (at >= 0) { engine.unlock(); advance(at) } }
 
 function advance(to: number, isAutomatic = false) {
@@ -732,7 +759,8 @@ const canFillScreen = () => !!document.documentElement.requestFullscreen
 const isFullScreen = signal(false)
 function goFullScreen(isOn: boolean) {
   if (canFillScreen()) (isOn ? document.documentElement.requestFullscreen({ navigationUI: 'hide' }) : document.fullscreenElement ? document.exitFullscreen() : Promise.resolve()).catch(() => {})
-  else if (isOn) (engine.video as any).webkitEnterFullscreen?.()
+  // An iPhone only takes a video that has begun to load, and says so with an error.
+  else if (isOn) try { (engine.video as any).webkitEnterFullscreen?.() } catch { /* It stays in the page. */ }
 }
 const toggleFullScreen = () => goFullScreen(!isFullScreen.value)
 
@@ -771,8 +799,8 @@ export const playback = {
   isActive, isAudio: isMusic, isVideo: isFilm, isLive, program, programProgress, next: goNext, nextEntry: next, hasNext, hasPrevious,
   /** Between choosing something and seeing it, and whenever it runs dry. */
   isBuffering: computed(() => isPreparing.value || isWaiting.value),
-  now, play, playList, playNext, addToQueue, remove, move, jump, clearUpcoming, updateQueue, replaceQueue, load, reload, stop, leave, pause, resume, toggle, applyPause: () => engine.pause(), applyPlay, applySeek, seek, skip, previous, nextChapter, previousChapter,
-  skipSegment, setSpeed, rush, setVolume, setMuted, setRepeat, cycleRepeat, toggleShuffle, setBitrate, setSleepTimer, keepWatching, selectAudio, selectSubtitle, setAudioDelay, refreshStreams, applySound,
+  now, play, playList, playNext, addToQueue, remove, move, jump, clearUpcoming, updateQueue, replaceQueue, load, reload, stop, leave, pause, resume, toggle, applyPause: () => engine.pause(), applyPlay, applySeek, seek, skip, step, previous, goPrevious, nextChapter, previousChapter,
+  skipSegment, setSpeed, rush, setVolume, setMuted, setRepeat, cycleRepeat, toggleShuffle, setBitrate, setSleepTimer, keepWatching, selectAudio, selectSubtitle, burnSubtitle, setAudioDelay, refreshStreams, applySound,
   setSubtitleDelay: (seconds: number) => { subtitleDelay.value = Math.round(seconds * 10) / 10 },
   isBurnt: () => burnt,
   goFullScreen, toggleFullScreen, canFillScreen, canBeSmall, toggleSmall,

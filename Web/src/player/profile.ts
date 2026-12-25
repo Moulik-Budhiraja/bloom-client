@@ -72,6 +72,8 @@ export function deviceProfile(can: Abilities, bitrate: number, { hdr, maxHeight,
     ],
     TranscodingProfiles: [
       { Type: 'Video', Container: 'mp4', VideoCodec: streamed, AudioCodec: can.audio.filter((codec) => codec !== 'alac').join(), Protocol: 'hls', Context: 'Streaming', MaxAudioChannels: String(channels), MinSegments: 1, BreakOnNonKeyFrames: false },
+      // Live TV only comes in this one.
+      { Type: 'Video', Container: 'ts', VideoCodec: 'h264', AudioCodec: ['aac', 'mp3', ...can.audio.filter((codec) => /^e?ac3$/.test(codec))].join(), Protocol: 'hls', Context: 'Streaming', MaxAudioChannels: String(channels), MinSegments: 1, BreakOnNonKeyFrames: false },
       { Type: 'Audio', Container: 'mp4', AudioCodec: 'aac', Protocol: 'hls', Context: 'Streaming', MaxAudioChannels: '2', MinSegments: 1, BreakOnNonKeyFrames: false },
     ],
     ContainerProfiles: [],
