@@ -267,7 +267,8 @@ final class Prefetcher {
             add("library/" + library.id, .places) { [weak self] in
                 guard let self, let model = self.model, let client = self.client, let account = model.accounts.current?.id else { return }
                 let options = model.preferences.libraryOptions(library.id, account: account) ?? LibraryOptions.usual(for: library)
-                let list = LibraryQuery(library: library, options: options)
+                let tab = model.preferences.lastTab[account + "/" + library.id].flatMap(LibraryQuery.MusicTab.init) ?? .albums
+                let list = LibraryQuery(library: library, options: options, tab: tab)
                 if PageStore.shared.value(list.key(client), as: ItemsResult.self) == nil {
                     guard let first = try? await list.fetch(client, 0, PagedItems.size), self.client === client else { return }
                     PageStore.shared.set(first, list.key(client))

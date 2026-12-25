@@ -174,6 +174,7 @@ struct LibraryPage: View {
 
     private struct Key: Hashable { var id: String; var options: String; var tab: String; var revision: Int; var ready: Bool }
     private var account: String { model.accounts.current?.id ?? "" }
+    private var tabKey: String { account + "/" + library.id }
     private var loadKey: Key { Key(id: library.id, options: "\(options.query.sorted { $0.key < $1.key })", tab: tab.rawValue, revision: model.revision, ready: isReady) }
 
     var body: some View {
@@ -194,6 +195,7 @@ struct LibraryPage: View {
                 .padding(.top, metrics.bar).padding(.bottom, metrics.isCompact ? model.footerHeight : 0)
             }
         }
+        .onAppear { if isMusic { tab = model.preferences.lastTab[tabKey].flatMap(MusicTab.init) ?? tab } }
         .task(id: library.id) {
             options = model.preferences.libraryOptions(key ?? library.id, account: account) ?? .usual(for: library)
             showNewest()
@@ -203,7 +205,11 @@ struct LibraryPage: View {
         .onChange(of: model.newestFirst) { if isReady { showNewest() } }
         .task(id: loadKey) { await load() }
         .onChange(of: options) { _, new in if isReady, new != passing { model.preferences.setLibraryOptions(new, key ?? library.id, account: account) } }
-        .onChange(of: tab) { _, _ in Task { await loadFilters() } }
+        .onChange(of: tab) { _, new in
+            guard isReady else { return }
+            model.preferences.lastTab[tabKey] = new.rawValue
+            Task { await loadFilters() }
+        }
     }
 
     private func showNewest() {

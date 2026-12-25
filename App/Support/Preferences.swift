@@ -50,6 +50,8 @@ struct Settings: Codable, Equatable {
     var hiddenLibraries: [String] = []
     /// The library each account looked at last.
     var lastLibrary: [String: String] = [:]
+    /// The part of the music library and of live TV that was open last, such as the artists or the guide.
+    var lastTab: [String: String] = [:]
 
     // Playback
     var homeBitrate = 0
@@ -111,7 +113,7 @@ struct Settings: Codable, Equatable {
         read(.showBackdropMusic, &showBackdropMusic); read(.backdropMusicVolume, &backdropMusicVolume)
         read(.cardSize, &cardSize); read(.textSize, &textSize); read(.showsNames, &showsNames); read(.showsWatchedMarks, &showsWatchedMarks); read(.showsLogos, &showsLogos)
         read(.controlsSeconds, &controlsSeconds); read(.slidesLevels, &slidesLevels); read(.holdSpeed, &holdSpeed); read(.subtitleOpacity, &subtitleOpacity)
-        read(.homeSections, &homeSections); read(.nextUpDays, &nextUpDays); read(.nextUpRewatching, &nextUpRewatching); read(.hiddenLibraries, &hiddenLibraries); read(.lastLibrary, &lastLibrary)
+        read(.homeSections, &homeSections); read(.nextUpDays, &nextUpDays); read(.nextUpRewatching, &nextUpRewatching); read(.hiddenLibraries, &hiddenLibraries); read(.lastLibrary, &lastLibrary); read(.lastTab, &lastTab)
         read(.homeBitrate, &homeBitrate); read(.awayBitrate, &awayBitrate); read(.musicBitrate, &musicBitrate); read(.maxHeight, &maxHeight)
         read(.hdr, &hdr); read(.renderer, &renderer); read(.hardwareDecoding, &hardwareDecoding)
         read(.playNext, &playNext); read(.stillWatchingAfter, &stillWatchingAfter); read(.cinemaMode, &cinemaMode); read(.openFullScreen, &openFullScreen)
