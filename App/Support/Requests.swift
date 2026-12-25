@@ -70,11 +70,14 @@ struct SeasonChoice: Identifiable, Equatable {
     init?(_ item: Item, _ details: SeerrDetails, withSpecials: Bool) {
         guard let title = item.titleID else { return nil }
         let there = Dictionary((details.mediaInfo?.seasons ?? []).map { ($0.seasonNumber ?? -1, $0.status ?? 1) }) { max($0, $1) }
-        let asked = Set((details.mediaInfo?.requests ?? []).filter { [1, 2].contains($0.status ?? 0) }.flatMap(\.seasonNumbers))
-        let today = isoString(.now).prefix(10)
+        let requests = details.mediaInfo?.requests ?? []
+        let asked = Set(requests.filter { [1, 2].contains($0.status ?? 0) }.flatMap(\.seasonNumbers))
+        // Seerr doesn't take a season again while the request for it that failed is still there.
+        let failed = Set(requests.filter { $0.status == 4 }.flatMap(\.seasonNumbers))
+        let today = dayString()
         seasons = details.seasons(withSpecials: withSpecials).map { season in
             let number = season.seasonNumber ?? 0, status = there[number] ?? 1
-            let state = status == 5 ? "In your library" : asked.contains(number) || status == 2 || status == 3 ? "Requested" : nil
+            let state = status == 5 ? "In your library" : asked.contains(number) || status == 2 || status == 3 ? "Requested" : failed.contains(number) ? "The request failed" : nil
             return Season(number: number, name: season.name.flatMap { $0.isEmpty ? nil : $0 } ?? (number == 0 ? "Specials" : "Season \(number)"), episodes: season.episodeCount ?? 0, state: state, isOut: season.airDate.map { !$0.isEmpty && $0 <= today } ?? false)
         }
         guard !seasons.isEmpty else { return nil }
@@ -116,6 +119,10 @@ final class Requests {
     private(set) var finished: [SeerrRequest] = []
     private(set) var failed: [SeerrRequest] = []
     private(set) var hasLoaded = false
+    /// Why the requests couldn't be fetched the last time.
+    private(set) var trouble: String?
+    /// Whether Seerr answered when it was last asked. It can be out of reach while Jellyfin isn't, and then nothing should wait for it.
+    private(set) var isReached = false
     /// Names and covers of what was asked for, which the requests themselves don't have.
     private(set) var known: [TitleID: Item] = [:]
     /// Set while someone picks the seasons they want.
@@ -141,6 +148,8 @@ final class Requests {
     @ObservationIgnored private var isLookedAt = false
     /// Whether anyone wants recommendations yet. They take a lot of asking, so it doesn't happen while the app starts.
     @ObservationIgnored private var isWanted = false
+    /// Whether the server has said what's in the library, even if that's nothing.
+    @ObservationIgnored private var knowsLibrary = false
     /// Whether everything that can be recommended is there, even if that's nothing.
     private(set) var hasGathered = false
     /// Where to look on the same machine as Jellyfin.
@@ -180,6 +189,7 @@ final class Requests {
             recommending?.cancel()
             suggested = []; rows = []; fresh = nil
             hasLoaded = false; hasGathered = false
+            trouble = nil; isReached = false; knowsLibrary = false
             refreshed = .distantPast
             Task { [recommender] in await recommender.use(account: account?.id ?? "") }
             // The way it was last time, so that nothing has to wait for the network.
@@ -235,7 +245,18 @@ final class Requests {
             return
         }
         // One that's known and can't be reached now stays, with what was last seen of it.
-        if connection == .on { return }
+        if connection == .on { isReached = false; return }
+        if known.isEmpty {
+            // Another device may have found it, but where is only just being fetched from the server.
+            for _ in 0 ..< 30 where wishes.isRefreshing && wishes.value.addresses.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+            let told = wishes.value.addresses.compactMap { URL(string: $0) }
+            if !Task.isCancelled, let (about, url) = try? await Discovery.first(of: told, ask: { try await SeerrClient(base: $0, timeout: 8).about() }) {
+                try? await enter(url, about)
+                if !Task.isCancelled, connection == .looking { connection = .none }
+                return
+            }
+        }
+        guard !Task.isCancelled else { return }
         let further = known.isEmpty ? try? await Discovery.first(of: possible) { try await SeerrClient(base: $0, timeout: 8).about() } : nil
         if !Task.isCancelled { connection = further.map { .suggested($0.url) } ?? .none }
     }
@@ -250,15 +271,26 @@ final class Requests {
         let isLocal = host?.host().map { !$0.contains(".") || $0.hasSuffix(".local") || $0.range(of: #"^[\d.]+$"#, options: .regularExpression) != nil } ?? true
         let options = hasScheme ? [typed] + (host?.port == nil && isLocal ? [typed + ":\(port)"] : [])
             : isLocal ? (host?.port == nil ? ["http://\(typed):\(port)"] : []) + ["http://" + typed, "https://" + typed] : ["https://" + typed, "http://" + typed]
+        let id = account?.id
         connecting?.cancel()
-        let (about, url) = try await Discovery.first(of: options.compactMap { URL(string: $0) }) { try await SeerrClient(base: $0, timeout: 10).about() }
-        saved.isOff = nil
-        try await enter(url, about)
+        do {
+            let (about, url) = try await Discovery.first(of: options.compactMap { URL(string: $0) }) { try await SeerrClient(base: $0, timeout: 10).about() }
+            // Whoever is here by now didn't ask for this.
+            guard account?.id == id else { throw CancellationError() }
+            saved.isOff = nil
+            try await enter(url, about)
+        } catch {
+            // The search that was stopped for this one may still find it.
+            if account?.id == id, connection == .looking { connect() }
+            throw error
+        }
     }
 
     func connect(to url: URL, name: String, password: String) async throws {
+        let id = account?.id
         let client = SeerrClient(base: url), about = try await client.about()
         let user = try await client.signIn(name: name, password: password)
+        guard account?.id == id else { throw CancellationError() }
         write(client.cookies)
         settle(make(url, client.cookies), url, about, user)
     }
@@ -292,6 +324,7 @@ final class Requests {
         self.about = about
         self.user = user
         connection = .on
+        isReached = true; trouble = nil
         // The address in use first, then the one for outside, then whatever worked before.
         let outside = about.applicationUrl.flatMap { URL(string: $0) }.flatMap { $0.host() == nil ? nil : $0 }
         var all = [url]
@@ -310,13 +343,17 @@ final class Requests {
     func disconnect() {
         connecting?.cancel()
         let old = client
-        Task { await old?.signOut() }
+        Task { [recommender] in
+            await recommender.stop()
+            await old?.signOut()
+        }
         write(nil)
         saved = Saved(isOff: true)
         client = nil; user = nil; about = nil
         standings = [:]; open = []; finished = []; failed = []
         rows = []; fresh = nil
         hasLoaded = false; hasGathered = false
+        trouble = nil; isReached = false
         connection = last
     }
 
@@ -329,10 +366,12 @@ final class Requests {
 
     private func make(_ url: URL, _ cookies: [String: String]) -> SeerrClient {
         SeerrClient(base: url, cookies: cookies) { [weak self] in
-            guard let jellyfin = await self?.jellyfin else { throw SeerrError.signedOut }
+            // Someone who has just disconnected doesn't want to be signed in again by what was still under way.
+            guard let self, await self.isOn, let jellyfin = await self.jellyfin else { throw SeerrError.signedOut }
             let fresh = SeerrClient(base: url)
             _ = try await fresh.signIn(through: jellyfin)
-            await self?.write(fresh.cookies)
+            guard await self.isOn else { throw SeerrError.signedOut }
+            await self.write(fresh.cookies)
             return fresh.cookies
         }
     }
@@ -345,8 +384,13 @@ final class Requests {
         let request = PageRequest.titles(user: jellyfin.userID), titles = Loaded<[Item]>(request.key)
         if catalog.isEmpty { await titles.recall(request.key); if let items = titles.value, self.jellyfin === jellyfin { await use(items) } }
         await titles.load(request, from: jellyfin)
-        if let items = titles.value, self.jellyfin === jellyfin, items != catalog { await use(items) }
+        guard let items = titles.value, self.jellyfin === jellyfin else { return }
+        if titles.failure == nil { knowsLibrary = true }
+        if items != catalog { await use(items) }
     }
+
+    /// Titles came or went, so what's here has to be asked for again. Not before anyone needed it, though.
+    func libraryChanged() async { if !catalog.isEmpty { await loadLibrary() } }
 
     func use(_ items: [Item]) async {
         catalog = items
@@ -417,11 +461,16 @@ final class Requests {
             async let missing = client.requests(.unavailable, count: 60)
             async let done = all ? client.requests(.available, count: 40) : nil
             async let broken = all ? client.requests(.failed, count: 20) : nil
-            let (new, ready, bad) = try await (missing, done, broken)
+            let (new, ready, some) = try await (missing, done, broken)
             guard self.client === client else { return }
+            var bad = some, gone = Set(open.compactMap(\.titleID)).subtracting(new.compactMap(\.titleID))
+            // What's gone from the list has arrived or has failed.
+            if bad == nil, !gone.isEmpty { bad = try await client.requests(.failed, count: 20) }
+            guard self.client === client else { return }
+            gone.subtract((bad ?? []).compactMap(\.titleID))
             refreshed = .now
+            isReached = true; trouble = nil
             defer { keep() }
-            let before = Set(open.compactMap(\.titleID)), gone = before.subtracting(new.compactMap(\.titleID))
             withAnimation(Motion.arrive) {
                 if open != new { open = new }
                 if let ready, finished != ready { finished = ready }
@@ -432,9 +481,12 @@ final class Requests {
             await name((new + (ready ?? []) + (bad ?? [])).compactMap(\.titleID), client)
             if !gone.isEmpty { await arrive(gone, client) }
         } catch SeerrError.unreachable {
+            guard self.client === client else { return }
+            isReached = false; trouble = SeerrError.unreachable.localizedDescription
             // At home and outside it has different addresses.
             if Date.now.timeIntervalSince(lost) > 30 { lost = .now; connect() }
-        } catch {}
+        } catch is CancellationError {
+        } catch { if self.client === client { trouble = error.localizedDescription } }
     }
 
     /// What was asked for and isn't on the list any more is there now, or was turned down.
@@ -446,7 +498,7 @@ final class Requests {
             standings[title] = state == .missing ? nil : state
             if case .there = state { isThere = true; if let name = known[title]?.title { model?.show("\(name) is in your library now.") } }
         }
-        if isThere { model?.libraryChanged() }
+        if isThere { model?.libraryChanged(titles: true) }
     }
 
     /// What was asked for the last time the app looked, so that it says so before Seerr has answered.
@@ -459,7 +511,7 @@ final class Requests {
         guard self.account?.id == account.id else { return }
         if let before, isOn {
             for item in before.known { if let title = item.titleID, known[title] == nil { known[title] = item } }
-            if refreshed == .distantPast { open = before.open; finished = before.finished; failed = before.failed; learn([]) }
+            if refreshed == .distantPast { open = before.open; finished = before.finished; failed = before.failed; hasLoaded = true; learn([]) }
         }
         if let liked {
             if suggested.isEmpty { suggested = liked.suggested }
@@ -522,29 +574,50 @@ final class Requests {
         Task {
             do {
                 let made = try await client.request(title, seasons: seasons)
+                guard self.client === client else { return }
                 withAnimation(Motion.arrive) { open.removeAll { $0.id == made.id }; open.insert(made, at: 0); learn([]) }
                 if library[title] != nil { model?.show(seasons.count == 1 ? "Requested season \(seasons[0])" : "Requested \(seasons.count) seasons") }
                 await refresh(now: true)
             } catch {
+                guard self.client === client else { return }
                 withAnimation(Motion.arrive) { standings[title] = before }
                 model?.show(error.localizedDescription)
+                // Someone else may have asked for it in the meantime.
+                if error as? SeerrError != .unreachable { await refresh(now: true) }
             }
         }
     }
 
     /// The requests for a title that can still be taken back.
-    func requests(for title: TitleID) -> [SeerrRequest] { (open + failed).filter { $0.titleID == title && ($0.canRemove ?? ($0.requestedBy?.id == user?.id || user?.manages == true)) } }
+    func requests(for title: TitleID) -> [SeerrRequest] { (open + failed).filter { $0.titleID == title && canCancel($0) } }
+    func canCancel(_ request: SeerrRequest) -> Bool { user?.canCancel(request) == true }
+
+    /// The one that failed, for whoever may have it tried again.
+    func failure(of title: TitleID?) -> SeerrRequest? { user?.manages == true ? failed.first { $0.titleID == title } : nil }
+
+    /// Whether what's being fetched for a request can be stopped with it. A show comes as a whole, so with it would go the seasons that are there already.
+    private func canStop(_ request: SeerrRequest) -> Bool {
+        guard let title = request.titleID, !title.isShow, user?.manages == true, request.canRemove == true, request.media?.status == 3, request.media?.id != nil, knowsLibrary else { return false }
+        return library[title] == nil
+    }
 
     func cancel(_ requests: [SeerrRequest]) {
         guard let client, !requests.isEmpty else { return }
         let gone = Set(requests.map(\.id)), titles = Set(requests.compactMap(\.titleID))
+        // Only what was approved can be on its way.
+        let comesAnyway = requests.contains { $0.status == 2 && $0.canRemove == true && !canStop($0) }, stops = Set(requests.filter(canStop).compactMap { $0.media?.id })
         withAnimation(Motion.arrive) {
             open.removeAll { gone.contains($0.id) }
             failed.removeAll { gone.contains($0.id) }
             for title in titles where !open.contains(where: { $0.titleID == title }) { standings[title] = nil }
         }
         Task {
-            do { for request in requests { try await client.cancel(request.id) }; model?.show("Request cancelled") } catch { model?.show(error.localizedDescription) }
+            do {
+                var isStopped = !comesAnyway
+                for media in stops { do { try await client.removeFiles(of: media) } catch SeerrError.unreachable { throw SeerrError.unreachable } catch { isStopped = false } }
+                for request in requests { try await client.cancel(request.id) }
+                model?.show(isStopped ? "Request cancelled" : "Request cancelled. What's already downloading may still arrive.")
+            } catch { model?.show(error.localizedDescription) }
             await refresh(all: hasLoaded, now: true)
         }
     }
@@ -578,7 +651,7 @@ final class Requests {
         // What was collected before can do for now, such as after connecting again.
         if rows.isEmpty { recommend() }
         await refresh(all: true)
-        await recommender.gather(client)
+        if knowsLibrary { await recommender.gather(client) }
         guard self.client === client else { return }
         if rows.isEmpty { recommend(); await recommending?.value }
         hasGathered = true
@@ -620,13 +693,25 @@ final class Requests {
     func knownRelated(to item: Item) -> [Item] { (PageStore.shared.value(relatedKey(item)) as Related?)?.items ?? [] }
 
     /// What's like a title, from the library and beyond it. It hardly changes, so it's only worked out again after two weeks.
-    func related(to item: Item) async -> [Item] {
+    /// - Parameter meanwhile: gets what the library alone has when Seerr takes long to answer.
+    func related(to item: Item, meanwhile: @escaping @MainActor ([Item]) -> Void = { _ in }) async -> [Item] {
         let key = relatedKey(item)
         var kept: Related? = PageStore.shared.value(key)
         if kept == nil { kept = await DiskCache.shared.read(key); if let kept { PageStore.shared.set(kept, key) } }
         if let kept, kept.isWhole, Date.now.timeIntervalSince(kept.date) < 14 * 86400 { return kept.items }
-        if catalog.isEmpty { await loadLibrary() }
-        let found = await recommender.related(to: copies[item.id] ?? item, isOn ? client : nil, dismissed: Set(wishes.value.dismissed))
+        // It may have been added since the library was last asked for.
+        if catalog.isEmpty || !item.isListed && copies[item.id] == nil { await loadLibrary() }
+        let own = copies[item.id] ?? item, client = isOn && isReached ? client : nil
+        let waiting = kept == nil && client != nil ? Task {
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            let some = await recommender.alike(own)
+            if !Task.isCancelled { meanwhile(some) }
+        } : nil
+        let found = await recommender.related(to: own, client, dismissed: Set(wishes.value.dismissed))
+        waiting?.cancel()
+        // Others may have asked for some of them.
+        if !found.titles.isEmpty, self.client === client { learn(found.titles) }
         guard !Task.isCancelled else { return kept?.items ?? [] }
         if let kept, !found.isWhole || found.items.isEmpty { return kept.items }
         let new = Related(date: .now, items: found.items, isWhole: found.isWhole)

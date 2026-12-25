@@ -88,6 +88,12 @@ struct Card {
     /// Nothing can be done to several titles at once when they aren't there.
     var canSelect: Bool { hasMenu && !item.isListed }
     @MainActor func mark(_ model: AppModel) -> CardMark? { item.isListed ? CardMark(model.requests.standing(item)) : nil }
+    /// What the mark and the line on its picture say.
+    @MainActor func state(_ model: AppModel) -> String {
+        if let mark = mark(model) { return mark.label }
+        if isMarkedWatched(model) { return "Watched" }
+        return item.isAudio ? "" : model.progress(item).map { "\(Int($0 * 100)) percent watched" } ?? ""
+    }
     @MainActor func isMarkedWatched(_ model: AppModel) -> Bool { model.preferences.showsWatchedMarks && model.isPlayed(item) && !item.isAudio && item.type != "MusicAlbum" && item.type != "MusicArtist" }
     @MainActor func url(_ model: AppModel, _ metrics: Metrics) -> URL? { model.client.flatMap { Artwork.url(item, shape ?? Artwork.shape(item), client: $0, width: Artwork.pixels(width ?? metrics.poster)) } }
     @MainActor func menuItems(_ model: AppModel) -> [Item] { isSelected(model) && model.selection.count > 1 ? model.selection : [item] }
@@ -143,6 +149,7 @@ struct CardView: View {
             }
             .buttonStyle(PlainPress(scale: 0.985) { if card.plays { model.prefetcher.press(item) } })
             .accessibilityLabel(card.name)
+            .accessibilityValue(card.state(model))
             .accessibilityHint(card.plays ? "Plays" : "Opens")
 
             if card.showsName(model) { Button { card.tap(picture: false, model) } label: {

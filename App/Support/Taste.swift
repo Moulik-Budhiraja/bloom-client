@@ -209,6 +209,9 @@ enum Taste {
         return kept
     }
 
+    /// Whether someone has asked for it, it's there already, or nobody may have it. 7 has been deleted and can be asked for again.
+    static func isTaken(_ title: SeerrTitle) -> Bool { (2 ... 6).contains(title.mediaInfo?.status ?? 1) }
+
     // MARK: More like a title
 
     /// What Seerr says around a title.
@@ -256,7 +259,8 @@ enum Taste {
             } else { continue }
             let common = own.isEmpty && genres.isEmpty ? 0 : Double(own.intersection(genres).count) / Double(own.union(genres).count)
             if title == nil, share == 0, common < 0.5 { continue }
-            if item == nil, title?.posterPath == nil || title?.adult == true || dismissed.contains(Item.listedID(id.kind, id.id)) { continue }
+            // 6 is one that nobody may ask for.
+            if item == nil, title?.posterPath == nil || title?.adult == true || title?.mediaInfo?.status == 6 || dismissed.contains(Item.listedID(id.kind, id.id)) { continue }
             var score = 2.2 * sqrt(min(1, share / most)) + common
             if let place = places[id] { score += 1 / (1 + Double(place) / 10) }
             score += 0.3 * min(1.5, log10(1 + votes) - 2.5) + 0.25 * (good - 6.3) - 0.012 * Double(min(40, abs(when - year)))
@@ -266,6 +270,9 @@ enum Taste {
             picks.append(Pick(item: shown, score: score, quality: 0.25 * (good - 6.3), isOwned: item != nil, isPart: series.contains(id)))
         }
         picks.sort { ($0.score, $1.item.id) > ($1.score, $0.item.id) }
+
+        // What comes far down isn't shown anyway, and in a library of thousands comparing all the names would take seconds.
+        picks = Array(picks.filter(\.isOwned).prefix(150) + picks.filter { !$0.isOwned }.prefix(150)).sorted { ($0.score, $1.item.id) > ($1.score, $0.item.id) }
 
         // One of every series but its own, and the better one if it's nearly as close.
         var kept: [Pick] = []

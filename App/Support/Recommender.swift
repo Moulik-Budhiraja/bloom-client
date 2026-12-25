@@ -25,8 +25,11 @@ actor Recommender {
     private var history: [String: Date] = [:]
     private var pool = Pool()
     private var hasRead = false
+    private var reading: Task<Pool?, Never>?
     private var hasChanged = false
     private var gathering: Task<Void, Never>?
+    /// Who the running collection asks.
+    private var source: SeerrClient?
     /// Answers about subjects, which many titles share.
     private var subjects: [Int: (total: Int, titles: [SeerrTitle])] = [:]
     /// Tells whoever shows the recommendations that there's more to go by.
@@ -36,8 +39,9 @@ actor Recommender {
 
     func use(account: String) {
         guard self.account != account else { return }
-        gathering?.cancel()
-        gathering = nil
+        stop()
+        reading?.cancel()
+        reading = nil
         self.account = account
         shelf = Taste.Shelf([]); library = [:]; history = [:]; pool = Pool(); subjects = [:]
         hasRead = false
@@ -69,9 +73,15 @@ actor Recommender {
 
     private func read() async {
         guard !hasRead else { return }
-        hasRead = true
         let account = account
-        if let saved: Pool = await DiskCache.shared.read("pool/" + account), self.account == account, pool.lists.isEmpty { pool = saved }
+        // Whoever comes while it's being read waits for it too. Without it everything would look as if it had never been fetched.
+        let task = reading ?? Task { await DiskCache.shared.read("pool/" + account) }
+        reading = task
+        let saved = await task.value
+        guard self.account == account, !hasRead else { return }
+        hasRead = true
+        reading = nil
+        if let saved { pool = saved }
     }
 
     private func save() async {
@@ -89,7 +99,7 @@ actor Recommender {
 
     private func isOld(_ wanted: Wanted) -> Bool { pool.lists[wanted.key].map { Date.now.timeIntervalSince($0.date) > wanted.days * Self.day } ?? true }
 
-    private static func date(_ days: Double) -> String { String(isoString(Date.now.addingTimeInterval(days * day)).prefix(10)) }
+    private static func date(_ days: Double) -> String { dayString(Date.now.addingTimeInterval(days * day)) }
 
     /// What's in the library and says something about someone, the most recent first.
     private var watched: [Item] {
@@ -101,16 +111,25 @@ actor Recommender {
 
     /// Fetches what's missing or old, what matters most first. What's on the screen can use it in between.
     func gather(_ client: SeerrClient) async {
-        if let gathering { return await gathering.value }
+        if let gathering, source === client { return await gathering.value }
+        // One that asks at an address that's no longer in use wouldn't get far.
+        stop()
         let task = Task { await collect(client) }
         gathering = task
+        source = client
         await task.value
-        if !task.isCancelled { gathering = nil }
+        if gathering == task { gathering = nil; source = nil }
+    }
+
+    func stop() {
+        gathering?.cancel()
+        gathering = nil
+        source = nil
     }
 
     private func collect(_ client: SeerrClient) async {
         await read()
-        guard !shelf.items.isEmpty else { return }
+        guard !Task.isCancelled else { return }
         let liked = watched.compactMap(\.titleID)
         let half = Self.date(-150), today = Self.date(0)
         var first = [
@@ -122,8 +141,7 @@ actor Recommender {
             Wanted(key: "coming/tv", path: "/discover/tv/upcoming", days: 1),
         ]
         first += liked.prefix(24).map(recommended)
-        await fetch(first, client, at: 6)
-        guard !Task.isCancelled else { return }
+        guard await fetch(first, client, at: 6) else { return await save() }
 
         var then = (1 ... 5).map { Wanted(key: "voted/movie/\($0)", path: "/discover/movies", query: ["sortBy": "vote_count.desc", "page": "\($0)"], days: 21) }
         then += (1 ... 3).map { Wanted(key: "voted/tv/\($0)", path: "/discover/tv", query: ["sortBy": "vote_count.desc", "page": "\($0)"], days: 21) }
@@ -135,38 +153,54 @@ actor Recommender {
         then += liked.dropFirst(24).map(recommended)
         let others = shelf.items.compactMap(\.titleID).filter { !liked.contains($0) }
         then += others.map(recommended)
-        await fetch(then, client, at: 4)
-        await save()
+        _ = await fetch(then, client, at: 4)
+        if !Task.isCancelled { await save() }
     }
 
-    /// Several at a time, so that a long list doesn't keep anyone else from using Seerr.
-    private func fetch(_ all: [Wanted], _ client: SeerrClient, at once: Int) async {
+    /// Several at a time, so that a long list doesn't keep anyone else from using Seerr. Says whether it's worth going on.
+    private func fetch(_ all: [Wanted], _ client: SeerrClient, at once: Int) async -> Bool {
         let old = all.filter(isOld)
-        guard !old.isEmpty else { return }
+        guard !old.isEmpty else { return !Task.isCancelled }
         let account = account
-        var failures = 0
-        await withTaskGroup(of: (Wanted, [SeerrTitle]?).self) { group in
+        // A list that Seerr can't give, such as that of a film TMDB no longer has, only counts as one when others arrive.
+        var refused: [Wanted] = [], silent = 0, hasAny = false, isGone = false
+        await withTaskGroup(of: (Wanted, Result<[SeerrTitle], any Error>).self) { group in
             func ask(_ wanted: Wanted) {
                 group.addTask(priority: .utility) {
-                    if wanted.key.hasPrefix("set/") { return (wanted, try? await client.parts(of: Int(wanted.key.dropFirst(4)) ?? 0)) }
-                    return (wanted, try? await client.titles(wanted.path, wanted.query))
+                    do {
+                        if wanted.key.hasPrefix("set/") { return (wanted, .success(try await client.parts(of: Int(wanted.key.dropFirst(4)) ?? 0))) }
+                        return (wanted, .success(try await client.titles(wanted.path, wanted.query)))
+                    } catch { return (wanted, .failure(error)) }
                 }
             }
             var rest = old.makeIterator(), arrived = 0
             for _ in 0 ..< once { if let wanted = rest.next() { ask(wanted) } }
-            while let (wanted, titles) = await group.next() {
+            while let (wanted, answer) = await group.next() {
                 guard !Task.isCancelled, self.account == account else { group.cancelAll(); return }
-                if let titles { keep(titles, wanted.key) } else {
-                    failures += 1
-                    // It's gone, so there's no use in asking for the rest.
-                    if failures > 8 { group.cancelAll(); return }
+                switch answer {
+                case let .success(titles):
+                    keep(titles, wanted.key)
+                    hasAny = true; silent = 0
+                case let .failure(error):
+                    if error as? SeerrError == .unreachable || error as? SeerrError == .signedOut { silent += 1 } else { refused.append(wanted) }
+                    // It's gone or can't get at TMDB, so there's no use in asking for the rest.
+                    if silent > 2 || !hasAny && refused.count > 7 { isGone = true; group.cancelAll(); return }
                 }
                 arrived += 1
                 if arrived % 60 == 0 { await save() }
                 if let wanted = rest.next() { ask(wanted) }
             }
         }
-        if !Task.isCancelled, self.account == account { tell() }
+        guard !Task.isCancelled, self.account == account else { return false }
+        if hasAny { for wanted in refused { giveUp(on: wanted) } }
+        tell()
+        return !isGone
+    }
+
+    /// Leaves a list that can't be had as it was, and tries again in a day.
+    private func giveUp(on wanted: Wanted) {
+        pool.lists[wanted.key] = Pool.List(date: .now.addingTimeInterval(-max(0, wanted.days - 1) * Self.day), titles: pool.lists[wanted.key]?.titles ?? [])
+        hasChanged = true
     }
 
     private func keep(_ titles: [SeerrTitle], _ key: String) {
@@ -175,7 +209,8 @@ actor Recommender {
             guard let id = title.titleID, title.adult != true else { continue }
             var slim = title
             slim.overview = nil
-            slim.mediaInfo = nil
+            // Someone else may have asked for it, and not everyone may see other people's requests.
+            slim.mediaInfo = title.mediaInfo.flatMap(\.status).map { SeerrMedia(status: $0) }
             slim.originalTitle = nil
             slim.originalName = nil
             pool.titles[id] = slim
@@ -225,10 +260,10 @@ actor Recommender {
     func rows(asked: [(TitleID, Date?)], skip: Set<TitleID>, dismissed: Set<String>, now: Date = .now) async -> [TitleRow] {
         await read()
         guard !pool.lists.isEmpty else { return [] }
-        let profile = profile(asked), links = links, today = String(isoString(now).prefix(10)), day = Taste.day(now)
+        let profile = profile(asked), links = links, today = dayString(now), day = Taste.day(now)
         var used = Set<TitleID>()
         func isNew(_ title: SeerrTitle) -> Bool {
-            guard let id = title.titleID, title.posterPath != nil, !title.called.isEmpty else { return false }
+            guard let id = title.titleID, title.posterPath != nil, !title.called.isEmpty, !Taste.isTaken(title) else { return false }
             return library[id] == nil && !skip.contains(id) && !used.contains(id) && !dismissed.contains(Item.listedID(id.kind, id.id))
         }
         func isOut(_ title: SeerrTitle) -> Bool { title.date.map { $0 <= today } ?? false }
@@ -275,12 +310,18 @@ actor Recommender {
     // MARK: More like a title
 
     /// From everywhere when Seerr answers, and from the library alone when it doesn't.
-    func related(to item: Item, _ client: SeerrClient?, dismissed: Set<String>) async -> (items: [Item], isWhole: Bool) {
-        if let client, let id = item.titleID, let around = await surroundings(id, client) { return (Taste.related(around, library: library, dismissed: dismissed), true) }
-        return (Taste.alike(item, in: shelf), false)
+    /// - Returns: `titles` are the same ones as Seerr has them, as far as they come from there.
+    func related(to item: Item, _ client: SeerrClient?, dismissed: Set<String>) async -> (items: [Item], titles: [SeerrTitle], isWhole: Bool) {
+        guard let client, let id = item.titleID, let (around, isWhole) = await surroundings(id, client) else { return (alike(item), [], false) }
+        let items = Taste.related(around, library: library, dismissed: dismissed), shown = Set(items.filter(\.isListed).compactMap(\.titleID))
+        let titles = around.recommended + around.parts + around.subjects.flatMap(\.titles)
+        return (items, titles.filter { $0.titleID.map(shown.contains) ?? false }, isWhole)
     }
 
-    private func surroundings(_ id: TitleID, _ client: SeerrClient) async -> Taste.Surroundings? {
+    func alike(_ item: Item) -> [Item] { Taste.alike(item, in: shelf) }
+
+    /// - Returns: also whether everything that was asked for has arrived.
+    private func surroundings(_ id: TitleID, _ client: SeerrClient) async -> (Taste.Surroundings, Bool)? {
         guard let details = try? await client.details(id) else { return nil }
         let words = Array((details.keywords ?? []).filter { $0.id != nil && $0.name != nil }.prefix(14)), path = id.isShow ? "/discover/tv" : "/discover/movies"
         async let first = try? client.titles(id.path + "/recommendations")
@@ -289,7 +330,10 @@ actor Recommender {
         async let parts = set == nil ? [] : try? client.parts(of: set!)
         // Films and shows are counted apart.
         func key(_ word: Int) -> Int { id.isShow ? -word : word }
-        let new = words.compactMap(\.id).filter { subjects[key($0)] == nil }
+        // Other titles use the same store while this one waits, and it may be emptied for them.
+        var known: [Int: (total: Int, titles: [SeerrTitle])] = [:]
+        for word in words.compactMap(\.id) { known[word] = subjects[key(word)] }
+        let new = Set(words.compactMap(\.id).filter { known[$0] == nil })
         let found = await withTaskGroup(of: (Int, SeerrList?).self) { group in
             for word in new { group.addTask { (word, try? await client.list(path, ["sortBy": "vote_count.desc", "keywords": "\(word)"])) } }
             var all: [(Int, SeerrList)] = []
@@ -297,9 +341,14 @@ actor Recommender {
             return all
         }
         if subjects.count > 400 { subjects = [:] }
-        for (word, list) in found { subjects[key(word)] = (list.totalResults ?? list.results.count, list.results) }
+        for (word, list) in found {
+            known[word] = (list.totalResults ?? list.results.count, list.results)
+            subjects[key(word)] = known[word]
+        }
+        let (start, more, others) = await (first, second, parts)
         guard !Task.isCancelled else { return nil }
-        return await Taste.Surroundings(title: id, details: details, subjects: words.compactMap { word in subjects[key(word.id!)].map { .init(name: word.name!, total: $0.total, titles: $0.titles) } },
-                                        recommended: (first ?? []) + (second ?? []), parts: (parts ?? []).filter { $0.titleID != id })
+        let around = Taste.Surroundings(title: id, details: details, subjects: words.compactMap { word in known[word.id!].map { .init(name: word.name!, total: $0.total, titles: $0.titles) } },
+                                        recommended: (start ?? []) + (more ?? []), parts: (others ?? []).filter { $0.titleID != id })
+        return (around, start != nil && more != nil && others != nil && found.count == new.count)
     }
 }

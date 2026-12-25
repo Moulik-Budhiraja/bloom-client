@@ -220,7 +220,7 @@ struct DetailPage: View {
     private var hasNothing: Bool { model.client.map { Artwork.hasNothing(item, client: $0) } ?? false }
     private var isShow: Bool { item.type == "Series" }
     private var standing: Standing? { model.requests.standing(item) }
-    private struct Alike: Equatable { let id: TitleID?; let isOn, isReady: Bool }
+    private struct Alike: Equatable { let id: TitleID?; let isOn, isReached, isReady: Bool }
 
     var body: some View {
         ZStack {
@@ -257,10 +257,10 @@ struct DetailPage: View {
         .task(id: model.revision) { await load(); Stopwatch.note("page up to date") }
         .task(id: season?.id) { await loadEpisodes() }
         .task(id: item.id) { await playTheme() }
-        .task(id: Alike(id: item.titleID, isOn: model.requests.isOn, isReady: parts > 2)) {
+        .task(id: Alike(id: item.titleID, isOn: model.requests.isOn, isReached: model.requests.isReached, isReady: parts > 2)) {
             guard parts > 2, ["Movie", "Series"].contains(item.type ?? "") else { return }
             if related.isEmpty { related = model.requests.knownRelated(to: item) }
-            let new = await model.requests.related(to: item)
+            let new = await model.requests.related(to: item) { some in if related.isEmpty { withAnimation(Motion.arrive) { related = some } } }
             if !Task.isCancelled, new != related { withAnimation(Motion.arrive) { related = new } }
         }
         // A request is only followed while someone looks at it.
@@ -509,7 +509,10 @@ struct DetailPage: View {
         guard let client = model.client else { return }
         if initial.isListed {
             guard let title = initial.titleID else { return }
-            return await data.load(.listed(title, model.requests, user: client.userID), from: client)
+            // It may have arrived since, and then this is the library's own.
+            async let library: Void = model.requests.loadLibrary()
+            await data.load(.listed(title, model.requests, user: client.userID), from: client)
+            return await library
         }
         let request = PageRequest.detail(initial.id, user: client.userID, missing: model.user?.configuration?.displayMissingEpisodes == true)
         await data.recall(request.key)

@@ -120,6 +120,7 @@ final class AppModel {
     @ObservationIgnored private var networkTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
+    @ObservationIgnored private var hasNewTitles = false
     @ObservationIgnored private var openAccount: String?
     /// The account whose home page was read while the app started.
     @ObservationIgnored private var startedWith: String?
@@ -636,7 +637,9 @@ final class AppModel {
     }
 
     /// Reloads open pages soon. Changes arrive in bursts, so wait for a quiet moment.
-    func libraryChanged() {
+    /// - Parameter titles: whether something came or went, and it isn't only about what someone has watched.
+    func libraryChanged(titles: Bool = false) {
+        if titles { hasNewTitles = true }
         reloadTask?.cancel()
         reloadTask = Task {
             try? await Task.sleep(for: .milliseconds(400))
@@ -645,6 +648,7 @@ final class AppModel {
             // The first playlist or collection adds a library of its own.
             await loadLibraries()
             await loadLists()
+            if hasNewTitles { hasNewTitles = false; await requests.libraryChanged() }
         }
     }
 
@@ -859,7 +863,7 @@ final class AppModel {
                     for item in items { do { try await self.client?.delete(item.id) } catch { failed += 1 } }
                     self.selection = []
                     if case let .detail(open) = self.page.route, items.contains(where: { $0.id == open.id }) { self.back() }
-                    self.libraryChanged()
+                    self.libraryChanged(titles: true)
                     self.show(failed == 0 ? "Deleted" : "The server didn't delete \(failed == items.count ? "that" : "\(failed) of them").")
                 }
             },
@@ -900,7 +904,7 @@ final class AppModel {
             if !playback.showsPlayer { libraryChanged() }
         case "LibraryChanged":
             Task { await loadLibraries() }
-            libraryChanged()
+            libraryChanged(titles: true)
         case "TimerCreated", "TimerCancelled", "SeriesTimerCreated", "SeriesTimerCancelled": libraryChanged()
         case "SyncPlayCommand", "SyncPlayGroupUpdate": playback.sync.handle(message)
         case "Play":

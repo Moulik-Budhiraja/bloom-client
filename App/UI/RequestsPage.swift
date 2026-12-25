@@ -90,7 +90,9 @@ struct RequestButton: View {
             switch standing {
             case .missing: SolidButton(title: "Request", symbol: "plus", isWide: isWide) { requests.request(item) }
             case .there: SolidButton(title: "Play", symbol: "play.fill", isWide: isWide) { play(owned, standing) }
-            case .failed: SolidButton(title: "Request again", symbol: "arrow.clockwise", isWide: isWide) { again() }
+            case .failed:
+                // Seerr counts the one that failed as asked for, so only someone who may have it tried again can do something.
+                if let failure = requests.failure(of: item.titleID) { SolidButton(title: "Request again", symbol: "arrow.clockwise", isWide: isWide) { requests.retry(failure) } } else { state(standing) }
             default: state(standing)
             }
         }
@@ -98,21 +100,25 @@ struct RequestButton: View {
     }
 
     private func play(_ owned: Item, _ standing: Standing) {
-        if !owned.isListed { return owned.type == "Series" ? model.open(owned) : model.play(owned) }
-        if case let .there(id?) = standing { model.open(id: id, name: item.title, type: item.type ?? "Movie") }
+        if !owned.isListed { return start(owned) }
+        // It has only just arrived.
+        Task {
+            await model.requests.loadLibrary()
+            let owned = model.requests.resolve(item)
+            if !owned.isListed { return start(owned) }
+            if case let .there(id?) = standing, let found = try? await model.client?.item(id) { return start(found) }
+            model.show("\(item.title) isn't in your library yet.")
+        }
     }
 
-    private func again() {
-        let failed = item.titleID.map { model.requests.requests(for: $0).filter { $0.standing == .failed } } ?? []
-        if let first = failed.first, model.requests.user?.manages == true { model.requests.retry(first) } else { model.requests.request(item) }
-    }
+    private func start(_ owned: Item) { owned.type == "Series" ? model.open(owned) : model.play(owned) }
 
     private func state(_ standing: Standing) -> some View {
         let height = min(66, max(50, metrics.width * 0.033)), size = min(23, max(17, metrics.width * 0.012))
         var part = 0.0
         if case let .downloading(value, _) = standing { part = value }
         return HStack(spacing: 10) {
-            if !standing.isDownloading { Image(systemName: "clock").font(.system(size: size * 0.95, weight: .semibold)) }
+            if !standing.isDownloading { Image(systemName: standing == .failed ? "exclamationmark.circle" : "clock").font(.system(size: size * 0.95, weight: .semibold)) }
             // A number that grows shouldn't move the words around it.
             TimelineView(.periodic(from: .now, by: 15)) { time in Text(standing.text(release: release, now: time.date)).monospacedDigit().contentTransition(.numericText()) }.font(.ui(size, 640)).lineLimit(1)
         }
@@ -260,7 +266,6 @@ struct RequestsPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     @Environment(\.isActivePage) private var isActive
-    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         let requests = model.requests, coming = Self.together(requests.failed + requests.open)
@@ -269,7 +274,9 @@ struct RequestsPage: View {
             VStack(alignment: .leading, spacing: 22) {
                 PageTitle("Requests")
                 if !requests.isOn { SeerrDoor() } else if coming.isEmpty, done.isEmpty {
-                    if requests.hasLoaded { EmptyMessage(text: "Films and shows you ask for are listed here until they're in your library.") } else { Spinner().frame(maxWidth: .infinity).padding(.top, 60) }
+                    if requests.hasLoaded { EmptyMessage(text: "Films and shows you ask for are listed here until they're in your library.") }
+                    else if let trouble = requests.trouble { EmptyMessage(text: trouble) }
+                    else { Spinner().frame(maxWidth: .infinity).padding(.top, 60) }
                 }
                 if !coming.isEmpty {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: metrics.isCompact ? 300 : 460), spacing: metrics.gap * 3)], alignment: .leading, spacing: metrics.isCompact ? 12 : 26) {
@@ -284,8 +291,8 @@ struct RequestsPage: View {
             .padding(.horizontal, metrics.margin)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task(id: isActive && phase != .background && requests.isOn) {
-            guard isActive, phase != .background else { return }
+        .task(id: isActive && requests.isOn) {
+            guard isActive else { return }
             await requests.loadLibrary()
             await requests.follow(all: true)
         }
@@ -347,7 +354,7 @@ private struct RequestRow: View {
     }
 
     @ViewBuilder private var buttons: some View {
-        let requests = model.requests, own = group.requests.filter { $0.canRemove ?? true }
+        let requests = model.requests, own = group.requests.filter(requests.canCancel)
         if requests.user?.manages == true, let waiting = group.requests.first(where: { $0.standing == .waiting }) {
             IconButton("checkmark", "Approve", size: 18, box: 42) { requests.answer(waiting, approves: true) }
             IconButton("xmark", "Decline", size: 17, box: 42) { requests.answer(waiting, approves: false) }.padding(.trailing, -12)
@@ -425,16 +432,17 @@ extension AppModel {
     func connectSeerr() { ask("Seerr's address", placeholder: "192.168.1.20:5055") { text in Task { await self.connect(seerr: text) } } }
 
     func connect(seerr address: String) async {
-        do { try await requests.connect(to: address); show("Connected to Seerr") } catch {
-            // It's there and only wants a password.
-            if case let .locked(url) = requests.connection { unlockSeerr(url) } else { show(error.localizedDescription) }
+        do { try await requests.connect(to: address); show("Connected to Seerr") } catch is CancellationError {} catch {
+            // Whether there's a Seerr at the address and it only wants a password.
+            let isThere = switch error as? SeerrError { case nil, .notSeerr, .unreachable: false; default: true }
+            if isThere, case let .locked(url) = requests.connection { unlockSeerr(url) } else { show(error.localizedDescription) }
         }
     }
 
     func unlockSeerr(_ url: URL) {
         guard let name = accounts.current?.userName else { return }
         ask("Jellyfin password for \(name)", placeholder: "Password", secret: true) { password in
-            Task { do { try await self.requests.connect(to: url, name: name, password: password); self.show("Connected to Seerr") } catch { self.show(error.localizedDescription) } }
+            Task { do { try await self.requests.connect(to: url, name: name, password: password); self.show("Connected to Seerr") } catch is CancellationError {} catch { self.show(error.localizedDescription) } }
         }
     }
 

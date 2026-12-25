@@ -12,6 +12,8 @@ import XCTest
         private var isClosed = false
         var library = #"{"Items":[]}"#
         var user = #"{"id":7,"permissions":32,"displayName":"Test"}"#
+        /// What's kept with the account on the server about Seerr.
+        var shelf: String?
 
         func set(_ path: String, _ json: String) { lock.withLock { answers[path] = json } }
         func forgetSessions() { lock.withLock { sessions = [] } }
@@ -31,6 +33,8 @@ import XCTest
                     sessions.insert("s\(count)")
                     return .signed(user, cookie: "connect.sid=s\(count)")
                 case "/Items": return .json(library)
+                case "/DisplayPreferences/bloomrequests" where request.method == "GET":
+                    return .json(String(decoding: try! JSONSerialization.data(withJSONObject: ["Client": "Bloom", "CustomPrefs": shelf.map { ["bloom": $0] } ?? [:]]), as: UTF8.self))
                 case let path where path.hasPrefix("/api/v1/"):
                     guard sessions.contains(where: { request.cookie?.contains("connect.sid=\($0)") == true }) else { return .refusal(403, #"{"message":"You do not have permission to access this endpoint"}"#) }
                     if path == "/api/v1/auth/me" { return .json(user) }
@@ -109,6 +113,16 @@ import XCTest
             _ = try await client.request(TitleID(isShow: false, id: 1), seasons: [])
             XCTFail("It was refused")
         } catch { XCTAssertEqual(error as? SeerrError, .refused("Movie quota exceeded.")) }
+    }
+
+    func testARequestForNothingNewIsntTakenForOne() async throws {
+        let house = House(), server = try FakeServer { request in request.path == "/api/v1/request" && request.method == "POST" ? .refusal(202, #"{"message":"No seasons available to request"}"#) : house.answer(request) }
+        let client = SeerrClient(base: server.url)
+        _ = try await client.signIn(name: "test", password: "right")
+        do {
+            _ = try await client.request(TitleID(isShow: true, id: 1), seasons: [2])
+            XCTFail("Nothing was requested")
+        } catch { XCTAssertEqual(error as? SeerrError, .refused("No seasons available to request.")) }
     }
 
     func testAPlainAddressIsntTakenForSeerr() async throws {
@@ -193,6 +207,18 @@ import XCTest
         XCTAssertTrue(requests.isOn)
     }
 
+    func testAnotherDeviceFindsTheAddressWithTheAccount() async throws {
+        let house = House(), server = try FakeServer { house.answer($0) }, model = try signedIn(server), requests = model.requests
+        var wishes = Wishes()
+        wishes.addresses = [server.url.absoluteString]
+        house.shelf = String(decoding: try JSONEncoder().encode(wishes), as: UTF8.self)
+        // It isn't beside Jellyfin.
+        requests.port = 1
+        requests.use(model.client, account: model.accounts.current)
+        let isOn = await eventually { requests.isOn }
+        XCTAssertTrue(isOn)
+    }
+
     // MARK: Requests
 
     private func connected(_ house: House, _ name: String = #function) async throws -> (AppModel, FakeServer) {
@@ -259,6 +285,87 @@ import XCTest
         XCTAssertEqual(requests.standing(film), .missing)
         let isSent = await eventually { server.requests(to: "/api/v1/request/5").contains { $0.method == "DELETE" } }
         XCTAssertTrue(isSent)
+    }
+
+    func testOnlyWhoMayTakeARequestBackIsOfferedIt() async throws {
+        let house = House()
+        house.user = #"{"id":7,"permissions":160}"#
+        func request(_ id: Int, _ status: Int, by user: Int) -> String { #"{"id":\#(id),"status":\#(status),"type":"movie","canRemove":true,"requestedBy":{"id":\#(user)},"media":{"id":\#(id),"tmdbId":\#(id),"mediaType":"movie","status":\#(status + 1)}}"# }
+        house.set("requests/unavailable", #"{"results":[\#(request(1, 2, by: 7)),\#(request(2, 1, by: 7)),\#(request(3, 1, by: 8))]}"#)
+        let (model, _) = try await connected(house), requests = model.requests
+        let isListed = await eventually { requests.open.count == 3 }
+        XCTAssertTrue(isListed)
+        XCTAssertEqual(requests.open.filter(requests.canCancel).map(\.id), [2], "Seerr only takes back what's their own and still waits")
+        XCTAssertFalse(model.actions(for: try XCTUnwrap(Item(title(1, "One")))).contains { $0.title == "Cancel the request" })
+        XCTAssertTrue(model.actions(for: try XCTUnwrap(Item(title(2, "Two")))).contains { $0.title == "Cancel the request" })
+    }
+
+    func testARequestThatFailsOnTheWaySaysSoAndCanBeTriedAgain() async throws {
+        let house = House()
+        house.user = #"{"id":1,"permissions":2}"#
+        let request = #""id":5,"type":"movie","media":{"id":3,"tmdbId":1,"mediaType":"movie","status":3}"#
+        house.set("requests/unavailable", #"{"results":[{\#(request),"status":2,"canRemove":true}]}"#)
+        house.set("/api/v1/movie/1", #"{"id":1,"title":"One","mediaInfo":{"status":3}}"#)
+        let (model, server) = try await connected(house), requests = model.requests, film = try XCTUnwrap(Item(title(1, "One")))
+        let isAsked = await eventually { requests.standing(film) == .requested }
+        XCTAssertTrue(isAsked)
+        XCTAssertNil(requests.failure(of: film.titleID))
+        house.set("requests/unavailable", #"{"results":[]}"#)
+        house.set("requests/failed", #"{"results":[{\#(request),"status":4,"canRemove":false}]}"#)
+        await requests.refresh(now: true)
+        XCTAssertEqual(requests.standing(film), .failed)
+        house.set("POST/api/v1/request/5/retry", "{}")
+        requests.retry(try XCTUnwrap(requests.failure(of: film.titleID)))
+        let isRetried = await eventually { server.requests(to: "/api/v1/request/5/retry").count == 1 }
+        XCTAssertTrue(isRetried)
+    }
+
+    func testCancellingAFilmStopsItsDownloadAndAShowKeepsWhatItHas() async throws {
+        let house = House()
+        house.user = #"{"id":1,"permissions":2}"#
+        house.set("requests/unavailable", #"{"results":[{"id":5,"status":2,"type":"movie","canRemove":true,"media":{"id":3,"tmdbId":1,"mediaType":"movie","status":3}},{"id":6,"status":2,"type":"tv","canRemove":true,"media":{"id":4,"tmdbId":2,"mediaType":"tv","status":3}}]}"#)
+        for path in ["media/3/file", "media/4/file", "request/5", "request/6"] { house.set("DELETE/api/v1/" + path, "{}") }
+        let (model, server) = try await connected(house), requests = model.requests
+        let isListed = await eventually { requests.open.count == 2 }
+        XCTAssertTrue(isListed)
+        await requests.loadLibrary()
+        func removed() -> [String] { server.requests.filter { $0.method == "DELETE" }.map { String($0.path.dropFirst(8)) } }
+
+        requests.cancel(requests.requests(for: TitleID(isShow: false, id: 1)))
+        let isStopped = await eventually { model.notice?.text == "Request cancelled" }
+        XCTAssertTrue(isStopped)
+        XCTAssertEqual(removed(), ["media/3/file", "request/5"])
+
+        requests.cancel(requests.requests(for: TitleID(isShow: true, id: 2)))
+        let isTold = await eventually { model.notice?.text.contains("may still arrive") == true }
+        XCTAssertTrue(isTold)
+        XCTAssertEqual(removed(), ["media/3/file", "request/5", "request/6"])
+    }
+
+    func testAFilmThatIsHereIsntDeletedWithItsRequest() async throws {
+        let house = House()
+        house.user = #"{"id":1,"permissions":2}"#
+        house.library = #"{"Items":[{"Id":"own","Name":"One","Type":"Movie","ProviderIds":{"Tmdb":"1"}}]}"#
+        house.set("requests/unavailable", #"{"results":[{"id":5,"status":2,"type":"movie","canRemove":true,"media":{"id":3,"tmdbId":1,"mediaType":"movie","status":3}}]}"#)
+        for path in ["media/3/file", "request/5"] { house.set("DELETE/api/v1/" + path, "{}") }
+        let (model, server) = try await connected(house), requests = model.requests
+        let isListed = await eventually { requests.open.count == 1 }
+        XCTAssertTrue(isListed)
+        await requests.loadLibrary()
+        requests.cancel(requests.open)
+        let isSent = await eventually { !server.requests(to: "/api/v1/request/5").isEmpty }
+        XCTAssertTrue(isSent)
+        XCTAssertTrue(server.requests(to: "/api/v1/media/3/file").isEmpty)
+    }
+
+    func testASeasonWhoseRequestFailedCantBeAskedForAgain() throws {
+        let details = try JSONDecoder().decode(SeerrDetails.self, from: Data(#"""
+        {"id":9,"name":"Show","seasons":[{"seasonNumber":1,"episodeCount":10},{"seasonNumber":2,"episodeCount":8}],"mediaInfo":{"status":3,"requests":[{"id":1,"status":4,"seasons":[{"seasonNumber":1}]}]}}
+        """#.utf8))
+        let choice = try XCTUnwrap(SeasonChoice(Item(details, isShow: true), details, withSpecials: false))
+        XCTAssertEqual(choice.seasons.map(\.state), ["The request failed", nil])
+        XCTAssertEqual(choice.open, [2])
+        XCTAssertEqual(choice.chosen, [2])
     }
 
     func testTheFirstSeasonThatIsntThereIsChosen() throws {
@@ -369,6 +476,74 @@ import XCTest
         XCTAssertTrue(rows.flatMap(\.items).allSatisfy(\.isListed))
     }
 
+    /// Everything that's collected first and says nothing.
+    private func quiet(_ house: House) { for path in ["/discover/trending", "/discover/movies", "/discover/tv", "/discover/tv/upcoming", "/discover/movies/upcoming"] { house.set("/api/v1" + path, list([])) } }
+
+    func testWhatWasCollectedIsntAskedForAgain() async throws {
+        let house = House(), (model, server) = try await connected(house), client = try XCTUnwrap(model.requests.client), account = "again" + UUID().uuidString
+        quiet(house)
+        house.set("/api/v1/discover/trending", list((20 ..< 50).map { title($0, "Name\($0)") }))
+        // Seerr has nothing on most of what's here, and that's no reason to stop.
+        let library = (1 ..< 40).map { item("i\($0)", $0, "Own \($0)", played: true, genres: ["Drama"]) }
+        house.set("/api/v1/movie/39/recommendations", list([title(80, "Late")]))
+        let first = Recommender()
+        await first.use(account: account)
+        await first.use(library: library)
+        await first.gather(client)
+        XCTAssertEqual(server.requests(to: "/api/v1/movie/39/recommendations").count, 1)
+        let asked = server.requests.count
+
+        // Someone looks at the page while it's being read from the disk.
+        let second = Recommender()
+        await second.use(account: account)
+        await second.use(library: library)
+        async let suggestions = second.suggestions()
+        async let rows = second.rows(asked: [], skip: [], dismissed: [])
+        await second.gather(client)
+        _ = await suggestions
+        let found = await rows
+        XCTAssertFalse(found.isEmpty)
+        XCTAssertEqual(server.requests.count, asked)
+    }
+
+    func testWhatSomeoneElseAskedForIsntRecommended() async throws {
+        let house = House(), (model, _) = try await connected(house), client = try XCTUnwrap(model.requests.client), recommender = Recommender()
+        quiet(house)
+        // Few enough to be in the rows all together.
+        house.set("/api/v1/discover/trending", list((20 ..< 40).map {
+            var title = title($0, "Name\($0)")
+            if $0 < 28 { title.mediaInfo = SeerrMedia(status: $0 - 20) }
+            return title
+        }))
+        await recommender.use(account: "taken" + UUID().uuidString)
+        await recommender.gather(client)
+        let found = Set(await recommender.rows(asked: [], skip: [], dismissed: []).flatMap(\.items).compactMap { $0.titleID?.id })
+        // 1 is one that nobody asked for, and 7 one that was deleted.
+        XCTAssertTrue(found.isSuperset(of: [21, 27, 28]))
+        XCTAssertTrue(found.isDisjoint(with: 22 ... 26))
+    }
+
+    func testAnEmptyLibraryGetsRecommendationsToo() async throws {
+        let house = House(), (model, _) = try await connected(house)
+        quiet(house)
+        house.set("/api/v1/discover/trending", list((20 ..< 50).map { title($0, "Name\($0)") }))
+        await model.requests.prepare()
+        XCTAssertFalse(model.requests.rows.isEmpty)
+    }
+
+    func testMoreLikeThisKnowsWhenSomethingIsLacking() async throws {
+        let house = House(), (model, _) = try await connected(house), client = try XCTUnwrap(model.requests.client), recommender = Recommender()
+        house.set("/api/v1/movie/1", #"{"id":1,"title":"One","releaseDate":"2010-01-01","genres":[{"id":18,"name":"Drama"}],"collection":{"id":7,"name":"Ones"}}"#)
+        house.set("/api/v1/movie/1/recommendations", list((2 ..< 12).map { title($0, "Name\($0)") }))
+        let film = item("a", 1, "One")
+        let first = await recommender.related(to: film, client, dismissed: [])
+        XCTAssertFalse(first.items.isEmpty)
+        XCTAssertFalse(first.isWhole, "The other parts couldn't be had")
+        house.set("/api/v1/collection/7", #"{"parts":[]}"#)
+        let second = await recommender.related(to: film, client, dismissed: [])
+        XCTAssertTrue(second.isWhole)
+    }
+
     func testRecommendationsComeBackAfterConnectingAgain() async throws {
         let house = House(), (model, server) = try await connected(house), requests = model.requests
         for path in ["/discover/movies", "/discover/tv", "/discover/tv/upcoming", "/discover/movies/upcoming"] { house.set("/api/v1" + path, list([])) }
@@ -419,7 +594,7 @@ import XCTest
         XCTAssertEqual(film.people?.map(\.name), ["Maker", "Lead"])
         XCTAssertEqual(film.remoteTrailers?.first?.url, "https://youtube.com/watch?v=k2")
         XCTAssertEqual(film.titleID, TitleID(isShow: false, id: 603))
-        XCTAssertEqual(details.homeRelease("CA").map { isoString($0).prefix(10) }, "1999-09-21")
+        XCTAssertEqual(details.homeRelease("CA").map { dayString($0) }, "1999-09-21")
         let client = JellyfinClient(base: URL(string: "http://127.0.0.1:1")!)
         XCTAssertEqual(Artwork.poster(film, client: client, width: 400)?.absoluteString, "https://image.tmdb.org/t/p/w342/p.jpg")
         XCTAssertEqual(Artwork.behindAtFirst(film, client: client)?.absoluteString, "https://image.tmdb.org/t/p/w1280/b.jpg")
@@ -427,6 +602,19 @@ import XCTest
         XCTAssertFalse(Artwork.hasOnlyCover(film, client: client))
         // It's kept between starts like everything else.
         XCTAssertEqual(try JSONDecoder().decode(Item.self, from: JSONEncoder().encode(film)), film)
+    }
+
+    func testADayIsTheSameDayEverywhere() throws {
+        addTeardownBlock { unsetenv("TZ"); NSTimeZone.resetSystemTimeZone() }
+        for zone in ["America/Vancouver", "UTC", "Pacific/Auckland"] {
+            setenv("TZ", zone, 1)
+            NSTimeZone.resetSystemTimeZone()
+            XCTAssertEqual(TimeZone.current.identifier.replacingOccurrences(of: "GMT", with: "UTC"), zone)
+            let film = try XCTUnwrap(Item(title(1, "One", date: "2027-03-05"))), date = try XCTUnwrap(film.premiereDate.flatMap(parseDate))
+            XCTAssertEqual(date.formatted(.verbatim("\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits)", timeZone: .current, calendar: Calendar(identifier: .gregorian))), "2027-03-05", zone)
+            XCTAssertEqual(dayString(date), "2027-03-05", zone)
+            XCTAssertEqual(film.productionYear, 2027, zone)
+        }
     }
 
     func testAPersonIsKnownForTheirWorkAndNotForTalkShows() {

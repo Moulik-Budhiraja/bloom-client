@@ -117,6 +117,8 @@ final class Shared<Value: Codable & Equatable & Sendable> {
         refresh()
     }
 
+    var isRefreshing: Bool { sending != nil }
+
     /// Gets what other devices have changed and passes on what changed here.
     func refresh() {
         guard sending == nil, let client else { return }
