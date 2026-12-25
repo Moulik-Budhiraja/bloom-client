@@ -34,10 +34,125 @@ private struct Zoomable: ViewModifier {
     }
 }
 
+/// The photo that's looked at and the ones next to it. Only these stay in memory, and what's on its way for any other stops.
+@MainActor @Observable
+final class NearPhotos {
+    /// A photo at one width.
+    struct Copy: Hashable { let id: String, width: Int, url: URL }
+
+    /// The sharpest there is of each so far, and the width it stands for.
+    private(set) var here: [String: (image: CGImage, width: Int, url: URL)] = [:]
+    @ObservationIgnored private var coming: [Copy: Task<Void, Never>] = [:]
+    @ObservationIgnored private var latest = (id: "", since: ContinuousClock.now)
+    private let fetch: @Sendable (URL) async -> CGImage?
+
+    /// Unlike a picture that waits in the loader's line, one that's fetched like this stops as soon as nobody needs it.
+    init(fetch: @escaping @Sendable (URL) async -> CGImage? = { url in
+        guard let data = await ImageLoader.shared.data(url), !Task.isCancelled else { return nil }
+        return ImageLoader.decode(data, maxPixels: ImageLoader.screen)
+    }) { self.fetch = fetch }
+
+    /// Brings a photo, one copy after the other, and then the ones next to it. What doesn't come is asked for again for as long as someone looks.
+    /// - Parameters:
+    ///   - first: a small copy to look at meanwhile.
+    ///   - next: the ones next to it. They stay when they're here already, also when they aren't to be fetched.
+    func look(at copies: [Copy], first: Copy, next: [Copy], fetchesNext: @autoclosure () -> Bool = true) async {
+        let id = first.id, near = Set([id] + next.map(\.id))
+        if !here.keys.allSatisfy(near.contains) { here = here.filter { near.contains($0.key) } }
+        // Until the photo itself is in, everything else would only hold it up.
+        let wanted = Set([first] + copies + (has(copies[0]) ? next : []))
+        for (copy, task) in coming where !wanted.contains(copy) { stop(copy, task) }
+        if id != latest.id {
+            let isFlicking = latest.since.duration(to: .now) < .milliseconds(250) && !latest.id.isEmpty
+            latest = (id, .now)
+            // The server would make a picture of every photo that's only flicked past.
+            if isFlicking, !has(copies[0]) { try? await Task.sleep(for: .milliseconds(150)) }
+        }
+        var pause = 2.0
+        while !Task.isCancelled {
+            if here[id] == nil { start(first) }
+            var isIn = true
+            for copy in copies where isIn && !Task.isCancelled { isIn = await bring(copy) }
+            for copy in next where !Task.isCancelled && fetchesNext() { await bring(copy) }
+            if isIn { return }
+            try? await Task.sleep(for: .seconds(pause))
+            pause = min(60, pause * 2)
+        }
+    }
+
+    /// The place a slideshow goes on to: the next photo, once it's in and this one was there for a while. After the last one it starts over.
+    /// One that doesn't come is passed over. It's tried again first the next time, so after an outage it goes on where it was.
+    func next(after place: Int, of count: Int, stay: Duration = .seconds(5), copy: (Int) -> Copy) async -> Int? {
+        let end = ContinuousClock.now + stay
+        var reach = 1
+        await bring(copy(place))
+        while !Task.isCancelled {
+            var next: Int?
+            for place in (1 ... reach).map({ (place + $0) % count }) where next == nil && !Task.isCancelled { if await bring(copy(place)) { next = place } }
+            if let next { try? await Task.sleep(until: end, clock: .continuous); return Task.isCancelled ? nil : next }
+            try? await Task.sleep(for: stay)
+            reach = min(reach + 1, 20, max(1, count - 1))
+        }
+        return nil
+    }
+
+    /// Keeps what a card has shown of a photo already.
+    func keep(_ image: CGImage, as copy: Copy) { if here[copy.id] == nil { here[copy.id] = (image, copy.width, copy.url) } }
+
+    func stop() { for (copy, task) in coming { stop(copy, task) } }
+
+    private func stop(_ copy: Copy, _ task: Task<Void, Never>) {
+        task.cancel()
+        coming[copy] = nil
+    }
+
+    private func has(_ copy: Copy) -> Bool { here[copy.id].map { $0.width >= copy.width } ?? false }
+
+    /// - Returns: Whether the photo is here now, at least as sharp as this copy.
+    @discardableResult private func bring(_ copy: Copy) async -> Bool {
+        if !has(copy) { await start(copy).value }
+        return has(copy)
+    }
+
+    @discardableResult private func start(_ copy: Copy) -> Task<Void, Never> {
+        if let task = coming[copy] { return task }
+        let task = Task {
+            let asked = ContinuousClock.now, image = await fetch(copy.url)
+            guard !Task.isCancelled else { return }
+            coming[copy] = nil
+            guard let image else { return }
+            // One that isn't as wide as it should be is the original, or fills the biggest screen from top to bottom. There's nothing sharper.
+            let width = abs(image.width - copy.width) > 2 ? Int.max : copy.width
+            guard width > here[copy.id]?.width ?? 0 else { return }
+            Stopwatch.note("photo, \(image.width) wide")
+            withAnimation(asked.duration(to: .now) < Picture.instant ? nil : Motion.arrive) { here[copy.id] = (image, width, copy.url) }
+            for (other, task) in coming where other.id == copy.id && other.width <= width { stop(other, task) }
+        }
+        coming[copy] = task
+        return task
+    }
+}
+
+/// A photo that gets sharper in its place. The better copy fades in over the one before.
+private struct SharpeningPhoto: View {
+    let photo: (image: CGImage, width: Int)?
+    var body: some View {
+        ZStack {
+            if let photo {
+                Image(decorative: photo.image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+                    .id(photo.width).transition(.held(Motion.seconds)).zIndex(Double(photo.width))
+            }
+        }
+    }
+}
+
 struct PhotoViewer: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
+    @Environment(\.displayScale) private var scale
     let show: PhotoShow
+    @State private var photos = NearPhotos()
+    @State private var isZoomed = false
     @State private var controlsVisible = true
     @State private var isPlaying = false
     @State private var hideTask: Task<Void, Never>?
@@ -48,10 +163,23 @@ struct PhotoViewer: View {
         ZStack {
             Color.black
             if let client = model.client {
-                Picture(url: client.imageURL(item.id, .primary, tag: item.imageTags?["Primary"], width: 3840, fill: false), contentMode: .fit)
+                let copies = [fitting(item, client)] + (isZoomed ? [copy(item, 3840, client)] : [])
+                SharpeningPhoto(photo: photos.here[item.id].map { ($0.image, $0.width) } ?? glance(item, client).map { ($0.image, $0.copy.width) })
                     .id(item.id).transition(.opacity)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onGeometryChange(for: Bool.self) { $0.frame(in: .global).width > $0.size.width * 1.01 } action: { isZoomed = $0 }
                     .modifier(Zoomable(page: item.id, turn: step, tap: toggle, dismiss: close))
+                    .task(id: copies) {
+                        if let glance = glance(item, client) { photos.keep(glance.image, as: glance.copy) }
+                        let ahead = isPlaying ? (show.index + 1) % show.items.count : show.index + 1
+                        let next = [ahead, show.index - 1].filter(show.items.indices.contains).map { fitting(show.items[$0], client) }
+                        // On a mobile connection they'd cost data for nothing, and a video in the small window needs the connection for itself.
+                        await photos.look(at: copies, first: copy(item, Artwork.pixels(metrics.poster), client), next: next, fetchesNext: !model.prefetcher.isMetered && !model.playback.isVideo)
+                    }
+                    .task(id: isPlaying ? copies[0] : nil) {
+                        guard isPlaying, let next = await photos.next(after: show.index, of: show.items.count, copy: { fitting(show.items[$0], client) }) else { return }
+                        withAnimation(.easeOut(duration: next > 0 ? 0.3 : 0.4)) { model.photo?.index = next }
+                    }
             }
             VStack {
                 HStack(spacing: 8) {
@@ -85,15 +213,35 @@ struct PhotoViewer: View {
         }
         .onContinuousHover { if case .active = $0 { wake() } }
         .onAppear { wake() }
+        .onDisappear {
+            photos.stop()
+            // So that it's sharp at once when it's opened again.
+            if let last = photos.here[item.id] { ImageLoader.keep(last.image, last.url) }
+        }
         #if os(iOS)
         .statusBarHidden(!controlsVisible)
         #endif
-        .task(id: "\(isPlaying)\(show.index)") {
-            guard isPlaying else { return }
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled else { return }
-            show.index < show.items.count - 1 ? step(1) : withAnimation(.easeOut(duration: 0.4)) { model.photo?.index = 0 }
+    }
+
+    private func copy(_ item: Item, _ width: Int, _ client: JellyfinClient) -> NearPhotos.Copy {
+        .init(id: item.id, width: width, url: client.imageURL(item.id, .primary, tag: item.imageTags?["Primary"], width: width, fill: false))
+    }
+
+    /// What's in memory of it, from the last time or from a card.
+    private func glance(_ item: Item, _ client: JellyfinClient) -> (image: CGImage, copy: NearPhotos.Copy)? {
+        for width in [3840, 2560, 1920, 1280, 900, 600, 400, 240] {
+            let copy = copy(item, width, client)
+            if let image = ImageLoader.cached(copy.url) { return (image, copy) }
         }
+        return nil
+    }
+
+    /// The copy with as many pixels as the photo covers on this screen.
+    private func fitting(_ item: Item, _ client: JellyfinClient) -> NearPhotos.Copy {
+        // The server turns a photo the way the camera was held, but gives the shape it had before. So what's here of it counts first.
+        let image = photos.here[item.id]?.image ?? glance(item, client)?.image
+        let shape = image.map { CGFloat($0.width) / CGFloat($0.height) } ?? CGFloat(item.primaryImageAspectRatio ?? 0)
+        return copy(item, Artwork.pixels(shape > 0 ? min(metrics.width, metrics.height * shape) : metrics.width, scale: scale), client)
     }
 
     private var details: String? {
