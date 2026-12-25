@@ -96,8 +96,8 @@ struct Backdrop: View {
             picture(url, client)
             .clipped()
             .task(id: Seen(url: url, frame: frame, isFullScreen: model.isFullScreen)) {
-                // A small one says just as well how bright it is, and is here sooner.
-                guard let image = await ImageLoader.shared.image(Platform.isMac ? url : Artwork.behindAtFirst(item, client: client) ?? url) else { if !Task.isCancelled { missing = url }; return }
+                // A small one says just as well how bright it is, and is here sooner. Without it the whole one can still come, and `art` says when it doesn't.
+                guard let image = await ImageLoader.shared.image(Platform.isMac ? url : Artwork.behindAtFirst(item, client: client) ?? url) else { if Platform.isMac, !Task.isCancelled { missing = url }; return }
                 Stopwatch.note("backdrop")
                 let parts = spots.map { Self.part(at: $0, filling: frame, with: CGSize(width: image.width, height: image.height)) }
                 // On the Mac the arrow turns black. On iOS a soft shade goes under everything, which can come sooner.
