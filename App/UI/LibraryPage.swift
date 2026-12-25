@@ -542,12 +542,14 @@ struct SearchPage: View {
             async let known: Void = know()
             await suggestions.load(request.key, unlessYoungerThan: 60, stays: true) { try await request.fetch(client) }
             await known
-            await titles.load(all, from: client)
+            // Without a copy the server was just asked, and it didn't answer.
+            if titles.value != nil { await titles.load(all, from: client) }
         }
-        // The titles came while someone was typing. What the server has found by then stays.
+        // The titles came while someone was typing. What the server has found for these letters stays.
         .onChange(of: titles.value == nil) {
-            guard !isBlank, results.isEmpty, searched != text else { return }
-            withAnimation(Motion.arrive) { results = Self.matches(text.trimmingCharacters(in: .whitespaces), in: titles.value ?? []) }
+            guard !isBlank, searched != text else { return }
+            let known = Self.matches(text.trimmingCharacters(in: .whitespaces), in: titles.value ?? [])
+            if !known.isEmpty { withAnimation(Motion.arrive) { results = known } }
         }
         .task(id: text) { await search() }
     }
