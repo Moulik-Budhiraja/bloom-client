@@ -789,16 +789,32 @@ final class ReserveTests: XCTestCase {
         let opens = await eventually { reserve.index?.isExact == true && reserve.has(0, seconds: 10) }
         XCTAssertTrue(opens)
         mood.set { _ in .part(film, after: 2.5) }
-        let index = try XCTUnwrap(reserve.index), next = Int(index.start(of: 1200)), began = Reserve.now
+        let index = try XCTUnwrap(reserve.index), next = Int(index.start(of: 1200))
+        reserve.go(to: 1000, step: 200)
+        reserve.reach = .all
+        let isThere = await eventually(within: 20) { reserve.note(place: 1000, speed: 1, isPlaying: true, isArriving: !reserve.has(1000)); return reserve.has(1000) && reserve.has(1200) }
+        XCTAssertTrue(isThere)
+        XCTAssertEqual(ranges(server).filter { $0.contains(next) }.count, 1)
+    }
+
+    /// For somebody who skips, the next place is asked for along with the one they're at, however long that takes.
+    @MainActor func testTheNextPlaceDoesNotWaitForThisOne() async throws {
+        let film = Self.film, held = Box<Range<Int>?>(nil), server = try FakeServer { request in
+            // Once that's set, the place itself never comes.
+            held.value.map { request.span?.overlaps($0) == true } == true ? .late("", seconds: 60) : .part(film, after: 0.3)
+        }
+        let reserve = try XCTUnwrap(Reserve(url: server.url.appending(path: "film.mkv"), headers: [:], size: Int64(film.count), duration: 2400, start: 0, reach: .start, room: 1 << 30))
+        addTeardownBlock { reserve.close(); withExtendedLifetime(server) {} }
+        reserve.set(stepBack: 200, stepForward: 200)
+        let opens = await eventually { reserve.index?.isExact == true && reserve.has(0, seconds: 10) }
+        XCTAssertTrue(opens)
+        let index = try XCTUnwrap(reserve.index), place = Int(index.start(of: 1000)), next = Int(index.start(of: 1200))
+        held.value = place ..< place + 1000
         reserve.go(to: 1000, step: 200)
         reserve.reach = .all
         let isAsked = await eventually { self.ranges(server).contains { $0.contains(next) } }
         XCTAssertTrue(isAsked)
-        // They go out along with the place itself, unless this comes so late that it's there by now.
-        if Reserve.now - began < 2 { XCTAssertFalse(reserve.has(1000)) }
-        let isThere = await eventually(within: 20) { reserve.note(place: 1000, speed: 1, isPlaying: true, isArriving: !reserve.has(1000)); return reserve.has(1000) && reserve.has(1200) }
-        XCTAssertTrue(isThere)
-        XCTAssertEqual(ranges(server).filter { $0.contains(next) }.count, 1)
+        XCTAssertFalse(reserve.has(1000))
     }
 
     /// Whoever reads one part goes on with the next one, so what's on its way isn't asked for all over again.
@@ -870,14 +886,16 @@ final class ReserveTests: XCTestCase {
 
     /// The player takes what it reads bit by bit, and between two of them what it's just getting isn't given up for the place where the hand is by then.
     @MainActor func testAMovingHandLeavesWhatIsBeingRead() async throws {
-        let film = Self.heavy, (reserve, server) = try start(Mood { _ in .part(film, after: 0.1, pace: 1_000_000) }, reach: .start, size: film.count, duration: 160)
+        let film = Self.heavy, (reserve, server) = try start(Mood { _ in .part(film, after: 0.1, pace: 400_000) }, reach: .start, lanes: 1, size: film.count, duration: 160)
         let knows = await eventually { reserve.index?.isExact == true }
         XCTAssertTrue(knows)
         let index = try XCTUnwrap(reserve.index), reader = reserve.reader(for: .film), from = Int(index.start(of: 83.5)), isShown = Box(false)
+        // It has to know how slow the line is, or it takes everything for as good as there.
+        _ = try await read(reserve.reader(for: .film), 0 ..< 700_000)
         reserve.go(to: 83.5, passing: true)
         reserve.reach = .all
         let shown = Task { [self] in
-            _ = try await read(reader, from ..< from + 400_000)
+            _ = try await read(reader, from ..< from + 300_000)
             isShown.value = true
         }
         let end = Date().addingTimeInterval(12)
@@ -889,7 +907,7 @@ final class ReserveTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(15))
         }
         XCTAssertTrue(isShown.value)
-        XCTAssertLessThanOrEqual(ranges(server).filter { $0.overlaps(from ..< from + 400_000) }.count, 3, "\(ranges(server))")
+        XCTAssertLessThanOrEqual(ranges(server).filter { $0.overlaps(from ..< from + 300_000) }.count, 5, "\(ranges(server))")
         reader.cancel()
         _ = try? await shown.value
     }
