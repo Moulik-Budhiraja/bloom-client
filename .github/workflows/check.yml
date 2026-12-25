@@ -31,5 +31,7 @@ jobs:
           command -v node >/dev/null || brew install node
           ./build-tv.sh test
           ./build-tv.sh
-      - name: Release build
-        run: ./release.sh
+      - name: Check the public Mac build
+        env:
+          UPDATE_FEED: https://example.invalid/private?key=test
+        run: ./MacRelease/build.sh
