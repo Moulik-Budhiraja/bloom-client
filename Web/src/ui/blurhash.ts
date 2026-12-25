@@ -29,18 +29,21 @@ export function decode(hash: string, width: number, height: number): Uint8Clampe
   return pixels
 }
 
+const SMALL = 20, LARGE = 96
 const drawn = new Map<string, string>()
 export function blurUrl(hash: string | undefined): string | null {
   if (!hash) return null
   const known = drawn.get(hash)
   if (known !== undefined) return known || null
   let url = ''
-  const pixels = decode(hash, 20, 20)
+  const pixels = decode(hash, SMALL, SMALL)
   if (pixels) {
-    const canvas = document.createElement('canvas')
-    canvas.width = canvas.height = 20
-    canvas.getContext('2d')?.putImageData(new ImageData(pixels, 20, 20), 0, 0)
-    url = canvas.toDataURL()
+    const canvas = document.createElement('canvas'), whole = document.createElement('canvas'), context = whole.getContext('2d')
+    canvas.width = canvas.height = SMALL; whole.width = whole.height = LARGE
+    canvas.getContext('2d')?.putImageData(new ImageData(pixels, SMALL, SMALL), 0, 0)
+    // Stretched over a whole screen from so few pixels, the edges between them would show.
+    if (context) { context.imageSmoothingQuality = 'high'; context.drawImage(canvas, 0, 0, LARGE, LARGE) }
+    url = whole.toDataURL('image/jpeg', 0.92)
   }
   drawn.set(hash, url)
   if (drawn.size > 800) drawn.delete(drawn.keys().next().value!)

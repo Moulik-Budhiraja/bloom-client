@@ -36,7 +36,7 @@ export const newestFirst = signal<string | null>(null)
 // MARK: Messages
 
 export interface Answer { title: string; run: () => void }
-export interface Notice { id: number; text: string; answers: Answer[]; placeholder?: string; isSecret?: boolean; submit?: (text: string) => void }
+export interface Notice { id: number; text: string; answers: Answer[]; placeholder?: string; isSecret?: boolean; canBeEmpty?: boolean; submit?: (text: string) => void }
 export const notice = signal<Notice | null>(null)
 let notices = 0, noticeTimer = 0
 
@@ -49,7 +49,7 @@ export function show(text: string, answers: Answer[] = [], seconds = answers.len
   present({ text, answers })
   if (seconds) noticeTimer = window.setTimeout(dismissNotice, seconds * 1000)
 }
-export const ask = (text: string, placeholder: string, submit: (text: string) => void, isSecret = false) => present({ text, answers: [], placeholder, submit, isSecret })
+export const ask = (text: string, placeholder: string, submit: (text: string) => void, isSecret = false, canBeEmpty = false) => present({ text, answers: [], placeholder, submit, isSecret, canBeEmpty })
 export function dismissNotice() { clearTimeout(noticeTimer); notice.value = null }
 
 // MARK: Moving around
