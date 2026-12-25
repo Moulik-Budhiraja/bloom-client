@@ -471,14 +471,14 @@ function rush(rate: number | null) { engine.element.playbackRate = rate ?? (isLi
 // MARK: Controls
 
 function toggle() { if (isPaused.value || asksStillWatching.value) resume(); else pause() }
-function pause() { if (sync.isActive.value) sync.requestPause(); else engine.pause() }
+function pause() { if (sync.isShared.value) sync.requestPause(); else engine.pause() }
 function resume() {
   const wasBlocked = isBlocked.value
   engine.unlock()
   isBlocked.value = false
   if (asksStillWatching.value) return keepWatching()
   autoplayed = 0
-  if (sync.isActive.value) {
+  if (sync.isShared.value) {
     // The group's answer comes too late for a browser that only starts something in the touch itself.
     if (wasBlocked) engine.play()
     return sync.requestPlay()
@@ -495,7 +495,7 @@ function seek(time: number) {
   // Until it's open nobody knows where it goes on from, and a step from the start would be kept as the new place.
   if (isLive.value || openedId !== item.value?.Id) return
   const target = Math.min(Math.max(0, time), Math.max(0, duration.value > 0 ? duration.value - 0.5 : Infinity))
-  if (sync.isActive.value) return sync.requestSeek(target)
+  if (sync.isShared.value) return sync.requestSeek(target)
   applySeek(target)
 }
 function applySeek(target: number) {
@@ -516,21 +516,21 @@ function step(direction: 1 | -1) {
 }
 
 function goNext() {
-  if (sync.isActive.value) return sync.requestNext()
+  if (sync.isShared.value) return sync.requestNext()
   if (next.value) advance(index.value + 1); else if (repeat.value === 'RepeatAll') advance(0)
 }
 /** Goes back to the start first, and to the one before when it's already near that. */
 function previous() {
-  if (sync.isActive.value) return sync.requestPrevious()
+  if (sync.isShared.value) return sync.requestPrevious()
   if ((now() > 5 && !isLive.value) || index.value === 0) seek(0); else advance(index.value - 1)
 }
 /** The button always goes to the one before. Keys and headphones go to the start first. */
-function goPrevious() { if (sync.isActive.value) sync.requestPrevious(); else if (index.value > 0) { engine.unlock(); advance(index.value - 1) } else seek(0) }
+function goPrevious() { if (sync.isShared.value) sync.requestPrevious(); else if (index.value > 0) { engine.unlock(); advance(index.value - 1) } else seek(0) }
 function jump(key: number) {
   const at = queue.value.findIndex((one) => one.key === key)
   if (at < 0) return
   engine.unlock()
-  if (sync.isActive.value) sync.requestItem(at); else advance(at)
+  if (sync.isShared.value) sync.requestItem(at); else advance(at)
 }
 
 function advance(to: number, isAutomatic = false) {
@@ -558,12 +558,18 @@ function leaveSegment(segment: Segment) {
 }
 const isLastPart = (segment: Segment) => segment.Type === 'Outro' && end(segment) >= duration.value - 5 && !!next.value
 
-function setRepeat(mode: Repeat) { repeat.value = mode; report() }
+function setRepeat(mode: Repeat) { if (sync.isShared.value) return sync.requestRepeat(mode); repeat.value = mode; report() }
+/** What the group repeats, and whether its list is shuffled. */
+function applyOrder(mode: string | undefined, isOn: boolean) {
+  if (mode === 'RepeatNone' || mode === 'RepeatAll' || mode === 'RepeatOne') repeat.value = mode
+  isShuffled.value = isOn
+}
 const cycleRepeat = () => setRepeat(repeat.value === 'RepeatNone' ? 'RepeatAll' : repeat.value === 'RepeatAll' ? 'RepeatOne' : 'RepeatNone')
 
 function toggleShuffle() {
   const current = entry.value
   if (!current) return
+  if (sync.isShared.value) return sync.requestShuffle(!isShuffled.value)
   batch(() => {
     isShuffled.value = !isShuffled.value
     if (isShuffled.value) {
@@ -621,46 +627,55 @@ const spliced = <T>(list: T[], at: number, count: number, ...added: T[]) => { co
 function playNext(items: Item[]) {
   if (!items.length) return
   if (!isActive.value) { playList(items); return }
+  message.value = items.length === 1 ? 'Playing next' : `${items.length} items playing next`
+  if (sync.isShared.value) return sync.requestMore(items.map((one) => one.Id), true)
   const added = items.map((one) => entryOf(one)), current = entry.value!, place = original.indexOf(current)
   queue.value = spliced(queue.value, index.value + 1, 0, ...added)
   original = spliced(original, place + 1, 0, ...added)
-  message.value = items.length === 1 ? 'Playing next' : `${items.length} items playing next`
 }
 function addToQueue(items: Item[]) {
   if (!items.length) return
   if (!isActive.value) { playList(items); return }
+  message.value = items.length === 1 ? 'Added to queue' : `${items.length} items added to queue`
+  if (sync.isShared.value) return sync.requestMore(items.map((one) => one.Id), false)
   const added = items.map((one) => entryOf(one))
   queue.value = [...queue.value, ...added]
   original = [...original, ...added]
-  message.value = items.length === 1 ? 'Added to queue' : `${items.length} items added to queue`
 }
 function remove(key: number) {
   const at = queue.value.findIndex((one) => one.key === key)
   if (at < 0 || at === index.value) return
+  if (sync.isShared.value) return sync.requestRemoval([at])
   batch(() => { queue.value = spliced(queue.value, at, 1); if (at < index.value) index.value-- })
   original = original.filter((one) => one.key !== key)
 }
 /** Moves an entry to the place that another has now. */
 function move(from: number, to: number) {
+  if (sync.isShared.value) return sync.requestMove(from, to)
   const current = entry.value, list = [...queue.value], [moved] = list.splice(from, 1)
   if (!moved) return
   list.splice(to, 0, moved)
   batch(() => { queue.value = list; index.value = Math.max(0, list.indexOf(current!)) })
 }
 function clearUpcoming() {
+  if (sync.isShared.value) return sync.requestRemoval(queue.value.map((_, at) => at).slice(index.value + 1))
   const kept = queue.value.slice(0, index.value + 1), gone = new Set(queue.value.slice(index.value + 1))
   queue.value = kept
   original = original.filter((one) => !gone.has(one))
 }
 /** Changes what comes before and after without touching what's playing. */
 function updateQueue(items: Item[], at: number) {
-  const old = entry.value
-  batch(() => { queue.value = items.map((one, i) => (i === at && old?.item.Id === one.Id ? old : entryOf(one))); index.value = at })
+  const current = entry.value, keeps = !!current && current.item.Id === items[at]?.Id, rest = queue.value.filter((one) => !keeps || one !== current)
+  // What was there before stays the same entry, so that the list on the screen moves and isn't made anew.
+  const entryFor = (item: Item) => { const place = rest.findIndex((one) => one.item.Id === item.Id); return place < 0 ? entryOf(item) : rest.splice(place, 1)[0] }
+  batch(() => { queue.value = items.map((one, i) => (i === at && keeps ? current : entryFor(one))); index.value = at })
   original = queue.value
 }
 /** Takes over a queue from the others who are watching. */
 async function replaceQueue(items: Item[], at: number, place: number, staysPaused: boolean) {
   const isSame = entry.value?.item.Id === items[at]?.Id && engine.isOpen
+  // What was on says where it stopped while it's still the current one.
+  if (!isSame) reportStop()
   updateQueue(items, at)
   if (!isSame) return load(at, { position: place, isPaused: staysPaused })
   if (staysPaused) engine.pause()
@@ -737,10 +752,10 @@ function finished() {
     // Songs with a wrong length are common, and the next one can play.
     if (!isMusic.value) return fail("The rest of this video can't be read.")
   }
-  if (repeat.value === 'RepeatOne' && !sync.isActive.value) { load(index.value, { position: 0 }); return }
+  if (repeat.value === 'RepeatOne' && !sync.isShared.value) { load(index.value, { position: 0 }); return }
   lastPosition = duration.value
   if (sleepTimer.value === 'end') { setSleepTimer(null); return closeAfterEnd() }
-  if (sync.isActive.value) return sync.requestNext()
+  if (sync.isShared.value) return sync.requestNext()
   const isLast = !next.value
   if (isLast && repeat.value !== 'RepeatAll') return closeAfterEnd()
   if (current.item.Type === 'Episode') {
@@ -782,7 +797,7 @@ function tick() {
   if (goesOnAt != null && measured.value > goesOnAt + 1) applySeek(goesOnAt)
   if (engine.watch() && !error.value) return void reopen(Math.max(lastPosition, time))
   if (!engine.isPaused && hasReported && Date.now() - lastReport >= 10_000) report()
-  if (engine.isPaused || sync.isActive.value) return
+  if (engine.isPaused || sync.isShared.value) return
   const passing = segments.value.find((one) => time >= start(one) && time < end(one) - 1 && !skipped.has(one.Id ?? '') && settings.value.segmentActions[one.Type ?? ''] === 'skip')
   if (!passing) return
   if (!isLastPart(passing)) return leaveSegment(passing)
@@ -831,7 +846,8 @@ function report() {
   lastReport = Date.now()
   const time = now()
   if (time > 0 && !engine.isEnded) lastPosition = time
-  opener?.post('/Sessions/Playing/Progress', {}, makeReport(true)).catch(() => {})
+  const made = makeReport(true)
+  if (made) opener?.post('/Sessions/Playing/Progress', {}, made).catch(() => {})
 }
 
 /** The server goes on converting until it's told that nobody is watching anymore. */
@@ -926,7 +942,7 @@ export const playback = {
   isBuffering: computed(() => isPreparing.value || isWaiting.value),
   /** Has to run in the touch itself, when something plays only after asking the server for it. */
   unlock: () => engine.unlock(),
-  isGrowing, now, play, playList, playNext, addToQueue, remove, move, jump, clearUpcoming, updateQueue, replaceQueue, load, reload, stop, leave, pause, resume, toggle, applyPause: () => engine.pause(), applyPlay, applySeek, seek, skip, step, previous, goPrevious, nextChapter, previousChapter,
+  isGrowing, now, play, playList, playNext, addToQueue, remove, move, jump, clearUpcoming, updateQueue, applyOrder, replaceQueue, load, reload, stop, leave, pause, resume, toggle, applyPause: () => engine.pause(), applyPlay, applySeek, seek, skip, step, previous, goPrevious, nextChapter, previousChapter,
   skipSegment, setSpeed, rush, setVolume, setMuted, setRepeat, cycleRepeat, toggleShuffle, setBitrate, setSleepTimer, keepWatching, selectAudio, selectSubtitle, burnSubtitle, setAudioDelay, refreshStreams, applySound,
   setSubtitleDelay: (seconds: number) => { subtitleDelay.value = Math.round(seconds * 10) / 10 },
   isBurnt: () => burnt,

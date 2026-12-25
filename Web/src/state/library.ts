@@ -41,7 +41,7 @@ export function libraryQuery({ library, options, fixed, tab }: LibraryQuery, sta
   } else Object.assign(query, { recursive: true, includeItemTypes: types })
   return { ...query, ...fixed }
 }
-/** Lists in random order. The server would shuffle anew for every part of one, so it's asked for the whole order once. */
+/** Lists in random order. The server would shuffle anew for every part of one, so it's asked for the whole order once. Everyone has their own, because not everyone sees the same titles. */
 const orders = new Map<string, Promise<string[]>>()
 let shuffles = 0
 /** What a list is kept under. One in random order is only good until it's shuffled again. */
@@ -49,7 +49,7 @@ export const listKey = (asked: LibraryQuery) => queryKey(asked) + (asked.options
 const loadedAt = Date.now()
 export const shuffleAgain = () => { shuffles++; orders.clear() }
 async function fetchShuffled(asked: LibraryQuery, from: Client, start: number, limit: number): Promise<ItemsResult> {
-  const key = listKey(asked), plain = { enableImages: false, enableUserData: false, fields: undefined, enableImageTypes: undefined }
+  const key = `${from.userId}/${listKey(asked)}`, plain = { enableImages: false, enableUserData: false, fields: undefined, enableImageTypes: undefined }
   const isArtists = kindOf(asked.library) === 'music' && asked.tab === 'Artists', { startIndex: _, limit: __, ...query } = libraryQuery(asked, 0, 0)
   const order = orders.get(key) ?? (isArtists ? from.artists(asked.library.Id, true, { ...optionsQuery(asked.options), ...plain }) : from.items({ ...query, ...plain })).then((all) => all.Items.map((one) => one.Id))
   orders.set(key, order)

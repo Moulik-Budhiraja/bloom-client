@@ -135,6 +135,7 @@ export function replace(next: Route) {
 export function restart(next: Route = { page: 'home' }) {
   const depth = layers.length, made = make(next, at.value), write = () => history.replaceState(entryFor(made), '', hashOf(next))
   closeLayers(0)
+  known.clear()
   batch(() => { pages.value = []; show(made) })
   if (!depth) return write()
   waiting.push(write)

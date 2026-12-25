@@ -536,17 +536,23 @@ function handle({ type, data }: Message) {
 }
 
 /** Another device sends something to play here. */
-async function startFrom(request: { ItemIds?: string[]; StartPositionTicks?: number; PlayCommand?: string; StartIndex?: number }) {
+export async function startFrom(request: { ItemIds?: string[]; StartPositionTicks?: number; PlayCommand?: string; StartIndex?: number }) {
   const ids = request?.ItemIds ?? []
   if (!ids.length || !client.value) return
   const found = await client.value.items({ ids: ids.slice(0, 100).join() }).then((all) => all.Items, () => [])
   const items = ids.flatMap((id) => found.find((item) => item.Id === id) ?? [])
   if (!items.length) return
-  if (request.PlayCommand === 'PlayNext') return playback.playNext(items)
-  if (request.PlayCommand === 'PlayLast') return playback.addToQueue(items)
+  // Pictures and books have viewers of their own, and can't wait in the queue.
+  const isLookedAt = (item: Item) => isPhoto(item) || (isBook(item) && item.Type !== 'AudioBook'), playable = items.filter((item) => !isLookedAt(item))
+  if (request.PlayCommand === 'PlayNext') return playback.playNext(playable)
+  if (request.PlayCommand === 'PlayLast') return playback.addToQueue(playable)
+  const chosen = items[Math.min(request.StartIndex ?? 0, items.length - 1)]
+  if (isLookedAt(chosen)) return void leaveLayers().then(() => (isPhoto(chosen) ? showPhoto(items, chosen) : openBook(chosen)))
+  // A video would begin behind a book that's still open.
+  if (photo.value || book.value || trailer.value) await leaveLayers()
   const from = (request.StartPositionTicks ?? 0) / TICKS
-  if (items.length === 1 && (isPlayableFolder(items[0]) || isVideo(items[0]))) return playback.play(items[0], { from })
-  const made = sent(items, Math.min(request.StartIndex ?? 0, items.length - 1))
+  if (playable.length === 1 && (isPlayableFolder(chosen) || isVideo(chosen))) return playback.play(chosen, { from })
+  const made = sent(playable, playable.indexOf(chosen))
   playback.playList(made.items, made.start, { from, shuffled: request.PlayCommand === 'PlayShuffle' })
 }
 
