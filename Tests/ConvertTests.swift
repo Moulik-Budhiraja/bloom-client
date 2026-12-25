@@ -149,6 +149,16 @@ final class ConvertTests: XCTestCase {
         #endif
     }
 
+    /// The video hardware alone, because the converter would quietly go on with mpv. A virtual machine has none, and the project is checked in one.
+    private func useHardware(_ job: Converter.Job) async throws {
+        do { try await FilmConverter(job, from: 0, adding: nil).run() } catch let FilmError.unsupported(reason) {
+            let isMissing = [kVTCouldNotFindVideoDecoderErr, kVTCouldNotFindVideoEncoderErr].contains { reason.hasSuffix("returned error \($0).") }
+            if isMissing { throw XCTSkip("There's no video hardware here") }
+            XCTFail(reason)
+            throw FilmError.unsupported(reason)
+        }
+    }
+
     /// Pictures that keep changing, with a tone, as an MP4.
     private func video(seconds: Int, rate: Int32 = 24, isIndexFirst: Bool = false) async throws -> Data {
         let url = folder.appending(path: "original.mp4"), writer = try AVAssetWriter(url: url, fileType: .mp4)
@@ -317,7 +327,7 @@ final class ConvertTests: XCTestCase {
             try (try await fields(colors, range)).write(to: film)
             let original = MediaSource(id: "f", container: "mp4", size: 900_000_000, runTimeTicks: 20_000_000, mediaStreams: [MediaStream(index: 0, type: "Video", codec: "hevc", width: 1280, height: 720, bitDepth: 10, averageFrameRate: 24, videoRange: "HDR", videoRangeType: kind, colorTransfer: transfer)])
             let conversion = try XCTUnwrap(Conversion(.sd, of: original, keepsHDR: true))
-            try await FilmConverter(.init(url: film, conversion: conversion, track: nil, file: file, seconds: 2), from: 0, adding: nil).run()
+            try await useHardware(.init(url: film, conversion: conversion, track: nil, file: file, seconds: 2))
             XCTAssertEqual(try pictures(file).count, 48)
             for (made, original) in zip(try self.colors(in: file, range), colors) { for part in 0 ..< 3 { XCTAssertEqual(made[part], original[part], accuracy: 0.01, "\(kind) \(original) became \(made)") } }
         }
@@ -489,7 +499,7 @@ final class ConvertTests: XCTestCase {
         try needsAnEncoder()
         let url = try await both(seconds: 12, later: 10 * FilmPart.second).mkv, one = try job(url, "hardware.ts", seconds: 12), other = try job(url, "mpv.ts", seconds: 12)
         XCTAssertEqual(try Film.open(FilmSource(url), sound: 1).origin, 10 * FilmPart.second)
-        try await FilmConverter(one, from: 0, adding: nil).run()
+        try await useHardware(one)
         let end = await Converter(usesHardware: false).run(other) { _ in }
         XCTAssertEqual(end, .finished)
         let made = try pictures(one.file), wanted = try pictures(other.file)
@@ -506,7 +516,7 @@ final class ConvertTests: XCTestCase {
     func testAFilmWhosePicturesComeLaterGoesOn() async throws {
         try needsAnEncoder()
         let url = try await both(seconds: 24, without: 3 * FilmPart.second, soundFirst: true).mkv, job = try job(url, "later.ts", seconds: 24)
-        try await FilmConverter(job, from: 0, adding: nil).run()
+        try await useHardware(job)
         XCTAssertEqual(try Film.open(FilmSource(url), sound: 1).origin, 0)
         let made = try Data(contentsOf: job.file), tracks = TransportFile.tracks(in: made)
         XCTAssertNotNil(tracks.video)
@@ -553,8 +563,7 @@ final class ConvertTests: XCTestCase {
         try Matroska.write(parts.filter(\.isPicture), format: film.format, sound: parts.filter { !$0.isPicture }, head: XCTUnwrap(film.soundHead), to: other)
         for url in [url, other] {
             let job = try job(url, url.pathExtension + ".ts", seconds: 6)
-            // Not the converter, which would quietly go on with mpv.
-            try await FilmConverter(job, from: 0, adding: nil).run()
+            try await useHardware(job)
             XCTAssertEqual(try pictures(job.file).count, 144)
             let ends = TransportFile.ends(job.file)
             XCTAssertEqual(try XCTUnwrap(ends.video), 6 - 1 / 24, accuracy: 0.01)
