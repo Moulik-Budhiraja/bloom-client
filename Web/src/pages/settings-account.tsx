@@ -1,3 +1,4 @@
+import { ServerError } from '../api/client'
 import { canSeal, client, current, server, setPasscode, signOut } from '../state/accounts'
 import { ask, show } from '../state/app'
 import { thisDevice, version } from '../state/device'
@@ -16,6 +17,14 @@ export function AccountPart() {
   const approve = () => ask('Code shown on the other device', '000000', async (code) => {
     try { await client.peek()!.approveQuickConnect(code.replace(/\D/g, '')); show('The other device is signed in') } catch { show("That code didn't work.") }
   })
+  const setPassword = () => {
+    const from = client.peek()!, next = (old: string) => ask('Your new password', 'New password', (first) => ask('The new password once more', 'New password', async (second) => {
+      if (first !== second) return show("Those weren't the same, so your password hasn't changed.")
+      try { await from.changePassword(old, first); show('Password changed. Your other devices have to sign in again.', [], 5) } catch (error) { show(error instanceof ServerError && error.status === 403 ? "Your current password wasn't right." : "The password couldn't be changed.") }
+    }, true), true)
+    // Servers don't always say that there's none yet.
+    ask('Your current password', 'Current password', next, true, true)
+  }
   return (
     <>
       <SettingsBlock title="Server">
@@ -25,6 +34,7 @@ export function AccountPart() {
       </SettingsBlock>
       <SettingsBlock title="You">
         <Fact title="Signed in as" value={account.userName} />
+        <SettingsLine title="Password"><FadingLine><TextOption title="Change it…" onClick={setPassword} /></FadingLine></SettingsLine>
         {(hasPasscode || canSeal()) && (
           <SettingsLine title="Passcode">
             <FadingLine>

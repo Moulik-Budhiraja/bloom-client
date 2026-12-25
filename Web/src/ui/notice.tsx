@@ -11,9 +11,9 @@ export function NoticeLine() {
   return now ? <Line key={now.id} notice={now} /> : null
 }
 
-function Line({ notice: { text, answers, placeholder, submit, isSecret } }: { notice: Notice }) {
+function Line({ notice: { text, answers, placeholder, submit, isSecret, canBeEmpty } }: { notice: Notice }) {
   const [value, setValue] = useState('')
-  const finish = () => { const words = value.trim(); if (!words) return; dismissNotice(); submit?.(words) }
+  const finish = () => { const words = isSecret ? value : value.trim(); if (!words && !canBeEmpty) return; dismissNotice(); submit?.(words) }
   return (
     <div class={`notice ${playback.showsPlayer.value ? 'playing' : isImmersive.value ? 'immersive' : ''} ${showsFooter() || (isCompact.value && !isImmersive.value) ? 'over-bar' : ''}`} role={answers.length || placeholder ? 'dialog' : 'status'} aria-label={text}>
       <div>
