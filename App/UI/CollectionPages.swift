@@ -20,7 +20,7 @@ struct CollectionPage: View {
         GridPage(width: metrics.poster, shape: .poster, count: items.count, ids: items.map(\.id)) {
             VStack(alignment: .leading, spacing: 22) {
                 AdaptiveStack(alignment: .firstTextBaseline, spacing: metrics.isCompact ? 4 : 18) {
-                    PageTitle(data.value?.item.title ?? initial.title)
+                    PageTitle(data.value?.item.title ?? initial.title).textSelection(.enabled)
                     if !metrics.isCompact { Spacer() }
                     if let items = data.value?.items, !items.isEmpty {
                         HStack(spacing: 0) {
@@ -32,7 +32,7 @@ struct CollectionPage: View {
                     }
                 }
                 if let overview = data.value?.item.overview, !overview.isEmpty {
-                    Text(overview).font(.ui(metrics.reading * 0.85, 480)).lineSpacing(5).foregroundStyle(Theme.ink).frame(maxWidth: 900, alignment: .leading).padding(.bottom, 12)
+                    Text(overview).font(.ui(metrics.reading * 0.85, 480)).lineSpacing(5).foregroundStyle(Theme.ink).textSelection(.enabled).frame(maxWidth: 900, alignment: .leading).padding(.bottom, 12)
                 }
                 if data.value?.items.isEmpty == true { EmptyMessage(text: "There's nothing in this collection yet.") }
             }
@@ -126,10 +126,10 @@ struct PersonPage: View {
                     }
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 8) {
-                            PageTitle(item.title)
+                            PageTitle(item.title).textSelection(.enabled)
                             IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
                         }
-                        .frame(height: metrics.title * 1.25)
+                        .frame(minHeight: metrics.title * 1.25)
                         let life = Self.life(item)
                         if !life.isEmpty { Text(life).font(.ui(metrics.body * 1.1)).foregroundStyle(Theme.soft) }
                         if let overview = item.overview, !overview.isEmpty {

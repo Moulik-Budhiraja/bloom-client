@@ -377,7 +377,7 @@ struct DetailPage: View {
         let sections = min(76, max(40, metrics.width * 0.04))
         VStack(alignment: .leading, spacing: sections) {
             VStack(alignment: .leading, spacing: 14) {
-                if let tagline = item.taglines?.first, !tagline.isEmpty { Text(tagline).font(.ui(metrics.reading, 640)).foregroundStyle(Theme.ink) }
+                if let tagline = item.taglines?.first, !tagline.isEmpty { Text(tagline).font(.ui(metrics.reading, 640)).foregroundStyle(Theme.ink).textSelection(.enabled) }
                 if let overview = item.overview, !overview.isEmpty {
                     Text(overview).font(.ui(metrics.reading, 480)).lineSpacing(metrics.reading * 0.24).foregroundStyle(Theme.ink).textSelection(.enabled)
                 }

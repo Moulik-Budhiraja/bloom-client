@@ -365,16 +365,19 @@ struct RowTitle: View {
 struct PageTitle: View {
     @Environment(\.metrics) private var metrics
     let text: String
-    init(_ text: String) { self.text = text }
-    var body: some View { Text(text).font(.ui(metrics.title, 640)).tracking(-0.6).foregroundStyle(Theme.ink).lineLimit(1).accessibilityAddTraits(.isHeader) }
+    let lines: Int
+    init(_ text: String, lines: Int = 3) { self.text = text; self.lines = lines }
+    var body: some View { Text(text).font(.ui(metrics.title, 640)).tracking(-0.6).foregroundStyle(Theme.ink).lineLimit(lines).accessibilityAddTraits(.isHeader) }
 }
 
 /// The title of one of the app's places, unless the bar already has it.
 struct PlaceTitle: View {
     @Environment(\.barHasTitle) private var barHasTitle
+    @Environment(\.metrics) private var metrics
     let text: String
     init(_ text: String) { self.text = text }
-    var body: some View { if !barHasTitle { PageTitle(text) } }
+    /// Beside its options there's only room for one line.
+    var body: some View { if !barHasTitle { PageTitle(text, lines: metrics.isCompact ? 3 : 1) } }
 }
 
 /// Side by side, or one under the other where there's only a phone's width.
