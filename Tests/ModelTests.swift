@@ -239,18 +239,38 @@ final class ServerTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 5)
     }
 
-    func testTheQuickestAddressIsUsed() async throws {
-        let slow = try FakeServer { _ in Thread.sleep(forTimeInterval: 0.06); return .json(#"{"Id":"a","Version":"12.1.0"}"#) }
-        let quick = try publicServer("a"), same = try publicServer("a"), other = try publicServer("b"), silent = URL(string: "http://192.0.2.1:8096")!
+    func testSimilarResponseTimesKeepTheCurrentAddress() {
+        let current = PublicInfo(id: "a", serverName: "Current")
+        let other = PublicInfo(id: "a", serverName: "Other")
+        func choice(_ seconds: Double, against faster: Double) -> PublicInfo? {
+            Discovery.preferred([(1, other, faster), (0, current, seconds)])?.info
+        }
+        XCTAssertEqual(choice(0.001, against: 0.001), current)
+        XCTAssertEqual(choice(0.0059, against: 0.001), current)
+        XCTAssertEqual(choice(0.006, against: 0.001), other)
+        XCTAssertEqual(choice(0.0299, against: 0.020), current)
+        XCTAssertEqual(choice(0.030, against: 0.020), other)
+        XCTAssertEqual(Discovery.preferred([(0, current, 0.150), (2, other, 0.001)])?.index, 2)
+        XCTAssertEqual(Discovery.preferred([(1, other, 0.150), (0, current, 0.001)])?.index, 0)
+        XCTAssertEqual(Discovery.preferred([(1, other, 0.025)])?.info, other)
+        // If the current address is silent, the other addresses still go by their order when close.
+        XCTAssertEqual(Discovery.preferred([(2, other, 0.020), (1, current, 0.029)])?.index, 1)
+        XCTAssertEqual(Discovery.preferred([(2, other, 0.020), (1, current, 0.030)])?.index, 2)
+        XCTAssertNil(Discovery.preferred([]))
+    }
+
+    func testTheQuickestAddressHasToKnowTheAccount() async throws {
+        let copy = try publicServer("a"), own = try publicServer("a"), other = try publicServer("b")
+        let silent = URL(string: "http://192.0.2.1:8096")!
         let isA: @Sendable (PublicInfo) -> Bool = { $0.id == "a" }
-        let moved = try await Discovery.quickest([slow.url, other.url, quick.url], accepts: isA)
-        XCTAssertEqual(moved.url, quick.url)
-        let kept = try await Discovery.quickest([quick.url, slow.url], accepts: isA)
-        XCTAssertEqual(kept.url, quick.url)
-        let alike = try await Discovery.quickest([same.url, quick.url], accepts: isA)
-        XCTAssertEqual(alike.url, same.url, "It doesn't go back and forth between two that are alike")
-        let start = Date(), away = try await Discovery.quickest([silent, slow.url], patience: 0.3, accepts: isA)
-        XCTAssertEqual(away.url, slow.url)
+        let knows: @Sendable (URL) async -> Bool? = { $0 == own.url }
+        let moved = try await Discovery.quickest([copy.url, other.url, own.url], accepts: isA, knows: knows)
+        XCTAssertEqual(moved.url, own.url)
+        XCTAssertEqual(moved.strangers, [copy.url])
+        let kept = try await Discovery.quickest([own.url, copy.url], accepts: isA, knows: knows)
+        XCTAssertEqual(kept.url, own.url)
+        let start = Date(), away = try await Discovery.quickest([silent, own.url], patience: 0.3, accepts: isA)
+        XCTAssertEqual(away.url, own.url)
         XCTAssertLessThan(Date().timeIntervalSince(start), 5)
         do { _ = try await Discovery.quickest([other.url, other.url], accepts: isA); XCTFail("Another server was accepted") } catch {}
     }
