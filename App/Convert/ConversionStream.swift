@@ -10,6 +10,8 @@ final class ConversionStream: MPVSeekableStream, @unchecked Sendable {
     private let url: URL, header: String?
     /// How long to wait before each new try.
     private let waits: [Double]
+    /// How much of a film is asked for at once.
+    private static let piece: Int64 = 4 << 20
     private let lock = NSLock()
     /// Up to two places it's read at, and the last one was used last. Some films have their sound far from their pictures, and mpv goes back and forth between them.
     private var films: [FilmSource] = []
@@ -23,14 +25,16 @@ final class ConversionStream: MPVSeekableStream, @unchecked Sendable {
     func open() throws { byteCount = try begin(waits).size }
 
     func read(at offset: Int64, into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
+        // What comes right before a break is lost with the rest of the same read, so they're small. Past the end of a piece the reader lets go of it, and mpv often goes back a little.
+        let most: Int64 = 16 << 10, inPiece = Self.piece - offset % Self.piece, rest = max(0, byteCount - offset)
+        let count = Int(min(Int64(buffer.count), most, inPiece, rest))
         for isLast in [false, true] where offset < limit {
             guard let film = try isLast ? again([1]) : reader(for: offset) ?? again(waits) else {
                 limit = 0
                 break
             }
             film.move(to: offset)
-            // What comes right before a break is lost with the rest of the same piece, so they're small.
-            do { return try film.read(min(buffer.count, 16 << 10)).copyBytes(to: buffer) } catch FilmError.connection {}
+            do { return try film.read(count).copyBytes(to: buffer) } catch FilmError.connection {}
             // One that has failed stays that way. It reads ahead, so what didn't come can be much further on. It's only missing here if it doesn't come a second time.
             film.stop()
             lock.withLock { films.removeAll { $0 === film } }
@@ -50,8 +54,8 @@ final class ConversionStream: MPVSeekableStream, @unchecked Sendable {
     /// The one that gets there without asking for anything a second time. When both are somewhere else, the one that wasn't used for longer goes there.
     private func reader(for offset: Int64) -> FilmSource? {
         if let last = films.last, last.place == offset { return last }
-        // It keeps the piece it's in and the next few.
-        let piece: Int64 = 4 << 20, near = films.filter { offset >= $0.place / piece * piece && offset < $0.place + 4 * piece }
+        // It keeps the piece it's in and the next few. Right at the end of one it's still in there.
+        let piece = Self.piece, near = films.filter { offset >= ($0.place - 1) / piece * piece && offset < $0.place + 4 * piece }
         guard let film = near.min(by: { abs($0.place - offset) < abs($1.place - offset) }) ?? (films.count > 1 ? films.first : nil) else { return nil }
         lock.withLock { films = films.filter { $0 !== film } + [film] }
         return film

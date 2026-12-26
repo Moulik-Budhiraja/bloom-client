@@ -1133,19 +1133,27 @@ final class ConvertTests: XCTestCase {
 
     /// Some films have all their sound after the pictures, and mpv goes from one to the other for each picture. Everything that was on its way was thrown away and asked for again each time.
     func testGoingBackAndForthAsksForNothingTwice() throws {
-        let film = (0 ..< 40).reduce(into: Data()) { $0 += Data(repeating: UInt8($1), count: 1 << 20) }, size = 16 << 10, server = try FakeServer { _ in .data(film) }
-        for (name, places) in [("far", [0, 24 << 20]), ("near", [3 << 20, 6 << 20])] {
-            let source = ConversionStream(server.url.appending(path: name), waits: [0]), buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: 1)
+        let film = (0 ..< 40).reduce(into: Data()) { $0 += Data(repeating: UInt8($1), count: 1 << 20) }, piece = 4 << 20, server = try FakeServer { _ in .data(film) }
+        // More comes with each read than is needed, so the next one of its kind is a little further back again. Both kinds get to the end of a piece on the way.
+        let size = 700, rounds = 300, before = size * rounds / 2, first = piece - before, far = 7 * piece - before / 2, near = 2 * piece - before / 2
+        for (name, places) in [("far", [first, far]), ("near", [first, near])] {
+            let source = ConversionStream(server.url.appending(path: name), waits: [0]), buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 32 << 10, alignment: 1)
             defer { source.cancel(); buffer.deallocate() }
             try source.open()
-            for round in 0 ..< 200 {
+            for round in 0 ..< rounds {
                 for place in places {
-                    let offset = place + round * size
-                    XCTAssertEqual(try source.read(at: Int64(offset), into: buffer), size)
-                    XCTAssertTrue(Data(buffer) == film[offset ..< offset + size], "\(name), \(offset)")
+                    var offset = place + round * size
+                    let end = offset + size
+                    while offset < end {
+                        let count = try source.read(at: Int64(offset), into: buffer)
+                        guard (1 ... buffer.count).contains(count) else { return XCTFail("\(count) bytes at \(offset), \(name)") }
+                        XCTAssertTrue(Data(buffer.prefix(count)) == film[offset ..< offset + count], "\(name), \(offset)")
+                        offset += count
+                    }
                 }
             }
-            XCTAssertLessThan(server.requests(to: "/" + name).count, 40, name)
+            // There are ten pieces, and up to two places to read at.
+            XCTAssertLessThanOrEqual(server.requests(to: "/" + name).count, 24, name)
         }
     }
 
