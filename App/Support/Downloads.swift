@@ -36,7 +36,10 @@ final class Downloads {
         var isDamaged: Bool?
         /// Smaller copies made by 0.1.7 are in HDR at every size, and don't have this.
         var dropsHDR: Bool?
-        var id: String { (account ?? "") + "|" + item.id }
+        /// A new download of the same film must ignore replies about a cancelled one.
+        /// Older entries still use the name their background transfer was given.
+        var downloadID: String?
+        var id: String { downloadID ?? ((account ?? "") + "|" + item.id) }
         /// The version of the title that was downloaded.
         var source: MediaSource? { item.mediaSources?.first { $0.id == item.id } ?? item.mediaSources?.first }
         var conversion: Conversion? { size.flatMap { size in source.flatMap { Conversion(size, of: $0, keepsHDR: dropsHDR != true) } } }
@@ -232,7 +235,7 @@ final class Downloads {
         let batch = isBusy ? current : Date()
         for item in items where entry(for: item.id) == nil || entry(for: item.id)?.failed != nil {
             // One that broke off goes on from where it was. Its file is still the same as long as the server says so.
-            var entry = entry(for: item.id) ?? Entry(item: item, fileName: "", account: account, size: size)
+            var entry = entry(for: item.id) ?? Entry(item: item, fileName: "", account: account, size: size, downloadID: UUID().uuidString)
             entry.failed = nil
             entry.isInterrupted = nil
             entry.batch = batch
@@ -401,6 +404,7 @@ final class Downloads {
     private func lookUp(_ entry: Entry, _ client: JellyfinClient) async {
         let full: Item
         do { full = try await client.item(entry.item.id) } catch {
+            guard all.contains(where: { $0.id == entry.id }) else { return }
             // A server that's starting says that it's busy, and one that can't be reached can be back in a minute.
             let isExpired = (error as? JellyfinError) == .unauthorized, isPassing = error is CancellationError || (error as? JellyfinError)?.isPassing == true, isBusy = if case .server = error as? JellyfinError { true } else { false }
             // It's asked again at the address that was found meanwhile.
@@ -410,7 +414,7 @@ final class Downloads {
         }
         // It can have been removed meanwhile.
         guard all.contains(where: { $0.id == entry.id }) else { return }
-        var new = Entry(item: full, fileName: "", account: entry.account, place: entry.place)
+        var new = Entry(item: full, fileName: "", account: entry.account, place: entry.place, downloadID: entry.downloadID)
         new.batch = entry.batch
         new.bytes = new.source?.size ?? 0
         let container = new.source?.container?.split(separator: ",").first.map(String.init)
@@ -536,13 +540,12 @@ final class Downloads {
                 if place < before! + 2 { attempts[entry.id] = tried }
             }
             converting = nil
-            // Added again after it was removed, it begins anew.
-            reached[entry.id] = FileManager.default.fileExists(atPath: job.file.path) ? max(before ?? 0, furthest) : nil
             // It can have been removed, which leaves the file to the converter until it lets go.
             guard let now = all.first(where: { $0.id == entry.id }), now.size == entry.size else {
                 if !all.contains(where: { $0.fileName == entry.fileName }) { try? FileManager.default.removeItem(at: job.file) }
                 return startNext()
             }
+            reached[entry.id] = FileManager.default.fileExists(atPath: job.file.path) ? max(before ?? 0, furthest) : nil
             if converter.isDamaged { change(entry.id) { $0.isDamaged = true }; save() }
             switch end {
             case .finished: converted(entry.id, job.file)
@@ -702,11 +705,15 @@ final class Downloads {
         changed()
     }
 
-    func retry(_ entry: Entry, client: JellyfinClient) { add([entry.item], size: entry.size, client: client) }
+    func retry(_ entry: Entry, client: JellyfinClient) {
+        guard self.entry(for: entry.item.id)?.id == entry.id else { return }
+        add([entry.item], size: entry.size, client: client)
+    }
 
     func remove(item: String) { if let entry = entry(for: item) { remove(entry) } }
 
     func remove(_ entry: Entry) {
+        guard let entry = all.first(where: { $0.id == entry.id }) else { return }
         tasks.removeValue(forKey: entry.id)?.cancel()
         questions.removeValue(forKey: entry.id)?.cancel()
         moving.remove(entry.id)
@@ -717,6 +724,8 @@ final class Downloads {
         paces[entry.id] = nil
         running[entry.id] = nil
         reached[entry.id] = nil
+        attempts[entry.id] = nil
+        aside.remove(entry.id)
         withoutHardware.remove(entry.id)
         // What's there of one that broke off is a file of the system's, which only goes when a download of it is cancelled.
         if isPartlyThere(entry), let data = try? Data(contentsOf: rest(of: entry)) { session.downloadTask(withResumeData: data).cancel() }
