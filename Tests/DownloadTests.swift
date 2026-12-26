@@ -268,7 +268,7 @@ final class DownloadTests: XCTestCase {
         let hasStopped = await eventually { downloads.entries.first?.failed != nil }
         XCTAssertTrue(hasStopped)
         let rest = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first { $0.pathExtension == "rest" })
-        let text = try String(decoding: Data(contentsOf: rest), as: UTF8.self), name = try XCTUnwrap(text.firstMatch(of: /CFNetworkDownload_\w+\.tmp/)).output
+        let text = try String(decoding: Data(contentsOf: rest), as: UTF8.self), name = try XCTUnwrap(text.firstMatch(of: #/CFNetworkDownload_\w+\.tmp/#)).output
         let file = FileManager.default.temporaryDirectory.appending(path: String(name))
         XCTAssertGreaterThan(try XCTUnwrap(file.resourceValues(forKeys: [.fileSizeKey]).fileSize), 1_000_000)
         try downloads.remove(XCTUnwrap(downloads.entries.first))
