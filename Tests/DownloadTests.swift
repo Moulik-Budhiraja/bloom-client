@@ -752,6 +752,72 @@ final class DownloadTests: XCTestCase {
         XCTAssertNil(downloads.entry(for: "e2"))
     }
 
+    /// A reply about the cancelled size can come back after a new download of the same film was added.
+    func testReplacingASmallerDownloadWithTheOriginal() async throws {
+        let body = Data(repeating: 7, count: 5000)
+        for refuses in [false, true] {
+            let gate = DispatchSemaphore(value: 0), first = Mutex(true)
+            let server = try FakeServer { request in
+                if request.path.hasSuffix("/Download") { return .data(body) }
+                guard request.path == "/Items/e1" else { return .status(404) }
+                if first.withLock({ value in defer { value = false }; return value }) {
+                    gate.wait()
+                    if refuses { return .status(403) }
+                }
+                return .json(#"{"Id":"e1","Type":"Movie","RunTimeTicks":600000000,"MediaSources":[{"Id":"e1","Container":"mkv","MediaStreams":[{"Index":0,"Type":"Video","Width":1920,"Height":1080}]}]}"#)
+            }
+            let place = folder.appending(path: "\(refuses)"), downloads = Downloads(folder: place)
+            let film = Item(id: "e1", type: "Movie"), client = client(server, "11111111")
+            downloads.account = "one"
+            downloads.pause(.playing, true)
+            downloads.add([film], size: .sd, client: client)
+            let asked = await eventually { !server.requests(to: "/Items/e1").isEmpty }
+            XCTAssertTrue(asked)
+            downloads.remove(item: film.id)
+            downloads.add([film], client: client)
+            gate.signal()
+            let answered = await eventually { downloads.entries.first?.failed != nil || downloads.entries.first?.fileName.isEmpty == false }
+            XCTAssertTrue(answered)
+            let entry = try XCTUnwrap(downloads.entries.first)
+            XCTAssertNil(entry.failed)
+            XCTAssertNil(entry.size)
+            guard entry.failed == nil, entry.size == nil else { continue }
+            let done = await ready(downloads, [film.id])
+            XCTAssertTrue(done)
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: film.id))), body)
+            let reopened = Downloads(folder: place)
+            reopened.account = "one"
+            XCTAssertEqual(reopened.entry(for: film.id)?.id, entry.id)
+        }
+    }
+
+    func testAReplacedDownloadIgnoresAnOldError() async throws {
+        let server = try server(), downloads = Downloads(folder: folder)
+        let item = Item(id: "e1"), client = client(server, "11111111")
+        downloads.account = "one"
+        downloads.hold(true)
+        downloads.add([item], client: client)
+        let lookedUp = await eventually { downloads.entries.first?.fileName.isEmpty == false }
+        XCTAssertTrue(lookedUp)
+        let old = try XCTUnwrap(downloads.entries.first)
+        downloads.remove(old)
+        downloads.add([item], client: client)
+        downloads.stopped(old.id, NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)))
+        XCTAssertNil(downloads.entries.first?.failed)
+        guard downloads.entries.first?.failed == nil else { return }
+        downloads.hold(false)
+        let done = await ready(downloads, [item.id])
+        XCTAssertTrue(done)
+        downloads.remove(old)
+        XCTAssertNotNil(downloads.file(for: item.id))
+    }
+
+    func testOldDownloadsStillMatchTheirBackgroundTransfers() throws {
+        let entry = Downloads.Entry(item: Item(id: "e1"), fileName: "film.mkv", account: "one")
+        let restored = try JSONDecoder().decode(Downloads.Entry.self, from: JSONEncoder().encode(entry))
+        XCTAssertEqual(restored.id, "one|e1")
+    }
+
     func testTheWholeLineTakenTogether() async throws {
         let server = try server(), downloads = Downloads(folder: folder)
         downloads.account = "one"
