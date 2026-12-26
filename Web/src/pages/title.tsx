@@ -13,6 +13,7 @@ import { savedPlace } from '../state/reading'
 import { openingSeason, titleRequest, type TitleData } from '../state/requests'
 import { hashOf, lookUp, replace, routeOf } from '../state/router'
 import { ActionLine } from '../ui/action-line'
+import { ahead, placesOf } from '../ui/ahead'
 import { hasNothing, hasOnlyCover, logo, poster, shapeOf } from '../ui/art'
 import { Backdrop } from '../ui/backdrop'
 import type { CardProps } from '../ui/card'
@@ -91,7 +92,8 @@ function Front({ item, data, onlyCover, isEmpty }: { item: Item; data?: TitleDat
   const { width, height, isTall, isCompact } = metrics.value, owner = client.value, [showsMore, setShowsMore] = useState(false)
   const cover = useArt(onlyCover && owner ? poster(item, owner, 900) : null).url, [hasFailed, fail] = useFailure(cover)
   const isShow = item.Type === 'Series', target = isShow ? data?.upNext ?? item : item, trailers = item.RemoteTrailers ?? []
-  const words = isShow && !data ? 'Play' : playTitle(item, target)
+  const words = isShow && !data ? 'Play' : playTitle(item, target), isActive = useIsActive(), isKnown = isShow ? !!data?.upNext : !isMissing(item) && !isBook(item)
+  useEffect(() => { if (isActive && isKnown) return ahead.open(target) }, [isActive, isKnown, placesOf([target])])
   const main = !isMissing(item) && <SolidButton title={words} icon={isBook(item) ? 'book' : 'play'} isWide={isCompact} onClick={() => play(target)} />
   const played = isPlayed(item), marked = isBook(item) ? (played ? 'Read' : 'Mark as read') : played ? 'Watched' : 'Mark as watched'
   const buttons = (

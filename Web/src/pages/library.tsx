@@ -4,12 +4,13 @@ import { title } from '../api/item'
 import type { Filters, Item } from '../api/types'
 import { client, current } from '../state/accounts'
 import { libraries, libraryChanged, newestFirst, playFound, playFrom, showsBack } from '../state/app'
-import { fetchLetters, fetchLibrary, isByFolder, kindOf, listKey, MUSIC_TABS, queryKey, shapeIn, shuffleAgain, sortsFor, typesOf, usualOptions, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
-import { PagedItems } from '../state/paged'
+import { fetchLetters, fetchLibrary, isByFolder, kindOf, lettersIn, listKey, MUSIC_TABS, queryKey, shapeIn, shuffleAgain, sortsFor, typesOf, usualOptions, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
+import { PagedItems, USUAL } from '../state/paged'
 import { keyFor, revision, store, useIsActive, useLoaded, usePageTitle } from '../state/pages'
 import { filterCount, libraryOptions, optionsQuery, saveLibraryOptions, SORTS, withoutFilters, type LibraryOptions } from '../state/preferences'
 import { lookUp, memoryOf, remember } from '../state/router'
-import { shapeOf } from '../ui/art'
+import { ahead } from '../ui/ahead'
+import { pixels, shapeOf } from '../ui/art'
 import { cardWidth, metrics } from '../ui/metrics'
 import { Choices, EmptyMessage, FadingLine, LabelledRow, Lines, PageTitle, TextOption } from '../ui/pieces'
 import { CardGrid } from '../ui/rows'
@@ -37,14 +38,15 @@ export function GenrePage({ id, library }: { id: string; library?: string }) {
 function Library({ library, fixed }: { library: Item; fixed?: Query }) {
   const owner = client.value, isActive = useIsActive(), all = metrics.value, { isCompact } = all, kind = kindOf(library), isMusic = kind === 'music', account = current.value?.userId
   const saved = `${account}/${fixed ? 'genre' : library.Id}`, passing = useRef(false)
-  const [options, set] = useState<LibraryOptions>(() => libraryOptions(saved) ?? usualOptions(library))
+  const newest = (): LibraryOptions => ({ ...usualOptions(library), sort: 'added', descending: true })
+  const [options, set] = useState<LibraryOptions>(() => (!fixed && newestFirst.peek() === library.Id ? newest() : libraryOptions(saved) ?? usualOptions(library)))
   const page = useContext(KeyContext), [tab, setTab] = useState(() => (memoryOf(page).tab ?? 'Albums') as MusicTab), [filters, setFilters] = useState<Filters>(), [showsFilters, setShowsFilters] = useState(false), [letters, setLetters] = useState<Letter[]>([]), [goTo, setGoTo] = useState({ index: 0, asked: 0 })
-  const list = useMemo(() => new PagedItems(), []), count = list.count.value, items = list.items.value, failure = list.failure.value, now = revision.value
+  const list = useMemo(() => new PagedItems(listKey({ library, options, fixed, tab })), []), count = list.count.value, items = list.items.value, failure = list.failure.value, now = revision.value
   usePageTitle(title(library))
 
   // The order it's opened in from the home page only becomes the library's own once something is changed.
   const wanted = newestFirst.value
-  useLayoutEffect(() => { if (fixed || !isActive || wanted !== library.Id) return; newestFirst.value = null; passing.current = true; set({ ...usualOptions(library), sort: 'added', descending: true }) }, [wanted, isActive])
+  useLayoutEffect(() => { if (fixed || !isActive || wanted !== library.Id) return; newestFirst.value = null; passing.current = true; set(newest()) }, [wanted, isActive])
   const change = (next: LibraryOptions) => { passing.current = false; if (next.sort === 'random') shuffleAgain(); set(next); saveLibraryOptions(saved, next) }
 
   const query: LibraryQuery = { library, options, fixed, tab }, key = queryKey(query), isFlat = isMusic && (tab === 'Genres' || tab === 'Songs')
@@ -53,15 +55,20 @@ function Library({ library, fixed }: { library: Item; fixed?: Query }) {
     if (!owner || !isActive || wanted === library.Id && !fixed) return
     list.reset(listKey(query), (start, limit) => fetchLibrary(query, owner, start, limit)).then(() => list.needRest())
   }, [listKey(query), now, isActive, owner, wanted])
+  // Covers further down are fetched as long as nothing else is going on, so that scrolling doesn't catch up with them.
+  const isAll = list.isFor(listKey(query)) && list.isWhole && (count ?? 0) > 0
+  useEffect(() => { if (isActive && isAll && !isFlat && count! <= 1000) ahead.further(list.loaded, shapeIn(query) ?? shapeOf(items[0]), pixels(all.poster)) }, [isActive, isAll, listKey(query)])
   useEffect(() => {
     if (!showsLetters || !owner || !isActive || !count) return
-    const name = keyFor(`letters/${key}`), known = store.get<Letter[]>(name)
+    const name = keyFor(`letters/${key}`), known = store.get<Letter[]>(name), own = isAll && count <= USUAL ? lettersIn(list.loaded) : null
+    if (own) { store.set(name, own); return setLetters(own) }
     setLetters(known ?? [])
-    if (known && store.age(name) < 600) return
+    // A list of a usual length is about to be here as a whole, and then there's nothing to ask.
+    if ((count <= USUAL && !isAll) || (known && store.age(name) < 600)) return
     let isOver = false
     fetchLetters(query, owner, count).then((found) => { store.set(name, found); if (!isOver) setLetters(found) }, () => {})
     return () => { isOver = true }
-  }, [showsLetters, key, count, isActive])
+  }, [showsLetters, key, count, isActive, isAll])
   const types = typesOf(library, tab)
   useEffect(() => { if (showsFilters || filterCount(options)) owner?.filters(fixed ? undefined : library.Id, types).then(setFilters, () => {}) }, [showsFilters, types])
 

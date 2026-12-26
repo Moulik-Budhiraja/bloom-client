@@ -1,4 +1,5 @@
 // What's kept in this browser: small things at once in localStorage, and whole pages in IndexedDB.
+import { idle } from './idle'
 
 /** A browser that has no room, or was told to keep nothing, throws when it's asked to. What it doesn't take lasts until the page is closed. */
 function box(name: 'localStorage' | 'sessionStorage') {
@@ -32,14 +33,29 @@ const open = () => (opening ??= new Promise((resolve, reject) => {
 }))
 const done = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error) })
 
+/** Pages that are still to be put away. Copying a big one takes a moment that whatever is just appearing needs more. */
+const waiting = new Map<string, { value: unknown; used: number }>()
+let isWaiting = false
+function putAway() {
+  if (isWaiting || !waiting.size) return
+  isWaiting = true
+  idle(async () => {
+    const [key, page] = waiting.entries().next().value ?? []
+    // It counts as waiting until the store is open, because whoever it belongs to may sign out by then.
+    try { const base = await open(); if (key && waiting.get(key) === page) await done(base.transaction('pages', 'readwrite').objectStore('pages').put(page, key)) } catch { /* Then it's fetched again. */ }
+    if (key && waiting.get(key) === page) waiting.delete(key)
+    isWaiting = false
+    putAway()
+  }, 1500)
+}
+
 /** The last copy of each page, so that one opened again has something to show at once. It does nothing where a browser keeps nothing. */
 export const disk = {
   async read<T>(key: string): Promise<T | undefined> {
+    if (waiting.has(key)) return waiting.get(key)!.value as T
     try { return (await done((await open()).transaction('pages').objectStore('pages').get(key)))?.value } catch { return undefined }
   },
-  async write(key: string, value: unknown) {
-    try { await done((await open()).transaction('pages', 'readwrite').objectStore('pages').put({ value, used: Date.now() }, key)) } catch { /* Then it's fetched again. */ }
-  },
+  write(key: string, value: unknown) { waiting.set(key, { value, used: Date.now() }); putAway() },
   /** Leaves the copies that were used last. */
   async tidy(most = 400) {
     try {
@@ -49,6 +65,7 @@ export const disk = {
   },
   /** Takes away everything about one person. */
   async forget(owner: string) {
+    for (const key of [...waiting.keys()]) if (key.includes(owner)) waiting.delete(key)
     try {
       const store = (await open()).transaction('pages', 'readwrite').objectStore('pages')
       for (const key of await done(store.getAllKeys())) if (String(key).includes(owner)) store.delete(key)
