@@ -85,7 +85,7 @@ final class Downloads {
     @ObservationIgnored private var questions: [String: URLSessionDownloadTask] = [:]
     nonisolated private static let question = "ready?"
     @ObservationIgnored private var preparing: Task<Void, Never>?
-    @ObservationIgnored private var lookingUp: String?
+    @ObservationIgnored private var lookingUp: (id: String, client: JellyfinClient)?
     /// How often each was tried without getting any further.
     @ObservationIgnored private var attempts: [String: Int] = [:]
     @ObservationIgnored private var retries: [String: Task<Void, Never>] = [:]
@@ -348,7 +348,11 @@ final class Downloads {
 
     /// Looks up what was added, so that each one can start, and then gets what belongs beside it.
     private func prepare() {
-        guard preparing == nil, let client else { return }
+        guard let client else { return }
+        // A lookup at the old address could outlast the time iOS gave us to resume the downloads.
+        if let old = lookingUp?.client, old.base != client.base || old.token != client.token || old.userID != client.userID,
+           entries.contains(where: needsLookUp) { preparing?.cancel() }
+        guard preparing == nil else { return }
         preparing = Task {
             #if os(iOS)
             // Looking up a whole season takes a few seconds, which the app may not be on the screen for.
@@ -356,7 +360,7 @@ final class Downloads {
             defer { time.end() }
             #endif
             while !Task.isCancelled, self.client === client, let entry = entries.first(where: needsLookUp) {
-                lookingUp = entry.id
+                lookingUp = (entry.id, client)
                 await lookUp(entry, client)
                 lookingUp = nil
             }
@@ -409,7 +413,7 @@ final class Downloads {
     private func lookUp(_ entry: Entry, _ client: JellyfinClient) async {
         let full: Item
         do { full = try await client.item(entry.item.id) } catch {
-            guard all.contains(where: { $0.id == entry.id }) else { return }
+            guard !Task.isCancelled, all.contains(where: { $0.id == entry.id }) else { return }
             // A server that's starting says that it's busy, and one that can't be reached can be back in a minute.
             let isExpired = (error as? JellyfinError) == .unauthorized, isPassing = error is CancellationError || (error as? JellyfinError)?.isPassing == true, isBusy = if case .server = error as? JellyfinError { true } else { false }
             // It's asked again at the address that was found meanwhile.
@@ -417,8 +421,8 @@ final class Downloads {
             let reason = isPassing && !isBusy ? "The server can't be reached." : error.localizedDescription
             return isPassing && isAway ? brokeOff(entry.id, reason, rest: nil) : end(entry.id, reason, isInterrupted: isPassing || isExpired)
         }
-        // It can have been removed meanwhile.
-        guard all.contains(where: { $0.id == entry.id }) else { return }
+        // It can have been removed or moved to a new address meanwhile.
+        guard !Task.isCancelled, all.contains(where: { $0.id == entry.id }) else { return }
         var new = Entry(item: full, fileName: "", account: entry.account, place: entry.place, downloadID: entry.downloadID)
         new.batch = entry.batch
         new.bytes = new.source?.size ?? 0
@@ -720,7 +724,7 @@ final class Downloads {
     func remove(_ entry: Entry) {
         guard let entry = all.first(where: { $0.id == entry.id }) else { return }
         // An unanswered request about this episode would hold up the rest of its season.
-        if lookingUp == entry.id { preparing?.cancel() }
+        if lookingUp?.id == entry.id { preparing?.cancel() }
         tasks.removeValue(forKey: entry.id)?.cancel()
         questions.removeValue(forKey: entry.id)?.cancel()
         moving.remove(entry.id)
