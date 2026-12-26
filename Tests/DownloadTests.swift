@@ -863,7 +863,16 @@ final class DownloadTests: XCTestCase {
     /// The connection can disappear before the server has even said how big the file is.
     func testAPendingLookupFollowsTheServer() async throws {
         let home = try FakeServer { _ in .after(60, .status(403)) }
-        let away = try server(), downloads = Downloads(folder: folder)
+        // Without a picture Bloom asks for the episode again to see if the server is still there.
+        let pixel = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
+        let body = Data(repeating: 7, count: 5000)
+        let away = try FakeServer { request in
+            if request.path.contains("/Images/") { return .data(pixel) }
+            if request.path.hasSuffix("/Download") { return .data(body) }
+            guard let id = request.path.split(separator: "/").last, id == "e1" || id == "e2" else { return .status(404) }
+            return .json(#"{"Id":"\#(id)","Type":"Episode","ImageTags":{"Primary":"still"},"MediaSources":[{"Id":"\#(id)","Container":"mkv","Size":5000}]}"#)
+        }
+        let downloads = Downloads(folder: folder)
         downloads.account = "one"
         downloads.add([Item(id: "e1"), Item(id: "e2")], client: client(home, "11111111"))
         let asked = await eventually { !home.requests(to: "/Items/e1").isEmpty }
@@ -874,9 +883,15 @@ final class DownloadTests: XCTestCase {
         guard resumed else { return }
         let done = await ready(downloads, ["e1", "e2"])
         XCTAssertTrue(done)
+        let pictures = await eventually { downloads.picture(for: "e1") != nil && downloads.picture(for: "e2") != nil }
+        XCTAssertTrue(pictures)
         XCTAssertTrue(home.requests(to: "/Items/e2").isEmpty)
-        XCTAssertEqual(away.requests(to: "/Items/e1").count, 1)
-        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e1"))), Data(repeating: 7, count: 5000))
+        for id in ["e1", "e2"] {
+            XCTAssertTrue(home.requests(to: "/Items/\(id)/Download").isEmpty)
+            XCTAssertEqual(away.requests(to: "/Items/\(id)").count, 1)
+            XCTAssertEqual(away.requests(to: "/Items/\(id)/Download").count, 1)
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: id))), body)
+        }
     }
 
     func testAReplacedDownloadIgnoresAnOldError() async throws {
