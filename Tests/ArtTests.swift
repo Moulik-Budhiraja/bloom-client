@@ -42,7 +42,7 @@ import XCTest
         (model ?? self.model).show(url.appending(path: name), first: first.map { url.appending(path: $0) }, hash: hash, drawing: drawing, isCovered: isCovered, isSettled: isSettled) { [weak self] in self?.failed.append($0) }
     }
 
-    private func isShown(_ width: Int) async -> Bool { await eventually(within: 5) { self.model.art?.width == width && self.model.steps.count == ArtDrawing.steps.count } }
+    private func isShown(_ width: Int) async -> Bool { await eventually { self.model.art?.width == width && self.model.steps.count == ArtDrawing.steps.count } }
 
     // MARK: Which comes first
 
@@ -169,7 +169,7 @@ import XCTest
         XCTAssertEqual(model.art?.width, small)
         // The page comes to the front again once the server is well.
         isBroken.withLock { $0 = false }
-        let isSharp = await eventually(within: 5) { self.show(server, isSettled: true); return self.model.art?.width == self.whole }
+        let isSharp = await eventually { self.show(server, isSettled: true); return self.model.art?.width == self.whole }
         XCTAssertTrue(isSharp)
         XCTAssertEqual(failed, [])
     }
@@ -260,7 +260,7 @@ import XCTest
         gate.signal()
         let hasBoth = await eventually { self.widths(page.server) == ["960", "3840"] }
         XCTAssertTrue(hasBoth)
-        let isSharp = await eventually(within: 5) { (self.model.art?.height ?? 0) > 540 }
+        let isSharp = await eventually { (self.model.art?.height ?? 0) > 540 }
         XCTAssertTrue(isSharp)
     }
 
@@ -274,7 +274,7 @@ import XCTest
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertFalse(widths(page.server).contains("3840"))
         place.isActive = true
-        let isSharp = await eventually(within: 5) { (self.model.art?.height ?? 0) > 540 }
+        let isSharp = await eventually { (self.model.art?.height ?? 0) > 540 }
         XCTAssertTrue(isSharp)
         XCTAssertEqual(widths(page.server).filter { $0 == "3840" }.count, 1)
     }
@@ -284,10 +284,10 @@ import XCTest
 
     func testThePageStaysLitWhenOnlyTheSmallPictureFails() async throws {
         let page = try open(Place(), failsSmall: true)
-        let isThere = await eventually(within: 5) { self.model.steps.count == ArtDrawing.steps.count }
+        let isThere = await eventually { self.model.steps.count == ArtDrawing.steps.count }
         XCTAssertTrue(isThere)
         // The clock and the arrow get their shade from the whole one then.
-        let isShaded = await eventually(within: 5) { page.app.hasBrightArt }
+        let isShaded = await eventually { page.app.hasBrightArt }
         XCTAssertTrue(isShaded)
         XCTAssertTrue(isLit(page.window))
     }

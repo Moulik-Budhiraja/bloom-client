@@ -111,10 +111,9 @@ func silence(seconds: Int) -> Data {
     return data
 }
 
-/// Waits for something to become true.
+/// Waits for something to become true. While a busy Mac doesn't let the tests run, that takes nothing off the time.
 @MainActor
-func eventually(within seconds: Double = 10, _ condition: () -> Bool) async -> Bool {
-    let end = Date().addingTimeInterval(seconds)
-    while Date() < end { if condition() { return true }; try? await Task.sleep(for: .milliseconds(50)) }
+func eventually(within seconds: Double = 30, _ condition: () -> Bool) async -> Bool {
+    for _ in 0 ..< Int(seconds * 20) { if condition() { return true }; try? await Task.sleep(for: .milliseconds(50)) }
     return condition()
 }

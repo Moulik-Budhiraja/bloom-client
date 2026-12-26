@@ -249,6 +249,8 @@ final class PlaybackTests: XCTestCase {
         let moved = await eventually { self.manager.openedID == "episode-2-320" && self.manager.position > 0.4 && self.manager.position < 10 }
         XCTAssertTrue(moved)
         XCTAssertEqual(server.requests(to: "/Items/episode-2-320/PlaybackInfo").count, 1)
+        let isReported = await eventually { self.ids(server.requests(to: "/Sessions/Playing")).count > 1 }
+        XCTAssertTrue(isReported)
         XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing")), ["episode-1-320", "episode-2-320"])
         XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing/Stopped")), ["episode-1-320"])
     }
