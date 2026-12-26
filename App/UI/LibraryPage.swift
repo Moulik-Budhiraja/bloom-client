@@ -8,7 +8,8 @@ final class PagedItems {
     private(set) var failure: String?
     @ObservationIgnored private var fetch: ((Int, Int) async throws -> ItemsResult)?
     @ObservationIgnored private var loading = Set<Int>()
-    @ObservationIgnored private var generation = 0
+    /// Goes up each time it starts again.
+    private(set) var generation = 0
     @ObservationIgnored private var key: String?
     private var size: Int { Self.size }
     static let size = 100
@@ -185,6 +186,7 @@ struct LibraryPage: View {
                 }
             } else { grid }
         }
+        .afterPlays([.played, .playCount].contains(options.sort) || options.played || options.unplayed) { await load() }
         .overlay(alignment: .trailing) {
             if letters.count > 4, showsLetters {
                 LetterPicker(letters: letters) { index in
@@ -287,7 +289,8 @@ struct LibraryPage: View {
     private var songs: some View {
         LazyVStack(spacing: 0) {
             ForEach(0 ..< (list.count ?? 0), id: \.self) { index in
-                SongRow(item: list.items[index], number: nil, showsArt: true) { playSong(index) }.onAppear { list.need(index) }
+                // A row that's on the screen while the list starts again is wanted again.
+                SongRow(item: list.items[index], number: nil, showsArt: true) { playSong(index) }.task(id: list.items[index] == nil ? list.generation : nil) { list.need(index) }
             }
         }
     }
