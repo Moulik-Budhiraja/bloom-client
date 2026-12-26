@@ -792,6 +792,18 @@ final class Downloads {
         changed()
     }
 
+    /// A 206 reply can end cleanly before the last byte. The system joins a resumed transfer
+    /// to the bytes it already had, so the file on disk must have the full length by now.
+    private static func hasLastPart(_ response: URLResponse?, file: URL) -> Bool {
+        guard let response = response as? HTTPURLResponse,
+              let range = response.value(forHTTPHeaderField: "Content-Range")?.lowercased(),
+              let size = try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64, size > 0,
+              range.hasPrefix("bytes "), let start = Int64(range.dropFirst(6).prefix { $0.isNumber }), start < size,
+              range == "bytes \(start)-\(size - 1)/\(size)" else { return false }
+        guard let length = response.value(forHTTPHeaderField: "Content-Length") else { return true }
+        return Int64(length) == size - start
+    }
+
     fileprivate func finished(_ id: String, file: URL) {
         moving.remove(id)
         tasks[id] = nil
@@ -1048,6 +1060,10 @@ final class Downloads {
             }
             // The system deletes the file when this returns, so the move has to happen now.
             MainActor.assumeIsolated {
+                if status == 206, !Downloads.hasLastPart(task.response, file: location) {
+                    owner?.end(id, "The server sent only part of the file.", isInterrupted: true)
+                    return
+                }
                 switch status {
                 case nil: owner?.brokeOff(id, "Something else answered instead of the server.", rest: nil)
                 // The second is the rest of one that broke off.
