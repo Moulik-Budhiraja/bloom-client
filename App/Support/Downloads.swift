@@ -796,10 +796,12 @@ final class Downloads {
     /// to the bytes it already had, so the file on disk must have the full length by now.
     private static func hasLastPart(_ response: URLResponse?, file: URL) -> Bool {
         guard let response = response as? HTTPURLResponse,
-              let range = response.value(forHTTPHeaderField: "Content-Range")?.lowercased(),
-              let size = try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64, size > 0,
-              range.hasPrefix("bytes "), let start = Int64(range.dropFirst(6).prefix { $0.isNumber }), start < size,
-              range == "bytes \(start)-\(size - 1)/\(size)" else { return false }
+              let range = response.value(forHTTPHeaderField: "Content-Range")?.lowercased(), range.hasPrefix("bytes "),
+              let size = try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64, size > 0 else { return false }
+        let parts = range.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, Int64(parts[1]) == size else { return false }
+        let ends = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard ends.count == 2, let start = Int64(ends[0]), start >= 0, start < size, Int64(ends[1]) == size - 1 else { return false }
         guard let length = response.value(forHTTPHeaderField: "Content-Length") else { return true }
         return Int64(length) == size - start
     }
@@ -1061,7 +1063,8 @@ final class Downloads {
             // The system deletes the file when this returns, so the move has to happen now.
             MainActor.assumeIsolated {
                 if status == 206, !Downloads.hasLastPart(task.response, file: location) {
-                    owner?.end(id, "The server sent only part of the file.", isInterrupted: true)
+                    // The same reply on every wake would download these bytes over and over.
+                    owner?.end(id, "The server sent only part of the file.")
                     return
                 }
                 switch status {

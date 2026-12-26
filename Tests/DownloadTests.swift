@@ -239,8 +239,11 @@ final class DownloadTests: XCTestCase {
             XCTAssertEqual(server.requests(to: "/Items/e1/Download").count, 1, "Each partial reply would reset the retry count")
             XCTAssertNil(downloads.file(for: "e1"))
             let entry = try XCTUnwrap(downloads.entries.first)
-            XCTAssertEqual(entry.isInterrupted, true)
+            XCTAssertNotNil(entry.failed)
             guard !entry.isComplete else { continue }
+            downloads.connect(client)
+            XCTAssertFalse(downloads.isBusy, "Seeing the same server again must not start an endless retry")
+            XCTAssertNotNil(downloads.entries.first?.failed)
             whole.isSet = true
             downloads.retry(entry, client: client)
             let done = await ready(downloads, ["e1"])
