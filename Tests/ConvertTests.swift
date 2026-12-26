@@ -746,6 +746,97 @@ final class ConvertTests: XCTestCase {
         XCTAssertLessThan(zip(made, made.dropFirst()).map { $1 - $0 }.max() ?? 1, 0.05)
     }
 
+    /// To mpv a connection that breaks looks like the end of the film. In the same place each time, it looked like a film that's shorter than the server says.
+    func testAFilmWithAPartMissingIsNotDone() async throws {
+        try needsAnEncoder()
+        // Decoders leave out this part of a picture. It makes the film about 30 MB long, so that it's asked for in several pieces.
+        let filler = withUnsafeBytes(of: UInt32(60_000).bigEndian) { Data($0) } + Data([0x0C]) + Data(repeating: 0xFF, count: 59_998) + Data([0x80])
+        let film = try Data(contentsOf: try await both(seconds: 20) { parts in for place in parts.indices where parts[place].isPicture { parts[place].data += filler } }.mkv)
+        try await besideAnotherPlayer {
+            // The server can't read a part in the middle, but what comes after it. Or it breaks off so close to the end that the film could be over.
+            for (limit, rest) in [(film.count * 2 / 3, film.count * 3 / 4), (film.count * 37 / 40, film.count)] {
+                let isBack = Flag(), server = try FakeServer { request in isBack.isSet || request.start > rest ? .data(film) : .cut(film, after: limit) }
+                let job = try self.job(server.url.appending(path: "stream.mkv"), "\(limit).ts", seconds: 20), end = await convert(job, usesHardware: false)
+                XCTAssertEqual(end, .brokeOff("The connection broke."), "\(limit) of \(film.count)")
+                // What's there is kept, and the rest comes later.
+                isBack.isSet = true
+                var starts: [Double] = []
+                let again = await convert(job, usesHardware: false) { starts.append($0) }
+                XCTAssertEqual(again, .finished)
+                XCTAssertGreaterThan(try XCTUnwrap(starts.first), 2)
+                XCTAssertEqual(try pictures(job.file).count, 480)
+            }
+            // Before the first picture it looked like one that can't be converted.
+            let early = try FakeServer { _ in .cut(film, after: 3000) }
+            for hasSound in [true, false] {
+                var job = try self.job(early.url.appending(path: "stream.mkv"), "early.ts", seconds: 20)
+                if !hasSound { job.track = nil }
+                let end = await convert(job, usesHardware: false)
+                XCTAssertEqual(end, .brokeOff("The connection broke."), "\(hasSound)")
+            }
+        }
+    }
+
+    /// While the system takes the video hardware away, a new encoder would go the same way.
+    func testNothingBeginsWhileTheHardwareIsTakenAway() async throws {
+        try needsAnEncoder()
+        let film = try Data(contentsOf: try await both(seconds: 3).mkv), server = try FakeServer { _ in .data(film) }
+        let job = try job(server.url.appending(path: "stream.mkv"), "later.ts", seconds: 3), converter = Converter(usesHardware: false)
+        // It happens to the one before, and the next one begins right after that.
+        var asked = ContinuousClock.now
+        Converter(usesHardware: false).doubt()
+        let run = Task { await converter.run(job) { _ in } }
+        try await Task.sleep(for: .seconds(1))
+        var isQuiet = server.requests.isEmpty
+        // On a busy machine that can last longer.
+        if ContinuousClock.now - asked < .seconds(2) { XCTAssertTrue(isQuiet, "the next one") }
+        // Someone comes back before it's over.
+        asked = ContinuousClock.now
+        converter.doubt()
+        try await Task.sleep(for: .seconds(1.5))
+        isQuiet = server.requests.isEmpty
+        if ContinuousClock.now - asked < .seconds(2) { XCTAssertTrue(isQuiet, "once more") }
+        let end = await run.value
+        XCTAssertEqual(end, .finished)
+        XCTAssertEqual(try pictures(job.file).count, 72)
+    }
+
+    /// The system can take the decoder away, or the connection breaks in the middle of a picture. Only one that can't be read twice is damaged, and without the hardware the rest takes much longer.
+    func testOnlyADamagedPictureIsReadWithoutTheHardware() async throws {
+        try needsAnEncoder()
+        try await useHardware(job(try await both(seconds: 3).mkv, "good.ts", seconds: 3))
+        func film(isDamaged: Bool) async throws -> Data {
+            try Data(contentsOf: try await both(seconds: 40, keys: 12) { parts in
+                guard isDamaged else { return }
+                // No other needs it, because the next one stands on its own.
+                let places = parts.indices.filter { parts[$0].isPicture && parts[$0].time > 20 * FilmPart.second }
+                guard let place = zip(places, places.dropFirst()).first(where: { !parts[$0].isKey && parts[$1].isKey })?.0 else { return XCTFail("There's no such picture") }
+                parts[place].data = Data([0x7F, 0xFF, 0xFF, 0xFF]) + parts[place].data.dropFirst(4)
+            }.mkv)
+        }
+        let good = try await film(isDamaged: false), bad = try await film(isDamaged: true)
+        for isLasting in [false, true] {
+            let hasBegun = Flag(), isGood = Flag()
+            let server = try FakeServer { request in
+                if request.isFromTheStart {
+                    if hasBegun.isSet, !isLasting { isGood.isSet = true }
+                    hasBegun.isSet = true
+                }
+                return .data(isGood.isSet ? good : bad)
+            }
+            let job = try job(server.url.appending(path: "stream.mkv"), "\(isLasting).ts", seconds: 40), converter = Converter(usesHardware: false)
+            let end = await converter.run(job) { _ in }
+            XCTAssertEqual(end, .finished)
+            XCTAssertEqual(converter.readsAlone, isLasting)
+            // On a busy machine it can take a moment longer until it's clear that it's the same one.
+            let begun = server.requests.filter(\.isFromTheStart).count
+            if isLasting { XCTAssertGreaterThanOrEqual(begun, 3) } else { XCTAssertEqual(begun, 2) }
+            let made = try pictures(job.file)
+            XCTAssertEqual(made.count, 960, accuracy: isLasting ? 1 : 0)
+            XCTAssertLessThan(zip(made, made.dropFirst()).map { $1 - $0 }.max() ?? 1, isLasting ? 0.1 : 0.05)
+        }
+    }
+
     /// What comes after missing pictures goes as well. Nobody would notice the gap until the film is watched.
     func testWhatComesAfterAGapIsMadeAgain() async throws {
         try needsAnEncoder()
@@ -781,9 +872,10 @@ final class ConvertTests: XCTestCase {
         // This one can be opened, but there's nothing to hear in it.
         let damaged = try await both(seconds: 6) { parts in for place in parts.indices where !parts[place].isPicture { parts[place].data = MatroskaFile.cluster(at: 0, Data(repeating: 0xFF, count: 200)) } }.mkv
         for url in [unknown, damaged] {
-            for usesHardware in [true, false] {
-                let job = try job(url, "silent.ts", seconds: 6), end = await convert(job, usesHardware: usesHardware)
-                XCTAssertEqual(end, .failed("The sound of this video can't be converted."), "\(url.lastPathComponent), \(usesHardware)")
+            // The server can be wrong about how long it is. That's no broken connection, which would be tried again and again.
+            for (usesHardware, seconds) in [(true, 6.0), (false, 6.0), (false, 60.0)] {
+                let job = try job(url, "silent.ts", seconds: seconds), end = await convert(job, usesHardware: usesHardware)
+                XCTAssertEqual(end, .failed("The sound of this video can't be converted."), "\(url.lastPathComponent), \(usesHardware), \(seconds)")
                 XCTAssertFalse(FileManager.default.fileExists(atPath: job.file.path))
             }
         }
@@ -829,7 +921,7 @@ final class ConvertTests: XCTestCase {
                 for place in places where place < second { parts[place].data = Data([0x7F, 0xFF, 0xFF, 0xFF]) + parts[place].data.dropFirst(4); lost += 1 }
             }.mkv
             let film = try Data(contentsOf: url), isBack = Flag(), server = try FakeServer { _ in isBack.isSet ? .data(film) : .cut(film, after: film.count / 3) }
-            // The connection breaks before it begins, which isn't the fault of the sound.
+            // The connection breaks before it begins, which isn't the fault of the sound. It breaks in the same place each time.
             let broken = try job(server.url.appending(path: "stream.mkv"), "broken.ts", seconds: 8)
             let first = await convert(broken, usesHardware: false)
             XCTAssertEqual(first, .brokeOff("The connection broke."), "\(isDamaged)")
@@ -1084,6 +1176,13 @@ final class ConvertTests: XCTestCase {
         XCTAssertNil(downloads.overview?.left)
         XCTAssertEqual(downloads.conversions?.hasFailed, false)
     }
+}
+
+private extension FakeServer.Request {
+    /// Which byte it wants first.
+    var start: Int { range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0 }
+    /// mpv asks for that once each time it begins.
+    var isFromTheStart: Bool { start == 0 }
 }
 
 /// Something that's set from one place and read from another.

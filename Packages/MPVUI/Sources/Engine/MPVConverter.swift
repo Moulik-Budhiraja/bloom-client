@@ -10,7 +10,7 @@ public final class MPVConverter: @unchecked Sendable {
     public enum End: Equatable, Sendable {
         case finished, stopped
         /// Nothing could be made of the sound it was asked for. mpv would go on without one that it can't open, and not say so.
-        /// - Parameter upTo: How far it had read the video by then.
+        /// - Parameter upTo: How far it had read the video by then. It's nil when mpv can't open that kind of sound at all.
         case silent(String?, upTo: Double?)
         /// There was no sound in as much of the video as it keeps in memory.
         case late
@@ -25,6 +25,9 @@ public final class MPVConverter: @unchecked Sendable {
     private let options: [String: String]
     private let hasBegun: @Sendable () -> Bool
     private let isStopped = Atomic(false)
+    private let furthest = Atomic(0)
+    /// How many bytes into the file it was with the last of what it took.
+    public var position: Int64 { Int64(furthest.load(ordering: .relaxed)) }
 
     /// - Parameters:
     ///   - headers: Sent along with every request, one "Name: value".
@@ -114,6 +117,7 @@ public final class MPVConverter: @unchecked Sendable {
                 if let end = gaps.end { return end }
                 continue
             }
+            if let place = Self.text(handle, "stream-pos").flatMap({ Int($0) }) { furthest.store(place, ordering: .relaxed) }
             if wantsSound, end == nil {
                 // One that only begins later stays chosen.
                 if Self.text(handle, "aid") == "no" { return .silent(problem, upTo: nil) }
@@ -122,7 +126,7 @@ public final class MPVConverter: @unchecked Sendable {
                 let isWaiting = hasPictures && !isHeard && event.event_id == MPV_EVENT_NONE && Self.text(handle, "demuxer-cache-idle") == "yes"
                 quiet = isWaiting ? quiet + 1 : 0
                 // That's five seconds, which is plenty for what it has read.
-                if quiet == 20 { return isFull ? .late : .silent(problem, upTo: Self.text(handle, "demuxer-cache-time").flatMap { Double($0) }) }
+                if quiet == 20 { return isFull ? .late : .silent(problem, upTo: Self.text(handle, "demuxer-cache-time").flatMap { Double($0) } ?? 0) }
             }
             switch event.event_id {
             case MPV_EVENT_END_FILE:
