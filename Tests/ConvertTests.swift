@@ -82,6 +82,21 @@ final class ConvertTests: XCTestCase {
         XCTAssertNil(new.kept?.video?.rangeLabel)
     }
 
+    func testResumingATransportStreamReadsBeforeTheCut() throws {
+        var film = source(1920, 1080, gigabytes: 30)
+        let reference = try XCTUnwrap(Conversion(.hd, of: film)).options(track: 2, from: 8)
+        XCTAssertNil(reference["hr-seek-demuxer-offset"])
+        for container in ["ts", "M2TS", "mpegts", "mts", "m2t", "vob", "mpeg", "mpg", "vro", "ts,mpegts", "mp4", "mkv"] {
+            film.container = container
+            let conversion = try XCTUnwrap(Conversion(.hd, of: film))
+            XCTAssertNil(conversion.options(track: 2, from: 0)["hr-seek-demuxer-offset"])
+            var resumed = conversion.options(track: 2, from: 8)
+            let offset = resumed.removeValue(forKey: "hr-seek-demuxer-offset")
+            XCTAssertEqual(offset, ["mp4", "mkv"].contains(container) ? nil : "15", container)
+            XCTAssertEqual(resumed, reference, container)
+        }
+    }
+
     func testHDRColoursBecomeOrdinaryOnes() {
         func close(_ color: SIMD3<Double>, _ other: SIMD3<Double>, _ accuracy: Double = 0.01, line: UInt = #line) {
             for part in 0 ..< 3 { XCTAssertEqual(color[part], other[part], accuracy: accuracy, line: line) }

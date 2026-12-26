@@ -50,6 +50,8 @@ struct Conversion: Equatable, Sendable {
     let isSurround: Bool
     /// What the picture is called when it keeps its own size, such as a DVD's 576p.
     private let own: String?
+    /// An MPEG transport or program stream can land between key frames when seeking by time.
+    private let seeksByTime: Bool
 
     /// Nothing when it can't be done, or wouldn't save anything worth the wait. `keepsHDR` is for the ones made when every size had it.
     init?(_ size: DownloadSize, of source: MediaSource, keepsHDR: Bool = false) {
@@ -60,6 +62,7 @@ struct Conversion: Equatable, Sendable {
         // A picture that's a little smaller than a size still counts as one of that size. The one below has to fit it comfortably.
         if scale == 1, let smaller = size.next, wide <= smaller.box.width * 21 / 20, high <= smaller.box.height * 21 / 20 { return nil }
         self.size = size
+        seeksByTime = [".ts", ".m2ts", ".mts", ".m2t", ".mpegts", ".mpeg", ".mpg", ".vob", ".vro"].contains(source.fileExtension.lowercased())
         isScaled = scale < 0.97
         width = isScaled ? Int((Double(wide) * scale / 2).rounded()) * 2 : wide
         height = isScaled ? Int((Double(high) * scale / 2).rounded()) * 2 : high
@@ -101,13 +104,17 @@ struct Conversion: Equatable, Sendable {
         if isDeep { video += ",profile=main10" }
         if range != .standard { video += ",color_primaries=bt2020,color_trc=\(range == .hlg ? "arib-std-b67" : "smpte2084"),colorspace=bt2020nc" }
         if dropped != nil { video += ",color_primaries=bt709,color_trc=bt709,colorspace=bt709" }
-        return [
+        var options = [
             "of": "mpegts", "ofopts": "mpegts_copyts=1,output_ts_offset=\(Int(TransportFile.offset)),mpegts_flags=+initial_discontinuity", "orawts": "yes",
             "start": String(start), "vid": "1", "aid": track.map(String.init) ?? "no",
             "vf": "lavfi=[\(filters.joined(separator: ","))]:o=[threads=6]",
             "ovc": "hevc_videotoolbox", "ovcopts": video,
             "oac": "aac", "oacopts": "b=\(soundBits)", "audio-channels": isSurround ? "5.1,stereo" : "stereo", "audio-samplerate": "48000",
         ]
+        // Decode from an earlier key frame, but only write from the cut. Otherwise both tracks
+        // can skip ahead to the next key frame in the original.
+        if start > 0, seeksByTime { options["hr-seek-demuxer-offset"] = "15" }
+        return options
     }
 
     /// A picture that can be shown by itself comes every four seconds.
