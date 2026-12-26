@@ -32,6 +32,8 @@ final class Downloads {
         var size: DownloadSize?
         /// What's coming in of it is only the rest.
         var isResumed: Bool?
+        /// Too many of its pictures are damaged for the video hardware, so mpv makes it smaller.
+        var isDamaged: Bool?
         /// Smaller copies made by 0.1.7 are in HDR at every size, and don't have this.
         var dropsHDR: Bool?
         var id: String { (account ?? "") + "|" + item.id }
@@ -93,7 +95,7 @@ final class Downloads {
     @ObservationIgnored private var reached: [String: Double] = [:]
     /// Goes up whenever one of them gets further than it ever was.
     @ObservationIgnored private(set) var steps = 0
-    /// The ones the video hardware gives up on although nobody took it away, and the ones that are too damaged for it, so mpv makes them.
+    /// The ones the video hardware gives up on although nobody took it away, so mpv makes them.
     @ObservationIgnored private var withoutHardware = Set<String>()
     /// The ones that couldn't be made while the app was away. The others don't wait for them, and they're tried again on the screen.
     @ObservationIgnored private var aside = Set<String>()
@@ -517,7 +519,7 @@ final class Downloads {
         let seconds = source.runTimeTicks.map { Double($0) / ticksPerSecond } ?? entry.item.runtime, bytes = entry.bytes
         let job = Converter.Job(url: url, headers: "Authorization: MediaBrowser Token=\"\(client.token ?? "")\"", conversion: conversion, track: conversion.track(in: source),
                                 file: folder.appending(path: entry.fileName), seconds: seconds, waits: Array(waits.prefix(3)))
-        let converter = Converter(usesHardware: !withoutHardware.contains(entry.id))
+        let converter = Converter(usesHardware: entry.isDamaged != true && !withoutHardware.contains(entry.id))
         converting = (entry.id, converter)
         Task {
             var before = reached[entry.id], furthest = 0.0
@@ -539,7 +541,7 @@ final class Downloads {
                 if !all.contains(where: { $0.fileName == entry.fileName }) { try? FileManager.default.removeItem(at: job.file) }
                 return startNext()
             }
-            if converter.isDamaged { withoutHardware.insert(entry.id) }
+            if converter.isDamaged { change(entry.id) { $0.isDamaged = true }; save() }
             switch end {
             case .finished: converted(entry.id, job.file)
             case .stopped: startNext()
