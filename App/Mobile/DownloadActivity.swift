@@ -196,14 +196,14 @@ final class DownloadActivity {
     static func state(_ overview: Downloads.Overview, isAwake: Bool = true, after shown: State? = nil, now: Date = .now) -> State {
         let phase: DownloadStatus.Phase = overview.hasFailed ? .failed : overview.isOver ? .over : overview.waits == nil ? .coming : .waiting
         let progress = overview.progress, contents = overview.contents
-        var state = State(title: overview.title, now: isAwake && progress != contents ? progress : nil, lasting: contents, done: overview.done, share: overview.isOver || overview.waits == .server || overview.waits == .answer && overview.share == 0 ? nil : overview.share, phase: phase)
+        var state = State(title: overview.title, now: overview.isDelayed || isAwake && progress != contents ? progress : nil, lasting: contents, done: overview.done, share: overview.isOver || overview.waits == .server || overview.waits == .answer && overview.share == 0 ? nil : overview.share, phase: phase)
         // The last bytes take a moment to be put in their place.
         if phase == .coming, let left = overview.left, overview.share < 1, left.isFinite, left < 86400 {
             let left = max(1, left), whole = left / (1 - overview.share)
             state.began = now - (whole - left)
             state.ends = now + left
             state.isLateWhenOld = state.now == nil || left < correction
-        } else if phase == .coming || phase == .waiting, let shown, shown.title == state.title {
+        } else if !overview.isDelayed, phase == .coming || phase == .waiting, let shown, shown.title == state.title {
             if !isAwake, phase == .coming, shown.phase == .coming, shown.ends != nil, shown.lasting == state.lasting {
                 // Woken for a moment, the app hasn't seen yet how fast it goes. What it said before it fell asleep still counts, and once that end has passed it's late.
                 (state.share, state.began, state.ends, state.isLateWhenOld) = (shown.share, shown.began, shown.ends, true)

@@ -814,6 +814,8 @@ final class Downloads {
         paces[id] = nil
         guard let entry = all.first(where: { $0.id == id }), !entry.isComplete else { return startNext() }
         if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
+        // The system kept nothing of it, so it begins anew.
+        if isOriginal(entry), !isPartlyThere(entry) { received[id] = nil; running[id] = 0 }
         // While a film needs the connection they all wait here, in the order they were in.
         let place = isHeld ? all.map(\.id) : [], own = place.firstIndex(of: id) ?? 0
         if isMoving { waiting.insert(id, at: isHeld ? waiting.firstIndex { (place.firstIndex(of: $0) ?? 0) > own } ?? waiting.count : 0); return startNext(ready: id) }
@@ -904,6 +906,8 @@ final class Downloads {
         var item: Item?
         /// When they were added. A card that's about these says nothing about any others.
         var batch = Date.distantPast
+        /// The server didn't answer, and the system tries again by itself in a minute. The app isn't told when that works.
+        var isDelayed = false
         /// None of it came in. Anything less isn't told as a failure.
         var hasFailed: Bool { isOver && failed > 0 && done == 0 }
         enum Wait {
@@ -943,12 +947,14 @@ final class Downloads {
         }
         let onlyConverts = !rest.isEmpty && rest.allSatisfy { $0.size != nil }
         let waits = rest.isEmpty ? nil : wait(of: rest.filter { !aside.contains($0.id) })
-        let speed = rest.isEmpty || waits != nil ? nil : pace.perSecond(at: .now)
+        let isDelayed = !rest.isEmpty && waits == nil && rest.allSatisfy(self.isDelayed), speed = rest.isEmpty || waits != nil || isDelayed ? nil : pace.perSecond(at: .now)
         return Overview(title: Self.name(all.map(\.item)), done: line.count - rest.count, count: all.count, failed: all.count - line.count, share: total > 0 ? done / total : 0,
                         left: sizes.isEmpty ? nil : speed.map { (total - done) / $0 }, isOver: rest.isEmpty, isVideo: all.allSatisfy { $0.item.isVideo },
                         onlyConverts: onlyConverts, waits: waits, bytes: sizes.count == line.count ? sizes.reduce(0, +) : 0, isAbout: rest.contains { $0.size != nil }, speed: speed,
-                        item: all.first { !$0.fileName.isEmpty }?.item, batch: all[0].batch ?? .distantPast)
+                        item: all.first { !$0.fileName.isEmpty }?.item, batch: all[0].batch ?? .distantPast, isDelayed: isDelayed)
     }
+
+    private func isDelayed(_ entry: Entry) -> Bool { entry.failed != nil || questions[entry.id] != nil || tasks[entry.id]?.earliestBeginDate.map { $0 > .now } == true }
 
     /// What has to happen before any of these goes on.
     private func wait(of line: [Entry]) -> Overview.Wait? {

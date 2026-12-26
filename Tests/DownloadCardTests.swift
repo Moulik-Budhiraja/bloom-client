@@ -178,6 +178,22 @@ final class DownloadCardTests: XCTestCase {
         XCTAssertNil(DownloadActivity.state(one(0.3), isAwake: false, after: before, now: now).ends)
     }
 
+    /// The card only named the size for as long as the server was away.
+    func testTheSystemTriesAgainInAMinute() {
+        let old = DownloadActivity.state(one(0.3, left: 700, speed: 4_600_000), isAwake: false, now: now)
+        var delayed = one(0)
+        delayed.isDelayed = true
+        let state = DownloadActivity.state(delayed, isAwake: false, after: old, now: now + 350)
+        XCTAssertEqual(state.detail(isOld: false), "Waiting for the server")
+        XCTAssertEqual(state.share, 0)
+        XCTAssertNil(state.ends)
+        XCTAssertTrue(DownloadActivity.isWorthSending(state, after: old, age: 350, isSeen: true, now: now + 350))
+        // Nobody says when it goes on, so it only holds for a while.
+        XCTAssertNotNil(DownloadActivity.content(state).staleDate)
+        XCTAssertEqual(state.detail(isOld: true), "4.2 GB")
+        XCTAssertEqual(delayed.summary, "Waiting for the server")
+    }
+
     func testWhatWaitsOrIsOver() {
         var waiting = one(0.38)
         waiting.waits = .app
