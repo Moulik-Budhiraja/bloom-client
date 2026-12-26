@@ -93,9 +93,12 @@ final class MP4File: FilmFile {
             let one = samples[at]
             defer { at += 1 }
             if one.isPicture, at < skipsUntil { continue }
-            // No picture is this big. The table is damaged there, and the film goes on after it.
-            if one.size > 64 << 20 { continue }
-            guard one.place + Int64(one.size) <= source.size else { return nil }
+            // Nothing is this big. The table is damaged there, and the film goes on after it.
+            guard one.size <= 64 << 20, one.place + Int64(one.size) <= source.size else {
+                // mpv finds out what there is of a picture.
+                if one.isPicture { throw FilmError.unsupported("It ends too early.") }
+                continue
+            }
             source.move(to: one.place)
             let data = try source.read(one.size)
             if one.isPicture { return FilmPart(isPicture: true, time: one.time, isKey: one.isKey, data: data) }

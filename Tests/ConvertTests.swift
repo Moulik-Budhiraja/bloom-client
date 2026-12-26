@@ -464,7 +464,11 @@ final class ConvertTests: XCTestCase {
         }
         func problem(_ data: Data) throws -> String {
             try data.write(to: url)
-            do { _ = try Film.open(FilmSource(url), sound: 1); return "" } catch let FilmError.unsupported(reason) { return reason }
+            do {
+                let film = try Film.open(FilmSource(url), sound: 1)
+                while try film.next() != nil {}
+                return ""
+            } catch let FilmError.unsupported(reason) { return reason }
         }
         let sound = try XCTUnwrap(good.range(of: Data("soun".utf8))).lowerBound, picture = try XCTUnwrap(good.range(of: Data("vide".utf8))).lowerBound, track = sound > picture ? 1 : 0
         XCTAssertEqual(try problem(good), "")
@@ -473,6 +477,8 @@ final class ConvertTests: XCTestCase {
         XCTAssertEqual(try problem(change("stts", track: track, 12, to: 4096)), "Its pictures and its sound are far apart.")
         // How long the first part is that's played.
         XCTAssertEqual(try problem(change("elst", track: 1 - track, 8, to: 600)), "Parts of it are left out.")
+        // The last picture is bigger than any can be, or longer than what's left. It was left out, and nobody noticed.
+        for size: UInt32 in [0x7FFF_FFFF, 0x0200_0000] { XCTAssertEqual(try problem(change("stsz", track: track, 12 + 4 * (8 * 24 - 1), to: size)), "It ends too early.") }
         // Filmed upright with a phone and copied to the other kind of file, which has its own way to say so.
         try good.write(to: url)
         let film = try Film.open(FilmSource(url), sound: 1), other = folder.appending(path: "turned.mkv")
