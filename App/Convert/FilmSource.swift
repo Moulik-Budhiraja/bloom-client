@@ -24,6 +24,8 @@ final class FilmSource: NSObject, @unchecked Sendable {
     private final class Piece {
         let start: Int64, count: Int
         var data = Data(), isWhole = false, tries = 0
+        /// How much of this piece the current reply can fill.
+        var limit = 0
         var task: URLSessionDataTask?
         init(start: Int64, count: Int) { (self.start, self.count) = (start, count) }
     }
@@ -178,10 +180,23 @@ extension FilmSource: URLSessionDataDelegate {
     func urlSession(_: URLSession, dataTask task: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         lock.lock()
         defer { lock.unlock() }
-        guard piece(of: task) != nil, let answer = response as? HTTPURLResponse else { return completionHandler(.cancel) }
+        guard let piece = piece(of: task), let answer = response as? HTTPURLResponse else { return completionHandler(.cancel) }
         switch answer.statusCode {
         case 206:
-            guard let total = answer.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap({ Int64($0) }) else { fail(.unsupported("Its length isn't known.")); return completionHandler(.cancel) }
+            guard let range = answer.value(forHTTPHeaderField: "Content-Range")?.lowercased(), range.hasPrefix("bytes "),
+                  let slash = range.firstIndex(of: "/"), let total = Int64(range[range.index(after: slash)...]), total > 0, total < .max else {
+                fail(.unsupported("Its length isn't known."))
+                return completionHandler(.cancel)
+            }
+            // A server can send less than we asked for. The next reply must start where that one ended.
+            let bounds = range[..<slash].dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
+            guard bounds.count == 2, let first = Int64(bounds[0]), let last = Int64(bounds[1]),
+                  first == piece.start + Int64(piece.data.count), first <= last, last < total,
+                  answer.expectedContentLength < 0 || answer.expectedContentLength == last - first + 1 else {
+                fail(.connection("The server sent the wrong part of the film."))
+                return completionHandler(.cancel)
+            }
+            piece.limit = min(piece.count, Int(last - piece.start + 1))
             if size == .max { size = total; lock.broadcast() } else if size != total { fail(.connection("The file has changed.")); return completionHandler(.cancel) }
             completionHandler(.allow)
         // All of it at once, which could be anything up to a hundred gigabytes.
@@ -194,9 +209,9 @@ extension FilmSource: URLSessionDataDelegate {
     func urlSession(_: URLSession, dataTask task: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
         defer { lock.unlock() }
-        guard let piece = piece(of: task), !piece.isWhole else { return }
+        guard let piece = piece(of: task), !piece.isWhole, piece.data.count < piece.limit else { return }
         let count = Int(min(Int64(piece.count), size - piece.start))
-        piece.data.append(data.prefix(count - piece.data.count))
+        piece.data.append(data.prefix(piece.limit - piece.data.count))
         piece.tries = 0
         lock.broadcast()
         guard piece.data.count == count else { return }
