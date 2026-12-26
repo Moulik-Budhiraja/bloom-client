@@ -709,6 +709,34 @@ final class ConvertTests: XCTestCase {
         }
     }
 
+    /// The sound of a film can end before its pictures. Going on right there, mpv found none, and what was there was thrown away.
+    func testAFilmWhoseSoundEndsEarlyGoesOn() async throws {
+        try needsAnEncoder()
+        // The converted film has a place to go on from at eight seconds.
+        for last in [8.0, 8.03] {
+            let url = try await both(seconds: 12) { parts in parts.removeAll { !$0.isPicture && Double($0.time) >= last * Double(FilmPart.second) } }.mkv
+            let whole = try job(url, "whole.ts", seconds: 12), end = await Converter(usesHardware: false).run(whole) { _ in }
+            XCTAssertEqual(end, .finished)
+            let made = try Data(contentsOf: whole.file), times = try pictures(whole.file)
+            XCTAssertEqual(times.count, 288)
+            // It broke off a second before the end.
+            let video = TransportFile.tracks(in: made).video, limit = 11 + TransportFile.offset
+            let place = try XCTUnwrap((0 ..< made.count / TransportFile.size).first { place in TransportFile.Packet(made, place).map { $0.track == video && $0.time ?? 0 > limit } == true })
+            for usesHardware in [true, false] {
+                let job = try job(url, "\(last) \(usesHardware).ts", seconds: 12)
+                try made.prefix(place * TransportFile.size).write(to: job.file)
+                var starts: [Double] = []
+                let end = await Converter(usesHardware: usesHardware).run(job) { starts.append($0) }
+                XCTAssertEqual(end, .finished, "\(last), \(usesHardware)")
+                XCTAssertGreaterThan(try XCTUnwrap(starts.first), 3)
+                let again = try pictures(job.file)
+                XCTAssertEqual(again.count, times.count)
+                XCTAssertEqual(zip(again, times).map { abs($0 - $1) }.max() ?? 1, 0, accuracy: 0.002)
+                XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), try XCTUnwrap(TransportFile.ends(whole.file).audio), accuracy: 0.1)
+            }
+        }
+    }
+
     /// The hardware doesn't keep more than 20 seconds of pictures in memory to wait for it.
     func testTheHardwareDoesNotWaitForeverForTheSound() async throws {
         try needsAnEncoder()

@@ -27,7 +27,8 @@ enum TransportFile {
             starts.append(start)
             // Sound is complete up to where its last block starts.
             if !start.isVideo, heard == nil { heard = time }
-            if key == nil, start.isVideo, start.isKey, let heard, time <= heard { key = start }
+            // The sound can end before the pictures. Going on with none of it left, mpv would write nothing at all.
+            if key == nil, start.isVideo, start.isKey, let heard, time <= heard - 1 { key = start }
             if let key, tracks.audio == nil || (!start.isVideo && place < key.place && time <= key.time - 1.5 * block) { break }
         }
         // Too little was added since to go on from any of it. Where it was cut last is still good.
@@ -76,7 +77,8 @@ enum TransportFile {
         guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return (nil, nil) }
         let tracks = tracks(in: data)
         var video: Double?, audio: Double?
-        for place in stride(from: data.count / size - 1, through: 0, by: -1) where video == nil || audio == nil && tracks.audio != nil {
+        for place in stride(from: data.count / size - 1, through: 0, by: -1) {
+            guard video == nil || audio == nil && tracks.audio != nil else { break }
             guard let part = Packet(data, place), let time = part.time else { continue }
             if part.track == tracks.video, video == nil { video = time - offset }
             if part.track == tracks.audio, audio == nil { audio = time - offset }

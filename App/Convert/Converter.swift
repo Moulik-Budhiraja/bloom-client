@@ -91,7 +91,9 @@ final class Converter {
             // A connection that breaks before the sound begins looks the same.
             case let .silent(reason):
                 NSLog("Bloom: nothing came of the sound: %@", reason ?? "")
-                return reason.map(Self.isPassing) == true ? .brokeOff("The connection broke.") : silent(job)
+                if reason.map(Self.isPassing) == true { return .brokeOff("The connection broke.") }
+                // What's there has its sound, so it isn't the film's.
+                return start == 0 ? silent(job) : .takenAway
             case let .failed(reason):
                 NSLog("Bloom: converting broke off at %.1f s: %@", writer.time, reason)
                 if Self.isPassing(reason) { return .brokeOff("The connection broke.") }
@@ -99,10 +101,10 @@ final class Converter {
                 return start == 0 && writer.time == 0 && before == nil ? useless(job, "This video can't be converted.") : .takenAway
             case .finished: break
             }
-            let ends = await Task.detached(priority: .utility) { TransportFile.ends(job.file) }.value
+            let ends = await Self.ends(job)
             guard let video = ends.video else { return useless(job, "This video can't be converted.") }
             // A connection that breaks looks like the end. If it ends in the same place again, the file really is that short.
-            if Self.isWhole(video, job) || before.map({ video < $0 + 2 }) == true { return await finished(job) }
+            if Self.isWhole(video, job) || before.map({ video < $0 + 2 }) == true { return finished(job, ends) }
             before = video
         }
     }
@@ -129,7 +131,7 @@ final class Converter {
             if converter.isFull { return .failed("There isn't enough space.") }
             // Damage in the middle looks like the end. mpv finds what comes after it, or that there's nothing.
             guard Self.isWhole(converter.time, job) else { throw FilmError.unsupported("It ends at \(Int(converter.time)) s.") }
-            return await finished(job)
+            return finished(job, await Self.ends(job))
         } catch FilmError.takenAway {
             return .takenAway
         } catch let FilmError.connection(reason) {
@@ -143,11 +145,12 @@ final class Converter {
     }
 
     /// Nobody would notice that something is missing before the film is watched, and by then the server can be far away.
-    private func finished(_ job: Job) async -> End {
-        let ends = await Task.detached(priority: .utility) { TransportFile.ends(job.file) }.value
+    private func finished(_ job: Job, _ ends: (video: Double?, audio: Double?)) -> End {
         guard ends.video != nil else { return useless(job, "This video can't be converted.") }
         return job.track == nil || ends.audio != nil ? .finished : silent(job)
     }
+
+    private static func ends(_ job: Job) async -> (video: Double?, audio: Double?) { await Task.detached(priority: .utility) { TransportFile.ends(job.file) }.value }
 
     private func silent(_ job: Job) -> End { useless(job, "The sound of this video can't be converted.") }
 
