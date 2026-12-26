@@ -108,7 +108,7 @@ struct MobileSetup: ViewModifier {
                     if model.playback.showsPlayer { controls.wake() }
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in ImageLoader.forget(); model.playback.dropReadiness() }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in ImageLoader.forget(); model.playback.dropReadiness(all: true) }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
                 guard let kind = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init), model.playback.isActive else { return }
                 if kind == .began { resumes = !model.playback.isPaused; model.playback.pause(); return }
