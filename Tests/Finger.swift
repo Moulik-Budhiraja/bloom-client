@@ -7,6 +7,8 @@ import XCTest
 @MainActor final class Finger {
     private(set) var state = UIGestureRecognizer.State.possible
     private var moved = CGPoint.zero
+    /// How fast it is, in points a second.
+    var speed = CGPoint.zero
     private let pull: PullRecognizer
     /// Who follows the pull, and what it calls when there's something new.
     private let follower: NSObject, action: String
@@ -21,7 +23,7 @@ import XCTest
         let isAt: @convention(block) (AnyObject) -> Int = { _ in self.state.rawValue }
         let becomes: @convention(block) (AnyObject, Int) -> Void = { _, new in self.state = .init(rawValue: new)! }
         let way: @convention(block) (AnyObject, UIView?) -> CGPoint = { _, _ in self.moved }
-        let speed: @convention(block) (AnyObject, UIView?) -> CGPoint = { _, _ in .zero }
+        let speed: @convention(block) (AnyObject, UIView?) -> CGPoint = { _, _ in self.speed }
         answer("state", isAt)
         answer("setState:", becomes)
         answer("translationInView:", way)

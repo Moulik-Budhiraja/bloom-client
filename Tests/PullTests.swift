@@ -191,6 +191,25 @@ private struct Listener: View {
         XCTAssertEqual(finger.state, .cancelled)
     }
 
+    private final class Moment: UIEvent {
+        private let time: TimeInterval
+        init(_ time: TimeInterval) { self.time = time }
+        override var timestamp: TimeInterval { time }
+    }
+
+    /// Whoever stops half way and then lets go has thought better of it.
+    func testAFingerThatRestsThrowsNothingAway() {
+        for (rest, leaves) in [(0.02, true), (0.3, false)] {
+            let view = UIView(), pull = PullRecognizer(), finger = Finger(on: pull, NSObject(), "description")
+            view.addGestureRecognizer(pull)
+            finger.speed = CGPoint(x: 1200, y: 0)
+            finger.pull(60, 2, letsGo: false)
+            pull.touchesMoved([], with: Moment(1))
+            pull.touchesEnded([], with: Moment(1 + rest))
+            XCTAssertEqual(pull.leaves(of: 400), leaves, "after \(rest) s")
+        }
+    }
+
     /// A trackpad's scroll counts from its first point on, and the first ones can go a little to the right in any scroll.
     func testATrackpadPullsOnlyOnceItsClear() {
         for (way, next) in [([(3, 1), (12, 2), (90, 5)], [nil, .began, .changed]), ([(3, 1), (4, -12), (60, -200), (400, -210)], [nil, nil, nil, nil]), ([(0, 6), (80, 9)], [nil, nil])] as [([(CGFloat, CGFloat)], [UIGestureRecognizer.State?])] {
