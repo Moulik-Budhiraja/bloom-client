@@ -648,6 +648,25 @@ final class ConvertTests: XCTestCase {
         XCTAssertEqual(try pictures(job.file).count, 144)
     }
 
+    /// How far a film was when it last got any further.
+    private final class Last { var place = -1.0, moved = Date() }
+
+    /// Stops one that stands still for a minute, which is a fault as well.
+    private func convert(_ job: Converter.Job, usesHardware: Bool = true, progress: @escaping (Double) -> Void = { _ in }) async -> Converter.End {
+        let converter = Converter(usesHardware: usesHardware), last = Last()
+        let watch = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                if Date().timeIntervalSince(last.moved) > 60 { converter.stop() }
+            }
+        }
+        defer { watch.cancel() }
+        return await converter.run(job) { place in
+            if place != last.place { (last.place, last.moved) = (place, Date()) }
+            progress(place)
+        }
+    }
+
     /// A copy without its sound would only be noticed once it's watched somewhere without the server.
     func testAFilmWhoseSoundCannotBeReadFails() async throws {
         try needsAnEncoder()
@@ -659,7 +678,7 @@ final class ConvertTests: XCTestCase {
         let damaged = try await both(seconds: 6) { parts in for place in parts.indices where !parts[place].isPicture { parts[place].data = MatroskaFile.cluster(at: 0, Data(repeating: 0xFF, count: 200)) } }.mkv
         for url in [unknown, damaged] {
             for usesHardware in [true, false] {
-                let job = try job(url, "silent.ts", seconds: 6), end = await Converter(usesHardware: usesHardware).run(job) { _ in }
+                let job = try job(url, "silent.ts", seconds: 6), end = await convert(job, usesHardware: usesHardware)
                 XCTAssertEqual(end, .failed("The sound of this video can't be converted."), "\(url.lastPathComponent), \(usesHardware)")
                 XCTAssertFalse(FileManager.default.fileExists(atPath: job.file.path))
             }
@@ -674,13 +693,13 @@ final class ConvertTests: XCTestCase {
             var job = try job(url, "\(usesHardware).ts", seconds: 6)
             let track = job.track
             job.track = nil
-            let begun = await Converter(usesHardware: usesHardware).run(job) { _ in }
+            let begun = await convert(job, usesHardware: usesHardware)
             XCTAssertEqual(begun, .finished)
             XCTAssertNotNil(TransportFile.tracks(of: job.file).video)
             XCTAssertNil(TransportFile.tracks(of: job.file).audio)
             job.track = track
             var starts: [Double] = []
-            let end = await Converter(usesHardware: usesHardware).run(job) { starts.append($0) }
+            let end = await convert(job, usesHardware: usesHardware) { starts.append($0) }
             XCTAssertEqual(end, .finished)
             XCTAssertEqual(starts.first, 0)
             XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), 6, accuracy: 0.1)
@@ -708,12 +727,12 @@ final class ConvertTests: XCTestCase {
             let film = try Data(contentsOf: url), isBack = Flag(), server = try FakeServer { _ in isBack.isSet ? .data(film) : .cut(film, after: film.count / 3) }
             // The connection breaks before it begins, which isn't the fault of the sound.
             let broken = try job(server.url.appending(path: "stream.mkv"), "broken.ts", seconds: 8)
-            let first = await Converter(usesHardware: false).run(broken) { _ in }
+            let first = await convert(broken, usesHardware: false)
             XCTAssertEqual(first, .brokeOff("The connection broke."), "\(isDamaged)")
             isBack.isSet = true
             let whole = try job(url, "whole.ts", seconds: 8)
             for job in [broken, whole] {
-                let end = await Converter(usesHardware: false).run(job) { _ in }
+                let end = await convert(job, usesHardware: false)
                 XCTAssertEqual(end, .finished, "\(isDamaged)")
                 XCTAssertEqual(try pictures(job.file).count, 192 - lost)
                 XCTAssertEqual(try XCTUnwrap(firstSound(job.file)), 5, accuracy: 0.1)
@@ -733,7 +752,7 @@ final class ConvertTests: XCTestCase {
             for place in parts.indices where parts[place].isPicture && parts[place].time < 4 * FilmPart.second { parts[place].data += filler }
         }.mkv
         XCTAssertGreaterThan(try Data(contentsOf: url, options: .alwaysMapped).count, 72 << 20)
-        let job = try job(url, "big.ts", seconds: 5), end = await Converter(usesHardware: false).run(job) { _ in }
+        let job = try job(url, "big.ts", seconds: 5), end = await convert(job, usesHardware: false)
         XCTAssertEqual(end, .finished)
         XCTAssertEqual(try pictures(job.file).count, 120)
         XCTAssertEqual(try XCTUnwrap(firstSound(job.file)), 4, accuracy: 0.1)
@@ -746,7 +765,7 @@ final class ConvertTests: XCTestCase {
         // The converted film has a place to go on from at eight seconds.
         for last in [8.0, 8.03] {
             let url = try await both(seconds: 12) { parts in parts.removeAll { !$0.isPicture && Double($0.time) >= last * Double(FilmPart.second) } }.mkv
-            let whole = try job(url, "whole.ts", seconds: 12), end = await Converter(usesHardware: false).run(whole) { _ in }
+            let whole = try job(url, "whole.ts", seconds: 12), end = await convert(whole, usesHardware: false)
             XCTAssertEqual(end, .finished)
             let made = try Data(contentsOf: whole.file), times = try pictures(whole.file)
             XCTAssertEqual(times.count, 288)
@@ -757,7 +776,7 @@ final class ConvertTests: XCTestCase {
                 let job = try job(url, "\(last) \(usesHardware).ts", seconds: 12)
                 try made.prefix(place * TransportFile.size).write(to: job.file)
                 var starts: [Double] = []
-                let end = await Converter(usesHardware: usesHardware).run(job) { starts.append($0) }
+                let end = await convert(job, usesHardware: usesHardware) { starts.append($0) }
                 XCTAssertEqual(end, .finished, "\(last), \(usesHardware)")
                 // At eight seconds there would be a moment of it left, or none.
                 XCTAssertEqual(try XCTUnwrap(starts.first), 4, accuracy: 0.1)

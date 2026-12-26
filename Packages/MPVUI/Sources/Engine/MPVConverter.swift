@@ -73,15 +73,13 @@ public final class MPVConverter: @unchecked Sendable {
         var arguments: [UnsafePointer<CChar>?] = words.map { UnsafePointer($0) } + [nil]
         guard mpv_command(handle, &arguments) >= 0 else { return .failed("The video couldn't be opened.") }
 
-        var problem: String?, end: (isWhole: Bool, reason: String)?, isHeard = false, lacksOne = false
-        let wantsSound = options["aid"] != nil && options["aid"] != "no"
+        var problem: String?, end: (isWhole: Bool, reason: String)?, isHeard = false, quiet = 0
+        let wantsSound = options["aid"] != nil && options["aid"] != "no", hasPictures = options["vid"] != "no"
         func note(_ event: mpv_event) {
             guard let text = event.data?.assumingMemoryBound(to: mpv_event_log_message.self).pointee.text else { return }
             let line = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
             // The first one says what went wrong, and the others follow from it. Only a broken connection counts whenever it shows.
             if problem == nil || !Self.isAboutConnection(problem!) && Self.isAboutConnection(line) { problem = line }
-            // It has either the pictures or the sound, and none of the other until the end.
-            if line.contains("before muxer was initialized") { lacksOne = true }
         }
         while true {
             guard let event = mpv_wait_event(handle, 0.25)?.pointee else { continue }
@@ -92,6 +90,11 @@ public final class MPVConverter: @unchecked Sendable {
                 // One that only begins later stays chosen.
                 if Self.text(handle, "aid") == "no" { return .silent(problem) }
                 isHeard = isHeard || Self.text(handle, "current-ao") != nil
+                // mpv doesn't begin with the pictures before it has some sound, and it would wait forever. Once it has read all it can keep, none comes anymore.
+                let isWaiting = hasPictures && !isHeard && event.event_id == MPV_EVENT_NONE && Self.text(handle, "demuxer-cache-idle") == "yes"
+                quiet = isWaiting ? quiet + 1 : 0
+                // That's five seconds, which is plenty for what it has read.
+                if quiet == 20 { return .silent(problem) }
             }
             switch event.event_id {
             case MPV_EVENT_END_FILE:
@@ -99,14 +102,12 @@ public final class MPVConverter: @unchecked Sendable {
                 end = (file.reason == MPV_END_FILE_REASON_EOF, String(cString: mpv_error_string(file.error)))
             // This comes once the encoder has written out everything.
             case MPV_EVENT_SHUTDOWN:
-                // Lines wait for as long as there are other events, and the last one can say that there was no sound.
+                // Lines wait for as long as there are other events, and the last one can say what went wrong.
                 for _ in 0 ..< 5000 {
                     guard let event = mpv_wait_event(handle, 0)?.pointee, event.event_id != MPV_EVENT_NONE else { break }
                     if event.event_id == MPV_EVENT_LOG_MESSAGE { note(event) }
                 }
-                if end?.isWhole == true { return .finished }
-                let reason = problem ?? end?.reason ?? "The converter stopped."
-                return wantsSound && lacksOne && !isHeard ? .silent(reason) : .failed(reason)
+                return end?.isWhole == true ? .finished : .failed(problem ?? end?.reason ?? "The converter stopped.")
             default: break
             }
         }
