@@ -8,6 +8,8 @@ type Fetch = (start: number, limit: number) => Promise<ItemsResult>
 export const PAGE = 100
 /** How many are asked for at a time when all of a list is wanted. */
 const PART = 1000
+/** Lists up to this long come in whole by themselves. */
+export const USUAL = 2000
 
 export class PagedItems {
   count = signal<number | null>(null)
@@ -23,6 +25,12 @@ export class PagedItems {
   /** Goes up when the list starts again, so that what was asked for before doesn't end up in it. */
   private generation = 0
   private turn = 0
+
+  /** A list that's known by name shows the copy that's here from the first moment on, before it's asked for again. */
+  constructor(name?: string) {
+    const key = name && keyFor(name), saved = key && store.get<ItemsResult>(key)
+    if (key && saved) { this.key = key; this.show(saved, false) }
+  }
 
   /** Starts again with a new query. What's on the screen stays until the first page is in, unless there's a copy of the page that's wanted. */
   async reset(name: string, fetch: Fetch) {
@@ -99,10 +107,12 @@ export class PagedItems {
   /** Brings in the rest of a list of a usual length a page at a time, so that scrolling through it never catches up. */
   async needRest() {
     const current = this.generation, count = this.count.value ?? 0
-    if (count > 2000) return
+    if (count > USUAL) return
     for (let start = PAGE; start < count && current === this.generation && !this.whole; start += PAGE) await this.need(start)
   }
 
+  /** Whether what's here is the answer to this question, and not still to the one before. */
+  isFor(name: string) { return this.key === keyFor(name) }
   get isWhole() { return Object.keys(this.items.value).length >= (this.count.value ?? 0) }
   /** Everything in the list, also what was never scrolled to. */
   all(): Promise<Item[]> {

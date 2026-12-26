@@ -5,28 +5,20 @@ import { hasBrightArt } from '../state/app'
 import { returns, useIsActive } from '../state/pages'
 import { behind, behindAtFirst, hashOf } from './art'
 import { blurUrl } from './blurhash'
-import { makeFrost, partAt, type Frost } from './frost'
+import { frostOf, knownFrost, partAt, type Frost } from './frost'
 import { metrics } from './metrics'
 import { Picture, useArt, useFailure } from './picture'
-
-const made = new Map<string, Frost>()
 
 /** Art that fills the window and stays where it is while the page scrolls over it. It loses its focus and goes under frost as the text comes up.
  *  Swiftfin's Apple TV app treats its backdrops the same way. `amount` is written into the page's style, so that scrolling draws nothing else again. */
 export function Backdrop({ item, isCovered = false, isClear }: { item: Item; /** Covers all of the art from the start. */ isCovered?: boolean; /** Whether the art is still clear at the top. */ isClear: boolean }) {
   const owner = client.value, { width, height, isTall, margin } = metrics.value, isActive = useIsActive()
-  const { url } = useArt(owner && behind(item, owner)), { url: first } = useArt(owner && behindAtFirst(item, owner)), [isMissing, miss] = useFailure(url), [frost, setFrost] = useState<Frost | null>(() => (first && made.get(first)) || null)
+  const { url } = useArt(owner && behind(item, owner)), { url: first } = useArt(owner && behindAtFirst(item, owner)), [isMissing, miss] = useFailure(url), [frost, setFrost] = useState<Frost | null>(() => knownFrost(first))
   const has = !!url && !isMissing, hash = blurUrl(hashOf(item, 'wide'))
   useEffect(() => {
     if (!first) return
-    const known = made.get(first)
-    if (known) return setFrost(known)
     let isOver = false
-    const image = new Image()
-    image.crossOrigin = 'anonymous'
-    image.src = first
-    // Safari can say that a picture is ready before there's anything to draw. The second time it's true.
-    image.decode().then(() => image.decode()).then(() => { const fresh = makeFrost(image); if (fresh) { made.set(first, fresh); if (made.size > 40) made.delete(made.keys().next().value!) } if (!isOver) setFrost(fresh) }, () => {})
+    frostOf(first).then((found) => { if (!isOver && found) setFrost(found) })
     return () => { isOver = true }
   }, [first, returns.value])
   const frame = { width, height: isTall ? height * 0.7 : height }, image = useRef<{ width: number; height: number }>({ width: 1920, height: 1080 })

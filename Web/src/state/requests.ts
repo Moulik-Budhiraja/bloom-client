@@ -1,10 +1,9 @@
 // What each kind of page fetches. A page and whatever fetches ahead of time ask in the same way, so that what one of them has serves the other.
 import type { Client } from '../api/client'
-import type { Item } from '../api/types'
+import { isMissing } from '../api/item'
+import type { Item, ItemsResult } from '../api/types'
 import { contents } from '../player/queue'
-import { client } from './accounts'
-import { canHover } from './device'
-import { fetchAhead, type Request } from './pages'
+import type { Request } from './pages'
 import { lookUp } from './router'
 
 const none = () => null
@@ -22,38 +21,48 @@ export interface TitleData {
   episodes?: Record<string, Item[]>
 }
 /** The season to carry on with. */
-export function openingSeason({ item, seasons, upNext }: TitleData): Item | undefined {
+export function openingSeason({ item, seasons, upNext }: Pick<TitleData, 'item' | 'seasons' | 'upNext'>): Item | undefined {
   const wanted = item.Type === 'Episode' ? item.SeasonId : upNext?.SeasonId
   return seasons.find((one) => one.Id === wanted) ?? seasons.find((one) => one.IndexNumber !== 0) ?? seasons[0]
 }
 
 /** Whether the account wants to see episodes that the server doesn't have. */
 export const showsMissing = { value: false }
-/** `found` is told about the title itself, before what belongs to it is in. */
-export const titleRequest = (id: string, found?: (item: Item) => void): Request<TitleData> => ({
+/** `found` is told about the title itself, before what belongs to it is in. From a list it's known what kind of title this is, so then what belongs to it needn't wait for the title. */
+export const titleRequest = (id: string, found?: (item: Item) => void, listed = lookUp(id)): Request<TitleData> => ({
   key: `title/${id}`,
   fetch: async (from) => {
-    const item = await from.item(id), show = item.Type === 'Series' ? item.Id : item.Type === 'Episode' ? item.SeriesId : undefined, missing = showsMissing.value
-    found?.(item)
-    const [similar, extras, trailers, collections, seasons, upNext] = await Promise.all([
-      item.Type === 'Episode' ? [] : from.similar(item).catch(() => []), item.SpecialFeatureCount ? from.extras(id).catch(() => []) : [], item.LocalTrailerCount ? from.trailers(id).catch(() => []) : [],
-      item.Type === 'Movie' || item.Type === 'Series' ? from.collectionsWith(id).catch(() => []) : [], show ? from.seasons(show, missing).catch(() => []) : [], item.Type === 'Series' ? nextOf(from, item.Id) : null,
+    const missing = showsMissing.value, whole = from.item(id)
+    const others = (title: Item) => Promise.all([
+      title.Type === 'Episode' ? [] : from.similar({ Id: id }).catch(() => []), title.Type === 'Movie' || title.Type === 'Series' ? from.collectionsWith(id).catch(() => []) : [], runOf(from, title, id, missing),
     ])
-    const made: TitleData = { item, upNext, seasons, similar, extras, collections, trailer: trailers[0] }, season = openingSeason(made)
-    const episodes = show && season ? await from.episodes(show, season.Id, missing).catch(none) : null
-    if (episodes) made.episodes = { [season!.Id]: episodes }
-    return made
+    const early = listed?.Type === 'Movie' || listed?.Type === 'Series' || (listed?.Type === 'Episode' && listed.SeriesId && listed.SeasonId) ? others(listed) : null
+    const item = await whole
+    found?.(item)
+    const [[similar, collections, run], extras, trailers] = await Promise.all([early ?? others(item), item.SpecialFeatureCount ? from.extras(id).catch(() => []) : [], item.LocalTrailerCount ? from.trailers(id).catch(() => []) : []])
+    return { item, similar, extras, collections, trailer: trailers[0], ...run }
   },
 })
 
-/** The episode to carry on with: one that's half watched, then the next one, then the first. */
-async function nextOf(from: Client, series: string): Promise<Item | null> {
-  const base = { parentId: series, recursive: true, includeItemTypes: 'Episode', limit: 1, fields: 'Overview', isMissing: false }
-  const half = await from.items({ ...base, filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' }).then((found) => found.Items[0], none)
-  if (half) return half
-  const next = await from.nextUp({ series, limit: 1 }).then((found) => found[0], none)
-  if (next) return next
-  const first = await from.items({ ...base, sortBy: 'ParentIndexNumber,IndexNumber', limit: 40 }).then((found) => found.Items, () => [])
+/** The seasons of a show, the episode to carry on with, and the episodes of its season. Nothing else a page shows has to be in for this. */
+async function runOf(from: Client, title: Item, id: string, missing: boolean): Promise<Pick<TitleData, 'upNext' | 'seasons' | 'episodes'>> {
+  const isShow = title.Type === 'Series', show = isShow ? id : title.Type === 'Episode' ? title.SeriesId : undefined
+  if (!show) return { upNext: null, seasons: [] }
+  const [seasons, started] = await Promise.all([from.seasons(show, missing).catch(() => []), isShow ? startedIn(from, id) : null])
+  const season = openingSeason({ item: title, seasons, upNext: started }), episodes = season ? await from.episodes(show, season.Id, missing).catch(none) : null
+  // Nobody has begun with it, so it's the first one, which is in that list already.
+  const upNext = !isShow ? null : started ?? episodes?.find((one) => one.ParentIndexNumber !== 0 && !isMissing(one)) ?? await firstOf(from, id)
+  return { upNext, seasons, ...(episodes && { episodes: { [season!.Id]: episodes } }) }
+}
+
+const anEpisode = (series: string) => ({ parentId: series, recursive: true, includeItemTypes: 'Episode', limit: 1, fields: 'Overview', isMissing: false })
+/** The episode that's half watched, or the one after the last that was watched. */
+async function startedIn(from: Client, series: string): Promise<Item | null> {
+  const [half, next] = await Promise.all([from.items({ ...anEpisode(series), filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' }).then((found) => found.Items[0], none), from.nextUp({ series, limit: 1 }).then((found) => found[0], none)])
+  return half ?? next ?? null
+}
+async function firstOf(from: Client, series: string): Promise<Item | null> {
+  const first = await from.items({ ...anEpisode(series), sortBy: 'ParentIndexNumber,IndexNumber', limit: 40 }).then((found) => found.Items, () => [])
   return first.find((one) => one.ParentIndexNumber !== 0) ?? first[0] ?? null
 }
 
@@ -101,20 +110,26 @@ export const titlesRequest: Request<Item[]> = {
   key: 'titles', fetch: async (from) => (await from.items({ includeItemTypes: 'Movie,Series,BoxSet', recursive: true, sortBy: 'SortName', limit: 4000, enableTotalRecordCount: false, fields: 'PrimaryImageAspectRatio,OriginalTitle' })).Items,
 }
 
+export interface Favorites { name: string; items: Item[] }
+const KINDS = [['Movies', 'Movie'], ['Shows', 'Series'], ['Episodes', 'Episode'], ['Collections', 'BoxSet'], ['Videos', 'Video,MusicVideo'], ['Albums', 'MusicAlbum'], ['Artists', ''], ['Songs', 'Audio'], ['Playlists', 'Playlist'], ['Books', 'Book,AudioBook'], ['Photos', 'Photo'], ['Channels', ''], ['People', '']] as const
+async function favorites(from: Client): Promise<Favorites[]> {
+  // Looking through the library takes the server as long for one kind as for all of them, so it's asked once.
+  const none = () => [] as Item[], [found, Artists, Channels, People] = await Promise.all([
+    from.items({ filters: 'IsFavorite', recursive: true, includeItemTypes: KINDS.map(([, types]) => types).filter(Boolean).join(), sortBy: 'SortName' }).then((all) => all.Items),
+    from.artists(undefined, false, { isFavorite: true }).then((all) => all.Items, none), from.channels(true).catch(none), from.get<ItemsResult>('/Persons', { userId: from.userId, isFavorite: true }).then((all) => all.Items, none),
+  ])
+  const others: Record<string, Item[]> = { Artists, Channels, People }
+  return KINDS.map(([name, types]) => ({ name, items: others[name] ?? found.filter((one) => types.split(',').includes(one.Type ?? '')) })).filter((one) => one.items.length)
+}
+export const favoritesRequest: Request<Favorites[]> = { key: 'favorites', fetch: favorites }
+
 export function requestFor(item: Item): Request<unknown> | null {
   switch (item.Type) {
-    case 'Movie': case 'Series': case 'Episode': return titleRequest(item.Id)
+    case 'Movie': case 'Series': case 'Episode': return titleRequest(item.Id, undefined, item)
     case 'BoxSet': return collectionRequest(item.Id)
     case 'MusicAlbum': case 'Playlist': return albumRequest(item.Id)
     case 'MusicArtist': return artistRequest(item.Id)
     case 'Person': return personRequest(item.Id)
     default: return null
   }
-}
-let waiting = 0
-/** Fetches the page of what the pointer rests on, so that it's complete when it opens. */
-export function prefetch(item: Item) {
-  if (!canHover) return
-  clearTimeout(waiting)
-  waiting = window.setTimeout(() => { const request = requestFor(item); if (request && client.value) fetchAhead(request, client.value) }, 90)
 }

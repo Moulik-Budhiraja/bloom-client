@@ -14,7 +14,7 @@ import { back } from '../state/router'
 import { hashOf as blurOf, pixels, poster, wide } from '../ui/art'
 import { blurUrl } from '../ui/blurhash'
 import { useItemMenu } from '../ui/card'
-import { makeFrost } from '../ui/frost'
+import { frostOf, knownFrost } from '../ui/frost'
 import { Icon } from '../ui/icons'
 import { openAt } from '../ui/menu'
 import { metrics } from '../ui/metrics'
@@ -64,10 +64,9 @@ function CoverNow({ item, size }: { item: Item; size: number }) {
   return <Cover item={item} art={owner && poster(item, owner, pixels(size))} hash={blurOf(item, 'square')} isEager />
 }
 
-const made = new Map<string, string>()
 /** The cover out of focus, over the whole window. Another one fades in over the last. */
 function Behind({ item }: { item: Item }) {
-  const owner = client.value, { url } = useArt(owner && poster(item, owner, 600)), known = url ? made.get(url) : undefined, [shown, setShown] = useState<string[]>(known ? [known] : []), hash = blurUrl(blurOf(item, 'square'))
+  const owner = client.value, { url } = useArt(owner && poster(item, owner, 600)), known = knownFrost(url)?.url, [shown, setShown] = useState<string[]>(known ? [known] : []), hash = blurUrl(blurOf(item, 'square'))
   useEffect(() => {
     let isOver = false, timer = 0
     const put = (frost: string | null) => {
@@ -76,13 +75,7 @@ function Behind({ item }: { item: Item }) {
       timer = window.setTimeout(() => setShown(frost ? [frost] : []), 400)
     }
     if (!url) { put(null); return () => { isOver = true; clearTimeout(timer) } }
-    if (made.has(url)) put(made.get(url)!)
-    else {
-      const image = new Image()
-      image.src = url
-      // While the cover itself is being shown for the first time, Safari says that the picture is ready before there's anything to draw. The second time it's true.
-      image.decode().then(() => image.decode()).then(() => { const frost = makeFrost(image)?.url; if (frost) { made.set(url, frost); if (made.size > 40) made.delete(made.keys().next().value!) } put(frost ?? null) }, () => put(null))
-    }
+    frostOf(url).then((frost) => put(frost?.url ?? null))
     return () => { isOver = true; clearTimeout(timer) }
   }, [url, returns.value])
   return <div class="playing-behind" aria-hidden>{!shown.length && url && hash && <img class="layer" src={hash} alt="" style={{ filter: 'brightness(.42)' }} />}{shown.map((one) => <img class="layer appears" key={one} src={one} alt="" />)}</div>

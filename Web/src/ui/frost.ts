@@ -1,4 +1,6 @@
 // The art behind a title's page: a tiny blurred copy of it to lie under the text, and how bright it is where the back arrow goes.
+import { idle } from '../state/idle'
+import { addressOf } from './blurhash'
 
 /** How much of the art is covered once the page has moved this far. Everything is, after a bit more than half its height. It starts and ends gently. */
 export function frostAt(scrolled: number, height: number): number {
@@ -28,10 +30,40 @@ export function smear(from: Float32Array, to: Float32Array, length: number, line
 }
 
 export interface Frost { url: string; /** The average brightness of a part of the art, from 0 to 1. */ brightness: (part: Box) => number }
+const made = new Map<string, Frost>(), making = new Map<string, Promise<Frost | null>>()
+export const knownFrost = (url: string | null) => (url ? made.get(url) ?? null : null)
+/** The frost for a picture, which is made once. Nothing when it can't be read. */
+export function frostOf(url: string): Promise<Frost | null> {
+  const known = made.get(url), running = making.get(url)
+  if (known || running) return running ?? Promise.resolve(known!)
+  const job = (async () => {
+    // The page that it's for is just opening, and that goes first.
+    const small = await smallOf(url), fresh = await new Promise<Frost | null>((resolve) => idle(() => resolve(makeFrost(small))))
+    if (fresh) { made.set(url, fresh); if (made.size > 40) made.delete(made.keys().next().value!) }
+    return fresh
+  })().catch(() => null)
+  making.set(url, job)
+  job.then(() => making.delete(url))
+  return job
+}
 const WIDTH = 96
+/** The server makes pictures in the format that's asked for. This one it has just made, and the browser's own copy stays as it is. */
+const PICTURE: RequestInit = { headers: { Accept: 'image/webp,image/*,*/*;q=0.8' }, cache: 'no-store' }
+type Small = HTMLImageElement | ImageBitmap
+/** A picture that's ready to be drawn small. Browsers can unpack and shrink a file beside the page, but not an image, which would hold the page up for a tenth of a second. */
+async function smallOf(url: string): Promise<Small> {
+  const isOurs = new URL(url, location.href).origin === location.origin
+  if (isOurs) try { return await createImageBitmap(await (await fetch(url, PICTURE)).blob(), { resizeWidth: WIDTH, resizeQuality: 'high' }) } catch { /* Then as an image. */ }
+  const image = new Image()
+  image.crossOrigin = 'anonymous'
+  image.src = url
+  // Safari can say that a picture is ready before there's anything to draw. The second time it's true.
+  await image.decode(); await image.decode()
+  return image
+}
 /** What system glass on a Mac does to a picture: a wide blur, stronger colours, and dark enough for light text. */
-export function makeFrost(image: HTMLImageElement): Frost | null {
-  const width = WIDTH, height = Math.max(8, Math.round(WIDTH * image.naturalHeight / image.naturalWidth)), canvas = document.createElement('canvas')
+function makeFrost(image: Small): Frost | null {
+  const [across, down] = 'naturalWidth' in image ? [image.naturalWidth, image.naturalHeight] : [image.width, image.height], width = WIDTH, height = Math.max(8, Math.round(WIDTH * down / across)), canvas = document.createElement('canvas')
   canvas.width = width; canvas.height = height
   const context = canvas.getContext('2d', { willReadFrequently: true })
   if (!context) return null
@@ -50,9 +82,8 @@ export function makeFrost(image: HTMLImageElement): Frost | null {
     for (let c = 0; c < 3; c++) data.data[i * 4 + c] = Math.min(255, Math.max(0, gray + ([r, g, b][c] - gray) * 1.55)) * (1 - tint) + [24, 25, 27][c] * tint
     data.data[i * 4 + 3] = 255
   }
-  context.putImageData(data, 0, 0)
   return {
-    url: canvas.toDataURL('image/png'),
+    url: addressOf(data.data, width, height),
     brightness: (part) => {
       const x = Math.max(0, Math.floor(part.x * width)), y = Math.max(0, Math.floor(part.y * height)), right = Math.min(width, Math.max(x + 1, Math.ceil((part.x + part.width) * width))), bottom = Math.min(height, Math.max(y + 1, Math.ceil((part.y + part.height) * height)))
       let sum = 0, count = 0

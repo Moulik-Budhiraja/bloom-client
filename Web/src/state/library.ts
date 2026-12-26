@@ -93,12 +93,22 @@ export function startsOf(counts: Letter[], total: number): Letter[] {
   const sorted = [...counts].sort((a, b) => a.index - b.index || (a.letter < b.letter ? -1 : 1))
   return sorted.filter((one, i) => (sorted[i + 1]?.index ?? total) > one.index)
 }
+const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+/** The same from a list that's all here, or nothing when the server left out what it goes by. */
+export function lettersIn(items: Item[]): Letter[] | null {
+  if (items.some((one) => one.SortName == null)) return null
+  const names = items.map((one) => one.SortName!.toLowerCase())
+  return startsOf([{ letter: '#', index: 0 }, ...[...LETTERS].map((letter) => ({ letter, index: names.filter((name) => name < letter.toLowerCase()).length }))], items.length)
+}
 export async function fetchLetters(asked: LibraryQuery, from: Client, total: number): Promise<Letter[]> {
-  const { library, options, fixed, tab } = asked, isArtists = kindOf(library) === 'music' && tab === 'Artists'
-  const found = await Promise.all([...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map(async (letter): Promise<Letter | null> => {
-    const query: Query = { ...optionsQuery(options), nameLessThan: letter, limit: 0, enableTotalRecordCount: true }
-    const result = isArtists ? await from.artists(library.Id, true, query) : await from.items({ ...query, recursive: true, includeItemTypes: typesOf(library, tab), ...(fixed ?? { parentId: library.Id }) })
-    return result.TotalRecordCount == null ? null : { letter, index: result.TotalRecordCount }
+  const { library, options, fixed, tab } = asked, isArtists = kindOf(library) === 'music' && tab === 'Artists', left = [...LETTERS], found: Letter[] = []
+  // All at once they keep the server from everything else for seconds.
+  await Promise.all([1, 2].map(async () => {
+    for (let letter = left.shift(); letter; letter = left.shift()) {
+      const query: Query = { ...optionsQuery(options), nameLessThan: letter, limit: 0, enableTotalRecordCount: true }
+      const result = isArtists ? await from.artists(library.Id, true, query) : await from.items({ ...query, recursive: true, includeItemTypes: typesOf(library, tab), ...(fixed ?? { parentId: library.Id }) })
+      if (result.TotalRecordCount != null) found.push({ letter, index: result.TotalRecordCount })
+    }
   }))
-  return startsOf([{ letter: '#', index: 0 }, ...found.filter((one) => one !== null)], total)
+  return startsOf([{ letter: '#', index: 0 }, ...found], total)
 }
