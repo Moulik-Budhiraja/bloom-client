@@ -130,6 +130,15 @@ enum Discovery {
         }
     }
 
+    typealias Measurement = (index: Int, info: PublicInfo, seconds: Double)
+
+    /// Stay on the current address unless another saves at least 5 ms and the current one takes at least half as long again.
+    static func preferred(_ answers: [Measurement]) -> Measurement? {
+        guard let best = answers.min(by: { $0.seconds < $1.seconds }) else { return nil }
+        if let current = answers.first(where: { $0.index == 0 }), current.seconds < max(best.seconds * 1.5, best.seconds + 0.005) { return current }
+        return best
+    }
+
     /// Settles on the address that answers quickest, such as the one at home instead of the way round through the internet. The first one is in use, and stays unless another is clearly quicker.
     ///
     /// A server that was copied to another computer keeps its ID, but the copies don't share sign-ins. So each address is also asked whether it takes the sign-in, and `strangers` are the ones that don't while another does.
@@ -137,13 +146,12 @@ enum Discovery {
                          knows: @escaping @Sendable (URL) async -> Bool? = { _ in true }) async throws -> (info: PublicInfo, url: URL, strangers: [URL]) {
         func only() async throws -> (PublicInfo, URL, [URL]) { let found = try await reach(urls, accepts: accepts); return (found.info, found.url, []) }
         guard urls.count > 1 else { return try await only() }
-        typealias Answer = (index: Int, info: PublicInfo, seconds: Double)
         let strangers = OSAllocatedUnfairLock(initialState: Set<Int>())
-        let answers = await withTaskGroup(of: Answer?.self) { group in
+        let answers = await withTaskGroup(of: Measurement?.self) { group in
             for (index, url) in urls.enumerated() {
                 group.addTask {
                     let client = JellyfinClient(base: url)
-                    var best: Answer?
+                    var best: Measurement?
                     // The first request also has to connect, which says little about the ones after it.
                     for _ in 0 ..< 4 {
                         let start = ContinuousClock.now
@@ -159,7 +167,7 @@ enum Discovery {
                     return best
                 }
             }
-            var found: [Answer] = [], waiting = urls.count
+            var found: [Measurement] = [], waiting = urls.count
             while let next = await group.next() {
                 if let next, next.index < 0 { break }
                 waiting -= 1
@@ -173,9 +181,8 @@ enum Discovery {
             group.cancelAll()
             return found
         }
-        guard let best = answers.min(by: { $0.seconds < $1.seconds }) else { return try await only() }
+        guard let best = preferred(answers) else { return try await only() }
         let others = strangers.withLock { $0 }.sorted().map { urls[$0] }
-        if let current = answers.first(where: { $0.index == 0 }), current.seconds < max(best.seconds * 1.5, best.seconds + 0.005) { return (current.info, urls[0], others) }
         return (best.info, urls[best.index], others)
     }
 
