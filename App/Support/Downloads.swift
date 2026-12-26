@@ -259,7 +259,7 @@ final class Downloads {
         for (id, old) in clients where id != account ?? "" { if let now = knows?(id), now.base != old.base || now.token != old.token { clients[id] = now } }
         guard isPickedUp else { return }
         for entry in all where !moving.contains(entry.id) {
-            guard let task = tasks[entry.id], let url = task.originalRequest?.url, let own = self.client(of: entry), url != file(of: entry, on: own) else { continue }
+            guard let task = tasks[entry.id], let url = task.originalRequest?.url, let own = self.client(of: entry), url != file(of: entry, on: own) || isTooLate(task, for: own) else { continue }
             moving.insert(entry.id)
             // How far it got comes with the news that it stopped.
             task.cancel { _ in }
@@ -277,6 +277,13 @@ final class Downloads {
         save()
         startNext()
         prepare()
+    }
+
+    /// Whether it would ask with a sign-in that isn't good anymore. What's coming in already keeps coming, and gets the new one when it breaks off.
+    /// On a phone the system asks again by itself, with the old one, and forgets what's there when that's refused. So those move as well.
+    private func isTooLate(_ task: URLSessionTask, for client: JellyfinClient) -> Bool {
+        guard runsInBackground || task.countOfBytesReceived == 0, let token = client.token, let sign = task.originalRequest?.value(forHTTPHeaderField: "X-Emby-Authorization") else { return false }
+        return !sign.contains("Token=\"\(token)\"")
     }
 
     /// Returns once it's known what the system still does, and what moves to another address of the server has let go of the old one.
