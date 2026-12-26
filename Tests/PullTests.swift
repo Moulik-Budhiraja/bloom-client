@@ -253,6 +253,33 @@ private struct Listener: View {
         }
     }
 
+    /// The model can change before the controller sees it, even between the last movement and lifting a finger.
+    func testOnlyThePageUnderTheFingerLeavesWhenMusicStops() throws {
+        for tabs in [true, false] {
+            for songOnTop in [true, false] {
+                let model = model(), controls = PlayerControls()
+                model.useTabs(tabs)
+                let controller = PagesController(model: model, controls: controls)
+                controller.view.frame = CGRect(x: 0, y: 0, width: 400, height: 800)
+                func show() {
+                    controller.update(PagesView(model: model, controls: controls, metrics: Metrics(width: 400, height: 800), isCovered: false, isHidden: false))
+                }
+                show()
+                let routes: [Route] = songOnTop ? [.favorites, .nowPlaying] : [.nowPlaying, .favorites, .settings]
+                for route in routes { model.open(route); show() }
+                let pull = try XCTUnwrap(controller.view.gestureRecognizers?.compactMap { $0 as? PullRecognizer }.first)
+                let finger = Finger(on: pull, controller, "pull:")
+                finger.pull(240, 0, letsGo: false)
+                model.leaveNowPlaying()
+                // When the song was further back, even an immediate update must leave the swipe alone.
+                if !songOnTop { show() }
+                finger.letGo()
+                show()
+                XCTAssertEqual(model.stack.map(\.route), [.home, .favorites], "tabs: \(tabs), song on top: \(songOnTop)")
+            }
+        }
+    }
+
     func testVoiceOversGestureGoesBack() {
         let model = model(), controller = PagesController(model: model, controls: PlayerControls())
         func show(isCovered: Bool = false) {

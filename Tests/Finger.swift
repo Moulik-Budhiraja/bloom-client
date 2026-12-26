@@ -37,11 +37,17 @@ import XCTest
         moved = CGPoint(x: x, y: y)
         state = .possible
         XCTAssertTrue(pull.gestureRecognizerShouldBegin(pull), "It isn't followed", file: file, line: line)
-        for next in letsGo ? [UIGestureRecognizer.State.began, .changed, .ended] : [.began, .changed] {
+        for next in [UIGestureRecognizer.State.began, .changed] {
             state = next
             follower.perform(NSSelectorFromString(action), with: pull)
         }
-        if letsGo { state = .possible }
+        if letsGo { letGo() }
+    }
+
+    func letGo() {
+        state = .ended
+        follower.perform(NSSelectorFromString(action), with: pull)
+        state = .possible
     }
 
     /// Goes on to this place, and says what's next for whoever follows.
