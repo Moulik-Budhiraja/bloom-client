@@ -231,7 +231,7 @@ export class Row {
     if (this.hasFocus && items.length) this.focus()
   }
   /** Goes back to its start, for something else to be shown in it. */
-  rewind() { if (this.at || this.shift) { this.at = 0; this.shift = 0; this.wasHere = false; this.place(true) } }
+  rewind() { if (this.at || this.shift) { this.at = 0; this.shift = 0; this.wasHere = false; this.place(true); this.render() } }
   wake() { if (this.isAsleep) { this.isAsleep = false; this.render() } }
   /** Draws nothing more, and stops waiting for pictures. */
   release() { this.isOver = true; this.cards.forEach(giveUp) }
@@ -453,20 +453,23 @@ export class Page {
     if (place.height) this.places.set(line, place)
     return place
   }
-  reveal() {
+  /** Brings the line with focus into view. With `isAtOnce` it doesn't glide. That's for after lines have come or gone above it, also while the page was hidden. */
+  reveal(isAtOnce) {
     const line = this.line
     if (!line || !this.el.parentNode) return
     const place = this.placeOf(line)
+    if (!place.height) return
     let top = place.top, bottom = top + place.height
     if (line.part) { const part = line.part; bottom = top + part.bottom; if (!part.isFirst) top += part.top }
     const stop = this.stops.filter((s) => s <= top && bottom - s <= 1080).pop()
-    this.scrollTo(stop == null ? Math.max(0, top - (line.part ? 60 : 96)) : stop)
+    this.scrollTo(stop == null ? Math.max(0, top - (line.part ? 60 : 96)) : stop, isAtOnce)
   }
-  scrollTo(y) {
+  scrollTo(y, isAtOnce) {
     if (y === this.y) return
     const isFar = Math.abs(y - this.y) > 700
     this.y = y
     move(this.scroll, 0, -y, isFar)
+    if (isAtOnce) this.scroll.style.transitionDuration = '0s'
     if (this.scrolled) this.scrolled(y)
   }
   key(key) {
