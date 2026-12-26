@@ -122,6 +122,31 @@ final class DownloadCardTests: XCTestCase {
         }
     }
 
+    /// The system wakes the app for a moment in the middle, and the running bar and the time were gone from then on.
+    func testAWokenAppLeavesTheBarAlone() {
+        let old = DownloadActivity.state(one(0.38, left: 700, speed: 4_600_000), isAwake: false, now: now), later = now + 300
+        for share in [0, 0.38] {
+            let woken = DownloadActivity.state(one(share), isAwake: false, after: old, now: later)
+            XCTAssertEqual(woken, old)
+            XCTAssertFalse(DownloadActivity.isWorthSending(woken, after: old, age: 300, isSeen: true, now: later))
+        }
+        // The app was gone before it could take back the speed. That goes, and the rest stays.
+        let open = DownloadActivity.state(one(0.38, left: 700, speed: 4_600_000), now: now), next = DownloadActivity.state(one(0), isAwake: false, after: open, now: later)
+        XCTAssertNil(next.now)
+        XCTAssertEqual([next.began, next.ends], [open.began, open.ends])
+        XCTAssertTrue(DownloadActivity.isWorthSending(next, after: open, age: 300, isSeen: true, now: later))
+        XCTAssertEqual(next.detail(isOld: true), "Still downloading")
+        // It knows better: how fast it goes, that it stands still, or what it waits for.
+        XCTAssertEqual(DownloadActivity.state(one(0.5, left: 100, speed: 4_600_000), isAwake: false, after: old, now: later).ends, later + 100)
+        XCTAssertNil(DownloadActivity.state(one(0.4), after: old, now: later).ends)
+        var waiting = one(0.4)
+        waiting.waits = .server
+        XCTAssertNil(DownloadActivity.state(waiting, isAwake: false, after: old, now: later).ends)
+        // The card was about something else, or that one had come to a standstill.
+        XCTAssertNil(DownloadActivity.state(season(done: 3), isAwake: false, after: old, now: later).ends)
+        XCTAssertNil(DownloadActivity.state(one(0.4), isAwake: false, after: DownloadActivity.state(one(0.4), now: now), now: later).ends)
+    }
+
     func testWhatWaitsOrIsOver() {
         var waiting = one(0.38)
         waiting.waits = .app

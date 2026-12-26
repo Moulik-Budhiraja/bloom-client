@@ -81,7 +81,7 @@ final class DownloadActivity {
         // Nobody sees the card while the app is in front, and the news comes many times a second.
         if isInFront, activity != nil, !overview.isOver, Date().timeIntervalSince(looked) < 1 { return }
         looked = .now
-        let state = drawn(Self.state(overview, isAwake: isAwake), overview)
+        let state = drawn(Self.state(overview, isAwake: isAwake, after: shown), overview)
         if overview.isOver { return end(state) }
         guard let activity, activity.activityState == .active || activity.activityState == .stale else { return begin(state) }
         let age = Date().timeIntervalSince(sent)
@@ -192,7 +192,8 @@ final class DownloadActivity {
         return state
     }
 
-    static func state(_ overview: Downloads.Overview, isAwake: Bool = true, now: Date = .now) -> State {
+    /// - Parameter shown: What the card says so far.
+    static func state(_ overview: Downloads.Overview, isAwake: Bool = true, after shown: State? = nil, now: Date = .now) -> State {
         let phase: DownloadStatus.Phase = overview.hasFailed ? .failed : overview.isOver ? .over : overview.waits == nil ? .coming : .waiting
         let progress = overview.progress, contents = overview.contents
         var state = State(title: overview.title, now: isAwake && progress != contents ? progress : nil, lasting: contents, done: overview.done, share: overview.isOver || overview.waits == .server || overview.waits == .answer && overview.share == 0 ? nil : overview.share, phase: phase)
@@ -202,6 +203,9 @@ final class DownloadActivity {
             state.began = now - (whole - left)
             state.ends = now + left
             state.isLateWhenOld = state.now == nil || left < correction
+        } else if !isAwake, phase == .coming, let shown, shown.phase == .coming, shown.ends != nil, (shown.title, shown.lasting) == (state.title, state.lasting) {
+            // Woken for a moment, the app hasn't seen yet how fast it goes. What it said before it fell asleep still counts, and once that end has passed it's late.
+            (state.share, state.began, state.ends, state.isLateWhenOld) = (shown.share, shown.began, shown.ends, true)
         }
         return state
     }
@@ -218,6 +222,8 @@ final class DownloadActivity {
     /// The bar moves by itself, so it only has to be told when it's going wrong. The words have to be right only while they're seen, and before they're taken for old.
     static func isWorthSending(_ new: State, after old: State, age: TimeInterval = 0, isSeen: Bool = false, now: Date = .now) -> Bool {
         if (new.title, new.lasting, new.done, new.phase) != (old.title, old.lasting, old.done, old.phase) || (new.art, new.logo) != (old.art, old.logo) { return true }
+        // It says what it said before.
+        if new == old, new.now == nil { return false }
         if isSeen, new.now != old.now || (new.ends == nil) != (old.ends == nil) || (new.now != nil && age > 15) { return true }
         guard let began = old.began, let ends = old.ends else { return new.ends != nil || (new.share ?? 0) - (old.share ?? 0) > 0.01 }
         guard let due = new.ends, let share = new.share else { return false }
