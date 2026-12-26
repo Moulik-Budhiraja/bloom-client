@@ -332,6 +332,50 @@ final class DownloadTests: XCTestCase {
         downloads.remove(item: "e2")
     }
 
+    /// Nobody could see or cancel what they had begun, and it took the room from everyone else.
+    func testWhoSignedOutNeedsNoRoom() async throws {
+        let downloads = Downloads(folder: folder)
+        guard let free = downloads.free, free > 1_000_000_000 else { throw XCTSkip("Nobody says how much room there is") }
+        let size = free / 10 * 7, server = try FakeServer { request in .json(#"{"Id":"\#(request.path.suffix(2))","Name":"e","Type":"Movie","MediaSources":[{"Id":"e","Container":"mkv","Size":\#(size)}]}"#) }
+        let one = client(server, "11111111"), two = client(server, "22222222"), isSignedIn = Flag()
+        downloads.knows = { id in id == "one" ? one : isSignedIn.isSet ? two : nil }
+        downloads.hold(true)
+        downloads.account = "two"
+        downloads.add([Item(id: "e2")], client: two)
+        let isKnown = await eventually { downloads.entries.first?.fileName.isEmpty == false }
+        XCTAssertTrue(isKnown)
+        downloads.account = "one"
+        for isThere in [true, false] {
+            isSignedIn.isSet = isThere
+            downloads.add([Item(id: "e1")], client: one)
+            let isLookedUp = await eventually { downloads.entries.first?.fileName.isEmpty == false }
+            XCTAssertTrue(isLookedUp)
+            XCTAssertEqual(downloads.entries.first?.failed != nil, isThere)
+            downloads.remove(item: "e1")
+        }
+    }
+
+    /// Trying again was enough to begin it anyway.
+    func testASmallerSizeIsRefusedAgain() async throws {
+        let downloads = Downloads(folder: folder)
+        guard let free = downloads.free, free > 0 else { throw XCTSkip("Nobody says how much room there is") }
+        // It takes more than 100 kB for each second.
+        let ticks = free * 100, server = try FakeServer { _ in .json(#"{"Id":"e1","Name":"e1","Type":"Movie","RunTimeTicks":\#(ticks),"MediaSources":[{"Id":"e1","Container":"mkv","Size":\#(free * 20),"RunTimeTicks":\#(ticks),"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":1920,"Height":1080,"AverageFrameRate":24}]}]}"#) }
+        downloads.account = "one"
+        downloads.hold(true)
+        downloads.add([Item(id: "e1", type: "Movie")], size: .sd, client: client(server, "11111111"))
+        for _ in 0 ..< 2 {
+            let isRefused = await eventually { downloads.entries.first?.failed != nil }
+            XCTAssertTrue(isRefused)
+            let entry = try XCTUnwrap(downloads.entries.first)
+            XCTAssertEqual(entry.size, .sd)
+            XCTAssertEqual(entry.failed, "There isn't enough space for its \(Format.bytes(entry.bytes)).")
+            downloads.retry(entry, client: client(server, "11111111"))
+            XCTAssertNil(downloads.entries.first?.failed)
+        }
+        downloads.remove(item: "e1")
+    }
+
     func testWhatAFullDiskLooksLike() {
         func isFull(_ domain: String, _ code: Int, free: Int64? = 1000, inside: NSError? = nil) -> Bool { Downloads.isFull(NSError(domain: domain, code: code, userInfo: inside.map { [NSUnderlyingErrorKey: $0] } ?? [:]), free: free, missing: 5000) }
         let full = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)), cannotWrite = URLError.cannotWriteToFile.rawValue
