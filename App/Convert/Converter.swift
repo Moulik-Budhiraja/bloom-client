@@ -70,12 +70,14 @@ final class Converter {
             do { writer = try TransportWriter(job.file, adding: start > 0 ? TransportFile.tracks(of: job.file) : nil) } catch { return .failed(error.localizedDescription) }
             let converter = MPVConverter(url: job.url, headers: job.headers, options: job.conversion.options(track: job.track, from: start, table: table), output: writer.input)
             current = converter.stop
+            // mpv leaves out a sound it can't read, and nobody would notice before the film is watched. Later on it can also be that the sound just ends before the pictures.
+            func lacksSound() -> Bool { job.track != nil && start == 0 && writer.isSilent }
             let ticks = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(400))
                     if Task.isCancelled { return }
                     if writer.time > start { progress(writer.time) }
-                    if writer.isFull { converter.stop() }
+                    if writer.isFull || lacksSound() { converter.stop() }
                 }
             }
             let end = await converter.run()
@@ -84,6 +86,10 @@ final class Converter {
             current = nil
             if writer.isFull { return .failed("There isn't enough space.") }
             if isStopped { return .stopped }
+            if lacksSound() {
+                try? FileManager.default.removeItem(at: job.file)
+                return .failed("The sound of this video can't be converted.")
+            }
             switch end {
             case .stopped: return .stopped
             case let .failed(reason):

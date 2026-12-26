@@ -616,6 +616,18 @@ final class ConvertTests: XCTestCase {
         XCTAssertEqual(try pictures(job.file).count, 144)
     }
 
+    /// A copy without its sound would only be noticed once it's watched somewhere without the server.
+    func testAFilmWhoseSoundCannotBeReadFails() async throws {
+        try needsAnEncoder()
+        let url = try await both(seconds: 6).mkv
+        var film = try Data(contentsOf: url)
+        try film.replaceSubrange(XCTUnwrap(film.range(of: Data("A_AAC".utf8))), with: Data("A_XYZ".utf8))
+        try film.write(to: url)
+        let job = try job(url, "silent.ts", seconds: 6), end = await Converter().run(job) { _ in }
+        XCTAssertEqual(end, .failed("The sound of this video can't be converted."))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: job.file.path))
+    }
+
     /// Waits for as long as the film gets any further, because where the project is checked there's no video hardware and it can take minutes. One that stands still is a fault.
     private func inTime(_ downloads: Downloads, _ condition: () -> Bool) async -> Bool {
         let start = Date()

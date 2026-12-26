@@ -10,6 +10,8 @@ final class TransportWriter: @unchecked Sendable {
     var time: Double { Double(place.load(ordering: .relaxed)) / 1000 }
     /// Whether something couldn't be written, which leaves the rest out.
     var isFull: Bool { full.load(ordering: .relaxed) }
+    /// Whether there are only pictures in what the converter writes.
+    var isSilent: Bool { silent.load(ordering: .relaxed) }
 
     private let output: Int32
     private let file: FileHandle
@@ -17,6 +19,7 @@ final class TransportWriter: @unchecked Sendable {
     private let known: TransportFile.Tracks?
     private let place = Atomic(0)
     private let full = Atomic(false)
+    private let silent = Atomic(false)
     private let queue = DispatchQueue(label: "transport writer", qos: .utility)
 
     init(_ url: URL, adding known: TransportFile.Tracks?) throws {
@@ -54,6 +57,7 @@ final class TransportWriter: @unchecked Sendable {
                 let found = TransportFile.tracks(in: waiting)
                 guard found.video != nil || waiting.count > 64 * TransportFile.size else { continue }
                 tracks = found
+                if found.video != nil, found.audio == nil { silent.store(true, ordering: .relaxed) }
             }
             let whole = waiting.count / TransportFile.size * TransportFile.size
             pass(Data(waiting.prefix(whole)), tracks ?? .init())
