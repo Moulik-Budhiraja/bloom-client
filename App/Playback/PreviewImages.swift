@@ -10,6 +10,8 @@ final class PreviewImages {
     struct File { let url: URL; let headers: String?; let duration: Double
         /// Whether pictures can be taken ahead of time without slowing anything down.
         let mayFetch: Bool
+        /// Where the player reads it, so that nothing is fetched twice.
+        var source: MPVMediaSource?
     }
 
     private enum Kind {
@@ -81,6 +83,15 @@ final class PreviewImages {
         }
     }
 
+    /// Somebody will probably look here in a moment. A nil time drops a guess that's still waiting.
+    func expect(_ time: Double?) {
+        switch kind {
+        case let .grabbed(shelf): shelf.expect(time)
+        case let .tiles(shelf): shelf.expect(time)
+        default: break
+        }
+    }
+
     /// What a chapter looks like.
     func image(ofChapterAt start: Double) async -> CGImage? {
         // A picture from the file can be from some seconds before the place that was asked for.
@@ -147,6 +158,7 @@ final class TileShelf {
     private let whole = NSCache<NSNumber, CGImage>()
     private var arriving: [Int: Task<Void, Never>] = [:]
     private var decoding: [Int: Task<CGImage?, Never>] = [:]
+    private var prediction: Task<Void, Never>?
     private var failed: [Int: Date] = [:]
     /// The sheet somebody looked at last.
     private var asked: (sheet: Int, at: Date)?
@@ -162,6 +174,7 @@ final class TileShelf {
 
     deinit {
         fillTask?.cancel()
+        prediction?.cancel()
         for task in arriving.values { task.cancel() }
     }
 
@@ -194,6 +207,16 @@ final class TileShelf {
         guard let image else { return nil }
         whole.setObject(image, forKey: sheet as NSNumber)
         return cut(image, place)
+    }
+
+    /// Decodes a sheet before it's needed.
+    func expect(_ time: Double?) {
+        prediction?.cancel()
+        guard let time, whole.object(forKey: spot(time).sheet as NSNumber) == nil, decoding.isEmpty else { return }
+        prediction = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            _ = await self?.image(at: time)
+        }
     }
 
     /// Fetches every sheet, the closest to a place first.
@@ -265,9 +288,10 @@ final class FrameShelf {
     private var waiting: [CheckedContinuation<Void, Never>] = []
     private var fillTask: Task<Void, Never>?
     private var restTask: Task<Void, Never>?
+    private var prediction: Task<Void, Never>?
 
     init(file: PreviewImages.File) {
-        grabber = MPVFrameGrabber(url: file.url, headers: file.headers)
+        grabber = MPVFrameGrabber(source: file.source ?? .init(url: file.url), headers: file.headers)
         duration = file.duration
         mayFetch = file.mayFetch
         step = max(2, duration / 720)
@@ -277,6 +301,7 @@ final class FrameShelf {
     deinit {
         fillTask?.cancel()
         restTask?.cancel()
+        prediction?.cancel()
         grabber.stop()
     }
 
@@ -302,6 +327,16 @@ final class FrameShelf {
         if let known = picture(slot) { return known }
         guard !Task.isCancelled else { return nil }
         return await take(slot)
+    }
+
+    /// Takes a picture before anyone waits for it, as long as nobody waits for another one.
+    func expect(_ time: Double?) {
+        prediction?.cancel()
+        guard let time, !isBusy, frames[slot(time)] == nil else { return }
+        prediction = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            _ = await self?.image(at: time)
+        }
     }
 
     /// Takes pictures all along the video, far apart at first and then in between, so that there's always one close by.

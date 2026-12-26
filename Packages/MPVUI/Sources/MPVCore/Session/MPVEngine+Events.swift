@@ -289,7 +289,11 @@ package extension MPVSession {
                 nativeLoadStart = nil
                 cancelAudioStartupObservation()
             }
-            seeks.didSeek()
+            if seeks.inFlight?.sawSeek == false {
+                seeks.didSeek()
+                abandonStaleReads()
+                applyDeferredSeek()
+            }
             seekUptime = DispatchTime.now().uptimeNanoseconds
             isSeeking = true
             publishState(.seeking)

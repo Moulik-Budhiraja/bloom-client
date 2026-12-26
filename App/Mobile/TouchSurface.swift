@@ -70,6 +70,8 @@ struct TouchSurface: UIViewRepresentable {
         /// Whether the controls were there before the first of two taps.
         private var wasVisible = false
         private var heldSpeed: Double?
+        /// How many seconds a point stands for while sliding.
+        private var grain = 1.0
 
         init(_ model: AppModel, _ controls: PlayerControls) { self.model = model; self.controls = controls }
 
@@ -148,6 +150,8 @@ struct TouchSurface: UIViewRepresentable {
                     // Ten minutes from edge to edge, so that a scene can be found by hand. The line below covers the rest.
                     let time = min(playback.duration, max(0, start + moved.x / size.width * min(600, playback.duration)))
                     controls.slideTime = time
+                    grain = min(600, playback.duration) / max(1, size.width)
+                    playback.look(at: time, grain: grain)
                     if playback.previews == nil { playback.seek(to: time, exact: false) }
                 case let .brightness(start):
                     let value = min(1, max(0, start - moved.y / 300))
@@ -162,12 +166,14 @@ struct TouchSurface: UIViewRepresentable {
                 }
             case .ended, .cancelled, .failed:
                 if case .time = slide {
-                    if let time = controls.slideTime { playback.seek(to: time) }
-                    let target = controls.slideTime
+                    let target = controls.slideTime, slack = Glide.slack(grain)
+                    if let target { playback.seek(to: target, slack: slack) }
+                    // After that, so that what's on its way to this place isn't given up.
+                    playback.look(at: nil)
                     controls.isScrubbing = false
                     // Stay at the new place until the video gets there.
                     Task {
-                        for _ in 0 ..< 20 where abs(playback.position - (target ?? 0)) > 1 { try? await Task.sleep(for: .milliseconds(100)) }
+                        for _ in 0 ..< 20 where abs(playback.position - (target ?? 0)) > 1 + slack { try? await Task.sleep(for: .milliseconds(100)) }
                         if controls.slideTime == target { controls.slideTime = nil }
                     }
                 }

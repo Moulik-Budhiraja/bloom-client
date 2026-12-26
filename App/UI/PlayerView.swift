@@ -67,6 +67,10 @@ final class PlayerControls {
 struct PlayerView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
+    #if os(macOS)
+    /// When the picture was last clicked, by the clock that events have.
+    @State private var lastClick = 0.0
+    #endif
     @Bindable var controls: PlayerControls
 
     private var playback: PlaybackManager { model.playback }
@@ -165,9 +169,13 @@ struct PlayerView: View {
 
     #if os(macOS)
     private func tap(_: CGPoint) {
+        let click = NSApp.currentEvent, last = lastClick
+        lastClick = click?.timestamp ?? 0
+        // The first of the two can have been on the button that opened this, and doesn't ask for anything here.
+        if click?.clickCount == 2, lastClick - last > NSEvent.doubleClickInterval * 2 { return }
         guard controls.tray == nil else { return controls.close() }
         guard playback.error == nil, !playback.asksStillWatching else { return }
-        if NSApp.currentEvent?.clickCount == 2 { playback.togglePlay(); return NSApp.keyWindow?.toggleFullScreen(nil) ?? () }
+        if click?.clickCount == 2 { playback.togglePlay(); return NSApp.keyWindow?.toggleFullScreen(nil) ?? () }
         playback.togglePlay()
         controls.wake()
     }
@@ -386,7 +394,7 @@ struct PlayerView: View {
             VStack(spacing: 26) {
                 Text(text).font(.ui(metrics.reading, 560)).foregroundStyle(Theme.ink).multilineTextAlignment(.center).frame(maxWidth: 640)
                 HStack(spacing: 10) {
-                    SolidButton(title: "Try again") { playback.reload() }
+                    SolidButton(title: "Try again") { playback.tryAgain() }
                     TextOption(title: "Close", dim: 0.85) { model.closePlayer() }
                 }
             }
@@ -564,6 +572,7 @@ struct Timeline: View {
                     pull.hasMoved = true
                     #endif
                     dragged = time
+                    if pull.hasMoved { playback.look(at: time, grain: duration / max(1, width)) }
                     dragX = Platform.isMac ? value.location.x : duration > 0 ? width * time / duration : 0
                     controls.isScrubbing = true
                     if pull.hasMoved, playback.previews == nil { playback.seek(to: time, exact: false) }
@@ -572,10 +581,13 @@ struct Timeline: View {
                     // A finger that didn't move has nothing to go to.
                     let target = pull.hasMoved ? dragged : nil
                     pull = Pull()
-                    if let target { playback.seek(to: target) } else { dragged = nil }
+                    let slack = Glide.slack(duration / max(1, width))
+                    if let target { playback.seek(to: target, slack: slack) } else { dragged = nil }
+                    // After that, so that what's on its way to this place isn't given up.
+                    playback.look(at: nil)
                     // Stay where it was let go until the video gets there, rather than jumping back first.
                     Task {
-                        for _ in 0 ..< 20 where abs(playback.position - (target ?? 0)) > 1 && dragged == target { try? await Task.sleep(for: .milliseconds(100)) }
+                        for _ in 0 ..< 20 where abs(playback.position - (target ?? 0)) > 1 + slack && dragged == target { try? await Task.sleep(for: .milliseconds(100)) }
                         if dragged == target, !controls.isScrubbing { dragged = nil }
                     }
                     // Let go away from the line: nothing is under the pointer any more.
@@ -583,15 +595,26 @@ struct Timeline: View {
                     dragX = nil
                     controls.isScrubbing = false
                 })
-            .onContinuousHover { phase in if case let .active(point) = phase { hover = point.x } else { hover = nil } }
+            .onContinuousHover { phase in
+                if case let .active(point) = phase { hover = point.x } else { hover = nil }
+                if dragged == nil { playback.look(at: hover.map { min(1, max(0, $0 / max(1, width))) * duration }, grain: duration / max(1, width)) }
+            }
             .overlay(alignment: .topLeading) {
                 if let pointer, duration > 0, !playback.isLive, controls.tray == nil { peek(at: pointer, width: width, duration: duration) }
             }
         }
         .frame(height: 34)
         .onChange(of: pointer != nil && controls.isVisible) { _, new in controls.isPeeking = new }
-        .onDisappear { controls.isPeeking = false }
-        .task(id: Wanted(second: hoverSlot, isReady: playback.previews != nil)) { await loadPreview() }
+        .onDisappear {
+            controls.isPeeking = false
+            if dragX != nil { controls.isScrubbing = false }
+            pull = Pull()
+            dragX = nil
+            dragged = nil
+            hover = nil
+            playback.look(at: nil)
+        }
+        .task(id: Wanted(second: hoverSlot, source: playback.previews.map(ObjectIdentifier.init))) { await loadPreview() }
         .accessibilityElement().accessibilityLabel("Position").accessibilityValue(Format.clock(position))
         .accessibilityAdjustableAction { playback.skip($0 == .increment ? 10 : -10) }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { lineWidth = $0 }
@@ -605,7 +628,7 @@ struct Timeline: View {
 
     @State private var lineWidth: CGFloat = 1
     /// The previews can turn up while the pointer is already waiting for one.
-    private struct Wanted: Equatable { let second: Int?; let isReady: Bool }
+    private struct Wanted: Equatable { let second: Int?; let source: ObjectIdentifier? }
     private var pointer: CGFloat? {
         if let known = dragX ?? hover { return known }
         guard let time = controls.slideTime else { return nil }
@@ -619,7 +642,10 @@ struct Timeline: View {
         let asked = ContinuousClock.now
         // Nothing is better than the picture of another place. One that's in memory comes right below, before anything is drawn.
         preview = previews.nearest(to: time)
-        if let image = await previews.image(at: time), !Task.isCancelled { preview = image; Stopwatch.note("preview of \(Int(time)) took \(Int(asked.duration(to: .now) / .milliseconds(1))) ms") }
+        if let image = await previews.image(at: time), !Task.isCancelled, model.playback.previews === previews {
+            preview = image
+            Stopwatch.note("preview of \(Int(time)) took \(Int(asked.duration(to: .now) / .milliseconds(1))) ms")
+        }
     }
 
     private func peek(at x: CGFloat, width: CGFloat, duration: Double) -> some View {

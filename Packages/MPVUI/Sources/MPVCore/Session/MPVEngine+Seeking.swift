@@ -79,7 +79,7 @@ package extension MPVSession {
     func applyDeferredSeek() -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
         seeks.discardExpired()
-        guard isFileLoaded, seeks.inFlight == nil, let seek = seeks.queued else { return false }
+        guard isFileLoaded, seeks.inFlight == nil || hasPlaybackStarted && seeks.replacesInFlight, let seek = seeks.queued else { return false }
 
         // FILE_LOADED precedes the initial restart and the first cache window.
         if !hasPlaybackStarted, seek.precision == .keyframes || !lastSeekable {
@@ -282,6 +282,7 @@ package extension MPVSession {
         if hasPlaybackStarted, configuration.cache.seekBufferDuration != nil {
             applyBufferingPolicy(.seek)
         }
+        let submitted = ProcessInfo.processInfo.systemUptime
         let status = runCommand(arguments)
         guard status >= 0 else {
             if previousPhase != bufferingPhase {
@@ -298,7 +299,21 @@ package extension MPVSession {
             return false
         }
 
-        seeks.didSubmit(destination, advanceFromPrecedingKeyframe: advanceFromPrecedingKeyframe)
+        seeks.didSubmit(destination, advanceFromPrecedingKeyframe: advanceFromPrecedingKeyframe, at: submitted)
         return true
+    }
+
+    /// mpv finishes the read it's in before it moves, however long that takes, although it throws the result away.
+    /// Only when it really moves: a destination that's still in memory needs what comes after it.
+    func abandonStaleReads() {
+        guard let command = seeks.inFlight, let state = getNode("demuxer-cache-state")?.mapValue else { return }
+
+        let target = command.destination.position, slack = Duration.seconds(1)
+        let isInMemory = Self.parseSeekableRanges(state["seekable-ranges"]).contains {
+            $0.lowerBound - slack <= target && target <= $0.upperBound + slack
+        }
+        if !isInMemory {
+            streams.abandonPrimaryReads(before: command.submitted)
+        }
     }
 }

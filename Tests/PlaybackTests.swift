@@ -1,5 +1,5 @@
-import AVFoundation
-import CoreImage
+import ImageIO
+import os
 import XCTest
 @testable import Bloom
 
@@ -9,9 +9,12 @@ final class PlaybackTests: XCTestCase {
     private var manager: PlaybackManager!
 
     /// Items are named by their length in seconds: "song-3" is a three-second file. Ones starting with "broken" have no file.
-    private func server(sourceTicks: Int64? = nil) throws -> FakeServer {
-        try FakeServer { request in
+    /// - Parameter later: How long it thinks about how something can be played when it's asked again, and about the rest of a series.
+    private func server(sourceTicks: Int64? = nil, later: Double = 0) throws -> FakeServer {
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        return try FakeServer { request in
             let words = request.path.split(separator: "/").map(String.init)
+            if request.path.hasPrefix("/Shows/") { return .late(#"{"Items":[]}"#, seconds: later) }
             guard let id = words.first(where: { $0.contains("-") }) else { return request.path == "/GetUtcTime" ? .status(500) : .json("{}") }
             let seconds = Int(id.split(separator: "-").last ?? "") ?? 1
             let kind = id.hasPrefix("song") ? "Audio" : id.hasPrefix("episode") ? "Episode" : "Movie"
@@ -19,14 +22,15 @@ final class PlaybackTests: XCTestCase {
             if request.path.hasSuffix("/PlaybackInfo") {
                 let converts = (request.json["EnableDirectPlay"] as? Bool) == false
                 let ticks = sourceTicks ?? Int64(seconds) * 10_000_000
-                return .json(#"{"MediaSources":[{"Id":"\#(id)","Container":"wav","RunTimeTicks":\#(ticks),"SupportsDirectPlay":\#(!converts),"SupportsTranscoding":true,"TranscodingUrl":"/videos/\#(id)/master.m3u8","MediaStreams":[]}],"PlaySessionId":"s"}"#)
+                let isAgain = asked.withLock { $0 += 1; return $0 > 1 }
+                return .late(#"{"MediaSources":[{"Id":"\#(id)","Container":"wav","RunTimeTicks":\#(ticks),"SupportsDirectPlay":\#(!converts),"SupportsTranscoding":true,"TranscodingUrl":"/videos/\#(id)/master.m3u8","MediaStreams":[]}],"PlaySessionId":"s"}"#, seconds: isAgain ? later : 0)
             }
             if request.path.contains("/stream") { 
                 if id.hasPrefix("broken") { return .status(404) }
                 return id.contains("cut") ? .cut(silence(seconds: 120), after: 16000 * seconds) : .data(silence(seconds: seconds))
             }
             if request.path.contains("/master.m3u8") { return .status(500) }
-            if words.count <= 4, words.contains("Items") { return id.contains("late") ? .late(item, seconds: 1.5) : .json(item) }
+            if words.count <= 4, words.contains("Items") { return id.contains("late") ? .late(item, seconds: 3) : .json(item) }
             return .status(404)
         }
     }
@@ -63,6 +67,17 @@ final class PlaybackTests: XCTestCase {
         // Near the end there's nothing more to get.
         XCTAssertFalse(needs(true, 5, left: 8))
         XCTAssertFalse(needs(false, 0, left: 0))
+    }
+
+    func testASharpPictureFillsTheSmallerPlayerBuffer() {
+        var converted = PlaybackManager.ReceiverStore()
+        func needs(_ megabytes: Int64, buffering: Bool = false) -> Bool {
+            PlaybackManager.needsConnection(true, method: .direct, converted: &converted, ahead: 3, left: 500, room: 12,
+                                            isBuffering: buffering, bytesAhead: megabytes << 20, limit: 96 << 20)
+        }
+        XCTAssertTrue(needs(40))
+        XCTAssertFalse(needs(94))
+        XCTAssertTrue(needs(94, buffering: true))
     }
 
     /// Every download stood still for a whole film on a television that doesn't say how much it has, or that never has much.
@@ -244,7 +259,7 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(asked, [false], "A song needs next to nothing")
     }
 
-    /// Whoever skips waits for what's there, even while the film is paused.
+    /// Whoever skips or moves along the timeline waits for what's there, even while the film is paused.
     func testWhoLooksForAPlaceGoesBeforeTheDownloads() async throws {
         let server = try server()
         start(server)
@@ -256,9 +271,9 @@ final class PlaybackTests: XCTestCase {
         manager.pause()
         let rests = await eventually { self.manager.player?.state == .paused }
         XCTAssertTrue(rests)
-        for step in [20.0, -10] {
+        for goes in [{ self.manager.look(at: 30); self.manager.look(at: nil) }, { self.manager.skip(20) }, { self.manager.skip(-10) }] {
             asked = [false]
-            manager.skip(step)
+            goes()
             XCTAssertEqual(asked, [false, true], "They give way at once")
             let isBack = await eventually { asked == [false, true, false] }
             XCTAssertTrue(isBack, "\(asked)")
@@ -387,10 +402,11 @@ final class PlaybackTests: XCTestCase {
         manager.play(item("movie-latemovedb-30"))
         let playsAgain = await eventually { self.manager.openedID == "movie-latemovedb-30" && self.manager.position > 0.1 && self.manager.position < 5 }
         XCTAssertTrue(playsAgain)
+        let moved = Reserve.now
         manager.seek(to: 3)
-        try await Task.sleep(for: .seconds(2))
+        try await Task.sleep(for: .seconds(3.5))
         XCTAssertGreaterThan(manager.position, 3)
-        XCTAssertLessThan(manager.position, 8)
+        XCTAssertLessThan(manager.position, 4 + Reserve.now - moved)
     }
 
     #if os(iOS)
@@ -506,6 +522,75 @@ final class PlaybackTests: XCTestCase {
         XCTAssertLessThan(Double(place) / ticksPerSecond, 5)
     }
 
+    /// The player that broke off says it's at the very end. Whoever goes back a bit while it's opened again means from where it broke off.
+    func testASkipWhileABrokenStreamReopens() async throws {
+        let server = try server(sourceTicks: 1_200_000_000, later: 4)
+        start(server)
+        manager.play([item("moviecut-6")])
+        let reopens = await eventually(within: 30) { self.manager.isPreparing && self.manager.player?.state == .ended }
+        XCTAssertTrue(reopens)
+        XCTAssertLessThan(manager.position, 7)
+        manager.skip(-3)
+        XCTAssertLessThan(manager.position, 4)
+        let opens = await eventually(within: 30) { !self.manager.isPreparing }
+        XCTAssertTrue(opens)
+        XCTAssertLessThan(manager.position, 7)
+        XCTAssertNil(manager.error)
+    }
+
+    /// Somebody can pause before the next one is there, and then it doesn't start by itself.
+    func testAPauseWhileTheNextIsLookedUp() async throws {
+        let server = try server(later: 1.5)
+        start(server)
+        manager.play([item("song-30"), item("songb-30")])
+        let plays = await eventually { self.manager.position > 0.3 }
+        XCTAssertTrue(plays)
+        manager.next()
+        // The player can ask about the next song before the listener presses Next.
+        let asks = await eventually { self.manager.index == 1 && !server.requests(to: "/Items/songb-30/PlaybackInfo").isEmpty }
+        XCTAssertTrue(asks)
+        // What was on before is silent, and what comes will play until somebody says otherwise.
+        XCTAssertFalse(manager.isPaused)
+        XCTAssertTrue(manager.isPreparing)
+        XCTAssertEqual(manager.stored, 0, "The last song's buffer belongs to that song")
+        manager.togglePlay()
+        XCTAssertTrue(manager.isPaused)
+        let opens = await eventually { self.manager.openedID == "songb-30" && self.manager.player?.state == .paused }
+        XCTAssertTrue(opens)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(manager.isPaused)
+        XCTAssertLessThan(manager.position, 1)
+        // Nothing keeps the Mac or the screen awake for it until it plays.
+        let rests = await eventually { self.manager.activity == nil }
+        XCTAssertTrue(rests)
+        manager.togglePlay()
+        let goesOn = await eventually { self.manager.position > 0.3 }
+        XCTAssertTrue(goesOn)
+        XCTAssertNotNil(manager.activity)
+    }
+
+    /// An episode takes a moment to look up, and that has nothing to do with how long ago the song before it was opened, or with whoever presses play meanwhile.
+    func testWhatWasOnBeforeDoesNotComeBack() async throws {
+        let server = try server(later: 2)
+        start(server)
+        manager.play([item("song-30")])
+        let plays = await eventually { self.manager.position > 0.3 }
+        XCTAssertTrue(plays)
+        manager.pause()
+        manager.patience = 0.2
+        try await Task.sleep(for: .milliseconds(300))
+        var next = item("episode-30")
+        next.seriesId = "series"
+        manager.play(next)
+        manager.resume()
+        try await Task.sleep(for: .seconds(1))
+        manager.patience = 60
+        XCTAssertEqual(manager.player?.state, .paused, "The song plays")
+        let opens = await eventually { self.manager.openedID == "episode-30" && self.manager.position > 0.3 }
+        XCTAssertTrue(opens)
+        XCTAssertEqual(server.requests(to: "/Items/song-30/PlaybackInfo").count, 1)
+    }
+
     /// Songs often say the wrong length, so an album goes on.
     func testAnAlbumGoesOnAfterAShortSong() async throws {
         let server = try server(sourceTicks: 1_200_000_000)
@@ -557,32 +642,9 @@ final class PlaybackTests: XCTestCase {
     }
 }
 
-/// Takes pictures out of a video made here, which is red, green, blue and white for ten seconds each.
+/// Takes pictures out of a video, or gets them from the server.
 @MainActor
 final class PreviewTests: XCTestCase {
-    private static let colors: [(CGFloat, CGFloat, CGFloat)] = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]
-
-    private func film() async throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appending(path: "film-\(UUID().uuidString).mp4")
-        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 640, AVVideoHeightKey: 360, AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: 10]])
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 640, kCVPixelBufferHeightKey as String: 360])
-        writer.add(input)
-        XCTAssertTrue(writer.startWriting())
-        writer.startSession(atSourceTime: .zero)
-        for frame in 0 ..< 400 {
-            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
-            var made: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &made)
-            let buffer = try XCTUnwrap(made), color = Self.colors[frame / 100]
-            CIContext().render(CIImage(color: CIColor(red: color.0, green: color.1, blue: color.2)).cropped(to: CGRect(x: 0, y: 0, width: 640, height: 360)), to: buffer)
-            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 10))
-        }
-        input.markAsFinished()
-        await writer.finishWriting()
-        return url
-    }
-
     /// Two sheets of four pictures, ten seconds each: red, green, blue and white, then the other way round.
     private final class Sheets: @unchecked Sendable {
         let lock = NSLock()
@@ -805,9 +867,8 @@ final class PreviewTests: XCTestCase {
     private func sheets(_ server: FakeServer) -> [String] { server.requests.map(\.path).filter { $0.contains("/Trickplay/") }.map { String($0.split(separator: "/").last!) } }
 
     func testAFilmComesBeforeItsSheets() async throws {
-        let url = try await film()
-        defer { try? FileManager.default.removeItem(at: url) }
-        let film = try Data(contentsOf: url), (server, manager) = try await play(film, endsAt: film.count / 3)
+        let film = try await TestFilm.data()
+        let (server, manager) = try await play(film, endsAt: film.count / 3)
         defer { manager.stop() }
         let image = await manager.previews?.image(at: 31)
         XCTAssertEqual(color(try XCTUnwrap(image)), [1, 1, 1])
@@ -815,9 +876,8 @@ final class PreviewTests: XCTestCase {
     }
 
     func testAFilmThatIsHereToItsEndGetsAllItsSheets() async throws {
-        let url = try await film()
-        defer { try? FileManager.default.removeItem(at: url) }
-        let film = try Data(contentsOf: url), (server, manager) = try await play(film, endsAt: film.count)
+        let film = try await TestFilm.data()
+        let (server, manager) = try await play(film, endsAt: film.count)
         defer { manager.stop() }
         let isFull = await eventually(within: 20) { stride(from: 5.0, to: 40, by: 10).allSatisfy { manager.previews?.nearest(to: $0) != nil } }
         XCTAssertTrue(isFull)
@@ -842,6 +902,29 @@ final class PreviewTests: XCTestCase {
         XCTAssertNotNil(image)
     }
 
+    func testOnlyTheLatestPredictedSheetIsFetched() async throws {
+        let sheets = Sheets(), shelf = shelf(sheets, count: 40)
+        for time in [5.0, 45, 125, 365, 85] { shelf.expect(time) }
+        let arrived = await eventually { shelf.nearest(to: 85)?.width == 320 }
+        XCTAssertTrue(arrived)
+        XCTAssertEqual(sheets.lock.withLock { sheets.asked }, [2])
+    }
+
+    func testLettingGoCancelsTheSheetWaitingItsTurn() async throws {
+        let sheets = Sheets(), shelf = shelf(sheets)
+        sheets.held = [0]
+        let first = Task { await shelf.image(at: 5) }
+        let waiting = await eventually { sheets.lock.withLock { sheets.asked } == [0] }
+        XCTAssertTrue(waiting)
+        shelf.expect(45)
+        for _ in 0 ..< 10 { await Task.yield() }
+        shelf.expect(nil)
+        sheets.lock.withLock { sheets.held = [] }
+        _ = await first.value
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(sheets.lock.withLock { sheets.asked }, [0])
+    }
+
     func testMovingAlongTheLineCountsFromWhereItIs() {
         func time(_ from: Double, _ moved: CGFloat) -> Double { Timeline.time(from: from, moved: moved, width: 500, duration: 1000) }
         XCTAssertEqual(time(300, 0), 300)
@@ -862,7 +945,7 @@ final class PreviewTests: XCTestCase {
     }
 
     func testPicturesComeFromTheRightPlaces() async throws {
-        let url = try await film()
+        let url = try await TestFilm.file()
         defer { try? FileManager.default.removeItem(at: url) }
         let shelf = FrameShelf(file: .init(url: url, headers: nil, duration: 40, mayFetch: true))
         let aspect = await shelf.open()
@@ -877,7 +960,7 @@ final class PreviewTests: XCTestCase {
 
     /// Moving along the line asks for many places and gives up on most of them. The last one has to come through.
     func testOnlyTheLastPlaceIsWaitedFor() async throws {
-        let url = try await film()
+        let url = try await TestFilm.file()
         defer { try? FileManager.default.removeItem(at: url) }
         let shelf = FrameShelf(file: .init(url: url, headers: nil, duration: 40, mayFetch: true))
         var asked: [Task<CGImage?, Never>] = []

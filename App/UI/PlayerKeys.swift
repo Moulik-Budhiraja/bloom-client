@@ -16,7 +16,7 @@ final class PlayerKeys {
         // With a question on screen, Return and Space answer it and the playback keys wait.
         if playback.asksStillWatching || playback.error != nil {
             switch key {
-            case .space, .enter: if playback.asksStillWatching { playback.keepWatching() } else { playback.reload() }
+            case .space, .enter: if playback.asksStillWatching { playback.keepWatching() } else { playback.tryAgain() }
             case .letter("f"): Platform.toggleFullScreen()
             default: break
             }
