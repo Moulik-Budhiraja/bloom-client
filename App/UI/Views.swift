@@ -10,13 +10,16 @@ struct PageScroll<Content: View>: View {
     #if os(iOS)
     @Environment(\.pageGlass) private var pageGlass
     @State private var position = ScrollPosition(edge: .top)
+    @State private var held = Held()
     #endif
 
     var body: some View {
-        ScrollView(.vertical) { content.padding(.top, metrics.bar + (metrics.isCompact ? 14 : 34)).padding(.bottom, model.footerHeight + (metrics.isCompact ? 34 : 70)).scrollsWithKeys() }
+        ScrollView(.vertical) { content.padding(.top, metrics.top).padding(.bottom, model.footerHeight + (metrics.isCompact ? 34 : 70)).scrollsWithKeys().coordinateSpace(.named("page")) }
             .scrollIndicators(.automatic)
             #if os(iOS)
             .scrollPosition($position)
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { held.y = $1 }
+            .onPreferenceChange(RowPlaces.self) { hold($0) }
             .onChange(of: model.topRequests) { if isActive { withAnimation(.easeOut(duration: 0.35)) { position.scrollTo(edge: .top) } } }
             .scrollDismissesKeyboard(.immediately)
             #endif
@@ -33,6 +36,20 @@ struct PageScroll<Content: View>: View {
             }
             .onChange(of: isActive) { _, active in if active { model.barGlass = glass } }
     }
+
+    #if os(iOS)
+    /// How far the page is scrolled, and where its rows were.
+    private final class Held { var y: CGFloat = 0; var rows = RowPlaces.defaultValue }
+
+    /// What's in view stays where it is when rows come or go above it. The Mac's rows see to it by themselves.
+    private func hold(_ rows: [AnyHashable: CGRect]) {
+        let before = held.rows, edge = held.y + metrics.bar
+        held.rows = rows
+        guard model.glides == 0, before.keys != rows.keys, before.values.contains(where: { $0.minY < edge }),
+              let top = before.filter({ $0.value.maxY > edge && rows[$0.key] != nil }).min(by: { $0.value.minY < $1.value.minY }), let now = rows[top.key], now.minY != top.value.minY else { return }
+        position.scrollTo(y: held.y + now.minY - top.value.minY)
+    }
+    #endif
 }
 
 extension EnvironmentValues {
@@ -418,19 +435,36 @@ struct RowStack<Line: Identifiable, Content: View>: View {
     var body: some View { LazyVStack(alignment: .leading, spacing: metrics.rowSpacing) { ForEach(lines) { row($0) } } }
     #else
     @Environment(\.isSettledPage) private var isSettled
-    @State private var ready = 3
+    /// Those that were on the page before stay when another comes in above them.
+    @State private var made: Set<Line.ID> = []
     var body: some View {
-        VStack(alignment: .leading, spacing: metrics.rowSpacing) { ForEach(lines.prefix(ready)) { row($0) } }
-            .task(id: isSettled ? lines.count : 0) {
-                while isSettled, ready < lines.count {
+        VStack(alignment: .leading, spacing: metrics.rowSpacing) {
+            ForEach(lines.enumerated().filter { $0.offset < 3 || made.contains($0.element.id) }.map(\.element)) { line in
+                row(line).background { GeometryReader { Color.clear.preference(key: RowPlaces.self, value: [line.id: $0.frame(in: .named("page"))]) } }
+            }
+        }
+            .task(id: isSettled ? lines.map(\.id) : []) {
+                guard isSettled else { return }
+                var all = made.union(lines.prefix(3).map(\.id))
+                for line in lines where !all.contains(line.id) {
                     try? await Task.sleep(for: .milliseconds(40))
                     if Task.isCancelled { return }
-                    ready += 1
+                    all.insert(line.id)
+                    made = all
                 }
+                if made != all { made = all }
             }
     }
     #endif
 }
+
+#if os(iOS)
+/// Where each row is in its page.
+private struct RowPlaces: PreferenceKey {
+    static let defaultValue: [AnyHashable: CGRect] = [:]
+    static func reduce(value: inout [AnyHashable: CGRect], nextValue: () -> [AnyHashable: CGRect]) { value.merge(nextValue()) { $1 } }
+}
+#endif
 
 struct RowTitle: View {
     @Environment(\.metrics) private var metrics
