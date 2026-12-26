@@ -278,6 +278,48 @@ final class DownloadTests: XCTestCase {
         XCTAssertTrue(downloads.entries.isEmpty)
     }
 
+    /// The system keeps nothing of a download that filled up the disk. It was fetched again and again, and said that it waits for the server.
+    func testAFullDiskIsNotTheServer() async throws {
+        let body = Data((0 ..< 4_000_000).map { UInt8(truncatingIfNeeded: $0 / 7) }), hasRoom = Flag()
+        let server = try FakeServer { request in
+            guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":4000000}]}"#) }
+            return hasRoom.isSet ? .file(body, breaksAt: nil) : .stuck(body, after: 1_500_000)
+        }
+        let downloads = Downloads(folder: folder)
+        downloads.waits = [0.05]
+        downloads.account = "one"
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        let hasBegun = await eventually { (downloads.progress(for: "e1") ?? 0) > 0 }
+        XCTAssertTrue(hasBegun)
+        // Exactly what the system says then.
+        try downloads.stopped(XCTUnwrap(downloads.entries.first).id, NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)))
+        XCTAssertEqual(downloads.entries.first?.failed, "There isn't enough space for its \(Format.bytes(4_000_000)).")
+        XCTAssertNil(downloads.entries.first?.isInterrupted)
+        XCTAssertEqual(downloads.overview?.hasFailed, true)
+        XCTAssertNil(downloads.overview?.waits)
+        // The server is found again, which has nothing to do with it.
+        downloads.connect(client(server, "11111111"))
+        try await Task.sleep(for: .seconds(0.5))
+        XCTAssertEqual(server.requests(to: "/Items/e1/Download").count, 1)
+        XCTAssertNotNil(downloads.entries.first?.failed)
+        // Someone made room and taps on "Try again".
+        hasRoom.isSet = true
+        try downloads.retry(XCTUnwrap(downloads.entries.first), client: client(server, "11111111"))
+        let done = await ready(downloads, ["e1"])
+        XCTAssertTrue(done)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e1"))), body)
+    }
+
+    func testWhatAFullDiskLooksLike() {
+        func isFull(_ domain: String, _ code: Int, free: Int64? = 1000, inside: NSError? = nil) -> Bool { Downloads.isFull(NSError(domain: domain, code: code, userInfo: inside.map { [NSUnderlyingErrorKey: $0] } ?? [:]), free: free, missing: 5000) }
+        let full = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)), cannotWrite = URLError.cannotWriteToFile.rawValue
+        XCTAssertTrue(isFull(NSCocoaErrorDomain, CocoaError.fileWriteOutOfSpace.rawValue, free: nil))
+        XCTAssertTrue(isFull(NSURLErrorDomain, URLError.unknown.rawValue, inside: full))
+        // It only says that it can't write, which can have other reasons.
+        XCTAssertEqual([1000, 9000, nil].map { isFull(NSURLErrorDomain, cannotWrite, free: $0) }, [true, false, false])
+        for code in [URLError.networkConnectionLost, .timedOut, .cancelled] { XCTAssertFalse(isFull(NSURLErrorDomain, code.rawValue)) }
+    }
+
     /// The server was ready a while ago, but the original had to wait for a film, or for its turn. By now it can be gone again.
     func testTheServerIsAskedWhenItsTurnComes() async throws {
         let body = Data((0 ..< 4_000_000).map { UInt8(truncatingIfNeeded: $0 / 7) }), isStarting = Flag(), wasBroken = Mutex(false)

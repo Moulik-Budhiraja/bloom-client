@@ -799,6 +799,26 @@ final class Downloads {
         }
     }
 
+    /// The system gave up on one.
+    func stopped(_ id: String, _ error: any Error) {
+        let rest = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        guard let entry = all.first(where: { $0.id == id }), Self.isFull(error, free: free, missing: entry.bytes - (received[id] ?? 0)) else { return brokeOff(id, error.localizedDescription, rest: rest) }
+        // Trying again helps nobody until something is deleted, and then someone says so. The system usually keeps nothing of it.
+        if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
+        end(id, "There isn't enough space for its \(Format.bytes(entry.bytes)).")
+    }
+
+    /// Whether there's no room left on the device. The system says so itself, or only that it can't write.
+    nonisolated static func isFull(_ error: any Error, free: Int64?, missing: Int64) -> Bool {
+        let error = error as NSError
+        switch (error.domain, error.code) {
+        case (NSPOSIXErrorDomain, Int(ENOSPC)), (NSCocoaErrorDomain, CocoaError.fileWriteOutOfSpace.rawValue): return true
+        case (NSURLErrorDomain, URLError.cannotWriteToFile.rawValue), (NSURLErrorDomain, URLError.cannotCreateFile.rawValue): if let free, free < missing { return true }
+        default: break
+        }
+        return error.underlyingErrors.contains { isFull($0, free: free, missing: missing) }
+    }
+
     /// How many seconds the system waits before it tries again. A server that starts again takes about as long.
     private static let rest = 60.0
 
@@ -987,8 +1007,8 @@ final class Downloads {
                 guard (error as? URLError)?.code != .cancelled else { return }
                 return MainActor.assumeIsolated { owner?.answered(String(id.dropFirst(Downloads.question.count)), task, nil) }
             }
-            let id = task.taskDescription ?? "", text = error.localizedDescription, rest = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-            MainActor.assumeIsolated { owner?.brokeOff(id, text, rest: rest) }
+            let id = task.taskDescription ?? ""
+            MainActor.assumeIsolated { owner?.stopped(id, error) }
         }
     }
 }
