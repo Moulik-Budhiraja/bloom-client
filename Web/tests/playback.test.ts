@@ -1,4 +1,4 @@
-import { serve, wait, type Asked, type Media } from './setup'
+import { serve, until, wait, type Asked, type Media } from './setup'
 import assert from 'node:assert/strict'
 import { after, beforeEach, test } from 'node:test'
 import type { Item } from '../src/api/types'
@@ -47,7 +47,6 @@ let ahead = 0
 const clock = Date.now
 Date.now = () => clock() + ahead
 /** Waits for something, however busy this computer is. */
-const until = async (isSo: () => unknown) => { for (let i = 0; i < 300 && !isSo(); i++) await wait(10); assert.ok(isSo(), `it never came to ${isSo}`) }
 const asks = (id: string) => sentTo(`/Items/${id}/PlaybackInfo`)
 after(() => { playback.stop(); sync.reset() })
 beforeEach(async () => {
@@ -489,6 +488,55 @@ test("a paused film that has to be opened again stays paused, and doesn't bring 
   video.arrives()
   await wait(20)
   assert.deepEqual([video.paused, sentTo('/Sessions/Playing').map((one) => one.body.PositionTicks / TICKS)], [true, [0, 100, 200]])
+})
+test("the server sends what neither Bloom nor the browser can play from the file, though it's told that it plays", async () => {
+  const streams = (Codec: string) => [{ Index: 0, Type: 'Video', Codec: 'vp9' }, { Index: 1, Type: 'Audio', Codec, Language: 'ita' }, { Index: 2, Type: 'Audio', Codec: 'aac', Language: 'eng' }]
+  const answers = (more: object) => server([film('one')], (one) => (one.path.endsWith('/PlaybackInfo') ? { PlaySessionId: 's', MediaSources: [{ Id: 'one', Container: 'mp4', SupportsDirectPlay: one.body.EnableDirectPlay, TranscodingUrl: '/videos/one/master.m3u8', DefaultAudioStreamIndex: 1, MediaStreams: streams('aac'), ...more }] } : undefined))
+  const open = async () => { playback.playList([film('one')]); await wait(20); return [asks('one').map((one) => [one.body.EnableDirectPlay, one.body.AudioStreamIndex]), playback.method.value] }
+  answers({})
+  assert.deepEqual(await open(), [[[true, undefined]], 'DirectPlay'])
+  // The browser would go on with the first sound.
+  video.arrives()
+  playback.selectAudio(2)
+  await wait(20)
+  assert.deepEqual(asks('one').slice(1).map((one) => [one.body.EnableDirectPlay, one.body.AudioStreamIndex]), [[true, 2], [false, 2]])
+  assert.equal(playback.method.value, 'DirectStream')
+  playback.stop()
+  // A film from somewhere else on the web, which can't be read in parts.
+  answers({ Container: 'mkv', Protocol: 'Http', MediaStreams: streams('dts') })
+  assert.deepEqual(await open(), [[[true, undefined], [false, 1]], 'DirectStream'])
+})
+test('the server only draws the subtitles that nobody draws here, and not while the film plays from its file', async () => {
+  const streams = [{ Index: 0, Type: 'Video', Codec: 'h264' }, { Index: 1, Type: 'Audio', Codec: 'aac' }, { Index: 2, Type: 'Subtitle', Codec: 'dvdsub' }, { Index: 3, Type: 'Subtitle', Codec: 'xsub' }]
+  let isRefused = true
+  server([film('one')], (one) => (one.path.endsWith('/PlaybackInfo') ? { PlaySessionId: 's', MediaSources: [{ Id: 'one', Container: 'mkv', SupportsDirectPlay: one.body.EnableDirectPlay && !isRefused, TranscodingUrl: `/videos/one/master.m3u8${one.body.SubtitleStreamIndex < 0 ? '' : '?TranscodeReasons=SubtitleCodecNotSupported'}`, MediaStreams: streams }] } : undefined))
+  const said = () => asks('one').map(({ body }) => [body.EnableDirectPlay, body.SubtitleStreamIndex, !!body.AlwaysBurnInSubtitleWhenTranscoding, body.DeviceProfile.SubtitleProfiles.length > 0])
+  playback.playList([film('one')])
+  await wait(20)
+  video.arrives()
+  // Bloom draws these itself, also over what the server sends.
+  playback.selectSubtitle(2)
+  await wait(20)
+  playback.reload()
+  await wait(20)
+  assert.deepEqual(said(), [[true, -1, false, true], [true, -1, false, true]])
+  asked.length = 0
+  // Nobody here can draw these.
+  video.arrives()
+  playback.selectSubtitle(3)
+  await wait(20)
+  assert.deepEqual(said().at(-1), [false, 3, true, false])
+  asked.length = 0
+  // And these couldn't be read after all. The server could send the file as it is, but then they'd be missing.
+  isRefused = false
+  video.arrives()
+  playback.selectSubtitle(2)
+  await wait(20)
+  video.arrives()
+  playback.burnSubtitle()
+  await wait(20)
+  assert.deepEqual(said().at(-1), [false, 2, true, false])
+  assert.deepEqual([playback.method.value, playback.isBurnt()], ['Transcode', true])
 })
 test('something that is paused before it is open stays paused', async () => {
   const songs = ['one', 'two'].map((Id) => ({ ...film(Id), Type: 'Audio' }) as Item), sound = engine.audio as unknown as Media
