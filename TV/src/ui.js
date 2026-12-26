@@ -217,6 +217,19 @@ export class Row {
     this.el = h('div', 'row', title ? h('h2', '', title) : null, head, this.track)
     this.set(items || [])
   }
+  resize(size) {
+    if (this.hasText) return // Episodes include a synopsis and have a fixed size.
+    this.size = cardSize(this.shape, size)
+    this.cards.forEach(discard)
+    this.cards.clear()
+    this.ring.el.remove()
+    this.ring = new Ring(this.size)
+    this.track.appendChild(this.ring.el)
+    this.track.style.height = `${this.size.height + captionHeight(this.hasText)}px`
+    this.place(true)
+    this.render()
+    if (this.hasFocus) this.ring.show(this.at * this.step, 0)
+  }
   get step() { return this.size.width + this.size.gap }
   set(items) {
     const id = this.items && this.items[this.at] && this.items[this.at].Id
@@ -297,6 +310,15 @@ export class Grid {
   release() { this.isOver = true; clearTimeout(this.timer); this.timer = 0; this.cards.forEach(giveUp) }
   get isReady() { return this.count > 0 }
   sees(i) { return isOnScreen(this, Math.floor(i / this.columns) * this.pitch) }
+  resize(size) {
+    this.size = cardSize(this.shape, size)
+    this.cards.forEach(discard)
+    this.cards.clear()
+    this.holders.clear()
+    this.ring = new Ring(this.size)
+    put(this.el, this.ring.el)
+    this.set(this.items, this.count)
+  }
   get columns() { return this.size.columns }
   get pitch() { return this.size.height + captionHeight() + 51 }
   /** `items` can have holes, which `need` fills. */
@@ -480,6 +502,12 @@ export class Page {
     const x = line.x
     for (let i = this.at + (key === 'up' ? -1 : 1); i >= 0 && i < this.lines.length; i += key === 'up' ? -1 : 1) if (this.lines[i].isReady) { this.focus(this.lines[i], x); return true }
     return true
+  }
+  /** A new poster size can arrive from the server while the page is already open. */
+  resizePosters(size) {
+    this.places.clear()
+    for (const line of this.lines) if (line.resize) line.resize(size)
+    this.reveal(true)
   }
   // What a page can add: shown(), hidden(), back(), closed()
 }

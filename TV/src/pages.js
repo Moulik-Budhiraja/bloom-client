@@ -3,7 +3,8 @@ import { app, changed, close, gather, idle, load, open, prepare, serverName, sig
 import * as art from './art.js'
 import { ServerError } from './api.js'
 import { arrive } from './motion.js'
-import { prefs, read, setPref, write } from './store.js'
+import { read, write } from './store.js'
+import { isLocal, prefs, ratesIncluding, refreshPreferences, setLocal, setPref } from './preferences.js'
 import * as text from './text.js'
 import { Buttons, button, Grid, h, icon, Menu, Page, Row } from './ui.js'
 import * as remembered from './remembered.js'
@@ -689,9 +690,21 @@ export class SettingsPage extends Page {
   constructor() {
     super('settings')
     this.scroll.appendChild(h('h1', '', 'Settings'))
+    this.update = {}
     const line = (label, key, list) => {
-      const buttons = new Buttons(list.map(([value, name]) => button(name, () => { setPref(key, value); buttons.refresh(); this.isChanged = true }, () => prefs[key] === value)), '', label)
-      buttons.refresh()
+      const buttons = new Buttons([], list === text.LANGUAGES ? 'languages' : '', label)
+      const scope = button('', () => { setLocal(key, !isLocal(key)); this.update[key]() })
+      scope.el.classList.add('scope')
+      this.update[key] = () => {
+        const onScope = buttons.list[buttons.at] === scope
+        const choices = key === 'bitrate' ? ratesIncluding(prefs.bitrate) : list
+        scope.el.textContent = isLocal(key) ? 'This TV' : 'All devices'
+        scope.el.classList.toggle('local', isLocal(key))
+        buttons.at = onScope ? choices.length : choices.findIndex(([value]) => prefs[key] === value)
+        buttons.set(choices.map(([value, name]) => button(name, () => setPref(key, value), () => prefs[key] === value)).concat(scope))
+        buttons.refresh()
+      }
+      this.update[key]()
       return this.add(buttons)
     }
     this.preferred = line('Subtitle size', 'subtitleSize', [[0, 'Small'], [1, 'Medium'], [2, 'Large'], [3, 'Extra large']])
@@ -701,9 +714,10 @@ export class SettingsPage extends Page {
     line('Audio language', 'audioLanguage', text.LANGUAGES)
     line('Play the next episode', 'next', [[true, 'On'], [false, 'Off']])
     line('Skip intros', 'intros', [['ask', 'Ask'], ['always', 'Always'], ['never', 'Never']])
-    line('Quality', 'bitrate', [[0, 'Original'], [40, '40 Mbps'], [20, '20 Mbps'], [10, '10 Mbps'], [5, '5 Mbps']])
+    line('Quality', 'bitrate')
     this.add(new Buttons([button('Sign out', async () => { await signOut(); start(new SignInPage()) })], '', `${app.account.userName} on ${serverName()}`))
     this.scroll.appendChild(h('p', 'quiet', `Bloom ${VERSION}`))
   }
-  closed() { if (this.isChanged) { changed(); start(new HomePage()) } }
+  shown() { refreshPreferences() }
+  preferencesChanged(keys) { for (const key of keys) this.update[key]() }
 }

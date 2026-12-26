@@ -1,7 +1,7 @@
 // Works out how a title is played: which file, which tracks, and what the server has to change first.
 import { app } from './app.js'
 import { TICKS } from './api.js'
-import { prefs } from './store.js'
+import { prefs } from './preferences.js'
 import * as text from './text.js'
 import { abilities } from './engines.js'
 

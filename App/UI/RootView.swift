@@ -55,6 +55,7 @@ struct RootView: View {
         .onChange(of: isCovered) { _, covered in if covered { Platform.endEditing() } }
         .onChange(of: model.page.id) { if model.page.route != .search { Platform.endEditing() } }
         #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.preferences.refresh() }
         .background(WindowSetup(model: model, controls: controls, showsButtons: showsWindowButtons, showsPlayer: model.playback.showsPlayer))
         #endif
     }

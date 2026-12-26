@@ -4,6 +4,7 @@ import * as art from './art.js'
 import { arrive, depart, quiet } from './motion.js'
 import { h, Message } from './ui.js'
 import { refresh } from './remembered.js'
+import { prefs, usePreferences } from './preferences.js'
 import { forgetPages, read, remove, write } from './store.js'
 
 export const app = { client: null, account: null, libraries: [], pages: [], player: null, home: null, pressedAt: 0 }
@@ -74,6 +75,13 @@ export function useAccount(account) {
   app.client = account ? new Client(account) : null
   app.libraries = account ? read(`page views ${account.user}`) || [] : []
   art.useClient(app.client)
+  usePreferences(account, app.client, (keys) => {
+    for (const page of app.pages) {
+      if (keys.includes('posters')) page.resizePosters(prefs.posters)
+      if (page.preferencesChanged) page.preferencesChanged(keys)
+    }
+    if (app.player && keys.includes('subtitleSize')) app.player.resizeSubtitles()
+  })
   if (account) refresh()
 }
 
