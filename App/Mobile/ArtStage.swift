@@ -168,9 +168,12 @@ final class ArtModel {
     private(set) var drawing: ArtDrawing?
     private var url: URL?
     private var task: Task<Void, Never>?
+    /// Whether the page is in front and has come to rest. That often happens while the small picture is still on its way, so the task looks here once it's in.
+    private var isSettled = false
 
     /// Shows whatever is here already in the page's first frame, and the rest as it comes.
     func show(_ url: URL, first: URL?, hash: String?, drawing: ArtDrawing, isCovered: Bool, isSettled: Bool, failed: @escaping (URL) -> Void) {
+        self.isSettled = isSettled
         let isSame = self.url == url && self.drawing.map { $0.screen == drawing.screen && $0.art == drawing.art } == true
         if isSame, task != nil || !isSettled { return }
         if !isSame {
@@ -181,6 +184,8 @@ final class ArtModel {
             steps = []
             if let ready = ImageLoader.cached(url) ?? first.flatMap(ImageLoader.cached) { begin(ready, isPreview: false) }
             else if let hash, let blurred = BlurHash.image(hash) { begin(blurred, isPreview: true) }
+            // What's on the screen stays there until the new one is in, but it's of another title or cut to another shape, so nothing is made from it.
+            else { art = nil }
         }
         guard task == nil else { return }
         let scale = UIScreen.main.scale
@@ -197,9 +202,14 @@ final class ArtModel {
                 steps = made
                 changed(fades: false)
             }
-            guard isSettled else { return task = nil }
+            guard self.isSettled else { return task = nil }
             if isCovered, !steps.isEmpty { return }
-            guard let whole = await ImageLoader.shared.image(url), !Task.isCancelled else { if !Task.isCancelled { failed(url) }; return }
+            guard let whole = await ImageLoader.shared.image(url), !Task.isCancelled else {
+                guard !Task.isCancelled else { return }
+                // The small one stays, and the whole one gets another try when the page is next in front.
+                if art == nil || isPreview { failed(url) } else { task = nil }
+                return
+            }
             Stopwatch.note("backdrop")
             let fresh = steps.isEmpty
             let made = await Task.detached(priority: .userInitiated) { (drawing.cropped(whole, scale: scale), fresh ? drawing.veil(whole, stretched: false) : nil, fresh ? ArtDrawing.steps.map { drawing.step($0, whole, stretched: false) } : []) }.value

@@ -127,7 +127,8 @@ export class Client {
     const all = fresh.concat(played.filter((x) => !fresh.some((y) => y.Id === x.Id)))
     return trimAll(all.map((item, i) => ({ item, i, date: date(item) })).sort((a, b) => (a.date === b.date ? a.i - b.i : a.date < b.date ? 1 : -1)).slice(0, 30).map((x) => x.item))
   }
-  async suggestions() { return trimAll((await this.get(this.isModern ? '/Items/Suggestions' : `/Users/${this.user}/Suggestions`, { type: 'Movie,Series', limit: 24, userId: this.isModern ? this.user : null })).Items) }
+  /** A few titles to choose from, other ones each time. The server has an address for this that makes the same choice, but it always looks up everything about each title, which takes it seconds. */
+  async suggestions() { return (await this.items({ includeItemTypes: 'Movie,Series', recursive: true, sortBy: 'Random', limit: 24, excludeLocationTypes: 'Virtual', collapseBoxSetItems: false, enableTotalRecordCount: false })).Items }
   async items(query) {
     const all = await this.get('/Items', Object.assign({ userId: this.user, enableImageTypes: IMAGES, fields: GRID }, query))
     return { Items: trimAll(all.Items), TotalRecordCount: all.TotalRecordCount }

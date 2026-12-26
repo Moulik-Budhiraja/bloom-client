@@ -203,6 +203,9 @@ actor ImageLoader {
         large.removeAllObjects()
     }
 
+    /// Whether a picture is on this device, as far as that's known without looking for it on the disk.
+    func has(_ url: URL) -> Bool { Self.cached(url) != nil || fetched.contains(url) }
+
     private func clearDisk() {
         fetched = []
         session.configuration.urlCache?.removeAllCachedResponses()

@@ -180,7 +180,7 @@ struct HomePage: View {
     private func load() async {
         guard let client = model.client, let account = model.accounts.current else { return }
         let sections = Set(model.preferences.homeSections), libraries = model.visibleLibraries, preferences = model.preferences
-        let excluded = Set((model.user?.configuration?.latestItemsExcludes ?? []))
+        let excluded = Set(model.listSettings)
         await home.load("home/" + account.id) {
             let watching = sections.contains(.continueWatching), hasLive = libraries.contains { $0.collectionType == "livetv" }
             async let resume = watching ? client.resume() : []

@@ -128,7 +128,7 @@ final class AppModel {
     @ObservationIgnored private var startedWith: String?
     /// Where to go once someone is signed in.
     @ObservationIgnored private var landing: Route?
-    @ObservationIgnored private let network = NWPathMonitor()
+    @ObservationIgnored let network = NWPathMonitor()
 
     init(defaults: UserDefaults = .standard) {
         Stopwatch.launch("app starts")
@@ -172,25 +172,36 @@ final class AppModel {
         libraryChanged()
     }
 
-    /// Leaving home or coming back can make the server's other address the quicker one.
+    /// Leaving home or coming back can make the server's other address the quicker one. A network comes in several steps, and a Wi-Fi that's still joining would make the one at home look gone, so this waits for a quiet moment.
     private func networkChanged() {
         networkTask?.cancel()
         networkTask = Task {
-            try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled else { return }
-            await refreshAddress()
-            guard !Task.isCancelled else { return }
-            requests.use(client, account: accounts.current)
-            playback.use(client)
-            prefetcher.again()
-            if isOffline { libraryChanged() }
+            for wait in [1, secondLook] {
+                try? await Task.sleep(for: .seconds(wait))
+                guard !Task.isCancelled else { return }
+                // Coming back from the background looks again anyway.
+                if wait == secondLook, prefetcher.isAway { return networkTask = nil }
+                await refreshAddress()
+                guard !Task.isCancelled else { return }
+                requests.use(client, account: accounts.current)
+                playback.use(client)
+                prefetcher.again()
+                if isOffline { libraryChanged() }
+                guard accounts.leftInDoubt != nil else { break }
+            }
+            networkTask = nil
+            accounts.leftInDoubt = nil
         }
     }
+
+    /// An address that said nothing may only have been slow, as when the server or the Wi-Fi is still waking up. So once it's been left, it's asked again this many seconds later, counted anew when the network changes in between. That's all, or it would go on for as long as someone is away.
+    @ObservationIgnored var secondLook = 4.0
 
     /// Moves to the server's quickest address, and says so when one turned out to be another server.
     func refreshAddress() async {
         let gone = await accounts.refresh().map { $0.host() ?? $0.absoluteString }
         if !gone.isEmpty { show("Removed \(gone.formatted()). It's a different copy of your server.") }
+        if accounts.leftInDoubt != nil, networkTask == nil { networkChanged() }
     }
 
     var client: JellyfinClient? { accounts.client }
@@ -225,8 +236,12 @@ final class AppModel {
         remembered.use(client, account: accounts.current?.id)
         requests.use(client, account: accounts.current)
         if let id = accounts.current?.id, id == openAccount {
+            // The open page goes first. All of this comes with it, so a reload that's still waiting has nothing left to do.
+            reloadTask?.cancel()
+            revision += 1
             await loadAccount()
-            if !Task.isCancelled { revision += 1 }
+            // It may have been about new titles.
+            if hasNewTitles, !Task.isCancelled { hasNewTitles = false; await requests.libraryChanged() }
             return
         }
         openAccount = accounts.current?.id
@@ -263,6 +278,12 @@ final class AppModel {
         await loadAccount()
     }
 
+    /// What someone set on the server that changes what pages ask for: the libraries they keep out of the latest titles, and "missing" to see missing episodes. Until the server has said who this is, it's what it was the last time.
+    var listSettings: [String] {
+        guard let user else { return accounts.current?.listSettings ?? [] }
+        return (user.configuration?.latestItemsExcludes ?? []) + (user.configuration?.displayMissingEpisodes == true ? ["missing"] : [])
+    }
+
     private func loadAccount() async {
         guard let client else { return }
         await loadLibraries()
@@ -276,10 +297,14 @@ final class AppModel {
     /// Whoever was there before stays when the server can't say.
     private func loadUser() async {
         guard let client, let found = try? await client.me(), self.client === client, var account = accounts.current else { return }
+        let before = listSettings, isNew = user == nil
         user = found
         account.userName = found.name ?? account.userName
         account.userImageTag = found.primaryImageTag
+        account.listSettings = listSettings
         if account != accounts.current { accounts.update(account) }
+        // The home page already went by the ones from the last time. Any other page didn't, and may lack the missing episodes.
+        if listSettings != before || isNew && page.route != .home && listSettings.contains("missing") { revision += 1 }
     }
 
     func loadLibraries() async {
@@ -498,7 +523,9 @@ final class AppModel {
         case "Season":
             guard let series = item.seriesId else { return open(.detail(item)) }
             Task { if let full = try? await client?.item(series) { open(.detail(full)) } }
-        default: open(.detail(item))
+        default:
+            prefetcher.opening(item)
+            open(.detail(item))
         }
     }
 

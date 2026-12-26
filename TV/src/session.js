@@ -57,7 +57,7 @@ export function chooseSubtitle(streams, usual, { wanted, isOff, mode, language }
 /** What was picked by hand, so that the next episode has the same. */
 export const picked = { audio: null, subtitle: null, isOff: false }
 
-/** `options` has `from`, `audio` and `subtitle` as numbers of streams (-1 for no subtitles), `source`, and `tries`, how often it has failed. */
+/** `options` has `from`, `audio` and `subtitle` as numbers of streams (-1 for no subtitles), `source`, `tries`, how often it has failed, and `isDrawn` when the subtitle can't be read here and the server has to draw it. */
 export async function makeSession(item, options = {}) {
   const { client } = app, can = abilities(), limit = (options.bitrate == null ? prefs.bitrate : options.bitrate) * 1000000 || 1000000000, tries = options.tries || 0
   const isLive = item.Type === 'TvChannel'
@@ -83,12 +83,14 @@ export async function makeSession(item, options = {}) {
   const isOnlyDolbyVision = video && video.DvProfile === 5
   const needs = { MediaSourceId: source.Id }
   if (audio && audio.Index !== source.DefaultAudioStreamIndex) needs.AudioStreamIndex = audio.Index
-  const canRead = subtitle && (isText(subtitle) || (isPGS(subtitle) && canReadFile(source)))
+  const isDrawn = !!subtitle && !!options.isDrawn, canRead = subtitle && !isDrawn && (isText(subtitle) || (isPGS(subtitle) && canReadFile(source) && !subtitle.IsExternal))
   // A subtitle nobody chose isn't worth making the server draw it into every frame.
   if (subtitle && !canRead) { if (options.subtitle != null) needs.SubtitleStreamIndex = subtitle.Index; else subtitle = null }
+  // The server would only offer text as a file. It draws what the profile says this TV has no use for.
+  if (isDrawn) Object.assign(needs, { SubtitleStreamIndex: subtitle.Index, EnableDirectPlay: false, DeviceProfile: Object.assign(deviceProfile(can, limit), { SubtitleProfiles: [] }) })
   if (isOnlyDolbyVision) Object.assign(needs, { EnableDirectPlay: false, EnableDirectStream: false, AllowVideoStreamCopy: false })
   if (Object.keys(needs).length > 1) { answer = await ask(needs); source = answer.MediaSources[0] }
-  const isDirect = !!source.SupportsDirectPlay && tries < 1 && !isOnlyDolbyVision
+  const isDirect = !!source.SupportsDirectPlay && tries < 1 && !isDrawn && !isOnlyDolbyVision
   if (!isDirect && !source.TranscodingUrl) throw new Error('The server can’t stream this.')
   let url = isDirect ? fileURL(client, item, source, answer.PlaySessionId) : client.base + source.TranscodingUrl
   // For live channels the server forgets that a copy of the video was no use.
@@ -96,7 +98,7 @@ export async function makeSession(item, options = {}) {
   return {
     item, full, source, url, start, isLive, tries, audio, subtitle, video, isDirect, bitrate: options.bitrate,
     id: answer.PlaySessionId, audios: streams('Audio'), subtitles: streams('Subtitle'),
-    isBurnedIn: needs.SubtitleStreamIndex != null, method: isDirect ? 'DirectPlay' : source.SupportsDirectStream ? 'DirectStream' : 'Transcode',
+    isBurnedIn: needs.SubtitleStreamIndex != null, isDrawn, method: isDirect ? 'DirectPlay' : source.SupportsDirectStream ? 'DirectStream' : 'Transcode',
     length: (source.RunTimeTicks || item.RunTimeTicks || 0) / TICKS, is4K: !!video && video.Width > 1920, madeAt: Date.now(),
   }
 }
