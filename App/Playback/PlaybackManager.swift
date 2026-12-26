@@ -149,6 +149,9 @@ final class PlaybackManager {
         if self.client?.token != client?.token { stop() }
         // This also comes a moment after the app starts and whenever the network changes, mostly with nothing new.
         if self.client?.token != client?.token || self.client?.base != client?.base || self.client?.userID != client?.userID { dropReadiness() }
+        // The next song is asked for again in any case. It would still wait on the network that was left, and stand still once it plays.
+        forget { $0.item.isAudio }
+        following = nil
         self.client = client
         sync.client = client
         // The rest of the film comes from the new address. Over AirPlay something else may be on than what's open here.
@@ -249,6 +252,7 @@ final class PlaybackManager {
         let time = position
         if !airPlay.isActive, !showsStaleFrame { reserve?.note(place: aim?.time ?? time, speed: speed, isPlaying: !isPaused, isArriving: aim != nil || !hasPicture) }
         if time != lastBeat { lastBeat = time; beats &+= 1 }
+        followSong(at: time)
         let segment = findSegment(at: time), upNext = isUpNext(at: time)
         if segment != currentSegment { currentSegment = segment }
         if upNext != showsUpNext {
@@ -580,7 +584,8 @@ final class PlaybackManager {
             if let last, last !== reserve { last.close() }
             // This one's details may still be on their way, and are wanted.
             ready?.full = nil
-            dropReadiness()
+            dropReadiness(all: true)
+            following = nil
             startTicking()
             keepAwake()
             nowPlaying.itemChanged()
@@ -866,14 +871,24 @@ final class PlaybackManager {
     /// A connection that nothing is read from is closed by the server sooner or later.
     static let readyFor = 150.0
     /// What was looked up holds for longer, and a list says when someone's place has changed.
-    private static let knownFor = 900.0
+    static var knownFor = 900.0
     private static let mostKnown = 8
     /// How the player reaches the speaker on iPhone and iPad.
     private static let speaker = "avfoundation,"
 
     private func isUsable(_ ready: Readiness, for item: Item) -> Bool {
-        ready.item.id == item.id && ready.settings == preferences.settings && Date().timeIntervalSince(ready.made) < Self.knownFor
+        ready.item.id == item.id && Self.lasting(ready.settings) == Self.lasting(preferences.settings) && !isOld(ready)
             && (abs(ready.item.resumePosition - item.resumePosition) < 1 || item.userData == nil)
+    }
+
+    /// The next song waits for as long as this one takes, which can be an hour.
+    private func isOld(_ ready: Readiness) -> Bool { ready.item.isVideo && Date().timeIntervalSince(ready.made) >= Self.knownFor }
+
+    /// The settings without those that change while something waits, and that it's given once it plays.
+    private static func lasting(_ settings: Settings) -> Settings {
+        var settings = settings
+        (settings.volume, settings.muted, settings.speed, settings.lastLibrary, settings.lastTab) = (0, false, 1, [:], [:])
+        return settings
     }
 
     private func readiness(for item: Item) -> Readiness? { ahead.last { isUsable($0, for: item) } }
@@ -885,10 +900,10 @@ final class PlaybackManager {
     /// Nothing is reported to the server.
     /// - Parameter afterThis: whether it comes after what's playing now.
     func getReady(for item: Item, opens: Bool, afterThis: Bool = false) {
-        guard let client, afterThis || !isActive && !isPreparing, !sync.isActive, !airPlay.isActive, item.isVideo, !item.isMissing, Downloads.shared.file(for: item.id) == nil else { return }
+        guard let client, afterThis || !isActive && !isPreparing, !sync.isActive, !airPlay.isActive, item.isVideo || afterThis && item.isAudio, !item.isMissing, Downloads.shared.file(for: item.id) == nil else { return }
         let ready: Readiness
         if let known = readiness(for: item) { ready = known } else {
-            forget { $0.item.id == item.id || Date().timeIntervalSince($0.made) >= Self.knownFor }
+            forget { $0.item.id == item.id || isOld($0) }
             if ahead.count >= Self.mostKnown, let oldest = ahead.first(where: { $0.opening == nil }) { forget { $0 === oldest } }
             ready = Readiness(item, preferences.settings)
             ahead.append(ready)
@@ -897,8 +912,9 @@ final class PlaybackManager {
             let full = Task { try? await client.item(item.id) }
             ready.full = full
             ready.answer = Task {
-                var start = item.resumePosition
-                if item.userData == nil { start = await full.value?.resumePosition ?? 0 }
+                // A song that follows another starts at the beginning.
+                var start = item.isAudio ? 0 : item.resumePosition
+                if item.isVideo, item.userData == nil { start = await full.value?.resumePosition ?? 0 }
                 start = max(0, start - Double(preferences.resumeRewind))
                 guard let info = try? await playbackInfo(client, item: item, source: nil, start: start, audio: nil, subtitle: nil), info.errorCode == nil, info.mediaSources?.isEmpty == false else { return nil }
                 return .init(info: info, start: start)
@@ -915,12 +931,13 @@ final class PlaybackManager {
                   case let (url, method)? = try? streamURL(client, item: item, source: source, session: answer.info.playSessionId), method == .direct else { return }
             let configuration = configuration(for: source, client: client)
             @MainActor func isWanted() -> Bool { if Task.isCancelled || !ahead.contains(where: { $0 === ready }) { false } else { afterThis || !isActive } }
-            guard configuration.videoOutput == .sampleBuffer, isWanted() else { return }
+            guard configuration.videoOutput == .sampleBuffer || item.isAudio, isWanted() else { return }
             #if os(iOS)
             await AudioSession.prepare()
             guard isWanted() else { return }
             #endif
             let player = newPlayer(configuration)
+            if item.isAudio { return open(url, for: ready, source: source, in: player) }
             #if os(iOS)
             // Reaching for the speaker would stop the music that another app is playing, so that waits until this really plays.
             player.setProperty("ao", to: "null")
@@ -940,10 +957,41 @@ final class PlaybackManager {
         }
     }
 
-    /// Lets go of whatever is open, and keeps what was looked up.
-    func closeReadiness() { for ready in ahead { ready.close() } }
+    /// Lets go of whatever video is open, and keeps what was looked up.
+    func closeReadiness() { for ready in ahead where ready.item.isVideo { ready.close() } }
 
-    func dropReadiness() { forget { _ in true } }
+    /// - Parameter all: the next song too, which is wanted for as long as music plays, wherever the app is.
+    func dropReadiness(all: Bool = false) { forget { all || $0.item.isVideo } }
+
+    /// Opens a song, which needs no picture. Fifteen seconds are enough to go on from however long it waits, and all that's lost if something else is played.
+    private func open(_ url: URL, for ready: Readiness, source: MediaSource, in player: MPVPlayer) {
+        #if os(iOS)
+        player.setProperty("ao", to: "null")
+        #endif
+        player.setProperty("demuxer-max-bytes", to: "\(max(1 << 18, Int64(source.bitrate ?? 1_000_000) / 8 * 15))")
+        player.load(url, playAutomatically: false, startTime: .zero)
+        ready.player = player
+        ready.source = source.id
+    }
+
+    /// The entry after a song that's been looked up, and how much of the song itself was in by then: 1 for most of a minute ahead, 2 for all of it.
+    @ObservationIgnored private var following: (entry: UUID?, stage: Int)?
+
+    /// Has the next song ready while this one plays, so that there's no silence between them and Next answers at once.
+    /// It's only opened when this one has enough in hand, as on a line that's hardly faster than the music this one would stop for it.
+    private func followSong(at time: Double) {
+        guard isAudio, hasStarted, !isPreparing else { return }
+        // This one plays again, is the last, or is played by something else. What helped a song that wouldn't play is no guide to the next.
+        let isAlone = repeatMode == .one || sleepTimer == .endOfItem || sync.isActive || airPlay.isActive || fallback != .none || bitrateLimit != nil
+        let next = isAlone ? nil : nextEntry ?? (repeatMode == .all && index > 0 ? queue.first : nil)
+        let song = next.flatMap { $0.item.isAudio && !$0.item.isChannel ? $0 : nil }
+        let length = player?.duration.seconds ?? 0, isHere = entry.map { Downloads.shared.file(for: $0.item.id) != nil } ?? false
+        let stage = isHere || length > 0 && bufferedEnd > length - 1 ? 2 : bufferedEnd - time > 50 ? 1 : 0
+        if let following, following.entry == song?.id, following.stage >= stage { return }
+        following = (song?.id, stage)
+        forget { $0.item.isAudio && $0.item.id != song?.item.id }
+        if let song { getReady(for: song.item, opens: stage > 0, afterThis: true) }
+    }
 
     private func forget(_ isOld: (Readiness) -> Bool) {
         for ready in ahead where isOld(ready) { ready.drop() }
@@ -1331,7 +1379,7 @@ final class PlaybackManager {
 
     func stop() {
         sync.stepAway()
-        dropReadiness()
+        dropReadiness(all: true)
         loadGeneration += 1
         loadTask?.cancel()
         reportStop()
