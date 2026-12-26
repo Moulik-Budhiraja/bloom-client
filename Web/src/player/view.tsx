@@ -196,11 +196,13 @@ function Offers() {
 }
 
 function UpNext({ next }: { next: Item }) {
-  const { width, height } = metrics.value, owner = client.value, name = `${next.IndexNumber != null ? `${next.IndexNumber}. ` : ''}${title(next)}`, left = Math.ceil(Math.max(0, playback.duration.value - playback.position.value)), { url } = useArt(owner ? wide(next, owner, 600) : null)
+  const { width, height } = metrics.value, owner = client.value, name = `${next.IndexNumber != null ? `${next.IndexNumber}. ` : ''}${title(next)}`, left = useRef(0), { url } = useArt(owner ? wide(next, owner, 600) : null)
+  // While it fades out, the next one has begun already.
+  if (playback.showsUpNext.value) left.current = Math.ceil(Math.max(0, playback.duration.value - playback.position.value))
   const answers = <div class="answers"><SolidButton title="Play now" icon="play" onClick={playback.next} /><TextOption title="Dismiss" dim={0.85} onClick={() => { playback.dismissedUpNext.value = true }} /></div>
   return (
     <div class={`up-next ${height < 500 ? 'line' : ''}`}>
-      <div class="about"><span>Next in {left}s</span><b>{name}</b>{height >= 500 && answers}</div>
+      <div class="about"><span>Next in {left.current}s</span><b>{name}</b>{height >= 500 && answers}</div>
       {height < 500 ? answers : Math.min(width, height) > 500 && url && <button type="button" class="still" aria-label={`Play ${name}`} onClick={playback.next}><Picture url={url} hash={hashOf(next, 'wide')} /></button>}
     </div>
   )

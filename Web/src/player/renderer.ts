@@ -1,8 +1,12 @@
 // Subtitles that aren't plain text, such as ASS and the pictures from discs, are drawn by parts of their own. This is what the player gives them and wants from them.
 
 export interface Rect { x: number; y: number; width: number; height: number }
+export type EmbeddedKind = 'text' | 'ass' | 'pgs' | 'dvd'
 /** Subtitles that are read straight out of the video's own file, a few at a time around the place that's being watched. A server needs minutes to get them out of a large film. */
 export interface Embedded {
+  readonly kind: EmbeddedKind | null
+  /** What the file says once about all of them. */
+  readonly setup: Uint8Array | null
   /** What's here so far, in order of time. For PGS each has all the segments of one moment, without the times that a .sup file puts before them. */
   blocks(): readonly { time: number; duration: number; data: Uint8Array }[]
   /** Another number whenever blocks have come or gone. */

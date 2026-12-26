@@ -32,6 +32,7 @@ give('history', past)
 give('addEventListener', listen)
 give('removeEventListener', (name: string, run: (event: any) => void) => listeners.get(name)?.delete(run))
 give('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+give('getComputedStyle', () => ({ getPropertyValue: () => '' }))
 give('innerWidth', 1440)
 give('innerHeight', 900)
 const element = () => ({ style: {}, dataset: {}, classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, append() {}, addEventListener() {}, canPlayType: () => '' })
@@ -46,6 +47,7 @@ export class Media {
   removeEventListener() {}
   tell(name: string) { for (const run of this.listeners.get(name) ?? []) run() }
   setAttribute() {}
+  querySelectorAll() { return [] }
   removeAttribute(name: string) { if (name === 'src') { this.src = ''; this.currentSrc = ''; this.readyState = 0; this.currentTime = 0; this.duration = NaN } }
   load() { this.currentSrc = this.src }
   async play() { if (this.isRefusing) throw new DOMException('', 'NotAllowedError'); if (!this.paused) return; this.paused = false; this.tell('play') }
@@ -64,10 +66,12 @@ export function serve(answer: (asked: Asked) => unknown): Asked[] {
   give('fetch', async (url: string, { method = 'GET', headers = {}, body }: any = {}) => {
     const [path, query] = url.split('?'), asked = { method, path, query: new URLSearchParams(query), headers, body: body ? JSON.parse(body) : undefined }
     all.push(asked)
-    const found = answer(asked)
+    const found = await answer(asked)
     if (found instanceof Response) return found
     return found === undefined ? new Response(null, { status: 404 }) : new Response(JSON.stringify(found), { headers: { 'Content-Type': 'application/json' } })
   })
   return all
 }
 export const wait = (time = 5) => new Promise((resolve) => setTimeout(resolve, time))
+/** Waits as long as it takes on a busy machine, up to five seconds and more. */
+export async function until(isSo: () => unknown) { for (let i = 0; i < 500 && !isSo(); i++) await wait(10); if (!isSo()) throw new Error(`It never came to ${isSo}`) }

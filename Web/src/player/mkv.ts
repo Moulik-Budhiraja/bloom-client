@@ -1,46 +1,12 @@
 // Reads subtitles straight out of a Matroska file. Its index says where each one is, so only a few bytes around the
 // moment being watched are fetched. A server would first have to read the whole file, which takes minutes for a big film.
 import { unzlibSync } from 'fflate'
-import type { Embedded } from './renderer'
+import { ID, data as copy, element, layout, number, packing, within, words, type Element, type Packing } from './ebml'
+import type { Embedded, EmbeddedKind } from './renderer'
 
-const ID = { segment: 0x18538067, seekHead: 0x114d9b74, seekID: 0x53ab, seekPosition: 0x53ac, info: 0x1549a966, scale: 0x2ad7b1, tracks: 0x1654ae6b, track: 0xae, number: 0xd7, type: 0x83, codec: 0x86, encodings: 0x6d80, compression: 0x5034, encryption: 0x5035, algorithm: 0x4254, settings: 0x4255, cues: 0x1c53bb6b, cue: 0xbb, cueTime: 0xb3, cueTrack: 0xb7, cueTrackNumber: 0xf7, cueCluster: 0xf1, cueRelative: 0xf0, cueDuration: 0xb2, cluster: 0x1f43b675, simpleBlock: 0xa3, group: 0xa0, block: 0xa1, duration: 0x9b }
-
-export interface Element { id: number; start: number; size: number; /** How long its name and size are. */ head: number }
-/** Reads one element's name and size. Gives null when there aren't enough bytes. */
-export function element(bytes: Uint8Array, at: number): Element | null {
-  const first = bytes[at]
-  if (!first) return null
-  let idLength = 1
-  while (!(first & (0x80 >> (idLength - 1)))) idLength++
-  if (idLength > 4 || at + idLength >= bytes.length) return null
-  let id = 0
-  for (let i = 0; i < idLength; i++) id = id * 256 + bytes[at + i]
-  const lead = bytes[at + idLength]
-  if (!lead) return null
-  let length = 1
-  while (!(lead & (0x80 >> (length - 1)))) length++
-  if (at + idLength + length > bytes.length) return null
-  let size = lead & (0xff >> length), isUnknown = size === (0xff >> length)
-  for (let i = 1; i < length; i++) { const byte = bytes[at + idLength + i]; if (byte !== 0xff) isUnknown = false; size = size * 256 + byte }
-  return { id, start: at + idLength + length, size: isUnknown ? Infinity : size, head: idLength + length }
-}
-/** Goes through what's inside part of a file. */
-export function* inside(bytes: Uint8Array, from: number, to: number) {
-  for (let at = from; at < to;) {
-    const one = element(bytes, at)
-    if (!one) return
-    yield one
-    at = one.start + one.size
-  }
-}
-const within = (bytes: Uint8Array, one: Element) => inside(bytes, one.start, one.start + one.size)
-const number = (bytes: Uint8Array, one: Element) => { let n = 0; for (let i = 0; i < one.size; i++) n = n * 256 + bytes[one.start + i]; return n }
-const words = (bytes: Uint8Array) => new TextDecoder().decode(bytes)
-
-interface Track { number: number; type: number; codec: string; isZipped: boolean; isEncrypted: boolean; /** Bytes that every block starts with, which were left out of the file. */ prefix: Uint8Array | null }
+interface Track extends Packing { number: number; type: number; codec: string; setup: Uint8Array | null }
 interface Block { time: number; duration: number; data: Uint8Array }
 interface Cue { time: number; duration: number; cluster: number; relative: number; block?: Block; isDone: boolean; misses: number }
-export type EmbeddedKind = 'text' | 'ass' | 'pgs'
 
 /** How much may be kept of pictures that were already shown. */
 const MOST_BYTES = 48_000_000
@@ -50,6 +16,7 @@ class Away extends Error {}
 
 export class EmbeddedSubtitles implements Embedded {
   kind: EmbeddedKind | null = null
+  setup: Uint8Array | null = null
   onChange = () => {}
   private base = 0
   private tick = 0.001
@@ -83,20 +50,10 @@ export class EmbeddedSubtitles implements Embedded {
 
   /** Reads the index. Gives what the track is, or null when it isn't in there. */
   async open(): Promise<EmbeddedKind | null> {
-    const bytes = await this.fetch(0, 65536), places = new Map<number, number>()
-    const segment = [...inside(bytes, 0, bytes.length)].find((one) => one.id === ID.segment)
-    if (!segment) return null
-    this.base = segment.start
-    for (const one of inside(bytes, segment.start, bytes.length)) {
-      if (!places.has(one.id)) places.set(one.id, one.start - one.head)
-      if (one.id === ID.cluster) break
-      if (one.id !== ID.seekHead || one.start + one.size > bytes.length) continue
-      for (const seek of within(bytes, one)) {
-        let id = 0, position = -1
-        for (const part of within(bytes, seek)) { if (part.id === ID.seekID) id = number(bytes, part); if (part.id === ID.seekPosition) position = number(bytes, part) }
-        if (position >= 0 && !places.has(id)) places.set(id, this.base + position)
-      }
-    }
+    const found = layout(await this.fetch(0, 65536))
+    if (!found) return null
+    const { places } = found
+    this.base = found.base
     const tracksAt = places.get(ID.tracks), cuesAt = places.get(ID.cues), infoAt = places.get(ID.info)
     if (tracksAt == null || cuesAt == null) return null
     const [info, tracks] = await Promise.all([infoAt == null ? null : this.part(infoAt, ID.info), this.part(tracksAt, ID.tracks)])
@@ -104,11 +61,12 @@ export class EmbeddedSubtitles implements Embedded {
     const entries = [...within(tracks.bytes, tracks.head)].filter((one) => one.id === ID.track), entry = entries[this.place]
     if (!entry) return null
     this.info = readTrack(tracks.bytes, entry)
-    const { type, isEncrypted, codec } = this.info, kind = /^S_HDMV\/PGS/.test(codec) ? 'pgs' : /^S_(TEXT\/)?(ASS|SSA)/.test(codec) ? 'ass' : /^S_TEXT\/UTF8/.test(codec) ? 'text' : null
+    const { type, isEncrypted, codec } = this.info, kind = /^S_HDMV\/PGS/.test(codec) ? 'pgs' : /^S_(TEXT\/)?(ASS|SSA)/.test(codec) ? 'ass' : /^S_TEXT\/UTF8/.test(codec) ? 'text' : codec === 'S_VOBSUB' ? 'dvd' : null
     if (type !== 17 || isEncrypted || !kind) return null
     const index = await this.part(cuesAt, ID.cues)
     this.cues = readIndex(index.bytes, index.head, this.info.number, this.tick)
     if (!this.cues.length || this.stop.signal.aborted) return null
+    this.setup = this.info.setup
     return this.kind = kind
   }
 
@@ -155,7 +113,7 @@ export class EmbeddedSubtitles implements Embedded {
       this.heads.set(cue.cluster, head)
     }
     const start = at + (await head) + cue.relative
-    let bytes = await this.fetch(start, this.kind === 'pgs' ? 49152 : 2048)
+    let bytes = await this.fetch(start, this.kind === 'pgs' ? 49152 : this.kind === 'dvd' ? 8192 : 2048)
     const outer = element(bytes, 0)
     if (!outer || (outer.id !== ID.group && outer.id !== ID.simpleBlock)) throw new Error('Not a block')
     if (outer.start + outer.size > bytes.length) bytes = await this.fetch(start, outer.start + outer.size)
@@ -176,22 +134,12 @@ export class EmbeddedSubtitles implements Embedded {
 }
 
 function readTrack(bytes: Uint8Array, entry: Element): Track {
-  const track: Track = { number: 0, type: 0, codec: '', isZipped: false, isEncrypted: false, prefix: null }
+  const track: Track = { number: 0, type: 0, codec: '', setup: null, ...packing(bytes, entry) }
   for (const one of within(bytes, entry)) {
     if (one.id === ID.number) track.number = number(bytes, one)
     if (one.id === ID.type) track.type = number(bytes, one)
     if (one.id === ID.codec) track.codec = words(bytes.subarray(one.start, one.start + one.size)).replace(/\0/g, '')
-    if (one.id !== ID.encodings) continue
-    for (const encoding of within(bytes, one)) for (const part of within(bytes, encoding)) {
-      if (part.id === ID.encryption) track.isEncrypted = true
-      if (part.id !== ID.compression) continue
-      track.isZipped = true
-      for (const detail of within(bytes, part)) {
-        // 3 stands for leaving out what every block starts with.
-        if (detail.id === ID.algorithm && number(bytes, detail) === 3) track.isZipped = false
-        if (detail.id === ID.settings) track.prefix = bytes.slice(detail.start, detail.start + detail.size)
-      }
-    }
+    if (one.id === ID.setup) track.setup = copy(bytes, one)
   }
   return track
 }

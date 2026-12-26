@@ -20,7 +20,7 @@ const madeCodec = () => { const picture = videoOf(playback.source.value ?? undef
 async function decoder(): Promise<string | null> {
   const { video } = engine, picture = videoOf(playback.source.value ?? undefined), isMade = playback.method.value === 'Transcode', codec = typeOf(madeCodec(), isMade ? 8 : picture?.BitDepth ?? 8)
   if (!codec || !video.videoWidth) return null
-  const isFile = playback.method.value === 'DirectPlay' || abilities().playsHls
+  const isFile = !engine.isFilm && (playback.method.value === 'DirectPlay' || abilities().playsHls)
   const found = await navigator.mediaCapabilities?.decodingInfo({
     type: isFile ? 'file' : 'media-source',
     video: { contentType: `video/${codec.startsWith('vp') ? 'webm' : 'mp4'}; codecs="${codec}"`, width: video.videoWidth, height: video.videoHeight, bitrate: playback.source.value?.Bitrate ?? 8e6, framerate: picture?.RealFrameRate ?? picture?.AverageFrameRate ?? 24 },
