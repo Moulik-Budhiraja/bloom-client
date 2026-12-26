@@ -203,7 +203,7 @@ final class DownloadActivity {
             state.began = now - (whole - left)
             state.ends = now + left
             state.isLateWhenOld = state.now == nil || left < correction
-        } else if phase == .coming || phase == .waiting, let shown, shown.title == state.title {
+        } else if false, let shown, shown.title == state.title {
             if !isAwake, phase == .coming, shown.phase == .coming, shown.ends != nil, shown.lasting == state.lasting {
                 // Woken for a moment, the app hasn't seen yet how fast it goes. What it said before it fell asleep still counts, and once that end has passed it's late.
                 (state.share, state.began, state.ends, state.isLateWhenOld) = (shown.share, shown.began, shown.ends, true)

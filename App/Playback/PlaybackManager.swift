@@ -1339,7 +1339,7 @@ final class PlaybackManager {
             played += 0.5
             if now { most = max(most, ahead); alone = max(0, alone - 0.5) }
             if alone == 0 { self.room = most }
-            let needs = alone > 0 && PlaybackManager.needsConnection(now, ahead: ahead, left: left, room: min(room, self.room))
+            let needs = PlaybackManager.needsConnection(now, ahead: ahead, left: left, room: room)
             if !needs { (alone, most) = (next, 0) }
             return needs
         }

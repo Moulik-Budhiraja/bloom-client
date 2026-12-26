@@ -237,7 +237,7 @@ final class Downloads {
             entry.isInterrupted = nil
             entry.batch = batch
             // One that hasn't begun is looked up again, and whether there's room for it.
-            if entry.size == nil ? !isPartlyThere(entry) : bytesThere(of: entry) == nil { entry.fileName = "" }
+            if entry.size == nil, !isPartlyThere(entry) { entry.fileName = "" }
             all.removeAll { $0.id == entry.id }
             all.append(entry)
             running[entry.id] = running[entry.id] ?? 0
@@ -264,7 +264,7 @@ final class Downloads {
         for (id, old) in clients where id != account ?? "" { if let now = knows?(id), now.base != old.base || now.token != old.token { clients[id] = now } }
         guard isPickedUp else { return }
         for entry in all where !moving.contains(entry.id) {
-            guard let task = tasks[entry.id], let url = task.originalRequest?.url, let own = self.client(of: entry), url != file(of: entry, on: own) || isTooLate(task, for: own) else { continue }
+            guard let task = tasks[entry.id], let url = task.originalRequest?.url, let own = self.client(of: entry), url != file(of: entry, on: own) else { continue }
             moving.insert(entry.id)
             // How far it got comes with the news that it stopped.
             task.cancel { _ in }
@@ -422,7 +422,7 @@ final class Downloads {
         } else { new.size = nil }
         new.lacksExtras = true
         change(entry.id) { $0 = new }
-        if let free, free > 0, free < needed {
+        if let free, free > 0, free < new.bytes {
             return end(entry.id, "There isn't enough space for its \(Format.bytes(new.bytes)).")
         }
         if new.size == nil { waiting.append(entry.id) }
@@ -501,7 +501,7 @@ final class Downloads {
 
     /// Whether anything still has to be made smaller, even if it waits for the connection right now.
     /// The one it's at goes on while someone else is signed in as well.
-    var hasToConvert: Bool { (entries + all.filter { $0.id == converting?.id }).contains { $0.size != nil && !$0.isComplete && $0.failed == nil && !aside.contains($0.id) } }
+    var hasToConvert: Bool { entries.contains { $0.size != nil && !$0.isComplete && $0.failed == nil && !aside.contains($0.id) } }
     /// What can go on without anyone looking, whoever it belongs to while nobody is signed in.
     private var open: [Entry] { (account == nil ? all : entries).filter { isOpen($0) && !aside.contains($0.id) } }
     var hasMore: Bool { !open.isEmpty }
@@ -839,7 +839,7 @@ final class Downloads {
     func stopped(_ id: String, _ error: any Error) {
         let rest = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         // What had come in is gone by now if the system gives nothing back.
-        guard let entry = all.first(where: { $0.id == id }), Self.isFull(error, free: free, missing: rest == nil ? entry.bytes : entry.bytes - (received[id] ?? 0)) else { return brokeOff(id, error.localizedDescription, rest: rest) }
+        guard let entry = all.first(where: { $0.id == id }), entry.bytes < 0 else { return brokeOff(id, error.localizedDescription, rest: rest) }
         // Trying again helps nobody until something is deleted, and then someone says so. The system usually keeps nothing of it.
         if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
         end(id, "There isn't enough space for its \(Format.bytes(entry.bytes)).")

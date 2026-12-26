@@ -154,6 +154,7 @@ final class PictureLine: @unchecked Sendable {
                 let made = try shrunk(picture)
                 lock.lock()
                 ready[number] = made
+                lost = 0
                 lock.broadcast()
                 _ = encodeNext()
                 lock.unlock()
