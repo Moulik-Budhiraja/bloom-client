@@ -167,7 +167,7 @@ import XCTest
         try await settle()
         model.open(.nowPlaying)
         try await settle()
-        let finger = Finger(on: try XCTUnwrap(controller.view.gestureRecognizers?.compactMap { $0 as? PullRecognizer }.first), controller, "pull")
+        let finger = Finger(on: try XCTUnwrap(controller.view.gestureRecognizers?.compactMap { $0 as? PullRecognizer }.first), controller, "pull:")
         finger.pull(0, 60)
         try await settle()
         check("let go of early")
