@@ -24,7 +24,7 @@ final class PictureLine: @unchecked Sendable {
     private var order: [(time: Int64, number: Int)] = []
     /// The ones the decoder has, and the ones that are ready for the encoder.
     private var given = Set<Int>(), ready: [Int: CVPixelBuffer] = [:]
-    private var working = 0, count = 0, bad = 0
+    private var working = 0, count = 0, lost = 0
     private var problem: FilmError?
     private var isEncoding = false
 
@@ -139,11 +139,11 @@ final class PictureLine: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             guard given.remove(number) != nil else { return }
-            // The one before it stays on for longer, as in every player. A film that has nothing else isn't one for the hardware.
+            // The one before it stays on for longer, as in every player. With more than a few, mpv goes on, which gets something out of damaged ones too.
             order.removeAll { $0.number == number }
             working -= 1
-            bad += 1
-            if bad > 48, problem == nil { problem = .unsupported("The decoder can't read it.") }
+            lost += 1
+            if lost > 48, problem == nil { problem = .damaged }
             // The one that's shown after it can have been waiting for it.
             _ = encodeNext()
             lock.broadcast()
@@ -154,7 +154,6 @@ final class PictureLine: @unchecked Sendable {
                 let made = try shrunk(picture)
                 lock.lock()
                 ready[number] = made
-                bad = 0
                 lock.broadcast()
                 _ = encodeNext()
                 lock.unlock()

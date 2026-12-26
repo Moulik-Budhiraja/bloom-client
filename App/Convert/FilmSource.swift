@@ -4,6 +4,8 @@ import Foundation
 enum FilmError: Error, Equatable {
     /// It's nothing the video hardware is given here. mpv converts those.
     case unsupported(String)
+    /// The same, but it only shows in the middle: the video hardware can't read too many of its pictures.
+    case damaged
     case connection(String)
     /// The system gave the video hardware to someone else, which happens to an app that leaves the screen.
     case takenAway
