@@ -50,8 +50,8 @@ struct Conversion: Equatable, Sendable {
     let isSurround: Bool
     /// What the picture is called when it keeps its own size, such as a DVD's 576p.
     private let own: String?
-    /// An MPEG transport or program stream can land between key frames when seeking by time.
-    private let seeksByTime: Bool
+    /// MPEG transport and program streams can change resolution and seek between key frames.
+    private let isMPEGStream: Bool
 
     /// Nothing when it can't be done, or wouldn't save anything worth the wait. `keepsHDR` is for the ones made when every size had it.
     init?(_ size: DownloadSize, of source: MediaSource, keepsHDR: Bool = false) {
@@ -62,7 +62,7 @@ struct Conversion: Equatable, Sendable {
         // A picture that's a little smaller than a size still counts as one of that size. The one below has to fit it comfortably.
         if scale == 1, let smaller = size.next, wide <= smaller.box.width * 21 / 20, high <= smaller.box.height * 21 / 20 { return nil }
         self.size = size
-        seeksByTime = [".ts", ".m2ts", ".mts", ".m2t", ".mpegts", ".mpeg", ".mpg", ".vob", ".vro"].contains(source.fileExtension.lowercased())
+        isMPEGStream = [".ts", ".m2ts", ".mts", ".m2t", ".mpegts", ".mpeg", ".mpg", ".vob", ".vro"].contains(source.fileExtension.lowercased())
         isScaled = scale < 0.97
         width = isScaled ? Int((Double(wide) * scale / 2).rounded()) * 2 : wide
         height = isScaled ? Int((Double(high) * scale / 2).rounded()) * 2 : high
@@ -98,7 +98,10 @@ struct Conversion: Equatable, Sendable {
         if dropped != nil, let table {
             filters += [scale + ":in_color_matrix=bt2020:out_range=pc", "format=gbrp10", "lut3d='\(table.path)'"]
             filters.append("scale=in_primaries=bt709:in_transfer=bt709:out_primaries=bt709:out_transfer=bt709:out_color_matrix=bt709:out_range=tv")
-        } else if isScaled { filters.append(scale) }
+        } else if isScaled || isMPEGStream {
+            // The encoder needs one size throughout, even when a recording starts at the chosen size.
+            filters.append(scale)
+        }
         filters.append("format=\(isDeep ? "p010" : "nv12")")
         var video = "b=\(videoBits),g=\(keyDistance),bf=0,allow_sw=1"
         if isDeep { video += ",profile=main10" }
@@ -113,7 +116,7 @@ struct Conversion: Equatable, Sendable {
         ]
         // Decode from an earlier key frame, but only write from the cut. Otherwise both tracks
         // can skip ahead to the next key frame in the original.
-        if start > 0, seeksByTime { options["hr-seek-demuxer-offset"] = "15" }
+        if start > 0, isMPEGStream { options["hr-seek-demuxer-offset"] = "15" }
         return options
     }
 

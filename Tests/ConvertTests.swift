@@ -82,6 +82,20 @@ final class ConvertTests: XCTestCase {
         XCTAssertNil(new.kept?.video?.rangeLabel)
     }
 
+    func testARecordingKeepsOnePictureSizeThroughout() throws {
+        var film = source(1920, 1080, gigabytes: 30)
+        for container in ["ts", "M2TS", "ts,mpegts", "mpg", "vob", "mp4", "mkv"] {
+            film.container = container
+            let conversion = try XCTUnwrap(Conversion(.fhd, of: film))
+            XCTAssertFalse(conversion.isScaled)
+            for start in [0.0, 8.0] {
+                let filters = try XCTUnwrap(conversion.options(track: 2, from: start)["vf"])
+                XCTAssertEqual(filters.contains("scale=1920:1080:"), !["mp4", "mkv"].contains(container), container)
+                XCTAssertNil(conversion.soundOptions(from: start, origin: 0)["vf"])
+            }
+        }
+    }
+
     func testResumingATransportStreamReadsBeforeTheCut() throws {
         var film = source(1920, 1080, gigabytes: 30)
         let reference = try XCTUnwrap(Conversion(.hd, of: film)).options(track: 2, from: 8)
