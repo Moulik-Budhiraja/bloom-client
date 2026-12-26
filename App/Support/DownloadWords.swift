@@ -27,14 +27,14 @@ extension Downloads.Overview {
 
     /// How it's going at this moment.
     var progress: String {
-        if waits == .server { return DownloadWords.forServer }
+        if waits == .server || isDelayed { return DownloadWords.forServer }
         if let standing { return standing }
         guard hasBegun else { return DownloadWords.waiting }
         return words([count > 1 || bytes == 0 ? amount : DownloadWords.share(share, of: bytes, isAbout: isAbout), speed.map(Format.speed)])
     }
 
     /// The same with the time that's left, for where that has no place of its own.
-    var summary: String { standing ?? (hasBegun ? words([amount, speed.map(Format.speed), left.map(Format.left)]) : DownloadWords.waiting) }
+    var summary: String { standing ?? (isDelayed ? DownloadWords.forServer : hasBegun ? words([amount, speed.map(Format.speed), left.map(Format.left)]) : DownloadWords.waiting) }
 
     /// What it is, which is as true in an hour as it is now.
     var contents: String {
