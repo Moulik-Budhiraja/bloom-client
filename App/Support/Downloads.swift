@@ -61,6 +61,8 @@ final class Downloads {
     /// The ones that are on their way.
     private var coming = Set<String>()
     @ObservationIgnored private var tasks: [String: URLSessionDownloadTask] = [:]
+    /// The ones among them that were partly there.
+    @ObservationIgnored private var resumed = Set<String>()
     /// The ones that stop where they are, to go on over another address of the server.
     @ObservationIgnored private var moving = Set<String>()
     @ObservationIgnored private var waiting: [String] = []
@@ -168,6 +170,7 @@ final class Downloads {
                     self.change(id) { $0.failed = nil; $0.isInterrupted = nil }
                     self.running[id] = self.running[id] ?? 0
                     self.tasks[id] = task
+                    self.resumed.insert(id)
                     // The app may have ended while a film needed the connection.
                     if !self.isHeld { task.resume() }
                     if task.countOfBytesReceived > 0 { self.received(id, task.countOfBytesReceived, of: task.countOfBytesExpectedToReceive) }
@@ -352,6 +355,15 @@ final class Downloads {
         }
     }
 
+    /// The room for everything that's still to come. How much is missing of one that was begun earlier is only known once more of it comes in.
+    private var needed: Int64 {
+        all.filter { isOpen($0) && !$0.fileName.isEmpty }.reduce(0) { sum, entry in
+            if let received = received[entry.id] { return sum + max(0, entry.bytes - received) }
+            let hasBegun = tasks[entry.id] != nil ? resumed.contains(entry.id) : isPartlyThere(entry) || FileManager.default.fileExists(atPath: folder.appending(path: entry.fileName).path)
+            return hasBegun ? sum : sum + entry.bytes
+        }
+    }
+
     private func needsLookUp(_ entry: Entry) -> Bool { entry.fileName.isEmpty && entry.failed == nil && !entry.isComplete && retries[entry.id] == nil }
 
     /// Gets what belongs beside them, one after the other.
@@ -399,7 +411,7 @@ final class Downloads {
         } else { new.size = nil }
         new.lacksExtras = true
         change(entry.id) { $0 = new }
-        if let free, free > 0, free < new.bytes {
+        if let free, free > 0, free < needed {
             return end(entry.id, "There isn't enough space for its \(Format.bytes(new.bytes)).")
         }
         if new.size == nil { waiting.append(entry.id) }
@@ -664,8 +676,12 @@ final class Downloads {
                     continue
                 }
                 try? FileManager.default.removeItem(at: rest(of: entry))
+                resumed.insert(id)
                 task = session.downloadTask(withResumeData: Self.moved(data, to: file(of: entry, on: own), as: own.authorization))
-            } else { task = session.downloadTask(with: own.request("GET", "/Items/\(entry.item.id)/Download")) }
+            } else {
+                resumed.remove(id)
+                task = session.downloadTask(with: own.request("GET", "/Items/\(entry.item.id)/Download"))
+            }
             task.taskDescription = id
             if wait > 0 { task.earliestBeginDate = .now + wait }
             tasks[id] = task
@@ -813,21 +829,23 @@ final class Downloads {
     /// The system gave up on one.
     func stopped(_ id: String, _ error: any Error) {
         let rest = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-        guard let entry = all.first(where: { $0.id == id }), Self.isFull(error, free: free, missing: entry.bytes - (received[id] ?? 0)) else { return brokeOff(id, error.localizedDescription, rest: rest) }
+        // What had come in is gone by now if the system gives nothing back.
+        guard let entry = all.first(where: { $0.id == id }), Self.isFull(error, free: free, missing: rest == nil ? entry.bytes : entry.bytes - (received[id] ?? 0)) else { return brokeOff(id, error.localizedDescription, rest: rest) }
         // Trying again helps nobody until something is deleted, and then someone says so. The system usually keeps nothing of it.
         if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
         end(id, "There isn't enough space for its \(Format.bytes(entry.bytes)).")
     }
 
     /// Whether there's no room left on the device. The system says so itself, or only that it can't write.
-    nonisolated static func isFull(_ error: any Error, free: Int64?, missing: Int64) -> Bool {
+    /// - Parameter free: Only asked when it matters, because the answer can take a second.
+    nonisolated static func isFull(_ error: any Error, free: @autoclosure () -> Int64?, missing: Int64) -> Bool {
         let error = error as NSError
         switch (error.domain, error.code) {
         case (NSPOSIXErrorDomain, Int(ENOSPC)), (NSCocoaErrorDomain, CocoaError.fileWriteOutOfSpace.rawValue): return true
-        case (NSURLErrorDomain, URLError.cannotWriteToFile.rawValue), (NSURLErrorDomain, URLError.cannotCreateFile.rawValue): if let free, free < missing { return true }
+        case (NSURLErrorDomain, URLError.cannotWriteToFile.rawValue), (NSURLErrorDomain, URLError.cannotCreateFile.rawValue): if let free = free(), free < missing { return true }
         default: break
         }
-        return error.underlyingErrors.contains { isFull($0, free: free, missing: missing) }
+        return error.underlyingErrors.contains { isFull($0, free: free(), missing: missing) }
     }
 
     /// How many seconds the system waits before it tries again. A server that starts again takes about as long.
