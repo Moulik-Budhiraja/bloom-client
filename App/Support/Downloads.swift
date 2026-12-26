@@ -470,7 +470,8 @@ final class Downloads {
     }
 
     /// Whether anything still has to be made smaller, even if it waits for the connection right now.
-    var hasToConvert: Bool { entries.contains { $0.size != nil && !$0.isComplete && $0.failed == nil && !aside.contains($0.id) } }
+    /// The one it's at goes on while someone else is signed in as well.
+    var hasToConvert: Bool { (entries + all.filter { $0.id == converting?.id }).contains { $0.size != nil && !$0.isComplete && $0.failed == nil && !aside.contains($0.id) } }
     /// What can go on without anyone looking, whoever it belongs to while nobody is signed in.
     private var open: [Entry] { (account == nil ? all : entries).filter { isOpen($0) && !aside.contains($0.id) } }
     var hasMore: Bool { !open.isEmpty }

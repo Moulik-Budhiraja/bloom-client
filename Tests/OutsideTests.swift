@@ -31,9 +31,10 @@ final class OutsideTests: XCTestCase {
     private func makeServer() throws -> FakeServer {
         try FakeServer { [isBroken] request in
             if request.path.contains("/other/stream") { return .status(503) }
+            if request.path.contains("/slow/stream") { return .after(60, .status(503)) }
             if request.path.contains("/stream") { return isBroken.isSet ? .data(Data(repeating: 1, count: 300_000)) : .status(503) }
             if request.path.contains("/Images/") { return .status(404) }
-            let id = request.path.hasSuffix("other") ? "other" : "film"
+            let id = ["other", "slow"].first(where: request.path.hasSuffix) ?? "film"
             return .json(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie","RunTimeTicks":400000000,"MediaSources":[{"Id":"\#(id)","Container":"mkv","Size":900000000,"RunTimeTicks":400000000,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":1280,"Height":720,"AverageFrameRate":24}]}]}"#)
         }
     }
@@ -73,6 +74,25 @@ final class OutsideTests: XCTestCase {
         downloads.remove(item: "film")
         XCTAssertEqual(permission.ended, true)
         XCTAssertFalse(outside.isAllowed)
+    }
+
+    /// Someone else signs in while a video is being made smaller. It goes on, but the permission for it was gone.
+    func testSomeoneElseSignsInMeanwhile() async throws {
+        let (downloads, outside, system) = try await start(["slow"]), permission = Permission()
+        try XCTUnwrap(system.given)(permission)
+        let isAtIt = await eventually { [server] in server?.requests.contains { $0.path.contains("/slow/stream") } == true }
+        XCTAssertTrue(isAtIt)
+        downloads.account = "two"
+        outside.update()
+        XCTAssertNil(permission.ended)
+        leave(outside)
+        XCTAssertTrue(downloads.pauses.isEmpty)
+        try await Task.sleep(for: .seconds(0.3))
+        XCTAssertNil(permission.ended)
+        XCTAssertEqual(permission.titles.last, "slow")
+        downloads.account = "one"
+        downloads.remove(item: "slow")
+        XCTAssertEqual(permission.ended, true)
     }
 
     func testTheSystemTakesItBack() async throws {
