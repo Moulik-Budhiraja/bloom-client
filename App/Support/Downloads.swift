@@ -789,7 +789,9 @@ final class Downloads {
         paces[id] = nil
         guard let entry = all.first(where: { $0.id == id }), !entry.isComplete else { return startNext() }
         if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
-        if isMoving { waiting.insert(id, at: 0); return startNext(ready: id) }
+        // While a film needs the connection they all wait here, in the order they were in.
+        let place = isHeld ? all.map(\.id) : [], own = place.firstIndex(of: id) ?? 0
+        if isMoving { waiting.insert(id, at: isHeld ? waiting.firstIndex { (place.firstIndex(of: $0) ?? 0) > own } ?? waiting.count : 0); return startNext(ready: id) }
         let tried = attempts[id] ?? 0
         switch Self.next(tried: tried, isAway: isAway || isAsleep, isTakenAway: isTakenAway, waits: waits) {
         case .ends: end(id, reason, isInterrupted: true)
