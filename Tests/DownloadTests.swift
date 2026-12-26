@@ -204,6 +204,21 @@ final class DownloadTests: XCTestCase {
         }
     }
 
+    func testAnOriginalWithNoAdvertisedLength() async throws {
+        let body = Data(repeating: 7, count: 5000)
+        let server = try FakeServer { request in
+            if request.path.hasSuffix("/Download") { return .unmeasured(body) }
+            return .json(#"{"Id":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv"}]}"#)
+        }
+        let downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        downloads.add([Item(id: "e1")], client: client(server, "11111111"))
+        let done = await ready(downloads, ["e1"])
+        XCTAssertTrue(done)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e1"))), body)
+        XCTAssertEqual(downloads.entries.first?.bytes, Int64(body.count))
+    }
+
     /// Even a successful response may contain just the beginning or the end of the film.
     func testPartOfAFileIsNotReadyToWatch() async throws {
         let body = Data((0 ..< 5000).map { UInt8(truncatingIfNeeded: $0) })
@@ -216,11 +231,12 @@ final class DownloadTests: XCTestCase {
             }
             let downloads = Downloads(folder: folder.appending(path: "\(part.lowerBound)"))
             let client = client(server, "11111111")
-            downloads.waits = []
+            downloads.waits = [0.05, 0.05]
             downloads.account = "one"
             downloads.add([Item(id: "e1")], client: client)
-            let ended = await eventually { downloads.entries.first?.failed != nil || downloads.entries.first?.isComplete == true }
+            let ended = await eventually { downloads.entries.first?.failed != nil || downloads.entries.first?.isComplete == true || server.requests(to: "/Items/e1/Download").count > 1 }
             XCTAssertTrue(ended)
+            XCTAssertEqual(server.requests(to: "/Items/e1/Download").count, 1, "Each partial reply would reset the retry count")
             XCTAssertNil(downloads.file(for: "e1"))
             let entry = try XCTUnwrap(downloads.entries.first)
             XCTAssertEqual(entry.isInterrupted, true)
