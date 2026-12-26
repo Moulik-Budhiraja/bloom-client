@@ -895,6 +895,8 @@ final class Requests {
         // What was collected before can do for now, such as after connecting again.
         if rows.isEmpty { recommend() }
         await refresh(all: true)
+        // Seerr was found again meanwhile, or someone else signed in. That has it start over.
+        guard self.client === client else { return }
         if knowsLibrary { await recommender.gather(client) } else if Task.isCancelled { return }
         guard self.client === client else { return }
         if rows.isEmpty {
