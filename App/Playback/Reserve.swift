@@ -731,10 +731,17 @@ final class Reserve: @unchecked Sendable {
             }
             // Bytes of two different files don't belong in one.
             // Another address can leave one of the two out, or mark it as weak.
-            var new: [String: String] = [:]
-            for name in ["Last-Modified", "ETag"] { new[name] = http.value(forHTTPHeaderField: name).map { $0.hasPrefix("W/") ? String($0.dropFirst(2)) : $0 } }
-            if let name = ["Last-Modified", "ETag"].first(where: { stamps[$0] != nil && new[$0] != nil }), stamps[name] != new[name] { trouble = .changed; gate.broadcast(); return false }
-            stamps.merge(new) { known, _ in known }
+            var updated = stamps
+            for name in ["Last-Modified", "ETag"] {
+                guard let header = http.value(forHTTPHeaderField: name) else { continue }
+                let value = name == "ETag" && header.hasPrefix("W/") ? String(header.dropFirst(2)) : header
+                if let known = stamps[name] {
+                    guard known == value else { trouble = .changed; gate.broadcast(); return false }
+                } else {
+                    updated[name] = value
+                }
+            }
+            stamps = updated
             let now = Self.now
             // Nothing came in while this was on its way, which says nothing about the speed.
             if !jobs.contains(where: { $0.responseEnd != nil && !$0.rest.isEmpty }) { lastByte = now }

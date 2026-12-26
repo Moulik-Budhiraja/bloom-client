@@ -1279,6 +1279,35 @@ final class ReserveTests: XCTestCase {
         XCTAssertEqual(answer, .refused(404))
     }
 
+    @MainActor func testEitherTheTagOrTheDateCanRevealAReplacement() async throws {
+        let film = Self.film
+        for changed in [FakeServer.Reply.part(film, tag: "\"two\""),
+                        .part(film, stamp: "Fri, 25 Dec 2026 10:00:00 GMT", tag: "\"one\"")] {
+            let mood = Mood { _ in .part(film, tag: "\"one\"") }
+            let (reserve, _) = try start(mood, reach: .start, lanes: 1)
+            let reader = reserve.reader(for: .film)
+            _ = try await read(reader, 0 ..< 50_000)
+            mood.set { _ in changed }
+            let error = await trouble { _ = try await read(reader, 12_000_000 ..< 12_100_000) }
+            XCTAssertEqual(error, .changed)
+            XCTAssertTrue(reserve.isBroken)
+        }
+    }
+
+    @MainActor func testAnOmittedTagIsStillCheckedWhenItReturns() async throws {
+        let film = Self.film, mood = Mood { _ in .part(film, tag: "\"one\"") }
+        let (reserve, _) = try start(mood, reach: .start, lanes: 1)
+        let reader = reserve.reader(for: .film)
+        _ = try await read(reader, 0 ..< 50_000)
+        mood.set { _ in .part(film, stamp: nil, tag: "W/\"one\"") }
+        _ = try await read(reader, 20_000_000 ..< 20_050_000)
+        mood.set { _ in .part(film) }
+        _ = try await read(reader, 16_000_000 ..< 16_050_000)
+        mood.set { _ in .part(film, tag: "\"two\"") }
+        let error = await trouble { _ = try await read(reader, 12_000_000 ..< 12_100_000) }
+        XCTAssertEqual(error, .changed)
+    }
+
     @MainActor func testOnlyThePartNamedByTheServerIsKept() async throws {
         let film = Self.film
         for reply in [FakeServer.Reply.refusal(206, "Unknown part"),

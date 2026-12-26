@@ -47,7 +47,7 @@ final class FakeServer: @unchecked Sendable {
         /// The same, but nothing more comes after so many bytes and the connection stays.
         case stuck(Data, after: Int)
         /// Just the part that was asked for, as Jellyfin sends a film. It can take a while, end before it should, or come in at so many bytes a second.
-        case part(Data, after: Double = 0, stamp: String = "Tue, 22 Dec 2026 10:00:00 GMT", only: Int? = nil, pace: Int? = nil)
+        case part(Data, after: Double = 0, stamp: String? = "Tue, 22 Dec 2026 10:00:00 GMT", tag: String? = nil, only: Int? = nil, pace: Int? = nil)
         /// A partial reply whose description can disagree with its contents.
         case partial(Data, contentRange: String)
     }
@@ -96,12 +96,12 @@ final class FakeServer: @unchecked Sendable {
             let reply = answer(request)
             var wait = 0.0
             switch reply {
-            case let .late(_, seconds), let .after(seconds, _), let .part(_, seconds, _, _, _): wait = seconds
+            case let .late(_, seconds), let .after(seconds, _), let .part(_, seconds, _, _, _, _): wait = seconds
             default: break
             }
             queue.asyncAfter(deadline: .now() + wait) {
                 let all = self.response(reply, range: header("range"))
-                if case let .part(_, _, _, _, pace?) = reply { return self.trickle(all, pace, connection) }
+                if case let .part(_, _, _, _, _, pace?) = reply { return self.trickle(all, pace, connection) }
                 if case let .held(file, limit, isOver) = reply {
                     return connection.send(content: all, completion: .contentProcessed { _ in self.drip(connection, file.dropFirst(limit), until: isOver) })
                 }
@@ -173,11 +173,13 @@ final class FakeServer: @unchecked Sendable {
             let end = min(data.count, (last ?? data.count - 1) + 1)
             let head = range == nil ? "200 OK" : "206 X", part = range == nil ? "" : "Content-Range: bytes \(start)-\(end - 1)/\(data.count)\r\n"
             return Data("HTTP/1.1 \(head)\r\nContent-Type: video/x-matroska\r\nContent-Length: \(end - start)\r\nLast-Modified: Tue, 22 Dec 2026 10:00:00 GMT\r\nETag: \"one\"\r\nConnection: close\r\nAccept-Ranges: bytes\r\n\(part)\r\n".utf8) + data[start ..< min(end, limit ?? end)]
-        case let .part(data, _, stamp, only, _):
+        case let .part(data, _, stamp, tag, only, _):
             let ends = (range ?? "").dropFirst(6).split(separator: "-", omittingEmptySubsequences: false).map { Int($0) }
             guard let start = ends.first ?? nil, start < data.count else { return make(range == nil ? 200 : 416, "video/mp4", range == nil ? data : Data()) }
             let end = min(data.count, ((ends.count > 1 ? ends[1] : nil) ?? data.count - 1) + 1)
-            return Data("HTTP/1.1 206 X\r\nContent-Type: video/mp4\r\nContent-Length: \(end - start)\r\nLast-Modified: \(stamp)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(end - 1)/\(data.count)\r\n\r\n".utf8)
+            let modified = stamp.map { "Last-Modified: \($0)\r\n" } ?? ""
+            let etag = tag.map { "ETag: \($0)\r\n" } ?? ""
+            return Data("HTTP/1.1 206 X\r\nContent-Type: video/mp4\r\nContent-Length: \(end - start)\r\n\(modified)\(etag)Connection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(end - 1)/\(data.count)\r\n\r\n".utf8)
                 + data[data.startIndex + start ..< data.startIndex + min(end, start + (only ?? end))]
         case let .data(data):
             guard let range, let start = Int(range.dropFirst(6).prefix { $0.isNumber }), start < data.count else { return make(200, "application/octet-stream", data, "Accept-Ranges: bytes\r\n") }
