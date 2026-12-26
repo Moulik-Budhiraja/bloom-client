@@ -50,9 +50,9 @@ function showOf(item) {
 }
 
 const PATIENCE = 3000
-/** Runs `work` once no card waits for its picture: what it asks for would get ahead of them. One that never comes doesn't hold it up for good. */
+/** Runs `work` once no card waits for its picture: what it asks for would get ahead of them. One that never comes doesn't hold it up for good. Once a video plays there's no need for it anymore. */
 function afterPictures(work) {
-  const from = Date.now(), look = () => { if (art.isLoading() && Date.now() - from < PATIENCE) stop = idle(look, 50); else work() }
+  const from = Date.now(), look = () => { if (app.player) return; if (art.isLoading() && Date.now() - from < PATIENCE) stop = idle(look, 50); else work() }
   let stop = idle(look, 0)
   return () => stop()
 }
@@ -77,8 +77,8 @@ export function pointedAt(item, next) {
     if (['Movie', 'Episode', 'Video'].includes(item.Type)) getReady(item)
     cancelReady = afterPictures(() => {
       // The pictures under the first screen come once it's known what they are.
-      getData(item).then((data) => { if (data) prefetchDetails(data) })
-      cancelReady = idle(() => { getData(next); getPictures(next) }, 500)
+      getData(item).then((data) => { if (data && !app.player) prefetchDetails(data) })
+      cancelReady = idle(() => { if (app.player) return; getData(next); getPictures(next) }, 500)
     })
   }, 180)
 }
