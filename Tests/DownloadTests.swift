@@ -320,6 +320,43 @@ final class DownloadTests: XCTestCase {
         for code in [URLError.networkConnectionLost, .timedOut, .cancelled] { XCTAssertFalse(isFull(NSURLErrorDomain, code.rawValue)) }
     }
 
+    /// A whole season waits in the system's line with the sign-in it was added with. After signing in again, each one was refused when its turn came.
+    func testWhatHasNotBegunUsesTheNewSignIn() async throws {
+        let body = Data((0 ..< 4_000_000).map { UInt8(truncatingIfNeeded: $0 / 7) })
+        let server = try FakeServer { request in
+            let id = request.path.contains("e1") ? "e1" : "e2"
+            guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie","MediaSources":[{"Id":"\#(id)","Container":"mkv","Size":4000000}]}"#) }
+            if id == "e1" { return .stuck(body, after: 1_500_000) }
+            return request.authorization?.contains("\"new\"") == true ? .file(body, breaksAt: nil) : .after(60, .status(401))
+        }
+        let downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        downloads.add([Item(id: "e1"), Item(id: "e2")], client: client(server, "11111111"))
+        let hasBegun = await eventually { (downloads.progress(for: "e1") ?? 0) > 0 && server.requests(to: "/Items/e2/Download").count == 1 }
+        XCTAssertTrue(hasBegun)
+        // The same sign-in at the same address changes nothing.
+        downloads.connect(client(server, "11111111"))
+        try await Task.sleep(for: .seconds(0.3))
+        XCTAssertEqual(server.requests(to: "/Items/e2/Download").count, 1)
+        downloads.connect(JellyfinClient(base: server.url, token: "new", userID: "11111111", version: "12.4.0"))
+        let done = await ready(downloads, ["e2"])
+        XCTAssertTrue(done, downloads.entries.last?.failed ?? "")
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e2"))), body)
+        XCTAssertEqual(server.requests(to: "/Items/e1/Download").count, 1, "what's coming in keeps coming")
+        downloads.remove(item: "e1")
+    }
+
+    /// What a download asked with first decides whether it has to be moved to a new address or sign-in. One that was moved must not be moved again.
+    func testWhatGoesOnHasTheNewSignIn() async throws {
+        let body = Data(count: 4_000_000), server = try FakeServer { _ in .file(body, breaksAt: 1_500_000) }, other = JellyfinClient(base: URL(string: "http://elsewhere:8096/jellyfin")!, token: "new", userID: "11111111", version: "12.4.0")
+        var rest: Data?
+        do { _ = try await URLSession.shared.download(for: client(server, "11111111").request("GET", "/Items/e1/Download")) } catch { rest = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data }
+        let url = other.url("/Items/e1/Download"), task = try URLSession.shared.downloadTask(withResumeData: Downloads.moved(XCTUnwrap(rest), to: url, as: other.authorization))
+        XCTAssertEqual(task.originalRequest?.url, url)
+        XCTAssertEqual(task.originalRequest?.value(forHTTPHeaderField: "X-Emby-Authorization"), other.authorization)
+        task.cancel()
+    }
+
     /// The server was ready a while ago, but the original had to wait for a film, or for its turn. By now it can be gone again.
     func testTheServerIsAskedWhenItsTurnComes() async throws {
         let body = Data((0 ..< 4_000_000).map { UInt8(truncatingIfNeeded: $0 / 7) }), isStarting = Flag(), wasBroken = Mutex(false)
