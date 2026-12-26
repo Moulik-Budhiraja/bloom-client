@@ -1,5 +1,5 @@
 // Pages made of lines, one of which has focus. Up and down go between lines, left and right along them.
-import { top } from './app.js'
+import { app, top } from './app.js'
 import { find, hashOf, load } from './art.js'
 import { reuse, soft } from './blur.js'
 import { arrive, decoded, move, together } from './motion.js'
@@ -169,11 +169,13 @@ function cardAt(line, i, old) {
   return old && old.size && line.sees(i) ? arrive(el) : el
 }
 const captionHeight = (hasText) => (hasText ? 202 : 88)
+/** The page on top is in sight, and so is the one that a menu is over. */
+const isInSight = (page) => page === top() || (top() instanceof Menu && page === app.pages[app.pages.length - 2])
 /** Whether a row of pictures is on the screen once its page has stopped moving. It starts `from` under the top of its line, or else it's the only one there and ends with it. */
 function isOnScreen(line, from) {
   const { page, size: { height } } = line
   if (!page) return true
-  if (page !== top() || !page.el.parentNode) return false
+  if (!isInSight(page) || !page.el.parentNode) return false
   const place = page.placeOf(line), y = place.top - page.y + (from == null ? place.height - captionHeight(line.hasText) - height : from)
   return y < 1080 && y + height > 0
 }
@@ -412,8 +414,9 @@ export class Page {
     if (at < 0) return
     this.places.clear()
     this.lines.splice(at, 1)
-    if (line.release) line.release()
+    // It goes first: giving up on its pictures lets others load, which looks at where the other lines are.
     line.el.remove()
+    if (line.release) line.release()
     if (this.at === at) { this.at = -1; this.focusFirst() } else if (this.at > at) this.at--
   }
   get line() { return this.lines[this.at] }
@@ -442,10 +445,12 @@ export class Page {
   }
   /** Nothing more is drawn or fetched for it. */
   rest() { clearTimeout(this.waking); for (const line of this.lines) if (line.release) line.release() }
-  /** Where a line is. Asking makes the TV lay out the page, so it's asked once. */
+  /** Where a line is. Asking makes the TV lay out the page, so it's asked once. Behind other pages or a video it's nowhere, and has no height. */
   placeOf(line) {
-    let place = this.places.get(line)
-    if (!place) this.places.set(line, place = { top: line.el.offsetTop, height: line.el.offsetHeight })
+    const known = this.places.get(line)
+    if (known) return known
+    const place = { top: line.el.offsetTop, height: line.el.offsetHeight }
+    if (place.height) this.places.set(line, place)
     return place
   }
   reveal() {
