@@ -4,9 +4,9 @@ import assert from 'node:assert/strict'
 import { pictures } from './setup.mjs'
 const { app, open, start, useAccount } = await import('../src/app.js')
 const art = await import('../src/art.js')
-const { LibraryPage } = await import('../src/pages.js')
+const { LibraryPage, SearchPage } = await import('../src/pages.js')
 const { TitlePage } = await import('../src/title.js')
-const { Page, Row } = await import('../src/ui.js')
+const { Menu, Page, Row } = await import('../src/ui.js')
 
 // The clock only goes on when a test says so.
 mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1e12 })
@@ -24,7 +24,7 @@ function server(count, type) {
   const waiting = [], kept = { asked: [], held: null, let: () => { kept.held = null; waiting.splice(0).forEach((go) => go()) } }
   globalThis.fetch = (url, { method } = {}) => new Promise((resolve) => {
     const path = url.replace('http://server', ''), from = +(path.match(/startIndex=(\d+)/) || [0, 0])[1], id = (path.match(/^\/Items\/(m\d+)\?/) || [])[1]
-    const value = path.startsWith('/Items?') ? { Items: Array.from({ length: Math.max(0, Math.min(100, count - from)) }, (x, i) => film(from + i, type)), TotalRecordCount: count } : id ? film(id.slice(1), type) : { Items: [] }
+    const value = path.startsWith('/Items?') ? { Items: Array.from({ length: Math.max(0, Math.min(100, count - from)) }, (x, i) => film(from + i, type)), TotalRecordCount: count } : id ? Object.assign(film(id.slice(1), type), { People: [{ Id: `cast${id}`, Name: 'Someone', Type: 'Actor', PrimaryImageTag: `p${run}` }] }) : { Items: [] }
     const go = () => resolve({ ok: true, text: async () => JSON.stringify(value) })
     kept.asked.push(path)
     if (kept.held && kept.held.test(path)) waiting.push(go); else go()
@@ -242,5 +242,105 @@ test('in a long list the next titles are asked for before a held button gets the
   await pass(20)
   for (let row = 0; row < 40; row++) { page.key('down'); await pass(20); assert.ok(page.grid.items[page.grid.at], `nothing at ${page.grid.at}`) }
   assert.deepEqual(kept.pages(), [0, 1, 2, 3])
+  await end()
+})
+
+/** Search as it opens, with the rows of a TV's page: one under the other, each where the ones above it leave it, and nowhere while the page is hidden. */
+async function searched(...found) {
+  clean()
+  const kept = server(0), answer = globalThis.fetch
+  kept.found = found
+  globalThis.fetch = (url, options) => {
+    const name = { Movie: 'Movies', Series: 'Shows' }[(url.match(/includeItemTypes=(\w+)&/) || [])[1]]
+    if (!/searchTerm=/.test(url) || !name) return answer(url, options)
+    return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify({ Items: kept.found.includes(name) ? Array.from({ length: 20 }, (x, i) => Object.assign(film(i), { Id: `${name}${i}` })) : [] }) })
+  }
+  const page = new SearchPage(), { insertBefore } = page.scroll, isHidden = () => document.documentElement.classList.contains('plays')
+  page.scroll.insertBefore = function (el, before) {
+    const rows = () => this.children.filter((x) => x.className === 'row')
+    if (el.className === 'row') Object.defineProperties(el, { offsetTop: { configurable: true, get: () => (isHidden() ? 0 : 290 + 571 * rows().indexOf(el)) }, offsetHeight: { configurable: true, get: () => (isHidden() ? 0 : 537) } })
+    return insertBefore.call(this, el, before)
+  }
+  page.input.el.focus = page.input.el.blur = () => {}
+  start(page)
+  await pass(100)
+  await page.find('a')
+  await pass(1000)
+  return { page, kept }
+}
+
+test('when a row goes, the ones under it are where they are then', async () => {
+  const { page, kept } = await searched('Movies', 'Shows')
+  // The first row's posters are on their way, and more than ten wait: the end of that row, and the one under it.
+  assert.deepEqual(loading().map(idOf), Array.from({ length: 10 }, (x, i) => `Movies${i}`))
+  assert.ok(page.rows.Shows.cards.size > 9)
+  kept.found = ['Shows']
+  await page.find('ab')
+  assert.equal(page.rows.Movies, undefined)
+  assert.ok(loading().filter((x) => /^Shows/.test(idOf(x))).length >= 7)
+  page.key('down')
+  assert.equal(page.line, page.rows.Shows)
+  // It's right under the field, so the page has no need to move.
+  assert.equal(page.y, 0)
+  await end()
+})
+
+test('a picture that\u2019s asked for while a film plays doesn\u2019t leave its row in the wrong place', async () => {
+  const { page } = await searched('Movies', 'Shows')
+  page.key('down')
+  await pass(20)
+  page.places.clear()
+  document.documentElement.classList.add('plays')
+  await comeAll()
+  document.documentElement.classList.remove('plays')
+  page.key('down')
+  assert.equal(page.line, page.rows.Shows)
+  assert.equal(page.y, 861 - 96)
+  await end()
+})
+
+test('behind a menu the posters on the screen still load first, and come out of their blur', async () => {
+  const { page } = await library(100)
+  pictures.length = 0
+  art.pause('held', true)
+  for (let i = 0; i < 10; i++) { page.key('down'); await pass(100) }
+  open(new Menu('Film 60', '', [['Open', () => {}]], () => {}))
+  art.pause('held', false)
+  await pass(60)
+  assert.deepEqual(loading().map(idOf), range(60, 70))
+  const [first] = loading()
+  come([first])
+  assert.ok(!first.classList.contains('now'))
+  await pass(500)
+  assert.ok(first.classList.contains('on') && !first.classList.contains('now'))
+  await end()
+})
+
+test('nothing more of a title is asked for once a film plays', async () => {
+  const { page, kept } = await library(100)
+  kept.asked.length = 0
+  await hold(page, 10)
+  await pass(100)
+  assert.equal(kept.asked.length, 2)
+  // OK plays it while its posters are still on their way.
+  app.player = {}
+  await comeAll()
+  await pass(4000)
+  assert.equal(kept.asked.length, 2)
+  app.player = null
+  // Or once they're there: then neither its cast nor the next title is needed.
+  await hold(page, 1)
+  kept.held = /Similar/
+  await comeAll()
+  await pass(200)
+  assert.deepEqual(kept.wholes(), ['m66'])
+  app.player = {}
+  const { length } = kept.asked
+  pictures.length = 0
+  kept.let()
+  await pass(1000)
+  assert.equal(kept.asked.length, length)
+  assert.deepEqual(pictures.map(idOf).filter((x) => /^cast/.test(x)), [])
+  app.player = null
   await end()
 })
