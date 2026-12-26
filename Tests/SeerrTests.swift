@@ -705,6 +705,35 @@ import XCTest
         XCTAssertEqual(model.notice?.text, "Movie quota exceeded.")
     }
 
+    /// The first word about the network comes a second after the start, and Seerr is found anew then.
+    /// Seerr where nobody hears about a title over the first connection, so that something is still under way there when it's found again, however long that takes.
+    private func silent(_ house: House) throws -> FakeServer {
+        try FakeServer { $0.path.hasPrefix("/api/v1/movie/") && $0.cookie?.contains("connect.sid=s1") == true ? .after(60, house.answer($0)) : house.answer($0) }
+    }
+
+    func testWhatAReconnectBreaksOffIsAskedAgain() async throws {
+        let house = House(), server = try silent(house), model = try signedIn(server), requests = model.requests
+        requests.use(model.client, account: model.accounts.current)
+        let isOn = await eventually { requests.isOn }
+        XCTAssertTrue(isOn)
+        await requests.refresh(now: true)
+        func asked(_ id: Int) -> String { #"{"results":[{"id":\#(id),"status":2,"type":"movie","media":{"tmdbId":\#(id),"mediaType":"movie","status":3}}]}"# }
+        house.set("requests/unavailable", asked(1))
+        house.set("requests/available", asked(2))
+        house.set("/api/v1/movie/1", #"{"id":1,"title":"One"}"#)
+        house.set("/api/v1/movie/2", #"{"id":2,"title":"Two"}"#)
+        async let list: Void = requests.refresh(all: true, now: true)
+        let isLooking = await eventually { !server.requests(to: "/api/v1/movie/2").isEmpty }
+        XCTAssertTrue(isLooking)
+        let before = requests.client
+        house.forgetSessions()
+        requests.use(model.client, account: model.accounts.current)
+        await list
+        XCTAssertFalse(requests.client === before)
+        XCTAssertEqual(requests.item(TitleID(isShow: false, id: 1))?.name, "One")
+        XCTAssertEqual(requests.item(TitleID(isShow: false, id: 2))?.name, "Two")
+    }
+
     func testWhatNobodyHereAskedForIsFollowedToo() async throws {
         let house = House(), (model, _) = try await connected(house), requests = model.requests, film = try XCTUnwrap(Item(title(1, "One")))
         func media(_ left: Int) -> String { #"{"results":[{"id":3,"tmdbId":1,"mediaType":"movie","status":3,"downloadStatus":[{"size":100,"sizeLeft":\#(left)}]}]}"# }
