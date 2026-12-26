@@ -903,8 +903,7 @@ final class ConvertTests: XCTestCase {
             XCTAssertEqual(whole, .finished)
             XCTAssertEqual(times.count, 336)
             // It broke off somewhere after nine seconds.
-            let made = try Data(contentsOf: job.file)
-            try made.prefix(made.count * 3 / 4).write(to: job.file)
+            try interrupt(job.file, after: 0.75)
             let place = try XCTUnwrap(try TransportFile.cut(job.file)), kept = try Data(contentsOf: job.file)
             XCTAssertGreaterThan(place, 7)
             for share in [0.3, 0.4, 0.5] {
@@ -942,8 +941,9 @@ final class ConvertTests: XCTestCase {
         try checkPictures(whole.file, seconds: 12)
         // One that broke off begins again.
         for usesHardware in [true, false] {
-            let job = try job(url, "\(usesHardware).ts", seconds: 12), all = try Data(contentsOf: whole.file)
-            try all.prefix(all.count * 2 / 3).write(to: job.file)
+            let job = try job(url, "\(usesHardware).ts", seconds: 12)
+            try FileManager.default.copyItem(at: whole.file, to: job.file)
+            try interrupt(job.file, after: 2.0 / 3)
             var starts: [Double] = []
             let end = await convert(job, usesHardware: usesHardware) { starts.append($0) }
             XCTAssertEqual(end, .finished, "\(usesHardware)")
@@ -1489,6 +1489,77 @@ final class ConvertTests: XCTestCase {
 
     private func client(_ server: FakeServer) -> JellyfinClient { JellyfinClient(base: server.url, token: "t", userID: "11111111", version: "12.4.0") }
 
+    /// Like closing the app partway through, leaving the source information on the file.
+    private func interrupt(_ url: URL, after share: Double) throws {
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        let size = try file.seekToEnd()
+        try file.truncate(atOffset: UInt64(Double(size) * share))
+    }
+
+    func testAChangedFilmCannotContinueAPartialCopy() async throws {
+        try needsAnEncoder()
+        let film = try await video(seconds: 8, keys: 48), changed = Flag()
+        let server = try FakeServer { _ in
+            if !changed.isSet { return .file(film, breaksAt: nil) }
+            return .raw("HTTP/1.1 206 X\r\nContent-Range: bytes 0-127/\(film.count)\r\nContent-Length: 128\r\nLast-Modified: Tue, 22 Dec 2026 10:00:00 GMT\r\nETag: \"two\"\r\nConnection: close\r\n\r\n" + String(repeating: "x", count: 128))
+        }
+        let first = try job(server.url.appending(path: "film.mp4"), "first.ts", seconds: 8)
+        let made = await convert(first)
+        XCTAssertEqual(made, .finished)
+        // An older version left a usable cut without recording which file it came from.
+        var old = first, bytes = try Data(contentsOf: first.file)
+        old.file = folder.appending(path: "old.ts")
+        guard bytes.count >= TransportFile.size * 4 else { return XCTFail("There is no partial copy") }
+        bytes[TransportFile.size * 4 - 1] ^= 1
+        try bytes.write(to: old.file)
+        XCTAssertGreaterThan(try XCTUnwrap(TransportFile.cut(old.file)), 0)
+        var oldStarts: [Double] = []
+        let restarted = await convert(old) { oldStarts.append($0) }
+        XCTAssertEqual(restarted, .finished)
+        XCTAssertEqual(oldStarts.first, 0)
+        try checkPictures(old.file, seconds: 8)
+
+        let place = try XCTUnwrap(TransportFile.cut(first.file))
+        XCTAssertGreaterThan(place, 0)
+        // A new converter after relaunch can still resume the same film.
+        var same = first, starts: [Double] = []
+        same.file = folder.appending(path: "same.ts")
+        try FileManager.default.copyItem(at: first.file, to: same.file)
+        let resumed = await convert(same) { starts.append($0) }
+        XCTAssertEqual(resumed, .finished)
+        XCTAssertEqual(starts.first, place)
+        try checkPictures(same.file, seconds: 8)
+
+        changed.isSet = true
+        for hardware in [true, false] {
+            var copy = first
+            copy.file = folder.appending(path: "changed-\(hardware).ts")
+            try FileManager.default.copyItem(at: first.file, to: copy.file)
+            let end = await convert(copy, usesHardware: hardware)
+            XCTAssertEqual(end, .changed)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: copy.file.path))
+        }
+    }
+
+    func testChangingDecodersCannotChangeTheFilm() async throws {
+        // The first reader doesn't recognise this film. The second gets a different one, of the very same length.
+        for whole in [false, true] {
+            let first = Flag()
+            let server = try FakeServer { _ in
+                let again = first.isSet
+                first.isSet = true
+                let head = again && whole ? "200 OK" : "206 X\r\nContent-Range: bytes 0-127/128"
+                return .raw("HTTP/1.1 \(head)\r\nContent-Length: 128\r\nETag: \"\(again ? "two" : "one")\"\r\nConnection: close\r\n\r\n" + String(repeating: "x", count: 128))
+            }
+            let job = try job(server.url.appending(path: "film.mp4"), "fallback-\(whole).ts", seconds: 8)
+            let end = await convert(job)
+            XCTAssertEqual(end, .changed)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: job.file.path))
+            XCTAssertEqual(server.requests.count, whole ? 3 : 2)
+        }
+    }
+
     func testASmallerCopyGoesOnFromWhereItBrokeOff() async throws {
         try needsAnEncoder()
         let server = try server(try await video(seconds: 40), seconds: 40), downloads = Downloads(folder: folder.appending(path: "downloads"))
@@ -1510,7 +1581,9 @@ final class ConvertTests: XCTestCase {
         let copy = folder.appending(path: "copy.ts"), item = entry.item, source = try XCTUnwrap(entry.source), conversion = try XCTUnwrap(entry.conversion)
         let job = Converter.Job(url: server.url.appending(path: "Videos/film/stream.mp4"), conversion: conversion, track: conversion.track(in: source), file: copy, seconds: item.runtime)
         for share in [0.31, 0.77] {
-            try Data(contentsOf: file).prefix(Int(Double(entry.bytes) * share)).write(to: copy)
+            if FileManager.default.fileExists(atPath: copy.path) { try FileManager.default.removeItem(at: copy) }
+            try FileManager.default.copyItem(at: file, to: copy)
+            try interrupt(copy, after: share)
             var starts: [Double] = []
             let end = await Converter().run(job) { starts.append($0) }
             XCTAssertEqual(end, .finished)

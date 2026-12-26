@@ -10,11 +10,11 @@ final class FilmConverter: @unchecked Sendable {
     private var isStopped = false
     private var pictures: PictureLine?, sound: SoundLine?
 
-    init(_ job: Converter.Job, from start: Double, adding known: TransportFile.Tracks?) throws {
+    init(_ job: Converter.Job, from start: Double, adding known: TransportFile.Tracks?, version: FilmVersion = FilmVersion()) throws {
         guard !job.conversion.isInterlaced else { throw FilmError.unsupported("Its pictures come in halves.") }
         self.job = job
         self.start = start
-        source = FilmSource(job.url, header: job.headers, waits: job.waits)
+        source = FilmSource(job.url, header: job.headers, waits: job.waits, version: version)
         mixer = try TransportMixer(job.file, adding: known, hasSound: job.track != nil)
     }
 

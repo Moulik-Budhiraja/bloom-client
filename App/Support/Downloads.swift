@@ -558,6 +558,7 @@ final class Downloads {
             if converter.isDamaged { change(entry.id) { $0.isDamaged = true }; save() }
             switch end {
             case .finished: converted(entry.id, job.file)
+            case .changed: self.end(entry.id, "The file changed on the server. Download it again.")
             case .stopped: startNext()
             case let .brokeOff(reason): brokeOff(entry.id, reason, rest: nil)
             case .takenAway: brokeOff(entry.id, "It was interrupted.", rest: nil, isTakenAway: true)

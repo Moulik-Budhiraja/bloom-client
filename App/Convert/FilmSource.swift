@@ -12,6 +12,63 @@ enum FilmError: Error, Equatable {
     case stopped
 }
 
+/// The readers for one conversion must agree on which file they're reading, even after a retry or a change of decoder.
+final class FilmVersion: @unchecked Sendable {
+    private struct Mark: Codable, Equatable {
+        var size: Int64?
+        var tag: String?
+        var date: String?
+    }
+
+    private static let name = "dev.moulik.Bloom.source"
+    private let lock = NSLock()
+    private let copy: URL?
+    private var mark = Mark()
+    private var failure: Problem?
+    private(set) var isUnmarked = false
+    enum Problem { case changed, storage }
+    var problem: Problem? { lock.withLock { failure } }
+
+    /// Keep the version with the partial copy so it survives quitting the app and goes away with the file.
+    init(copy: URL? = nil) {
+        self.copy = copy
+        guard let copy else { return }
+        let count = getxattr(copy.path, Self.name, nil, 0, 0, 0)
+        if count < 0 {
+            switch errno {
+            case ENOENT: break
+            case ENOATTR: isUnmarked = true
+            default: failure = .storage
+            }
+            return
+        }
+        var data = Data(count: count)
+        // A read error can pass. Leave the partial copy alone until its mark can be read.
+        guard data.withUnsafeMutableBytes({ getxattr(copy.path, Self.name, $0.baseAddress, $0.count, 0, 0) }) == count else { failure = .storage; return }
+        guard let saved = try? JSONDecoder().decode(Mark.self, from: data) else { isUnmarked = true; return }
+        mark = saved
+    }
+
+    /// Some replies have only one of the two headers. Keep the other one for the next reply.
+    func accepts(size: Int64?, tag: String?, date: String?, opening: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard failure == nil else { return false }
+        if let size, let old = mark.size, size != old { failure = .changed; return false }
+        if let tag, let old = mark.tag, !tag.utf8.elementsEqual(old.utf8) { failure = .changed; return false }
+        if let date, let old = mark.date, date != old { failure = .changed; return false }
+        let next = Mark(size: size ?? mark.size, tag: tag ?? mark.tag, date: date ?? mark.date)
+        // Starting over can recreate the copy. Mark it before letting either writer append anything.
+        if let copy, opening || next != mark {
+            if !FileManager.default.fileExists(atPath: copy.path) { FileManager.default.createFile(atPath: copy.path, contents: nil) }
+            guard let data = try? JSONEncoder().encode(next),
+                  data.withUnsafeBytes({ setxattr(copy.path, Self.name, $0.baseAddress, $0.count, 0, 0) }) == 0 else { failure = .storage; return false }
+        }
+        mark = next
+        return true
+    }
+}
+
 /// The bytes of a film, from the server or from this device. Several pieces are on their way at once, so a server that's far away
 /// doesn't hold it up, and one that breaks off is asked for again. It's read from one thread, which waits for what isn't there yet.
 final class FilmSource: NSObject, @unchecked Sendable {
@@ -31,6 +88,7 @@ final class FilmSource: NSObject, @unchecked Sendable {
     }
 
     private let url: URL
+    private let version: FilmVersion
     private let headers: [String: String]
     /// How long to wait before each new try.
     private let waits: [Double]
@@ -54,8 +112,9 @@ final class FilmSource: NSObject, @unchecked Sendable {
     private var current = Data(), from: Int64 = 0
 
     /// - Parameter header: Sent along with every request, one "Name: value".
-    init(_ url: URL, header: String? = nil, waits: [Double] = [2, 10, 30]) {
+    init(_ url: URL, header: String? = nil, waits: [Double] = [2, 10, 30], version: FilmVersion = FilmVersion()) {
         self.url = url
+        self.version = version
         self.waits = waits
         let parts = header?.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) } ?? []
         headers = parts.count == 2 ? [parts[0]: parts[1]] : [:]
@@ -198,8 +257,12 @@ extension FilmSource: URLSessionDataDelegate {
                 fail(.connection("The server sent the wrong part of the film."))
                 return completionHandler(.cancel)
             }
+            guard version.accepts(size: total, tag: answer.value(forHTTPHeaderField: "ETag"), date: answer.value(forHTTPHeaderField: "Last-Modified"), opening: size == .max) else {
+                fail(.connection("The file has changed."))
+                return completionHandler(.cancel)
+            }
             piece.limit = min(piece.count, Int(last - piece.start + 1))
-            if size == .max { size = total; lock.broadcast() } else if size != total { fail(.connection("The file has changed.")); return completionHandler(.cancel) }
+            if size == .max { size = total; lock.broadcast() }
             completionHandler(.allow)
         // All of it at once, which could be anything up to a hundred gigabytes.
         case 200: fail(.unsupported("The server can't send parts of a file.")); completionHandler(.cancel)

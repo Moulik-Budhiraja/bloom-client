@@ -8,6 +8,7 @@ final class ConversionStream: MPVSeekableStream, @unchecked Sendable {
     private(set) var byteCount: Int64 = 0
 
     private let url: URL, header: String?
+    private let version: FilmVersion
     /// How long to wait before each new try.
     private let waits: [Double]
     /// How much of a film is asked for at once.
@@ -20,7 +21,9 @@ final class ConversionStream: MPVSeekableStream, @unchecked Sendable {
     private var limit = Int64.max
 
     /// - Parameter header: Sent along with every request, one "Name: value".
-    init(_ url: URL, header: String? = nil, waits: [Double] = [2, 10, 30]) { (self.url, self.header, self.waits) = (url, header, waits) }
+    init(_ url: URL, header: String? = nil, waits: [Double] = [2, 10, 30], version: FilmVersion = FilmVersion()) {
+        (self.url, self.header, self.waits, self.version) = (url, header, waits, version)
+    }
 
     func open() throws { byteCount = try begin(waits).size }
 
@@ -62,7 +65,7 @@ final class ConversionStream: MPVSeekableStream, @unchecked Sendable {
     }
 
     private func begin(_ waits: [Double]) throws -> FilmSource {
-        let film = FilmSource(url, header: header, waits: waits)
+        let film = FilmSource(url, header: header, waits: waits, version: version)
         lock.withLock {
             films.append(film)
             if isStopped { film.stop() }
@@ -73,6 +76,7 @@ final class ConversionStream: MPVSeekableStream, @unchecked Sendable {
 
     /// Another one, or nothing when the film isn't there anymore.
     private func again(_ waits: [Double]) throws -> FilmSource? {
+        guard version.problem == nil else { return nil }
         do {
             let film = try begin(waits)
             return film.size == byteCount ? film : nil

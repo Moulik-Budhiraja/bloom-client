@@ -12,6 +12,7 @@ final class WholeFilm: MPVSeekableStream, @unchecked Sendable {
     var showsItsEnd: Bool { byteCount != .max || isChunked }
 
     private let url: URL, header: String?
+    private let version: FilmVersion
     /// How many seconds to wait until something comes.
     private let patience: Double
     private let queue = DispatchQueue(label: "whole film", qos: .utility)
@@ -30,7 +31,9 @@ final class WholeFilm: MPVSeekableStream, @unchecked Sendable {
     private var isChunked = false, isAtEnd = false
 
     /// - Parameter header: Sent along, one "Name: value".
-    init(_ url: URL, header: String? = nil, patience: Double = 30) { (self.url, self.header, self.patience) = (url, header, patience) }
+    init(_ url: URL, header: String? = nil, patience: Double = 30, version: FilmVersion = FilmVersion()) {
+        (self.url, self.header, self.patience, self.version) = (url, header, patience, version)
+    }
 
     deinit { connection?.cancel() }
 
@@ -128,6 +131,9 @@ final class WholeFilm: MPVSeekableStream, @unchecked Sendable {
         if isChunked { left = 0 } else if let length = fields["content-length"] {
             byteCount = try Self.number(length, radix: 10)
             left = byteCount
+        }
+        guard version.accepts(size: byteCount == .max ? nil : byteCount, tag: fields["etag"], date: fields["last-modified"], opening: true) else {
+            throw FilmError.connection("The file has changed.")
         }
         return nil
     }

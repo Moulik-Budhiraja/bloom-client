@@ -20,6 +20,8 @@ final class Converter {
 
     enum End: Equatable, Sendable {
         case finished, stopped
+        /// The server replaced the file. A retry needs the new film's tracks and size.
+        case changed
         /// Something that can pass, such as the connection.
         case brokeOff(String)
         /// The system took the video hardware away, and may give it back.
@@ -70,6 +72,24 @@ final class Converter {
 
     /// Goes on from what's already in the file. Progress is in seconds of the video.
     func run(_ job: Job, progress: @escaping (Double) -> Void) async -> End {
+        guard !isStopped else { return .stopped }
+        let version = FilmVersion(copy: job.url.isFileURL ? nil : job.file)
+        // An older download has no record of which file it came from. Never put a new version's mark on those bytes.
+        if version.isUnmarked {
+            do { try FileManager.default.removeItem(at: job.file) } catch { return .failed(error.localizedDescription) }
+        }
+        let end = await convert(job, version: version, progress)
+        // The writer has closed. A change takes precedence even if a decoder saw the break as the end of the film.
+        switch version.problem {
+        case nil: return end
+        case .changed:
+            try? FileManager.default.removeItem(at: job.file)
+            return .changed
+        case .storage: return .failed("The download's file information couldn't be saved.")
+        }
+    }
+
+    private func convert(_ job: Job, version: FilmVersion, _ progress: @escaping (Double) -> Void) async -> End {
         #if os(iOS)
         // That's when it happens.
         let watches = [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification].map { name in
@@ -79,11 +99,12 @@ final class Converter {
         #endif
         var before: (video: Double?, audio: Double?)?, unread: Double?, hasMissed = false
         while true {
+            guard !isStopped, version.problem == nil else { return .stopped }
             let start = await Self.place(in: job)
             guard !isStopped else { return .stopped }
             progress(start)
             if usesHardware {
-                if let end = await hardware(job, from: start, progress) { return end }
+                if let end = await hardware(job, from: start, version: version, progress) { return end }
                 usesHardware = false
                 continue
             }
@@ -95,7 +116,7 @@ final class Converter {
             // This takes the connection right away.
             if isStopped || isHeld || Task.isCancelled { return .stopped }
             let film: (any MPVSeekableStream)?
-            do { film = try await open(job) } catch {
+            do { film = try await open(job, version: version) } catch {
                 current = nil
                 if isStopped { return .stopped }
                 NSLog("Bloom: converting broke off: %@", "\(error)")
@@ -208,9 +229,9 @@ final class Converter {
     }
 
     /// The film as Bloom reads it for mpv. There's none for a file on this device, which can't break off.
-    private func open(_ job: Job) async throws -> (any MPVSeekableStream)? {
+    private func open(_ job: Job, version: FilmVersion) async throws -> (any MPVSeekableStream)? {
         if job.url.isFileURL { return nil }
-        let film = ConversionStream(job.url, header: job.headers, waits: job.waits)
+        let film = ConversionStream(job.url, header: job.headers, waits: job.waits, version: version)
         current = film.cancel
         do {
             try await Task.detached(priority: .utility) { try film.open() }.value
@@ -219,7 +240,7 @@ final class Converter {
             film.cancel()
             guard case FilmError.unsupported = error, !isStopped else { throw error }
         }
-        let whole = WholeFilm(job.url, header: job.headers)
+        let whole = WholeFilm(job.url, header: job.headers, version: version)
         current = whole.cancel
         do { try await Task.detached(priority: .utility) { try whole.open() }.value } catch {
             whole.cancel()
@@ -248,9 +269,9 @@ final class Converter {
     }
 
     /// The same with the video hardware. Nothing when mpv should go on instead.
-    private func hardware(_ job: Job, from start: Double, _ progress: @escaping (Double) -> Void) async -> End? {
+    private func hardware(_ job: Job, from start: Double, version: FilmVersion, _ progress: @escaping (Double) -> Void) async -> End? {
         do {
-            let converter = try FilmConverter(job, from: start, adding: start > 0 ? TransportFile.tracks(of: job.file) : nil)
+            let converter = try FilmConverter(job, from: start, adding: start > 0 ? TransportFile.tracks(of: job.file) : nil, version: version)
             current = converter.stop
             holding = converter.hold
             defer { current = nil; holding = nil }
