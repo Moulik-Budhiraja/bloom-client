@@ -142,7 +142,7 @@ final class PlaybackTests: XCTestCase {
         XCTAssertTrue(ask(0, isBuffering: true))
         XCTAssertEqual(alone(14), 5000, "with so little a download could make it stop")
         XCTAssertEqual(alone(16), 60, accuracy: 1)
-        for _ in 0 ..< 10000 { XCTAssertFalse(ask(16)) }
+        XCTAssertEqual((0 ..< 10000).filter { _ in ask(16) }.count, 0)
         // The server was slow for a moment, and nothing else was going on.
         XCTAssertTrue(ask(0, isBuffering: true, isBlamed: false))
         XCTAssertEqual(alone(16), 60, accuracy: 1)
@@ -153,6 +153,12 @@ final class PlaybackTests: XCTestCase {
         XCTAssertTrue(ask(0, isBuffering: true, method: .direct))
         XCTAssertEqual(alone(16, method: .direct), 5000)
         XCTAssertFalse(ask(31, method: .direct))
+        // It had almost enough for a moment, and never again. That says nothing about what it usually has.
+        (converted, now) = (.init(), false)
+        XCTAssertTrue(ask(0, isBuffering: true))
+        XCTAssertTrue(ask(29))
+        XCTAssertEqual(alone(16), 59.5, accuracy: 1)
+        XCTAssertEqual((0 ..< 10000).filter { _ in ask(16) }.count, 0)
     }
 
     /// Every download stood still for as long as a channel was on, because it never has much in store.
