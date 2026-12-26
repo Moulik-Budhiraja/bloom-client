@@ -1,6 +1,7 @@
 import CMPV
 import Foundation
 import Synchronization
+import VideoToolbox
 
 /// Writes a video again in another size or format with mpv's own encoder, without playing it.
 ///
@@ -11,6 +12,8 @@ public final class MPVConverter: @unchecked Sendable {
         case finished, stopped
         /// Nothing could be made of the sound it was asked for. mpv would go on without one that it can't open, and not say so.
         case silent(String?)
+        /// The encoder didn't take a picture, or lost some. mpv would go on, and they'd be missing in the middle.
+        case leftOut
         case failed(String)
     }
 
@@ -66,26 +69,43 @@ public final class MPVConverter: @unchecked Sendable {
         defer { mpv_terminate_destroy(handle) }
         // Builds without scripts don't know the options about them.
         for (name, value) in options { mpv_set_option_string(handle, name, value) }
-        mpv_request_log_messages(handle, "error")
+        mpv_request_log_messages(handle, "warn")
         guard mpv_initialize(handle) >= 0 else { return .failed("The converter couldn't be started.") }
         let words: [UnsafeMutablePointer<CChar>?] = ["loadfile", url.isFileURL ? url.path : url.absoluteString].map { (word: String) in strdup(word) }
         defer { words.forEach { free($0) } }
         var arguments: [UnsafePointer<CChar>?] = words.map { UnsafePointer($0) } + [nil]
         guard mpv_command(handle, &arguments) >= 0 else { return .failed("The video couldn't be opened.") }
 
-        var problem: String?, end: (isWhole: Bool, reason: String)?, isHeard = false, quiet = 0
+        var problem: String?, end: (isWhole: Bool, reason: String)?, isHeard = false, quiet = 0, gaps = Gaps()
         let wantsSound = options["aid"] != nil && options["aid"] != "no", hasPictures = options["vid"] != "no"
         func note(_ event: mpv_event) {
-            guard let text = event.data?.assumingMemoryBound(to: mpv_event_log_message.self).pointee.text else { return }
+            guard let message = event.data?.assumingMemoryBound(to: mpv_event_log_message.self).pointee, let text = message.text, let source = message.prefix else { return }
             let line = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
+            gaps.read(line, from: String(cString: source))
+            guard message.log_level.rawValue <= MPV_LOG_LEVEL_ERROR.rawValue else { return }
             // The first one says what went wrong, and the others follow from it. Only a broken connection counts whenever it shows.
             if problem == nil || !Self.isAboutConnection(problem!) && Self.isAboutConnection(line) { problem = line }
         }
+        /// Lines wait for as long as there are other events, and the last one can say that pictures are missing.
+        func readTheRest() {
+            for _ in 0 ..< 5000 {
+                guard let event = mpv_wait_event(handle, 0)?.pointee, event.event_id != MPV_EVENT_NONE else { return }
+                if event.event_id == MPV_EVENT_LOG_MESSAGE { note(event) }
+            }
+        }
         while true {
             guard let event = mpv_wait_event(handle, 0.25)?.pointee else { continue }
-            if isStopped.load(ordering: .relaxed) { return .stopped }
+            if isStopped.load(ordering: .relaxed) {
+                if event.event_id == MPV_EVENT_LOG_MESSAGE { note(event) }
+                readTheRest()
+                return gaps.isThere ? .leftOut : .stopped
+            }
             // Damaged sound comes with a line for every piece of it.
-            if event.event_id == MPV_EVENT_LOG_MESSAGE { note(event); continue }
+            if event.event_id == MPV_EVENT_LOG_MESSAGE {
+                note(event)
+                if gaps.isThere { return .leftOut }
+                continue
+            }
             if wantsSound, end == nil {
                 // One that only begins later stays chosen.
                 if Self.text(handle, "aid") == "no" { return .silent(problem) }
@@ -102,14 +122,36 @@ public final class MPVConverter: @unchecked Sendable {
                 end = (file.reason == MPV_END_FILE_REASON_EOF, String(cString: mpv_error_string(file.error)))
             // This comes once the encoder has written out everything.
             case MPV_EVENT_SHUTDOWN:
-                // Lines wait for as long as there are other events, and the last one can say what went wrong.
-                for _ in 0 ..< 5000 {
-                    guard let event = mpv_wait_event(handle, 0)?.pointee, event.event_id != MPV_EVENT_NONE else { break }
-                    if event.event_id == MPV_EVENT_LOG_MESSAGE { note(event) }
-                }
+                readTheRest()
+                if gaps.isThere { return .leftOut }
                 return end?.isWhole == true ? .finished : .failed(problem ?? end?.reason ?? "The converter stopped.")
             default: break
             }
+        }
+    }
+
+    /// Finds out from mpv's lines whether pictures are missing in what it wrote. It says so nowhere else.
+    public struct Gaps {
+        public private(set) var isThere = false
+        /// How far the pictures were when their times went back.
+        private var latest = -Double.infinity
+        /// VideoToolbox gives these when the system took the decoder away. Any other error is about the picture.
+        private static let gone = [kVTInvalidSessionErr, kVTVideoDecoderNotAvailableNowErr, kVTVideoDecoderRemovedErr].map(String.init)
+
+        public init() {}
+
+        /// - Parameter source: Which part of mpv the line is from.
+        public mutating func read(_ line: String, from source: String) {
+            // The encoder is gone, and what it was at is lost. FFmpeg may get a new one and go on.
+            if line.contains("VT session restarted") || line.contains("Error encoding frame:") { isThere = true }
+            // The same with the decoder.
+            if line.contains("Failed to decode frame") || line.contains("vt decoder cb"), Self.gone.contains(where: line.contains) { isThere = true }
+            // "Invalid video timestamp: 12.500000 -> 3.000000"
+            if line.hasPrefix("Invalid video timestamp:"), let time = line.split(separator: " ").dropFirst(3).first.flatMap({ Double($0) }) { latest = max(latest, time) }
+            // "error encoding at 12.5". The sound says the same, and a damaged piece of it is no reason to stop.
+            guard source.hasPrefix("vo"), line.hasPrefix("error encoding at "), let time = line.split(separator: " ").last.flatMap({ Double($0) }) else { return }
+            // No encoder takes a picture from before the last one. That's how the film is, and it will be the same each time.
+            if time > latest + 0.001 { isThere = true }
         }
     }
 }

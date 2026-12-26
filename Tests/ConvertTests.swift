@@ -1,4 +1,5 @@
 import AVFoundation
+import MPVUI
 import VideoToolbox
 import XCTest
 @testable import Bloom
@@ -665,6 +666,67 @@ final class ConvertTests: XCTestCase {
             if place != last.place { (last.place, last.moved) = (place, Date()) }
             progress(place)
         }
+    }
+
+    /// mpv goes on when its encoder doesn't take a picture, and only a line in its log says so.
+    func testMpvStopsWhereAPictureIsMissing() async throws {
+        try needsAnEncoder()
+        _ = try await video(seconds: 4)
+        // This encoder takes no second picture for the same moment. It takes none from before the last one either, but that's how the film is, and it will be the same each time.
+        for (name, times, wanted) in [("same", "PREV_OUTPTS+1", MPVConverter.End.leftOut), ("back", "PTS-1/TB", MPVConverter.End.finished)] {
+            let writer = try TransportWriter(folder.appending(path: name + ".ts"), adding: nil)
+            let options = ["of": "mpegts", "orawts": "yes", "aid": "no", "ovc": "mpeg4", "ovcopts": "b=2000000", "vf": "lavfi=[setpts='if(between(N,48,52),\(times),PTS)',format=yuv420p]"]
+            let end = await MPVConverter(url: folder.appending(path: "original.mp4"), options: options, output: writer.input).run()
+            await writer.close()
+            XCTAssertEqual(end, wanted, name)
+        }
+    }
+
+    /// The lines are mpv's and FFmpeg's own. Nothing here can take the video hardware away.
+    func testWhichLinesSayThatPicturesAreMissing() {
+        func isMissing(_ lines: (source: String, text: String)...) -> Bool {
+            var gaps = MPVConverter.Gaps()
+            for line in lines { gaps.read(line.text, from: line.source) }
+            return gaps.isThere
+        }
+        XCTAssertTrue(isMissing(("vo/lavc", "error encoding at 12.5")))
+        XCTAssertTrue(isMissing(("ffmpeg", "hevc_videotoolbox: Error encoding frame: -12912")))
+        XCTAssertTrue(isMissing(("ffmpeg", "hevc_videotoolbox: VT session restarted because of a kVTInvalidSessionErr error.")))
+        XCTAssertTrue(isMissing(("ffmpeg/video", "h264: Failed to decode frame (invalid session, -12903)")))
+        XCTAssertTrue(isMissing(("ffmpeg/video", "hevc: vt decoder cb: output image buffer is null: -17690, reconfig 1")))
+        // A damaged picture stays damaged, and so does the sound.
+        XCTAssertFalse(isMissing(("ffmpeg/video", "h264: Failed to decode frame (bad data, -12909)")))
+        XCTAssertFalse(isMissing(("ao/lavc", "error encoding at 12.5")))
+        // There was no picture at all.
+        XCTAssertFalse(isMissing(("vo/lavc", "error encoding at EOF")))
+        let back = ("cplayer", "Invalid video timestamp: 12.500000 -> 3.000000")
+        XCTAssertFalse(isMissing(back, ("vo/lavc", "error encoding at 3"), ("vo/lavc", "error encoding at 12.5")))
+        XCTAssertTrue(isMissing(back, ("vo/lavc", "error encoding at 12.5417")))
+    }
+
+    /// What comes after missing pictures goes as well. Nobody would notice the gap until the film is watched.
+    func testWhatComesAfterAGapIsMadeAgain() async throws {
+        try needsAnEncoder()
+        let job = try job(try await both(seconds: 14).mkv, "gap.ts", seconds: 14), end = await convert(job)
+        XCTAssertEqual(end, .finished)
+        let made = try Data(contentsOf: job.file), whole = try pictures(job.file), video = TransportFile.tracks(in: made).video
+        XCTAssertEqual(whole.count, 336)
+        var rest = Data(), isLost = false
+        for place in 0 ..< made.count / TransportFile.size {
+            let part = try XCTUnwrap(TransportFile.Packet(made, place))
+            if part.track == video, let time = part.time { isLost = (9 ..< 9.5).contains(time - TransportFile.offset) }
+            if part.track != video || !isLost { rest += made[place * TransportFile.size ..< (place + 1) * TransportFile.size] }
+        }
+        try rest.write(to: job.file)
+        XCTAssertEqual(try pictures(job.file).count, 324)
+        XCTAssertEqual(try XCTUnwrap(TransportFile.cut(job.file, before: 8.9)), 8, accuracy: 0.1)
+        var starts: [Double] = []
+        let again = await convert(job) { starts.append($0) }
+        XCTAssertEqual(again, .finished)
+        XCTAssertEqual(try XCTUnwrap(starts.first), 8, accuracy: 0.1)
+        let times = try pictures(job.file)
+        XCTAssertEqual(times.count, whole.count)
+        XCTAssertEqual(zip(times, whole).map { abs($0 - $1) }.max() ?? 1, 0, accuracy: 0.002)
     }
 
     /// A copy without its sound would only be noticed once it's watched somewhere without the server.

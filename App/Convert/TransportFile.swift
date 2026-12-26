@@ -13,7 +13,8 @@ enum TransportFile {
     private struct Start { let place: Int, isKey: Bool, isVideo: Bool, time: Double }
 
     /// Cuts off the end that can't be used, and gives the place in the original to go on from. Without one, it has to start over.
-    static func cut(_ url: URL) throws -> Double? {
+    /// - Parameter limit: Up to where all the pictures are there, in seconds of the original.
+    static func cut(_ url: URL, before limit: Double = .infinity) throws -> Double? {
         let data = try Data(contentsOf: url, options: .alwaysMapped)
         // Cut again although nothing was added, it would lose a few seconds each time.
         if let last = mark(of: url), last.size == data.count { return last.time }
@@ -28,7 +29,7 @@ enum TransportFile {
             // Sound is complete up to where its last block starts.
             if !start.isVideo, heard == nil { heard = time }
             // The sound can end before the pictures. Going on with none of it left, mpv would write nothing at all.
-            if key == nil, start.isVideo, start.isKey, let heard, time <= heard - 1 { key = start }
+            if key == nil, start.isVideo, start.isKey, let heard, time <= min(heard - 1, limit + offset) { key = start }
             if let key, tracks.audio == nil || (!start.isVideo && place < key.place && time <= key.time - 1.5 * block) { break }
         }
         // Too little was added since to go on from any of it. Where it was cut last is still good.
@@ -39,13 +40,13 @@ enum TransportFile {
             return last.time
         }
         guard let key, key.time - offset > 1 else { return nil }
-        let limit = key.time - 1.5 * block
-        let from = starts.filter { !$0.isVideo && $0.time > limit }.map(\.place).min().map { min($0, key.place) } ?? key.place
+        let end = key.time - 1.5 * block
+        let from = starts.filter { !$0.isVideo && $0.time > end }.map(\.place).min().map { min($0, key.place) } ?? key.place
         var kept = Data(), keepsSound = true
         for place in from ..< count {
             guard let part = Packet(data, place) else { return nil }
             if part.track == tracks.audio {
-                if let time = part.time { keepsSound = time <= limit }
+                if let time = part.time { keepsSound = time <= end }
                 if !keepsSound { continue }
             } else if place >= key.place { continue }
             kept.append(data[place * size ..< (place + 1) * size])

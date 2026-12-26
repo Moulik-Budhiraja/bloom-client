@@ -48,14 +48,7 @@ final class Converter {
     func run(_ job: Job, progress: @escaping (Double) -> Void) async -> End {
         var before: Double?
         while true {
-            let start = await Task.detached(priority: .utility) { () -> Double in
-                guard FileManager.default.fileExists(atPath: job.file.path) else { return 0 }
-                // Without its sound there's nothing to go on from. Versions up to 0.1.13 began some like that, and so does one that breaks off before its sound begins.
-                let isSilent = job.track != nil && TransportFile.tracks(of: job.file).audio == nil
-                if !isSilent, let place = try? TransportFile.cut(job.file) { return place }
-                try? FileManager.default.removeItem(at: job.file)
-                return 0
-            }.value
+            let start = await Self.place(in: job)
             guard !isStopped else { return .stopped }
             progress(start)
             if usesHardware {
@@ -89,10 +82,17 @@ final class Converter {
             ticks.cancel()
             await writer.close()
             current = nil
+            // What came after the gap can be in the file already, and nobody would notice it there.
+            if end == .leftOut {
+                NSLog("Bloom: pictures are missing shortly before %.1f s", writer.time)
+                _ = await Self.place(in: job, before: max(start, writer.time) - 10)
+            }
             if writer.isFull { return .failed("There isn't enough space.") }
             if isStopped { return .stopped }
             switch end {
             case .stopped: return .stopped
+            // Outside the screen the system takes the encoder away here as well.
+            case .leftOut: return .takenAway
             // A connection that breaks before the sound begins looks the same.
             case let .silent(reason):
                 NSLog("Bloom: nothing came of the sound: %@", reason ?? "")
@@ -114,6 +114,18 @@ final class Converter {
             if Self.isWhole(video, job) || before.map({ video < $0 + 2 }) == true { return finished(job, ends) }
             before = video
         }
+    }
+
+    /// Where to go on from in what's already in the file. Nothing stays of it if there's no such place.
+    private static func place(in job: Job, before limit: Double = .infinity) async -> Double {
+        await Task.detached(priority: .utility) { () -> Double in
+            guard FileManager.default.fileExists(atPath: job.file.path) else { return 0 }
+            // Without its sound there's nothing to go on from. Versions up to 0.1.13 began some like that, and so does one that breaks off before its sound begins.
+            let isSilent = job.track != nil && TransportFile.tracks(of: job.file).audio == nil
+            if !isSilent, let place = try? TransportFile.cut(job.file, before: limit) { return place }
+            try? FileManager.default.removeItem(at: job.file)
+            return 0
+        }.value
     }
 
     /// The same with the video hardware. Nothing when mpv should go on instead.
