@@ -310,6 +310,28 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e1"))), body)
     }
 
+    /// Each of them would have fitted, so both were begun and neither was finished.
+    func testTheRoomIsForAllOfThem() async throws {
+        let downloads = Downloads(folder: folder)
+        guard let free = downloads.free, free > 1_000_000_000 else { throw XCTSkip("Nobody says how much room there is") }
+        let size = free / 10 * 7, server = try FakeServer { request in .json(#"{"Id":"\#(request.path.suffix(2))","Name":"e","Type":"Movie","MediaSources":[{"Id":"e","Container":"mkv","Size":\#(size)}]}"#) }
+        downloads.account = "one"
+        downloads.hold(true)
+        downloads.add([Item(id: "e1"), Item(id: "e2")], client: client(server, "11111111"))
+        let areKnown = await eventually { downloads.entries.allSatisfy { !$0.fileName.isEmpty } }
+        XCTAssertTrue(areKnown)
+        let hasEnded = await eventually { downloads.entries.last?.failed != nil }
+        XCTAssertTrue(hasEnded)
+        XCTAssertEqual(downloads.entries.map(\.failed), [nil, "There isn't enough space for its \(Format.bytes(size))."])
+        // The first was cancelled, so there's room for the other one.
+        downloads.remove(item: "e1")
+        try downloads.retry(XCTUnwrap(downloads.entries.first), client: client(server, "11111111"))
+        let isKnown = await eventually { downloads.entries.first?.fileName.isEmpty == false }
+        XCTAssertTrue(isKnown)
+        XCTAssertNil(downloads.entries.first?.failed)
+        downloads.remove(item: "e2")
+    }
+
     func testWhatAFullDiskLooksLike() {
         func isFull(_ domain: String, _ code: Int, free: Int64? = 1000, inside: NSError? = nil) -> Bool { Downloads.isFull(NSError(domain: domain, code: code, userInfo: inside.map { [NSUnderlyingErrorKey: $0] } ?? [:]), free: free, missing: 5000) }
         let full = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC)), cannotWrite = URLError.cannotWriteToFile.rawValue
