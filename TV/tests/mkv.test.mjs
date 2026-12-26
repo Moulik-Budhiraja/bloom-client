@@ -2,13 +2,18 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { zlibSync } from 'fflate'
 import { FakePlane, wait } from './setup.mjs'
-const { app, useAccount } = await import('../src/app.js')
+const { app, start, useAccount } = await import('../src/app.js')
 const { Client } = await import('../src/api.js')
 const { FileSubtitles } = await import('../src/mkv.js')
 const { PGS } = await import('../src/pgs.js')
 const player = await import('../src/player.js')
 const { picked } = await import('../src/session.js')
 const { Subtitles } = await import('../src/subtitles.js')
+const { Page } = await import('../src/ui.js')
+
+// A film is always closed onto the page it was opened from.
+start(new Page())
+
 globalThis.ImageData = function () {}
 
 // A small Matroska file, made here
