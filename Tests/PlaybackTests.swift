@@ -65,6 +65,67 @@ final class PlaybackTests: XCTestCase {
         XCTAssertFalse(needs(false, 0, left: 0))
     }
 
+    /// Every download stood still for a whole film on a television that doesn't say how much it has, or that never has much.
+    func testAReceiverGivesTheConnectionBack() {
+        var receiver = PlaybackManager.ReceiverStore(), now = false
+        func ask(_ ahead: Double, isBuffering: Bool = false) -> Bool { now = receiver.needsConnection(now, ahead: ahead, left: 5000, room: 200, isBuffering: isBuffering); return now }
+        /// For how many seconds it has the connection to itself with this much in store.
+        func alone(_ ahead: [Double]) -> Double {
+            var seconds = 0.0
+            while ask(ahead[Int(seconds * 2) % ahead.count]), seconds < 5000 { seconds += 0.5 }
+            return seconds
+        }
+        for ahead in [[0.0], [10], [11, 13]] {
+            (receiver, now) = (.init(), false)
+            for _ in 0 ..< 100 { XCTAssertTrue(ask(0, isBuffering: true), "it's loading") }
+            XCTAssertEqual(alone(ahead), 60, accuracy: 1, "\(ahead)")
+            for number in 0 ..< 10000 { XCTAssertFalse(ask(ahead[number % ahead.count])) }
+        }
+        // At first it had more than it ever has again, or it stops telling.
+        for (first, then) in [(25.0, 12.0), (10, 0)] {
+            (receiver, now) = (.init(), false)
+            _ = ask(0, isBuffering: true)
+            for _ in 0 ..< 20 { XCTAssertTrue(ask(first)) }
+            XCTAssertEqual(alone([then]), 50, accuracy: 1)
+            XCTAssertLessThan((0 ..< 10000).filter { _ in ask(then) }.count, 125, "once more at most")
+        }
+        // It had to stop, and the downloads leave it alone for longer.
+        for seconds in [120.0, 240] {
+            XCTAssertTrue(ask(0, isBuffering: true))
+            XCTAssertEqual(alone([0]), seconds, accuracy: 1)
+            for _ in 0 ..< 100 { _ = ask(0) }
+        }
+        // Someone jumped to another place.
+        receiver.stopped()
+        XCTAssertTrue(ask(0, isBuffering: true))
+        XCTAssertEqual(alone([0]), 240, accuracy: 1)
+    }
+
+    /// The downloads take a little more than the connection has to spare, so a receiver that says what it has runs dry slowly.
+    func testAReceiverThatRunsDrySlowlyIsHelpedInTime() {
+        var receiver = PlaybackManager.ReceiverStore(), now = false
+        func ask(_ ahead: Double) -> Bool { now = receiver.needsConnection(now, ahead: ahead, left: 5000, room: 200, isBuffering: false); return now }
+        /// What's left when it gets the connection to itself, from this much on.
+        func drain(from start: Double) -> Double { stride(from: start, to: 0, by: -0.05).first { ask($0) } ?? 0 }
+        _ = receiver.needsConnection(now, ahead: 0, left: 5000, room: 200, isBuffering: true)
+        now = true
+        for ahead in [5.0, 29] { XCTAssertTrue(ask(ahead)) }
+        XCTAssertFalse(ask(31))
+        for _ in 0 ..< 3 {
+            XCTAssertEqual(drain(from: 30), 12, accuracy: 0.1)
+            XCTAssertTrue(ask(29))
+            XCTAssertFalse(ask(31))
+        }
+        // One that never has more than 25 seconds isn't left alone for good, and isn't forgotten either.
+        XCTAssertTrue(ask(11))
+        var seconds = 0.0
+        while ask(25), seconds < 5000 { seconds += 0.5 }
+        XCTAssertEqual(seconds, 60, accuracy: 1)
+        XCTAssertEqual(drain(from: 25), 7.5, accuracy: 0.1)
+        XCTAssertTrue(ask(14))
+        XCTAssertFalse(ask(16))
+    }
+
     /// Every download stood still for as long as a channel was on, because it never has much in store.
     func testAChannelGivesTheConnectionBack() {
         /// One that usually has this much in store, after its first seconds.

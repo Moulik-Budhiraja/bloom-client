@@ -165,6 +165,7 @@ final class PlaybackManager {
     @ObservationIgnored var askForConnection: ((Bool) -> Void)?
     @ObservationIgnored private var isStreaming = false
     @ObservationIgnored private var channel = ChannelStore()
+    @ObservationIgnored private var receiver = ReceiverStore()
     private var beats = 0
     @ObservationIgnored private var beatTask: Task<Void, Never>?
     @ObservationIgnored private var lastBeat = 0.0
@@ -484,7 +485,7 @@ final class PlaybackManager {
             self.isOffline = isOffline
             isConverted = download?.size != nil
             isStreaming = !url.isFileURL
-            channel = .init()
+            (channel, receiver) = (.init(), .init())
             self.method = method
             playSession = info.playSessionId
             chooseTracks(in: chosen, audio: audio, subtitle: subtitle)
@@ -994,7 +995,7 @@ final class PlaybackManager {
         seeks += 1
         // Going back to before a segment should offer or skip it again.
         for segment in segments where segment.start > target { skipped.remove(segment.id ?? "") }
-        if airPlay.isActive { airPlay.seek(to: target) } else { player?.seek(to: .seconds(target), precision: exact ? .exact : .keyframes) }
+        if airPlay.isActive { receiver.stopped(); airPlay.seek(to: target) } else { player?.seek(to: .seconds(target), precision: exact ? .exact : .keyframes) }
     }
 
     func skip(_ seconds: Double) { seek(to: position + seconds) }
@@ -1318,8 +1319,39 @@ final class PlaybackManager {
         mutating func stopped() { hasPlayed = false }
     }
 
+    /// The same for a film on a receiver. Some never have much in store, and some don't even say how much, so nobody can wait until it's plenty.
+    struct ReceiverStore {
+        /// For how many seconds it still has the connection to itself, and the same for the next time.
+        private var alone = 60.0, next = 60.0
+        /// The most it had in that time. Once that's over, it's taken for all that it ever has, and the downloads go on whatever it has by then.
+        private var most = 0.0, room = Double.infinity
+        /// For how many seconds it has played without a stop.
+        private var played = 0.0
+
+        /// Asked every half a second.
+        mutating func needsConnection(_ now: Bool, ahead: Double, left: Double, room: Double, isBuffering: Bool) -> Bool {
+            guard !isBuffering else {
+                // The downloads were in its way, so they leave it alone for longer from now on.
+                if !now, played > 5 { next = min(next * 2, 1800) }
+                (alone, most, self.room, played) = (next, 0, .infinity, 0)
+                return true
+            }
+            played += 0.5
+            if now { most = max(most, ahead); alone = max(0, alone - 0.5) }
+            if alone == 0 { self.room = most }
+            let needs = alone > 0 && PlaybackManager.needsConnection(now, ahead: ahead, left: left, room: min(room, self.room))
+            if !needs { (alone, most) = (next, 0) }
+            return needs
+        }
+
+        /// It was paused or moved, and it's nobody's fault that it has to be loaded again.
+        mutating func stopped() { played = 0 }
+    }
+
     private func checkConnection() {
         var needs = false
+        // What it's sent to next can be another one, and nothing was in its way until then.
+        if !airPlay.isActive { receiver = .init() }
         // One that's paused or over has time. A receiver fetches even a downloaded film from the server.
         if isStreaming || airPlay.isActive, isVideo, error == nil, !asksStillWatching, isPreparing || !isPaused {
             let ahead = airPlay.isActive ? airPlay.ahead : bufferedEnd - position
@@ -1327,9 +1359,10 @@ final class PlaybackManager {
                 needs = channel.needsConnection(needsConnection, ahead: ahead, isBuffering: isBuffering || isPreparing)
             } else {
                 let room = source?.bitrate.map { Double(Self.cacheBytes) * 8 / Double(max(1, $0)) } ?? 60
-                needs = isBuffering || Self.needsConnection(needsConnection, ahead: ahead, left: duration - position, room: room)
+                needs = airPlay.isActive ? receiver.needsConnection(needsConnection, ahead: ahead, left: duration - position, room: room, isBuffering: isBuffering)
+                    : isBuffering || Self.needsConnection(needsConnection, ahead: ahead, left: duration - position, room: room)
             }
-        } else { channel.stopped() }
+        } else { channel.stopped(); receiver.stopped() }
         needsConnection = needs
         askForConnection?(needs)
     }
