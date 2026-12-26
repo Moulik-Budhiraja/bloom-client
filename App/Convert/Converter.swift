@@ -164,10 +164,16 @@ final class Converter {
             }
             let ends = await Self.ends(job)
             guard let video = ends.video else { return await ended(job, at: converter.position, useless(job, "This video can't be converted.")) }
-            // A film often ends a little before the server says, but a connection can break there as well.
-            if video > job.seconds - 1, Self.isWhole(video, job) { return finished(job, ends) }
-            // Much earlier, it's only over if it ends in the same place again.
-            if Self.isWhole(video, job) || before.map({ video < $0 + 2 }) == true { return await ended(job, at: converter.position, finished(job, ends)) }
+            // The last timestamp marks the start of a frame. Allow for its length and rounding to milliseconds.
+            let nearEnd = Self.isWhole(video, job)
+            if nearEnd, job.url.isFileURL || video + 1 / job.conversion.pictures + 0.002 >= job.seconds { return finished(job, ends) }
+            // A server that answers again may have come back since mpv stopped. Give mpv a chance to write
+            // the rest before accepting a film that's shorter than advertised.
+            let stoppedHereBefore = before.map { video < $0 + 2 } == true
+            if nearEnd || stoppedHereBefore {
+                guard await isAllThere(job, from: converter.position) else { return isStopped ? .stopped : .brokeOff("The connection broke.") }
+                if stoppedHereBefore { return finished(job, ends) }
+            }
             before = video
         }
     }

@@ -754,7 +754,7 @@ final class ConvertTests: XCTestCase {
         let film = try Data(contentsOf: try await both(seconds: 20) { parts in for place in parts.indices where parts[place].isPicture { parts[place].data += filler } }.mkv)
         try await besideAnotherPlayer {
             // The server can't read a part in the middle, but what comes after it. Or it breaks off so close to the end that the film could be over.
-            for (limit, rest) in [(film.count * 2 / 3, film.count * 3 / 4), (film.count * 37 / 40, film.count)] {
+            for (limit, rest) in [(film.count * 2 / 3, film.count * 3 / 4), (film.count * 37 / 40, film.count), (film.count * 39 / 40, film.count)] {
                 let isBack = Flag(), server = try FakeServer { request in isBack.isSet || request.start > rest ? .data(film) : .cut(film, after: limit) }
                 let job = try self.job(server.url.appending(path: "stream.mkv"), "\(limit).ts", seconds: 20), end = await convert(job, usesHardware: false)
                 XCTAssertEqual(end, .brokeOff("The connection broke."), "\(limit) of \(film.count)")
@@ -766,6 +766,22 @@ final class ConvertTests: XCTestCase {
                 XCTAssertGreaterThan(try XCTUnwrap(starts.first), 2)
                 XCTAssertEqual(try pictures(job.file).count, 480)
             }
+            // mpv asks for the rest of the file. The server comes back when Bloom asks for just the first part.
+            let restored = Flag()
+            let recovering = try FakeServer { request in
+                if request.isFromTheStart, request.range?.last?.isNumber == true { restored.isSet = true }
+                return restored.isSet ? .data(film) : .cut(film, after: film.count * 37 / 40)
+            }
+            let resumed = try self.job(recovering.url.appending(path: "stream.mkv"), "recovered.ts", seconds: 20)
+            let result = await convert(resumed, usesHardware: false)
+            XCTAssertTrue(restored.isSet)
+            XCTAssertEqual(result, .finished)
+            XCTAssertEqual(try pictures(resumed.file).count, 480)
+            // A file that really is shorter than advertised still finishes.
+            let shorter = try self.job(recovering.url.appending(path: "stream.mkv"), "shorter.ts", seconds: 20.5)
+            let complete = await convert(shorter, usesHardware: false)
+            XCTAssertEqual(complete, .finished)
+            XCTAssertEqual(try pictures(shorter.file).count, 480)
             // Before the first picture it looked like one that can't be converted.
             let early = try FakeServer { _ in .cut(film, after: 3000) }
             for hasSound in [true, false] {
