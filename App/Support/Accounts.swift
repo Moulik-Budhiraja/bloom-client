@@ -62,6 +62,8 @@ final class Accounts {
             account.otherURLs = Array(Set(others + (old.otherURLs ?? []) + [old.serverURL])).filter { $0 != url }
             account.hasPasscode = old.hasPasscode
         }
+        // Books are kept for each sign-in, and nobody could get to those of the last one any more.
+        if let old = Keychain.read("token/" + account.id), old != result.accessToken { KeptBooks(token: old).forget() }
         Keychain.write(result.accessToken, "token/" + account.id)
         all.removeAll { $0.id == account.id }
         all.append(account)
@@ -166,6 +168,7 @@ final class Accounts {
         if let token = Keychain.read("token/" + account.id) {
             let client = JellyfinClient(base: account.serverURL, token: token, userID: account.userID, version: account.serverVersion)
             Task { try? await client.signOut() }
+            KeptBooks(token: token).forget()
         }
         Keychain.write(nil, "token/" + account.id)
         Keychain.write(nil, "passcode/" + account.id)
