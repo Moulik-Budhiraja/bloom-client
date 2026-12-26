@@ -76,12 +76,14 @@ export function PercentStepper({ name, setting, range: [low, high], by, less, mo
 
 /** One line that scrolls sideways when it's too long, and fades at whichever end has more. `at` is brought into view. */
 export function FadingLine({ children, at, class: extra = '', role, label }: { children: ComponentChildren; at?: string | number | null; class?: string; role?: 'tablist' | 'radiogroup'; label?: string }) {
-  const line = useRef<HTMLDivElement>(null), isFirst = useRef(true)
+  const line = useRef<HTMLDivElement>(null), isFirst = useRef(true), faded = useRef([false, false])
   const look = () => {
     const element = line.current
     if (!element) return
-    element.style.setProperty('--left', element.scrollLeft > 2 ? '0' : '1')
-    element.style.setProperty('--right', element.scrollLeft + element.clientWidth < element.scrollWidth - 2 ? '0' : '1')
+    // Every change has the browser measure the page again, and a page has several of these.
+    const next = [element.scrollLeft > 2, element.scrollLeft + element.clientWidth < element.scrollWidth - 2]
+    ;['--left', '--right'].forEach((name, i) => { if (next[i] !== faded.current[i]) element.style.setProperty(name, next[i] ? '0' : '1') })
+    faded.current = next
   }
   useLayoutEffect(() => {
     const watcher = new ResizeObserver(look)
@@ -89,7 +91,6 @@ export function FadingLine({ children, at, class: extra = '', role, label }: { c
     if (line.current!.firstElementChild) watcher.observe(line.current!.firstElementChild)
     return () => watcher.disconnect()
   }, [])
-  useLayoutEffect(look)
   useLayoutEffect(() => {
     const element = line.current!, chosen = element.querySelector<HTMLElement>('.on')
     if (at != null && chosen) element.scrollTo({ left: chosen.offsetLeft - (element.clientWidth - chosen.offsetWidth) / 2, behavior: isFirst.current ? 'instant' : 'smooth' })

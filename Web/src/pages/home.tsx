@@ -1,13 +1,15 @@
+import { useEffect } from 'preact/hooks'
 import type { Client } from '../api/client'
 import { episodeCode, isBook, runtime, subtitle, title, yearLine } from '../api/item'
 import { left } from '../api/format'
 import { TICKS, type Item } from '../api/types'
 import { artistLine } from '../api/item'
 import { dataOf, go, isShown, knowsLibraries, libraryChanged, newestFirst, place, play, settle, user, visibleLibraries, withdrawing, type Action } from '../state/app'
-import { useLoaded } from '../state/pages'
+import { useIsActive, useLoaded } from '../state/pages'
 import { settings, type HomeSection } from '../state/preferences'
 import { hashOf } from '../state/router'
-import { shapeOf } from '../ui/art'
+import { ahead, placesOf } from '../ui/ahead'
+import { pixels, shapeOf } from '../ui/art'
 import type { CardProps } from '../ui/card'
 import { cardWidth, metrics } from '../ui/metrics'
 import { EmptyMessage } from '../ui/pieces'
@@ -91,6 +93,16 @@ export function HomePage() {
       default: return null
     }
   }).filter(Boolean) : []
+  const isActive = useIsActive(), likely = (row: 'Continue watching' | 'Next up', items: Item[] = []) => (homeSections.includes('continueWatching') ? items.filter((one) => isShown(one, row)).slice(0, 3) : []), offered = [...likely('Continue watching', value?.resume), ...likely('Next up', value?.next)]
+  useEffect(() => { ahead.offer(isActive ? offered : []) }, [isActive, placesOf(offered)])
+  useEffect(() => () => ahead.offer([]), [])
+  // What's further along the rows. What's in them opens as fast as what's on the screen.
+  useEffect(() => {
+    if (!isActive || !value) return
+    ahead.further(value.resume, 'wide', pixels(wide), true)
+    ahead.further(value.next, 'wide', pixels(still), true)
+    for (const { items } of value.latest) { const shape = shapeOf(items[0]); ahead.further(items, shape, pixels(cardWidth(shape)), true) }
+  }, [isActive, value])
   return (
     <PageScroll>
       {!isCompact && <h1 class="unseen">Home</h1>}
