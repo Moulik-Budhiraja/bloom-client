@@ -29,6 +29,8 @@ final class PictureLine: @unchecked Sendable {
     private var sent: [Int64] = []
     private var problem: FilmError?
     private var isEncoding = false
+    /// The first picture of all. It needs no other, so it shows whether the decoder still works.
+    private var first: CMSampleBuffer?, answer: OSStatus?
 
     private var decoder: VTDecompressionSession?
     private var scaler: VTPixelTransferSession?
@@ -90,7 +92,7 @@ final class PictureLine: @unchecked Sendable {
         while problem == nil, !order.isEmpty || working > 0 { if !encodeNext() { lock.wait() } }
         let encoder = encoder, problem = problem
         lock.unlock()
-        if let problem { throw problem }
+        if let problem { throw cause(problem) }
         encoding.sync {}
         if let encoder { try Self.check(VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid), "encoder") }
         lock.lock()
@@ -114,7 +116,7 @@ final class PictureLine: @unchecked Sendable {
         lock.lock()
         // The one that's shown next always gets through, or this would wait for good.
         while problem == nil, working >= Self.limit, let next = order.first, given.contains(next.number) { lock.wait() }
-        if let problem { lock.unlock(); throw problem }
+        if let problem { lock.unlock(); throw cause(problem) }
         let isShown = one.part.time >= start
         if isShown { given.insert(one.number); working += 1 }
         lock.unlock()
@@ -126,6 +128,7 @@ final class PictureLine: @unchecked Sendable {
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMTime(value: one.part.time, timescale: Int32(FilmPart.second)), decodeTimeStamp: .invalid)
         CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
         guard let sample, let decoder else { throw FilmError.unsupported("There's no memory left.") }
+        if first == nil { first = sample }
         let flags: VTDecodeFrameFlags = isShown ? [._EnableAsynchronousDecompression] : [._EnableAsynchronousDecompression, ._DoNotOutputFrame]
         let status = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: flags, infoFlagsOut: nil) { [weak self] status, _, picture, _, _ in
             // Others need the ones that aren't shown.
@@ -136,7 +139,7 @@ final class PictureLine: @unchecked Sendable {
     }
 
     private func decoded(_ number: Int, _ picture: CVPixelBuffer?, _ status: OSStatus) {
-        // Nothing that's shown after it has been encoded yet. mpv goes on from before it, and gets something out of damaged ones too.
+        // Nothing that's shown after it has been encoded yet. mpv goes on from before it, and can get something out of damaged ones too.
         guard let picture, status == noErr else { return fail(Self.isGone(status) ? .takenAway : Self.isDamage(status) ? .damaged : .unsupported("The decoder returned error \(status).")) }
         shrinking.async { [self] in
             do {
@@ -148,6 +151,18 @@ final class PictureLine: @unchecked Sendable {
                 lock.unlock()
             } catch { fail(error as? FilmError ?? .unsupported("\(error)")) }
         }
+    }
+
+    /// A picture can also stay away because the system has just taken the hardware. That passes, and damage is remembered with the film.
+    private func cause(_ problem: FilmError) -> FilmError {
+        guard problem == .damaged, let decoder, let first else { return problem }
+        // Without a flag it only returns once it's done.
+        let status = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: first, flags: [], infoFlagsOut: nil) { [weak self] status, _, picture, _, _ in
+            self?.lock.withLock { self?.answer = picture == nil && status == noErr ? kVTVideoDecoderMalfunctionErr : status }
+        }
+        let answer = status != noErr ? status : lock.withLock { self.answer }
+        if answer == noErr { return .damaged }
+        return answer.map(Self.isGone) == true ? .takenAway : .unsupported("The decoder doesn't work anymore.")
     }
 
     // MARK: Making them smaller

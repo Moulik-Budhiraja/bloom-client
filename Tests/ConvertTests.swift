@@ -507,7 +507,7 @@ final class ConvertTests: XCTestCase {
         XCTAssertGreaterThan(try pictures(job.file).count, 800)
     }
 
-    /// The video hardware leaves out a damaged picture without a word. mpv gets something out of each one, so it goes on from the first.
+    /// The video hardware leaves out a damaged picture without a word. It can have more to show for mpv, so that goes on from the first one.
     func testADamagedPictureIsForMPV() async throws {
         try needsAnEncoder()
         /// So many pictures towards the end say that they're longer than they are. No other needs them, because the next one always stands on its own.
@@ -540,7 +540,7 @@ final class ConvertTests: XCTestCase {
             XCTAssertEqual(end, .finished, name)
             XCTAssertTrue(converter.isDamaged, "or the hardware would only find the same one again each time it goes on")
             let made = try pictures(whole.file), wanted = try pictures(slow.file)
-            XCTAssertGreaterThan(wanted.count, seconds * 23, name)
+            XCTAssertGreaterThanOrEqual(wanted.count, seconds * 24 - count, name)
             XCTAssertEqual(made.count, wanted.count, name)
             XCTAssertEqual(zip(made, wanted).map { abs($0 - $1) }.max() ?? 1, 0, accuracy: 0.002, name)
         }
