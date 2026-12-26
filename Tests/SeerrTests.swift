@@ -734,6 +734,30 @@ import XCTest
         XCTAssertEqual(requests.item(TitleID(isShow: false, id: 2))?.name, "Two")
     }
 
+    func testRecommendationsArentCollectedOverAnOldConnection() async throws {
+        let house = House(), server = try silent(house), model = try signedIn(server), requests = model.requests
+        quiet(house)
+        house.set("/api/v1/discover/trending", list((20 ..< 50).map { title($0, "Name\($0)") }))
+        requests.use(model.client, account: model.accounts.current)
+        let isOn = await eventually { requests.isOn }
+        XCTAssertTrue(isOn)
+        await requests.refresh(now: true)
+        house.set("requests/unavailable", #"{"results":[{"id":1,"status":2,"type":"movie","media":{"tmdbId":1,"mediaType":"movie","status":3}}]}"#)
+        house.set("/api/v1/movie/1", #"{"id":1,"title":"One"}"#)
+        async let first: Void = requests.prepare()
+        let isLooking = await eventually { !server.requests(to: "/api/v1/movie/1").isEmpty }
+        XCTAssertTrue(isLooking)
+        house.forgetSessions()
+        requests.use(model.client, account: model.accounts.current)
+        await first
+        let hasGathered = await eventually { requests.hasGathered }
+        XCTAssertTrue(hasGathered)
+        XCTAssertFalse(requests.rows.isEmpty)
+        let asked = server.requests.filter { $0.path.hasPrefix("/api/v1/discover/") }
+        XCTAssertFalse(asked.isEmpty)
+        XCTAssertTrue(asked.allSatisfy { $0.cookie?.contains("connect.sid=s1") == false }, "It went on asking over the connection that was given up")
+    }
+
     func testWhatNobodyHereAskedForIsFollowedToo() async throws {
         let house = House(), (model, _) = try await connected(house), requests = model.requests, film = try XCTUnwrap(Item(title(1, "One")))
         func media(_ left: Int) -> String { #"{"results":[{"id":3,"tmdbId":1,"mediaType":"movie","status":3,"downloadStatus":[{"size":100,"sizeLeft":\#(left)}]}]}"# }
