@@ -62,6 +62,10 @@ final class PagesController: UIViewController {
     private var wanted: PagesView?
     private var turning: UIViewPropertyAnimator?
     private let swipe = PullRecognizer()
+    /// Two fingers on an iPad's trackpad go back as well.
+    private let trackpad = PullRecognizer(isTrackpad: true)
+    /// Whichever of the two has the page.
+    private lazy var hand = swipe
     /// The page under the front one while a finger pulls it away.
     private var under: Sheet?
     /// The page that was just pulled away and is still sliding off.
@@ -83,11 +87,11 @@ final class PagesController: UIViewController {
         dim.backgroundColor = .black
         dim.isUserInteractionEnabled = false
         dim.alpha = 0
-        // Two fingers on an iPad's trackpad do the same.
-        swipe.allowedScrollTypesMask = .continuous
-        swipe.mayPull = { [weak self] in self?.canPull == true }
-        swipe.addTarget(self, action: #selector(pull))
-        view.addGestureRecognizer(swipe)
+        for one in [swipe, trackpad] {
+            one.mayPull = { [weak self] in self?.canPull == true }
+            one.addTarget(self, action: #selector(pull))
+            view.addGestureRecognizer(one)
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -98,7 +102,7 @@ final class PagesController: UIViewController {
 
     private var width: CGFloat { view.bounds.width }
     /// How far the page has to go until it's off the screen.
-    private var length: CGFloat { swipe.way == .right ? width : view.bounds.height }
+    private var length: CGFloat { hand.way == .right ? width : view.bounds.height }
     private func fit(_ sheet: Sheet) {
         sheet.view.bounds = CGRect(origin: .zero, size: view.bounds.size)
         sheet.view.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
@@ -136,7 +140,7 @@ final class PagesController: UIViewController {
             if place.usesTabs != usesTabs { place.usesTabs = usesTabs }
             if place.metrics != wanted.metrics { place.metrics = wanted.metrics }
         }
-        swipe.isEnabled = model.canGoBack && !wanted.isCovered || swipe.state == .changed
+        for one in [swipe, trackpad] { one.isEnabled = model.canGoBack && !wanted.isCovered || one.state == .changed }
         // What's playing can also be pulled down, as in every other player.
         swipe.ways = now.page.route == .nowPlaying ? [.right, .down] : [.right]
         let isTurning = before !== now
@@ -155,10 +159,10 @@ final class PagesController: UIViewController {
         // The finger has already done this one.
         if let pulled, before === pulled, gone.contains(where: { $0 === pulled }), now === under { return self.pulled = nil }
         // The page under the finger left by itself, as it does when the music stops. Letting go mustn't take away the one after it.
-        if isTurning, under != nil, [.began, .changed].contains(swipe.state) {
+        if isTurning, under != nil, [.began, .changed].contains(hand.state) {
             settle()
-            swipe.isEnabled = false
-            swipe.isEnabled = model.canGoBack && !wanted.isCovered
+            hand.isEnabled = false
+            hand.isEnabled = model.canGoBack && !wanted.isCovered
         }
         finishTurning()
         // A new page is drawn before it starts to move, so that nothing has to be built on the way.
@@ -278,10 +282,11 @@ final class PagesController: UIViewController {
 
     private var canPull: Bool { model.canGoBack && wanted?.isCovered == false && (turning == nil || turning?.state == .active) }
 
-    @objc private func pull() {
-        guard let top = front.flatMap({ sheets[$0] }) else { return }
+    @objc private func pull(_ swipe: PullRecognizer) {
+        guard let top = front.flatMap({ sheets[$0] }), let state = swipe.step() else { return }
+        hand = swipe
         let way = swipe.moved / max(1, length)
-        switch swipe.state {
+        switch state {
         case .began:
             finishTurning()
             // A picture that's still on its way back into the page is there at once.
@@ -309,7 +314,7 @@ final class PagesController: UIViewController {
     private func drag(_ top: Sheet, _ way: CGFloat) {
         guard let under else { return }
         let slides = model.usesTabs
-        guard swipe.way == .right else {
+        guard hand.way == .right else {
             top.view.transform = CGAffineTransform(translationX: 0, y: way * length)
             return dim.alpha = 0.35 * (1 - way)
         }

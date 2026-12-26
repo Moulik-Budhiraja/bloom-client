@@ -5,10 +5,10 @@ import XCTest
 @testable import Bloom
 
 @MainActor @Observable private final class Music { var isOn = true }
-/// Does what the app's own view does when the music stops.
+/// Does what the app's own view does when the music stops. It shows something of the pages too, and that's why it's told about the music in the middle of going back.
 private struct Listener: View {
     let music: Music, model: AppModel
-    var body: some View { Color.clear.onChange(of: music.isOn) { model.leaveNowPlaying() } }
+    var body: some View { Text("\(model.stack.count)").onChange(of: music.isOn) { model.leaveNowPlaying() } }
 }
 
 /// What tells a pull from a scroll, and what keeps its own swipes.
@@ -189,6 +189,15 @@ private struct Listener: View {
         XCTAssertTrue(pull.gestureRecognizer(pull, shouldReceive: UITouch()))
         pull.touchesBegan([UITouch()], with: UIEvent())
         XCTAssertEqual(finger.state, .cancelled)
+    }
+
+    /// A trackpad's scroll counts from its first point on, and the first ones can go a little to the right in any scroll.
+    func testATrackpadPullsOnlyOnceItsClear() {
+        for (way, next) in [([(3, 1), (12, 2), (90, 5)], [nil, .began, .changed]), ([(3, 1), (4, -12), (60, -200), (400, -210)], [nil, nil, nil, nil]), ([(0, 6), (80, 9)], [nil, nil])] as [([(CGFloat, CGFloat)], [UIGestureRecognizer.State?])] {
+            let view = UIView(), pull = PullRecognizer(isTrackpad: true), finger = Finger(on: pull, NSObject(), "description")
+            view.addGestureRecognizer(pull)
+            XCTAssertEqual(way.map { finger.goes($0.0, $0.1) }, next)
+        }
     }
 
     // MARK: Going back

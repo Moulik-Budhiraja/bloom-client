@@ -48,6 +48,10 @@ final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate 
     var mayPull: () -> Bool = { true }
     /// Whether it comes before everything else on the same view. SwiftUI has a single gesture for a whole view, and nothing says which of the two notices a finger first.
     var goesFirst = false
+    /// Whether it follows two fingers on a trackpad, which move things without touching them.
+    private let isTrackpad: Bool
+    /// Whether those have gone far enough to show that they pull.
+    private var isClear = false
     private(set) var way = Pull.right
     /// Where the finger landed.
     private(set) var start = CGPoint.zero
@@ -57,15 +61,18 @@ final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate 
     private var finger: UITouch?
     private var travelled = CGPoint.zero
 
-    init() {
+    init(isTrackpad: Bool = false) {
+        self.isTrackpad = isTrackpad
         super.init(target: nil, action: nil)
         maximumNumberOfTouches = 1
         delegate = self
+        if isTrackpad { allowedScrollTypesMask = .continuous }
     }
 
     // MARK: What it may have
 
     func gestureRecognizer(_: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if isTrackpad { return false }
         // A second finger is let in only so that this can give up. A page can't be zoomed, so once that's being pulled another finger changes nothing.
         if [.began, .changed].contains(state) { return goesFirst }
         if finger != nil { return state == .possible }
@@ -132,19 +139,51 @@ final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate 
         super.reset()
         finger = nil
         travelled = .zero
+        isClear = false
     }
 
     func gestureRecognizerShouldBegin(_: UIGestureRecognizer) -> Bool {
         guard mayPull() else { return false }
-        // Two fingers on a trackpad move the page without having touched it.
+        // Two fingers on a trackpad haven't landed on anything.
         if finger == nil { let place = location(in: view); land(place, on: view?.hitTest(place, with: nil)); travelled = translation(in: view) }
+        if isTrackpad { return !free.isEmpty }
         guard let way = free.first(where: { $0.isMeant(travelled, isFromEdge: isFromEdge) }) else { return false }
         self.way = way
         return true
     }
 
+    /// What's next for whoever follows this. A trackpad's scroll begins before anything says where it's going, so until that's clear the lists have it and nothing is pulled.
+    func step() -> UIGestureRecognizer.State? {
+        guard isTrackpad, !isClear else { return state }
+        guard [.began, .changed].contains(state) else { return nil }
+        travelled = translation(in: view)
+        guard mayPull(), let way = free.first(where: { $0.answer(travelled, isFromEdge: isFromEdge) == .yes }) else {
+            // A scroll that turns to the right later on is still a scroll.
+            free.removeAll { $0.answer(travelled, isFromEdge: isFromEdge) == .no }
+            return nil
+        }
+        self.way = way
+        isClear = true
+        stopLists()
+        return .began
+    }
+
+    /// A row at its start has begun to bounce by then.
+    private func stopLists() {
+        var next = view?.hitTest(start, with: nil)
+        while let one = next, one !== view {
+            if let pan = (one as? UIScrollView)?.panGestureRecognizer, [.began, .changed].contains(pan.state) {
+                pan.isEnabled = false
+                pan.isEnabled = true
+            }
+            next = one.superview
+        }
+    }
+
     /// Lists wait for this to give up, which it does before they'd start to scroll. Otherwise the two would race for a finger that goes sideways.
-    func gestureRecognizer(_: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool { other is UIPanGestureRecognizer }
+    func gestureRecognizer(_: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool { !isTrackpad && other is UIPanGestureRecognizer }
+
+    func gestureRecognizer(_: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer) -> Bool { isTrackpad }
 
     override func canBePrevented(by other: UIGestureRecognizer) -> Bool { !(goesFirst && other.view === view) && super.canBePrevented(by: other) }
 
