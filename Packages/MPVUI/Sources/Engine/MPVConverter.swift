@@ -9,6 +9,8 @@ public final class MPVConverter: @unchecked Sendable {
 
     public enum End: Equatable, Sendable {
         case finished, stopped
+        /// Nothing could be made of the sound it was asked for. mpv would go on without one that it can't open, and not say so.
+        case silent(String?)
         case failed(String)
     }
 
@@ -47,6 +49,12 @@ public final class MPVConverter: @unchecked Sendable {
 
     public func stop() { isStopped.store(true, ordering: .relaxed) }
 
+    private static func text(_ handle: OpaquePointer, _ name: String) -> String? {
+        guard let text = mpv_get_property_string(handle, name) else { return nil }
+        defer { mpv_free(text) }
+        return String(cString: text)
+    }
+
     private func work() -> End {
         guard let handle = mpv_create() else { return .failed("The converter couldn't be started.") }
         // This also writes out what the encoder still holds.
@@ -60,17 +68,28 @@ public final class MPVConverter: @unchecked Sendable {
         var arguments: [UnsafePointer<CChar>?] = words.map { UnsafePointer($0) } + [nil]
         guard mpv_command(handle, &arguments) >= 0 else { return .failed("The video couldn't be opened.") }
 
-        var problem: String?, end: End?
+        var problem: String?, end: End?, isHeard = false, lacksOne = false
+        let wantsSound = options["aid"] != nil && options["aid"] != "no"
         while true {
             guard let event = mpv_wait_event(handle, 0.25)?.pointee else { continue }
             if isStopped.load(ordering: .relaxed) { return .stopped }
+            if wantsSound, end == nil {
+                // One that only begins later stays chosen.
+                if Self.text(handle, "aid") == "no" { return .silent(problem) }
+                isHeard = isHeard || Self.text(handle, "current-ao") != nil
+            }
             switch event.event_id {
             case MPV_EVENT_LOG_MESSAGE:
                 // The first one says what went wrong. The others follow from it.
-                if problem == nil, let text = event.data?.assumingMemoryBound(to: mpv_event_log_message.self).pointee.text { problem = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines) }
+                guard let text = event.data?.assumingMemoryBound(to: mpv_event_log_message.self).pointee.text else { continue }
+                let line = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
+                if problem == nil { problem = line }
+                // It has either the pictures or the sound, and none of the other until the end.
+                if line.contains("before muxer was initialized") { lacksOne = true }
             case MPV_EVENT_END_FILE:
                 guard let file = event.data?.assumingMemoryBound(to: mpv_event_end_file.self).pointee else { continue }
-                end = file.reason == MPV_END_FILE_REASON_EOF ? .finished : .failed(problem ?? String(cString: mpv_error_string(file.error)))
+                let reason = problem ?? String(cString: mpv_error_string(file.error))
+                end = file.reason == MPV_END_FILE_REASON_EOF ? .finished : wantsSound && lacksOne && !isHeard ? .silent(reason) : .failed(reason)
             // This comes once the encoder has written out everything.
             case MPV_EVENT_SHUTDOWN: return end ?? .failed(problem ?? "The converter stopped.")
             default: break

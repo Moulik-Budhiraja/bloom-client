@@ -24,7 +24,9 @@ final class PictureLine: @unchecked Sendable {
     private var order: [(time: Int64, number: Int)] = []
     /// The ones the decoder has, and the ones that are ready for the encoder.
     private var given = Set<Int>(), ready: [Int: CVPixelBuffer] = [:]
-    private var working = 0, count = 0, lost = 0
+    private var working = 0, count = 0
+    /// When the pictures that the encoder has are shown. It gives them back in the same order.
+    private var sent: [Int64] = []
     private var problem: FilmError?
     private var isEncoding = false
 
@@ -94,6 +96,7 @@ final class PictureLine: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let problem = self.problem { throw problem }
+        guard sent.isEmpty else { throw Self.leftOut }
     }
 
     func stop() { fail(.stopped) }
@@ -125,30 +128,16 @@ final class PictureLine: @unchecked Sendable {
         guard let sample, let decoder else { throw FilmError.unsupported("There's no memory left.") }
         let flags: VTDecodeFrameFlags = isShown ? [._EnableAsynchronousDecompression] : [._EnableAsynchronousDecompression, ._DoNotOutputFrame]
         let status = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: flags, infoFlagsOut: nil) { [weak self] status, _, picture, _, _ in
-            guard isShown else { return }
+            // Others need the ones that aren't shown.
+            guard isShown || status != noErr else { return }
             self?.decoded(one.number, picture, status)
         }
-        // What's wrong with one picture comes up above too.
-        if status != noErr, Self.isGone(status) { throw FilmError.takenAway }
-        if status != noErr, isShown { decoded(one.number, nil, status) }
+        if status != noErr { decoded(one.number, nil, status) }
     }
 
     private func decoded(_ number: Int, _ picture: CVPixelBuffer?, _ status: OSStatus) {
-        guard let picture, status == noErr else {
-            if Self.isGone(status) { return fail(.takenAway) }
-            lock.lock()
-            defer { lock.unlock() }
-            guard given.remove(number) != nil else { return }
-            // The one before it stays on for longer, as in every player. With more than a few, mpv goes on, which gets something out of damaged ones too.
-            order.removeAll { $0.number == number }
-            working -= 1
-            lost += 1
-            if lost > 48, problem == nil { problem = .damaged }
-            // The one that's shown after it can have been waiting for it.
-            _ = encodeNext()
-            lock.broadcast()
-            return
-        }
+        // Nothing that's shown after it has been encoded yet. mpv goes on from before it, and gets something out of damaged ones too.
+        guard let picture, status == noErr else { return fail(Self.isGone(status) ? .takenAway : Self.isDamage(status) ? .damaged : .unsupported("The decoder returned error \(status).")) }
         shrinking.async { [self] in
             do {
                 let made = try shrunk(picture)
@@ -211,12 +200,27 @@ final class PictureLine: @unchecked Sendable {
 
     private func encode(_ picture: CVPixelBuffer, _ time: Int64) throws {
         if encoder == nil { encoder = try makeEncoder(like: picture) }
+        lock.withLock { sent.append(time) }
         let status = VTCompressionSessionEncodeFrame(encoder!, imageBuffer: picture, presentationTimeStamp: CMTime(value: time, timescale: Int32(FilmPart.second)), duration: .invalid, frameProperties: nil, infoFlagsOut: nil) { [weak self] status, _, sample in
-            guard let self else { return }
-            if status == noErr, let sample, CMSampleBufferGetDataBuffer(sample) != nil { deliver(sample) } else if status != noErr { fail(Self.isGone(status) ? .takenAway : .unsupported("The encoder returned error \(status).")) }
+            self?.encoded(sample, time, status)
         }
         try Self.check(status, "encoder")
     }
+
+    /// The encoder can leave out a picture without calling it an error. Nothing after that may get into the file.
+    private func encoded(_ sample: CMSampleBuffer?, _ time: Int64, _ status: OSStatus) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard problem == nil else { return }
+        guard status == noErr, let sample, CMSampleBufferGetDataBuffer(sample) != nil, sent.first == time else {
+            problem = status == noErr ? Self.leftOut : Self.isGone(status) ? .takenAway : .unsupported("The encoder returned error \(status).")
+            return lock.broadcast()
+        }
+        sent.removeFirst()
+        deliver(sample)
+    }
+
+    private static let leftOut = FilmError.unsupported("The encoder left out a picture.")
 
     /// The same settings that mpv gave it.
     private func makeEncoder(like picture: CVPixelBuffer) throws -> VTCompressionSession {
@@ -288,6 +292,9 @@ final class PictureLine: @unchecked Sendable {
 
     /// The system can take the hardware from an app that isn't on the screen. It also says that it doesn't work, but that's the film, and mpv has a decoder of its own.
     private static func isGone(_ status: OSStatus) -> Bool { [kVTInvalidSessionErr, kVTVideoDecoderRemovedErr, kVTVideoDecoderNotAvailableNowErr, kVTVideoEncoderNotAvailableNowErr].contains(status) }
+
+    /// It's this picture and will be the same each time, or it was left out without a reason.
+    private static func isDamage(_ status: OSStatus) -> Bool { [noErr, kVTVideoDecoderBadDataErr, kVTVideoDecoderMalfunctionErr].contains(status) }
 
     private static func check(_ status: OSStatus, _ what: String) throws {
         guard status != noErr else { return }

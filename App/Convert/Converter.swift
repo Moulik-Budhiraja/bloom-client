@@ -29,7 +29,7 @@ final class Converter {
     private var isStopped = false, isHeld = false
     /// The video hardware makes them many times faster. mpv takes over for what it can't read.
     private var usesHardware = true
-    /// Whether it's because of damaged pictures. Asked to go on with this film later, the hardware would leave out just as many again.
+    /// Whether it's because of damaged pictures. Asked to go on with this film later, the hardware would only stop at the same one again.
     private(set) var isDamaged = false
 
     init(usesHardware: Bool = true) { self.usesHardware = usesHardware }
@@ -48,7 +48,9 @@ final class Converter {
         while true {
             let start = await Task.detached(priority: .utility) { () -> Double in
                 guard FileManager.default.fileExists(atPath: job.file.path) else { return 0 }
-                if let place = try? TransportFile.cut(job.file) { return place }
+                // Without its sound there's nothing to go on from. Versions up to 0.1.13 began some like that, and so does one that breaks off before its sound begins.
+                let isSilent = job.track != nil && TransportFile.tracks(of: job.file).audio == nil
+                if !isSilent, let place = try? TransportFile.cut(job.file) { return place }
                 try? FileManager.default.removeItem(at: job.file)
                 return 0
             }.value
@@ -70,14 +72,12 @@ final class Converter {
             do { writer = try TransportWriter(job.file, adding: start > 0 ? TransportFile.tracks(of: job.file) : nil) } catch { return .failed(error.localizedDescription) }
             let converter = MPVConverter(url: job.url, headers: job.headers, options: job.conversion.options(track: job.track, from: start, table: table), output: writer.input)
             current = converter.stop
-            // mpv leaves out a sound it can't read, and nobody would notice before the film is watched. Later on it can also be that the sound just ends before the pictures.
-            func lacksSound() -> Bool { job.track != nil && start == 0 && writer.isSilent }
             let ticks = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(400))
                     if Task.isCancelled { return }
                     if writer.time > start { progress(writer.time) }
-                    if writer.isFull || lacksSound() { converter.stop() }
+                    if writer.isFull { converter.stop() }
                 }
             }
             let end = await converter.run()
@@ -86,23 +86,23 @@ final class Converter {
             current = nil
             if writer.isFull { return .failed("There isn't enough space.") }
             if isStopped { return .stopped }
-            if lacksSound() {
-                try? FileManager.default.removeItem(at: job.file)
-                return .failed("The sound of this video can't be converted.")
-            }
             switch end {
             case .stopped: return .stopped
+            // A connection that breaks before the sound begins looks the same.
+            case let .silent(reason):
+                NSLog("Bloom: nothing came of the sound: %@", reason ?? "")
+                return reason.map(Self.isPassing) == true ? .brokeOff("The connection broke.") : silent(job)
             case let .failed(reason):
                 NSLog("Bloom: converting broke off at %.1f s: %@", writer.time, reason)
                 if Self.isPassing(reason) { return .brokeOff("The connection broke.") }
                 // It worked until here, so it isn't the video.
-                return start == 0 && writer.time == 0 && before == nil ? .failed("This video can't be converted.") : .takenAway
+                return start == 0 && writer.time == 0 && before == nil ? useless(job, "This video can't be converted.") : .takenAway
             case .finished: break
             }
             let ends = await Task.detached(priority: .utility) { TransportFile.ends(job.file) }.value
-            guard let video = ends.video else { return .failed("This video can't be converted.") }
+            guard let video = ends.video else { return useless(job, "This video can't be converted.") }
             // A connection that breaks looks like the end. If it ends in the same place again, the file really is that short.
-            if Self.isWhole(video, job) || before.map({ video < $0 + 2 }) == true { return .finished }
+            if Self.isWhole(video, job) || before.map({ video < $0 + 2 }) == true { return await finished(job) }
             before = video
         }
     }
@@ -129,7 +129,7 @@ final class Converter {
             if converter.isFull { return .failed("There isn't enough space.") }
             // Damage in the middle looks like the end. mpv finds what comes after it, or that there's nothing.
             guard Self.isWhole(converter.time, job) else { throw FilmError.unsupported("It ends at \(Int(converter.time)) s.") }
-            return .finished
+            return await finished(job)
         } catch FilmError.takenAway {
             return .takenAway
         } catch let FilmError.connection(reason) {
@@ -142,8 +142,22 @@ final class Converter {
         }
     }
 
-    /// Films often end a little before the server says.
-    private static func isWhole(_ time: Double, _ job: Job) -> Bool { time >= job.seconds - max(5, job.seconds * 0.01) }
+    /// Nobody would notice that something is missing before the film is watched, and by then the server can be far away.
+    private func finished(_ job: Job) async -> End {
+        let ends = await Task.detached(priority: .utility) { TransportFile.ends(job.file) }.value
+        guard ends.video != nil else { return useless(job, "This video can't be converted.") }
+        return job.track == nil || ends.audio != nil ? .finished : silent(job)
+    }
+
+    private func silent(_ job: Job) -> End { useless(job, "The sound of this video can't be converted.") }
+
+    private func useless(_ job: Job, _ reason: String) -> End {
+        try? FileManager.default.removeItem(at: job.file)
+        return .failed(reason)
+    }
+
+    /// Films often end a little before the server says, and short ones not by as much.
+    private static func isWhole(_ time: Double, _ job: Job) -> Bool { time >= job.seconds - max(min(5, job.seconds * 0.1), job.seconds * 0.01) }
 
     /// Whether what went wrong has to do with reaching the server.
     private static func isPassing(_ reason: String) -> Bool {

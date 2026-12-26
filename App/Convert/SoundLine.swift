@@ -47,7 +47,11 @@ final class SoundLine: @unchecked Sendable {
     func finish() throws {
         close()
         done.wait()
-        if case let .failed(reason) = lock.withLock({ end }) { throw FilmError.unsupported(reason) }
+        switch lock.withLock({ end }) {
+        case let .failed(reason): throw FilmError.unsupported(reason)
+        case let .silent(reason): throw FilmError.unsupported(reason ?? "Its sound can't be read.")
+        default: break
+        }
     }
 
     func stop() { converter.stop(); close() }

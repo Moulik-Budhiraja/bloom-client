@@ -501,32 +501,58 @@ final class ConvertTests: XCTestCase {
         XCTAssertGreaterThan(try pictures(job.file).count, 800)
     }
 
-    /// Never many damaged pictures in a row, so the video hardware left them all out and nobody knew. mpv gets something out of each one.
-    func testAFilmWithManyDamagedPlacesIsForMPV() async throws {
+    /// The video hardware leaves out a damaged picture without a word. mpv gets something out of each one, so it goes on from the first.
+    func testADamagedPictureIsForMPV() async throws {
         try needsAnEncoder()
-        /// So many pictures say that they're longer than they are. No other needs them, because the next one always stands on its own.
-        func job(_ name: String, damaged count: Int) async throws -> Converter.Job {
-            let film = try await both(seconds: 40, keys: 12) { parts in
+        /// So many pictures towards the end say that they're longer than they are. No other needs them, because the next one always stands on its own.
+        func film(_ name: String, seconds: Int, damaged count: Int) async throws -> URL {
+            let film = try await both(seconds: seconds, keys: 12) { parts in
                 let places = parts.indices.filter { parts[$0].isPicture }, last = zip(places, places.dropFirst()).filter { !parts[$0].isKey && parts[$1].isKey }.map(\.0)
-                XCTAssertGreaterThan(last.count, 70)
-                for place in last.prefix(count) { parts[place].data = Data([0x7F, 0xFF, 0xFF, 0xFF]) + parts[place].data.dropFirst(4) }
+                XCTAssertGreaterThan(last.count, count)
+                for place in last.suffix(count) { parts[place].data = Data([0x7F, 0xFF, 0xFF, 0xFF]) + parts[place].data.dropFirst(4) }
             }
-            return try self.job(film.mkv, name, seconds: 40)
+            let url = folder.appending(path: name + ".mkv")
+            try FileManager.default.moveItem(at: film.mkv, to: url)
+            return url
         }
-        let few = try await job("few.ts", damaged: 40)
-        do { try await useHardware(few) } catch let error as FilmError { return XCTFail("\(error)") }
-        XCTAssertEqual(try pictures(few.file).count, 920)
-        let many = try await job("many.ts", damaged: 60)
-        do {
-            try await FilmConverter(many, from: 0, adding: nil).run()
-            XCTFail("\(try 960 - pictures(many.file).count) pictures are missing")
-        } catch { XCTAssertEqual(error as? FilmError, .damaged, "\(error)") }
-        // From the start again, so that it's as many for the converter too.
-        try FileManager.default.removeItem(at: many.file)
-        let converter = Converter(), end = await converter.run(many) { _ in }
-        XCTAssertEqual(end, .finished)
-        XCTAssertTrue(converter.isDamaged, "or the hardware would begin anew each time it goes on")
-        XCTAssertGreaterThan(try XCTUnwrap(TransportFile.ends(many.file).video), 38)
+        try await useHardware(job(film("good", seconds: 3, damaged: 0), "good.ts", seconds: 3))
+        for (seconds, count) in [(3, 1), (40, 1), (40, 40), (40, 60)] {
+            let name = "\(count) of \(seconds) s", url = try await film(name, seconds: seconds, damaged: count)
+            func job(_ kind: String) throws -> Converter.Job { try self.job(url, name + kind + ".ts", seconds: Double(seconds)) }
+            let slow = try job("slow"), part = try job("part"), whole = try job("whole")
+            let alone = await Converter(usesHardware: false).run(slow) { _ in }
+            XCTAssertEqual(alone, .finished, name)
+            do {
+                try await FilmConverter(part, from: 0, adding: nil).run()
+                XCTFail("\(name): \(try seconds * 24 - pictures(part.file).count) are missing")
+            } catch { XCTAssertEqual(error as? FilmError, .damaged, "\(name): \(error)") }
+            // Everything up to there, and nothing after it.
+            let begun = try pictures(part.file)
+            XCTAssertLessThan(zip(begun, begun.dropFirst()).map { $1 - $0 }.max() ?? 0, 0.05, name)
+            XCTAssertLessThan(begun.count, seconds * 24 - count * 12 + 12, name)
+            let converter = Converter(), end = await converter.run(whole) { _ in }
+            XCTAssertEqual(end, .finished, name)
+            XCTAssertTrue(converter.isDamaged, "or the hardware would only find the same one again each time it goes on")
+            let made = try pictures(whole.file), wanted = try pictures(slow.file)
+            XCTAssertGreaterThan(wanted.count, seconds * 23, name)
+            XCTAssertEqual(made.count, wanted.count, name)
+            XCTAssertEqual(zip(made, wanted).map { abs($0 - $1) }.max() ?? 1, 0, accuracy: 0.002, name)
+        }
+    }
+
+    /// None of its pictures can be read, and it's so short that this looked like one that ends a little early.
+    func testAShortFilmWithoutPicturesIsNotDone() async throws {
+        try needsAnEncoder()
+        let url = try await both(seconds: 4) { parts in for place in parts.indices where parts[place].isPicture { parts[place].data = Data([0x7F, 0xFF, 0xFF, 0xFF]) + parts[place].data.dropFirst(4) } }.mkv
+        for usesHardware in [true, false] {
+            for hasSound in [true, false] {
+                var job = try job(url, "none.ts", seconds: 4)
+                if !hasSound { job.track = nil }
+                let end = await Converter(usesHardware: usesHardware).run(job) { _ in }
+                if case .failed = end {} else { XCTFail("\(end) \(usesHardware) \(hasSound)") }
+                XCTAssertFalse(FileManager.default.fileExists(atPath: job.file.path))
+            }
+        }
     }
 
     /// A film that was cut from a longer one can keep its times. mpv counts from its start, and what one of the two began the other goes on with.
@@ -619,13 +645,80 @@ final class ConvertTests: XCTestCase {
     /// A copy without its sound would only be noticed once it's watched somewhere without the server.
     func testAFilmWhoseSoundCannotBeReadFails() async throws {
         try needsAnEncoder()
-        let url = try await both(seconds: 6).mkv
-        var film = try Data(contentsOf: url)
+        var film = try Data(contentsOf: try await both(seconds: 6).mkv)
         try film.replaceSubrange(XCTUnwrap(film.range(of: Data("A_AAC".utf8))), with: Data("A_XYZ".utf8))
-        try film.write(to: url)
-        let job = try job(url, "silent.ts", seconds: 6), end = await Converter().run(job) { _ in }
-        XCTAssertEqual(end, .failed("The sound of this video can't be converted."))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: job.file.path))
+        let unknown = folder.appending(path: "unknown.mkv")
+        try film.write(to: unknown)
+        // This one can be opened, but there's nothing to hear in it.
+        let damaged = try await both(seconds: 6) { parts in for place in parts.indices where !parts[place].isPicture { parts[place].data = Data(repeating: 0xFF, count: 200) } }.mkv
+        for url in [unknown, damaged] {
+            for usesHardware in [true, false] {
+                let job = try job(url, "silent.ts", seconds: 6), end = await Converter(usesHardware: usesHardware).run(job) { _ in }
+                XCTAssertEqual(end, .failed("The sound of this video can't be converted."), "\(url.lastPathComponent), \(usesHardware)")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: job.file.path))
+            }
+        }
+    }
+
+    /// Up to 0.1.13 a film whose sound couldn't be read became a copy without it. One of those that's half done would have gone on that way.
+    func testACopyThatBeganWithoutItsSoundBeginsAgain() async throws {
+        try needsAnEncoder()
+        let url = try await both(seconds: 12).mkv
+        for usesHardware in [true, false] {
+            var job = try job(url, "\(usesHardware).ts", seconds: 12)
+            let track = job.track
+            job.track = nil
+            let begun = await Converter(usesHardware: usesHardware).run(job) { _ in }
+            XCTAssertEqual(begun, .finished)
+            XCTAssertNotNil(TransportFile.tracks(of: job.file).video)
+            XCTAssertNil(TransportFile.tracks(of: job.file).audio)
+            job.track = track
+            var starts: [Double] = []
+            let end = await Converter(usesHardware: usesHardware).run(job) { starts.append($0) }
+            XCTAssertEqual(end, .finished)
+            XCTAssertEqual(starts.first, 0)
+            XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), 12, accuracy: 0.1)
+        }
+    }
+
+    /// When the first sound in a converted file is heard.
+    private func firstSound(_ url: URL) throws -> Double? {
+        let data = try Data(contentsOf: url), audio = TransportFile.tracks(in: data).audio
+        return (0 ..< data.count / TransportFile.size).lazy.compactMap { TransportFile.Packet(data, $0) }.first { $0.track == audio && $0.time != nil }?.time.map { $0 - TransportFile.offset }
+    }
+
+    /// The sound of a film can begin long after its pictures. Until then it looks like one without any.
+    func testASoundThatBeginsLaterIsKept() async throws {
+        try needsAnEncoder()
+        let url = try await both(seconds: 8) { parts in parts.removeAll { !$0.isPicture && $0.time < 5 * FilmPart.second } }.mkv
+        let film = try Data(contentsOf: url), isBack = Flag(), server = try FakeServer { _ in isBack.isSet ? .data(film) : .cut(film, after: film.count / 3) }
+        // The connection breaks before it begins, which isn't the fault of the sound.
+        let broken = try job(server.url.appending(path: "stream.mkv"), "broken.ts", seconds: 8)
+        var starts: [Double] = []
+        func run() async -> Converter.End { await Converter(usesHardware: false).run(broken) { if $0 == 0 { starts.append($0); isBack.isSet = starts.count > 1 } } }
+        var end = await run()
+        if case .brokeOff = end { end = await run() }
+        XCTAssertEqual(end, .finished)
+        XCTAssertGreaterThan(starts.count, 1)
+        let whole = try job(url, "whole.ts", seconds: 8), other = await Converter(usesHardware: false).run(whole) { _ in }
+        XCTAssertEqual(other, .finished)
+        for file in [broken.file, whole.file] {
+            XCTAssertEqual(try pictures(file).count, 192)
+            XCTAssertEqual(try XCTUnwrap(firstSound(file)), 5, accuracy: 0.1)
+            XCTAssertEqual(try XCTUnwrap(TransportFile.ends(file).audio), 8, accuracy: 0.1)
+        }
+    }
+
+    /// The hardware doesn't keep more than 20 seconds of pictures in memory to wait for it.
+    func testTheHardwareDoesNotWaitForeverForTheSound() async throws {
+        try needsAnEncoder()
+        let url = try await both(seconds: 26) { parts in parts.removeAll { !$0.isPicture && $0.time < 23 * FilmPart.second } }.mkv, job = try job(url, "late.ts", seconds: 26)
+        try await useHardware(job)
+        XCTAssertEqual(try pictures(job.file).count, 624)
+        XCTAssertEqual(try XCTUnwrap(firstSound(job.file)), 23, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), 26, accuracy: 0.1)
+        let end = await Converter().run(job) { _ in }
+        XCTAssertEqual(end, .finished)
     }
 
     /// Waits for as long as the film gets any further, because where the project is checked there's no video hardware and it can take minutes. One that stands still is a fault.
