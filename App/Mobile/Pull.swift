@@ -60,6 +60,9 @@ final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate 
     private var isFromEdge = false
     private var finger: UITouch?
     private var travelled = CGPoint.zero
+    private var lastMoved: TimeInterval = 0
+    /// Whether the finger was still when it let go.
+    private var hasRested = false
 
     init(isTrackpad: Bool = false) {
         self.isTrackpad = isTrackpad
@@ -118,6 +121,7 @@ final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate 
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         follow()
+        lastMoved = event.timestamp
         if state == .possible {
             if free.allSatisfy({ $0.answer(travelled, isFromEdge: isFromEdge) == .no }) { return state = .failed }
         }
@@ -126,6 +130,7 @@ final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate 
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         follow()
+        hasRested = event.timestamp - lastMoved > 0.1
         super.touchesEnded(touches, with: event)
     }
 
@@ -140,6 +145,7 @@ final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate 
         finger = nil
         travelled = .zero
         isClear = false
+        hasRested = false
     }
 
     func gestureRecognizerShouldBegin(_: UIGestureRecognizer) -> Bool {
@@ -198,7 +204,8 @@ final class PullRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDelegate 
     // MARK: How far it has got
 
     var moved: CGFloat { max(0, way.along(translation(in: view))) }
-    var speed: CGFloat { way.along(velocity(in: view)) }
+    /// UIKit goes on saying how fast a finger was, however long it has been still.
+    var speed: CGFloat { hasRested ? 0 : way.along(velocity(in: view)) }
     /// Goes by the whole way of the finger. When the app was busy, a quick swipe can arrive in one piece, before the page has moved at all.
     func leaves(of length: CGFloat) -> Bool { way.leaves(moved: finger == nil ? moved : way.along(travelled), velocity: speed, start: way.along(start), length: length) }
 }
