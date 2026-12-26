@@ -79,8 +79,8 @@ final class PlaybackManager {
     private(set) var client: JellyfinClient?
     let airPlay = AirPlayEngine()
     let sync = SyncPlay()
-    /// Called when a watched state or resume point changes, so lists can refresh.
-    @ObservationIgnored var onLibraryChange: (() -> Void)?
+    /// Called when a watched state or resume point changes, so lists can refresh, with what was stopped once the server knows.
+    @ObservationIgnored var onLibraryChange: ((Item?) -> Void)?
     @ObservationIgnored var onStart: ((Item) -> Void)?
 
     @ObservationIgnored private var originalOrder: [QueueEntry] = []
@@ -389,7 +389,9 @@ final class PlaybackManager {
                        shuffled: Bool = false, original: [Item]? = nil) async throws {
         reportStop()
         var entries = items.map { QueueEntry(item: $0) }
-        originalOrder = original.map { list in list.compactMap { item in entries.first { $0.item.id == item.id } } } ?? entries
+        // A song that's in the list twice has an entry for each time.
+        var left = Dictionary(grouping: entries.reversed(), by: \.item.id)
+        originalOrder = original.map { $0.compactMap { left[$0.id]?.popLast() } } ?? entries
         isShuffled = shuffled
         var first = start
         if preferences.cinemaMode, let client, entries[start].item.type == "Movie", (position ?? entries[start].item.resumePosition) == 0 {
@@ -1829,14 +1831,16 @@ final class PlaybackManager {
         let transcoding = method != .direct, session = playSession, live = source?.liveStreamId, closes = source?.requiresClosing == true
         stopped = (report.itemId, .now)
         let id = report.itemId, place = lastPosition, isFinished = duration > 0 && lastPosition > duration * 0.9
+        let last = item?.id == id ? item : entry?.item
         Task {
-            do { try await client.post("/Sessions/Playing/Stopped", body: report) }
+            var known: Item?
+            do { try await client.post("/Sessions/Playing/Stopped", body: report); known = last }
             catch let error as JellyfinError where error == .unreachable || error == .blocked { Downloads.shared.keepPlace(place, of: id, isFinished: isFinished) } catch {}
             if transcoding, let session {
                 _ = try? await client.data("DELETE", "/Videos/ActiveEncodings", ["deviceId": client.deviceID, "playSessionId": session])
             }
             if closes, let live { try? await client.post("/LiveStreams/Close", ["liveStreamId": live]) }
-            onLibraryChange?()
+            onLibraryChange?(known)
         }
     }
 

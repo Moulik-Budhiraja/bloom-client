@@ -188,6 +188,33 @@ struct AlbumPage: View {
     }
 }
 
+/// Loads a page that goes by what's been played again: at once while it's in front, and otherwise when someone is back at it.
+private struct AfterPlays: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(\.isActivePage) private var isActive
+    let isNeeded: Bool
+    let load: () async -> Void
+    /// How far the plays had come when it was last loaded.
+    @State private var seen: Int?
+
+    func body(content: Content) -> some View {
+        content
+            .task(id: isActive && isNeeded ? model.plays : nil) {
+                let plays = model.plays
+                guard let last = seen else { return seen = plays }
+                guard isActive, isNeeded, last != plays else { return }
+                await load()
+                if !Task.isCancelled { seen = plays }
+            }
+            // It loads for that already.
+            .onChange(of: isNeeded) { seen = model.plays }
+    }
+}
+
+extension View {
+    func afterPlays(_ isNeeded: Bool = true, load: @escaping () async -> Void) -> some View { modifier(AfterPlays(isNeeded: isNeeded, load: load)) }
+}
+
 struct ArtistPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
@@ -240,6 +267,7 @@ struct ArtistPage: View {
             guard let client = model.client else { return }
             await data.load(.artist(initial, user: client.userID), from: client)
         }
+        .afterPlays { if let client = model.client { await data.load(.artist(initial, user: client.userID), from: client) } }
     }
 }
 
