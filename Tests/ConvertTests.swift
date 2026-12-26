@@ -656,7 +656,7 @@ final class ConvertTests: XCTestCase {
         let unknown = folder.appending(path: "unknown.mkv")
         try film.write(to: unknown)
         // This one can be opened, but there's nothing to hear in it.
-        let damaged = try await both(seconds: 6) { parts in for place in parts.indices where !parts[place].isPicture { parts[place].data = Data(repeating: 0xFF, count: 200) } }.mkv
+        let damaged = try await both(seconds: 6) { parts in for place in parts.indices where !parts[place].isPicture { parts[place].data = MatroskaFile.cluster(at: 0, Data(repeating: 0xFF, count: 200)) } }.mkv
         for url in [unknown, damaged] {
             for usesHardware in [true, false] {
                 let job = try job(url, "silent.ts", seconds: 6), end = await Converter(usesHardware: usesHardware).run(job) { _ in }
@@ -669,9 +669,9 @@ final class ConvertTests: XCTestCase {
     /// Up to 0.1.13 a film whose sound couldn't be read became a copy without it. One of those that's half done would have gone on that way.
     func testACopyThatBeganWithoutItsSoundBeginsAgain() async throws {
         try needsAnEncoder()
-        let url = try await both(seconds: 12).mkv
+        let url = try await both(seconds: 6).mkv
         for usesHardware in [true, false] {
-            var job = try job(url, "\(usesHardware).ts", seconds: 12)
+            var job = try job(url, "\(usesHardware).ts", seconds: 6)
             let track = job.track
             job.track = nil
             let begun = await Converter(usesHardware: usesHardware).run(job) { _ in }
@@ -683,7 +683,7 @@ final class ConvertTests: XCTestCase {
             let end = await Converter(usesHardware: usesHardware).run(job) { starts.append($0) }
             XCTAssertEqual(end, .finished)
             XCTAssertEqual(starts.first, 0)
-            XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), 12, accuracy: 0.1)
+            XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), 6, accuracy: 0.1)
         }
     }
 
@@ -696,23 +696,48 @@ final class ConvertTests: XCTestCase {
     /// The sound of a film can begin long after its pictures. Until then it looks like one without any.
     func testASoundThatBeginsLaterIsKept() async throws {
         try needsAnEncoder()
-        let url = try await both(seconds: 8) { parts in parts.removeAll { !$0.isPicture && $0.time < 5 * FilmPart.second } }.mkv
-        let film = try Data(contentsOf: url), isBack = Flag(), server = try FakeServer { _ in isBack.isSet ? .data(film) : .cut(film, after: film.count / 3) }
-        // The connection breaks before it begins, which isn't the fault of the sound.
-        let broken = try job(server.url.appending(path: "stream.mkv"), "broken.ts", seconds: 8)
-        var starts: [Double] = []
-        func run() async -> Converter.End { await Converter(usesHardware: false).run(broken) { if $0 == 0 { starts.append($0); isBack.isSet = starts.count > 1 } } }
-        var end = await run()
-        if case .brokeOff = end { end = await run() }
-        XCTAssertEqual(end, .finished)
-        XCTAssertGreaterThan(starts.count, 1)
-        let whole = try job(url, "whole.ts", seconds: 8), other = await Converter(usesHardware: false).run(whole) { _ in }
-        XCTAssertEqual(other, .finished)
-        for file in [broken.file, whole.file] {
-            XCTAssertEqual(try pictures(file).count, 192)
-            XCTAssertEqual(try XCTUnwrap(firstSound(file)), 5, accuracy: 0.1)
-            XCTAssertEqual(try XCTUnwrap(TransportFile.ends(file).audio), 8, accuracy: 0.1)
+        for isDamaged in [false, true] {
+            var lost = 0
+            let url = try await both(seconds: 8, keys: 12) { parts in
+                parts.removeAll { !$0.isPicture && $0.time < 5 * FilmPart.second }
+                // The first pictures can't be read either, and that's the first thing mpv complains about.
+                let places = parts.indices.filter { parts[$0].isPicture }, second = places.dropFirst().first { parts[$0].isKey } ?? 0
+                guard isDamaged else { return }
+                for place in places where place < second { parts[place].data = Data([0x7F, 0xFF, 0xFF, 0xFF]) + parts[place].data.dropFirst(4); lost += 1 }
+            }.mkv
+            let film = try Data(contentsOf: url), isBack = Flag(), server = try FakeServer { _ in isBack.isSet ? .data(film) : .cut(film, after: film.count / 3) }
+            // The connection breaks before it begins, which isn't the fault of the sound.
+            let broken = try job(server.url.appending(path: "stream.mkv"), "broken.ts", seconds: 8)
+            let first = await Converter(usesHardware: false).run(broken) { _ in }
+            XCTAssertEqual(first, .brokeOff("The connection broke."), "\(isDamaged)")
+            isBack.isSet = true
+            let whole = try job(url, "whole.ts", seconds: 8)
+            for job in [broken, whole] {
+                let end = await Converter(usesHardware: false).run(job) { _ in }
+                XCTAssertEqual(end, .finished, "\(isDamaged)")
+                XCTAssertEqual(try pictures(job.file).count, 192 - lost)
+                XCTAssertEqual(try XCTUnwrap(firstSound(job.file)), 5, accuracy: 0.1)
+                XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), 8, accuracy: 0.1)
+                try FileManager.default.removeItem(at: job.file)
+            }
         }
+    }
+
+    /// mpv keeps 64 MB of a film in memory. A sound that begins after that looked like one that never comes.
+    func testASoundAfterManyBigPicturesIsKept() async throws {
+        try needsAnEncoder()
+        // Decoders leave out this part of a picture. It only takes space.
+        let size = withUnsafeBytes(of: UInt32(800_000).bigEndian) { Data($0) }, filler = size + Data([0x0C]) + Data(repeating: 0xFF, count: 799_998) + Data([0x80])
+        let url = try await both(seconds: 5) { parts in
+            parts.removeAll { !$0.isPicture && $0.time < 4 * FilmPart.second }
+            for place in parts.indices where parts[place].isPicture && parts[place].time < 4 * FilmPart.second { parts[place].data += filler }
+        }.mkv
+        XCTAssertGreaterThan(try Data(contentsOf: url, options: .alwaysMapped).count, 72 << 20)
+        let job = try job(url, "big.ts", seconds: 5), end = await Converter(usesHardware: false).run(job) { _ in }
+        XCTAssertEqual(end, .finished)
+        XCTAssertEqual(try pictures(job.file).count, 120)
+        XCTAssertEqual(try XCTUnwrap(firstSound(job.file)), 4, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), 5, accuracy: 0.1)
     }
 
     /// The sound of a film can end before its pictures. Going on right there, mpv found none, and what was there was thrown away.
@@ -734,7 +759,8 @@ final class ConvertTests: XCTestCase {
                 var starts: [Double] = []
                 let end = await Converter(usesHardware: usesHardware).run(job) { starts.append($0) }
                 XCTAssertEqual(end, .finished, "\(last), \(usesHardware)")
-                XCTAssertGreaterThan(try XCTUnwrap(starts.first), 3)
+                // At eight seconds there would be a moment of it left, or none.
+                XCTAssertEqual(try XCTUnwrap(starts.first), 4, accuracy: 0.1)
                 let again = try pictures(job.file)
                 XCTAssertEqual(again.count, times.count)
                 XCTAssertEqual(zip(again, times).map { abs($0 - $1) }.max() ?? 1, 0, accuracy: 0.002)

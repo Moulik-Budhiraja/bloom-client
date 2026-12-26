@@ -29,6 +29,8 @@ final class Converter {
     private var isStopped = false, isHeld = false
     /// The video hardware makes them many times faster. mpv takes over for what it can't read.
     private var usesHardware = true
+    /// Whether mpv keeps much more of the film in memory while it waits for the sound to begin.
+    private var looksFurther = false
     /// Whether it's because of damaged pictures. Asked to go on with this film later, the hardware would only stop at the same one again.
     private(set) var isDamaged = false
 
@@ -70,7 +72,10 @@ final class Converter {
             }
             let writer: TransportWriter
             do { writer = try TransportWriter(job.file, adding: start > 0 ? TransportFile.tracks(of: job.file) : nil) } catch { return .failed(error.localizedDescription) }
-            let converter = MPVConverter(url: job.url, headers: job.headers, options: job.conversion.options(track: job.track, from: start, table: table), output: writer.input)
+            var options = job.conversion.options(track: job.track, from: start, table: table)
+            // The pictures pile up until then. Once there's sound it keeps 20 seconds of both.
+            if looksFurther { (options["demuxer-max-bytes"], options["cache-secs"]) = ("256MiB", "20") }
+            let converter = MPVConverter(url: job.url, headers: job.headers, options: options, output: writer.input)
             current = converter.stop
             let ticks = Task {
                 while !Task.isCancelled {
@@ -91,12 +96,14 @@ final class Converter {
             // A connection that breaks before the sound begins looks the same.
             case let .silent(reason):
                 NSLog("Bloom: nothing came of the sound: %@", reason ?? "")
-                if reason.map(Self.isPassing) == true { return .brokeOff("The connection broke.") }
-                // What's there has its sound, so it isn't the film's.
-                return start == 0 ? silent(job) : .takenAway
+                if reason.map(MPVConverter.isAboutConnection) == true { return .brokeOff("The connection broke.") }
+                // It may begin after more pictures than mpv keeps otherwise.
+                if !looksFurther { looksFurther = true; continue }
+                // A copy that has some of its sound stays. It would only stop here again.
+                return await Self.ends(job).audio == nil ? silent(job) : .failed(Self.noSound)
             case let .failed(reason):
                 NSLog("Bloom: converting broke off at %.1f s: %@", writer.time, reason)
-                if Self.isPassing(reason) { return .brokeOff("The connection broke.") }
+                if MPVConverter.isAboutConnection(reason) { return .brokeOff("The connection broke.") }
                 // It worked until here, so it isn't the video.
                 return start == 0 && writer.time == 0 && before == nil ? useless(job, "This video can't be converted.") : .takenAway
             case .finished: break
@@ -152,7 +159,9 @@ final class Converter {
 
     private static func ends(_ job: Job) async -> (video: Double?, audio: Double?) { await Task.detached(priority: .utility) { TransportFile.ends(job.file) }.value }
 
-    private func silent(_ job: Job) -> End { useless(job, "The sound of this video can't be converted.") }
+    private static let noSound = "The sound of this video can't be converted."
+
+    private func silent(_ job: Job) -> End { useless(job, Self.noSound) }
 
     private func useless(_ job: Job, _ reason: String) -> End {
         try? FileManager.default.removeItem(at: job.file)
@@ -161,9 +170,4 @@ final class Converter {
 
     /// Films often end a little before the server says, and short ones not by as much.
     private static func isWhole(_ time: Double, _ job: Job) -> Bool { time >= job.seconds - max(min(5, job.seconds * 0.1), job.seconds * 0.01) }
-
-    /// Whether what went wrong has to do with reaching the server.
-    private static func isPassing(_ reason: String) -> Bool {
-        ["http", "tcp", "tls", "connection", "network", "timed out", "loading failed", "failed to open", "resolve"].contains { reason.localizedCaseInsensitiveContains($0) }
-    }
 }
