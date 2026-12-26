@@ -1,5 +1,5 @@
 // The pages to browse: home, libraries, people, search and settings.
-import { app, changed, close, idle, load, open, prepare, serverName, signOut, start, swap, trouble } from './app.js'
+import { app, changed, close, gather, idle, load, open, prepare, serverName, signOut, start, swap, trouble } from './app.js'
 import * as art from './art.js'
 import { ServerError } from './api.js'
 import { arrive } from './motion.js'
@@ -133,6 +133,7 @@ export class HomePage extends Page {
   shown(isNew) {
     // Back from a library, the bar is at home again.
     if (this.line === this.bar) { this.bar.at = 0; this.bar.focus() }
+    this.reveal(true)
     clearTimeout(this.soon)
     // On the way back the page moves first, and then hears what's new.
     if (isNew) this.load(); else this.soon = setTimeout(() => this.load(), 600)
@@ -154,14 +155,13 @@ export class HomePage extends Page {
         app.libraries = list
         if (names() !== before || !this.hasBar) this.newBar()
       }, { keeps: true })
-      // The libraries are hardly ever different from last time, so what's in them needn't wait.
-      const get = () => load('home', homeData, (data, isCopy) => this.show(data, isCopy), { keeps: true })
-      const known = names(), home = app.libraries.length ? get() : null
-      if (home) home.catch(() => {})
+      // On a first start they're worth a moment. After that what's being watched is asked for without them.
+      if (!app.libraries.length) await Promise.race([views, new Promise((resolve) => setTimeout(resolve, 1000))])
+      if (!app.pages.includes(this)) return
+      const home = load('home', (early) => homeData(this.data, early, views), (data, isCopy) => this.show(data, isCopy), { keeps: true, merges: true })
+      home.catch(() => {})
       await views
-      if (home) await home
-      if (!home || names() !== known) await get()
-      if (this.message) { this.message.remove(); this.message = null }
+      await home
       this.prepareOthers()
     } catch (e) {
       if (e instanceof ServerError && e.status === 401) { await signOut(); start(new SignInPage()) }
@@ -199,9 +199,12 @@ export class HomePage extends Page {
       // A copy is there from the first moment, along with the page.
       if (!isCopy) arrive(this.rows[id].el)
     })
-    if (!wanted.length && !this.message) this.message = this.scroll.appendChild(h('h2', 'quiet', 'This server has nothing to watch yet.'))
+    if (wanted.length) { if (this.message) { this.message.remove(); this.message = null } }
+    // Before the libraries are known nobody can say that.
+    else if (this.hasBar && !this.message) this.message = this.scroll.appendChild(h('h2', 'quiet', 'This server has nothing to watch yet.'))
     // The bar has focus only until there's something to watch, unless someone went there.
     if (!this.wasUsed && wanted.length) { this.wasUsed = true; this.focus(this.rows[wanted[0][0]]) } else this.wakeNear()
+    this.reveal(true)
   }
   /** What can be done to something in Continue watching or Next up. */
   ask(item, row) {
@@ -241,20 +244,27 @@ export class HomePage extends Page {
   }
 }
 
-async function homeData() {
-  const { client } = app, quiet = (p) => p.catch(() => [])
-  const order = { movies: 0, tvshows: 1, homevideos: 3, musicvideos: 5 }
-  const sources = app.libraries.filter((x) => WATCHABLE.includes(x.CollectionType) && !['livetv', 'boxsets', 'playlists', 'folders'].includes(x.CollectionType))
-    .map((x, i) => ({ id: x.Id, name: x.Name, library: x, rank: (order[x.CollectionType] == null ? 2 : order[x.CollectionType]) * 1000 + i })).sort((a, b) => a.rank - b.rank)
-  const [resume, next, live, ...latest] = await Promise.all([
-    client.resume(), client.nextUp(),
-    app.libraries.some((x) => x.CollectionType === 'livetv') ? quiet(client.channels()) : [],
-    ...sources.map((x) => quiet(client.latest(x.library))),
-  ])
-  const resumed = withoutVersions(resume), seen = resumed.map((x) => x.Id)
-  const shelves = sources.map((x, i) => ({ id: x.id, name: x.name, items: latest[i] || [] })).filter((x) => x.items.length)
-  if (live.length) shelves.push({ id: 'live', name: 'Live TV', items: live.slice(0, 20) })
-  return { resume: resumed, next: next.filter((x) => !seen.includes(x.Id)), shelves }
+/** What couldn't be fetched stays as it was in `old`. `early` hears of what's in while there's more to come. The libraries that only `views` knows are asked about once it's there. */
+async function homeData(old, early, views) {
+  const { client } = app, before = old || { resume: [], next: [], shelves: [] }, order = { movies: 0, tvshows: 1, homevideos: 3, musicvideos: 5 }
+  const asked = { resume: client.resume(), next: client.nextUp() }, rows = { resume: before.resume, next: before.next }
+  for (const x of before.shelves) rows[x.id] = x.items
+  const sources = () => app.libraries.filter((x) => WATCHABLE.includes(x.CollectionType) && !['livetv', 'boxsets', 'playlists', 'folders'].includes(x.CollectionType))
+    .map((x, i) => ({ id: x.Id, name: x.Name, get: () => client.latest(x), rank: (order[x.CollectionType] == null ? 2 : order[x.CollectionType]) * 1000 + i })).sort((a, b) => a.rank - b.rank)
+    .concat(app.libraries.some((x) => x.CollectionType === 'livetv') ? { id: 'live', name: 'Live TV', get: () => client.channels().then((list) => list.slice(0, 20)) } : [])
+  const askMore = () => { const now = {}; for (const x of sources()) if (!asked[x.id]) now[x.id] = asked[x.id] = x.get(); return now }
+  const made = () => {
+    const resume = withoutVersions(rows.resume), seen = resume.map((x) => x.Id)
+    return { resume, next: rows.next.filter((x) => !seen.includes(x.Id)), shelves: sources().map((x) => ({ id: x.id, name: x.name, items: rows[x.id] || [] })).filter((x) => x.items.length) }
+  }
+  const has = (data) => data.shelves.length || ['resume', 'next'].some((row) => data[row].some((x) => isShown(x, row)))
+  askMore()
+  const failed = await gather(asked, rows, () => { const data = made(); if (has(data)) early(data) }, views.then(askMore, () => ({})))
+  // The channels are still the same, but there's something else on them by now.
+  if (failed.live && rows.live) rows.live = rows.live.map((x) => Object.assign({}, x, { CurrentProgram: undefined }))
+  const data = made(), names = Object.keys(failed), expired = names.find((x) => failed[x].status === 401 && (x === 'resume' || x === 'next'))
+  if (expired || (names.length && (names.length === Object.keys(asked).length || !has(data)))) throw failed[expired || names[0]]
+  return data
 }
 
 const titleKey = (item) => (item.Type === 'Episode' ? (item.IndexNumber == null ? item.Id : [item.SeriesId || item.SeriesName, item.ParentIndexNumber, item.IndexNumber].join('/')) : [item.Type, item.Name, item.ProductionYear].join('/'))
@@ -576,6 +586,7 @@ export class SearchPage extends Page {
     this.input = new SearchInput('Search', (words) => this.changed(words), () => { this.input.el.blur(); if (this.words && this.lines.some((x) => x instanceof Row)) remembered.searched(this.words); this.key('down') })
   }
   shown() {
+    this.reveal(true)
     if (!this.bar) {
       this.bar = this.add(barFor('search'))
       this.add(this.input)
@@ -639,25 +650,32 @@ export class SearchPage extends Page {
     if (!words) return this.showRecent()
     const { client } = app, quiet = (p) => p.then((x) => x.Items || x, () => null)
     const items = (types, limit = 24) => quiet(client.items({ searchTerm: words, recursive: true, includeItemTypes: types, limit, enableTotalRecordCount: false }))
-    const found = await Promise.all([items('Movie'), items('Series'), items('Episode', 12), quiet(client.people(words)), items('BoxSet'), items('MusicVideo,Video', 12)])
+    const found = {}, asked = { Movies: items('Movie'), Shows: items('Series'), Episodes: items('Episode', 12), People: quiet(client.people(words)), Collections: items('BoxSet'), Videos: items('MusicVideo,Video', 12) }
+    const rows = () => [['Movies', 'poster', posterCard], ['Shows', 'poster', posterCard], ['Episodes', 'wide', watchCard], ['People', 'person', personItem], ['Collections', 'poster', posterCard], ['Videos', 'wide', wideCard]]
+      // What a row has stays until there's an answer for it.
+      .map(([title, shape, draw]) => [title, title in found ? found[title] : this.rows[title] && this.rows[title].items, shape, draw]).filter((x) => x[1] && x[1].length)
+    await gather(asked, found, () => { const list = rows(); if (words === this.words && list.length) { this.showWords([]); this.show(list) } })
     if (words !== this.words) return
     this.showWords([])
-    if (found.every((x) => !x)) return this.show([], `${serverName()} isn’t answering`)
-    this.show([['Movies', found[0], 'poster', posterCard], ['Shows', found[1], 'poster', posterCard], ['Episodes', found[2], 'wide', watchCard], ['People', found[3], 'person', personItem], ['Collections', found[4], 'poster', posterCard], ['Videos', found[5], 'wide', wideCard]].filter((x) => x[1] && x[1].length), 'Nothing found')
+    if (Object.keys(asked).every((x) => !found[x])) return this.show([], `${serverName()} isn’t answering`)
+    this.show(rows(), 'Nothing found')
   }
   show(list, words) {
     for (const name of Object.keys(this.rows)) if (!list.some((x) => x[0] === name)) { const row = this.rows[name]; delete this.rows[name]; if (this.line === row) this.focus(this.input); this.drop(row) }
     if (this.note) { this.note.remove(); this.note = null }
     if (!list.length && words) this.note = this.scroll.appendChild(h('h2', 'quiet', words))
-    // The rows that were there stay, with what's in them now.
+    // The rows that were there stay, with what's in them now. Those for other words begin at the start again.
+    const isNew = this.words !== this.shownFor
+    this.shownFor = this.words
     list.forEach(([title, items, shape, draw, hold], i) => {
       const row = this.rows[title]
-      if (row) { if (!row.hasFocus && title !== 'Recent') row.rewind(); return row.set(items) }
+      if (row) { if (isNew && !row.hasFocus && title !== 'Recent') row.rewind(); return row.set(items) }
       const after = list.slice(i + 1).map((x) => this.rows[x[0]]).find(Boolean)
       this.rows[title] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: (x) => this.open(x), hold, focused: pointedAt, sleeps: true }), after)
       arrive(this.rows[title].el)
     })
     this.wakeNear()
+    this.reveal(true)
   }
   back() { if (this.line === this.input || this.line === this.bar) return false; return this.focus(this.input) }
 }
