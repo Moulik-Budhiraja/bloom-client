@@ -114,9 +114,10 @@ final class FakeServer: @unchecked Sendable {
             return Data("HTTP/1.1 206 X\r\nContent-Type: application/octet-stream\r\nContent-Length: \(data.count - start)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n\r\n".utf8) + data[start ..< limit]
         case let .stuck(data, limit): return response(.file(data, breaksAt: limit), range: range)
         case let .file(data, limit):
-            let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
-            let head = range == nil ? "200 OK" : "206 X", part = range == nil ? "" : "Content-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n"
-            return Data("HTTP/1.1 \(head)\r\nContent-Type: video/x-matroska\r\nContent-Length: \(data.count - start)\r\nLast-Modified: Tue, 22 Dec 2026 10:00:00 GMT\r\nETag: \"one\"\r\nConnection: close\r\nAccept-Ranges: bytes\r\n\(part)\r\n".utf8) + data[start ..< (limit ?? data.count)]
+            let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0, last = range.flatMap { Int($0.split(separator: "-").dropFirst().first ?? "") }
+            let end = min(data.count, (last ?? data.count - 1) + 1)
+            let head = range == nil ? "200 OK" : "206 X", part = range == nil ? "" : "Content-Range: bytes \(start)-\(end - 1)/\(data.count)\r\n"
+            return Data("HTTP/1.1 \(head)\r\nContent-Type: video/x-matroska\r\nContent-Length: \(end - start)\r\nLast-Modified: Tue, 22 Dec 2026 10:00:00 GMT\r\nETag: \"one\"\r\nConnection: close\r\nAccept-Ranges: bytes\r\n\(part)\r\n".utf8) + data[start ..< min(end, limit ?? end)]
         case let .part(data, _, stamp, only, _):
             let ends = (range ?? "").dropFirst(6).split(separator: "-", omittingEmptySubsequences: false).map { Int($0) }
             guard let start = ends.first ?? nil, start < data.count else { return make(range == nil ? 200 : 416, "video/mp4", range == nil ? data : Data()) }

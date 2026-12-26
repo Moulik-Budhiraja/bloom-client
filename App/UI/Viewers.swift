@@ -1,3 +1,4 @@
+import CryptoKit
 import PDFKit
 import SwiftUI
 import WebKit
@@ -320,11 +321,13 @@ struct BookReader: View {
         guard let client = model.client else { return }
         do {
             let opened = try await BookFile.open(item, client: client)
+            // It can take a while, and the place belongs to whichever book is open by now.
+            guard !Task.isCancelled, model.book?.id == item.id else { return }
             let length = switch opened { case let .pdf(document): document.pageCount; case let .pages(files): files.count; case let .chapters(files, _): files.count }
             model.bookLength = length
             model.bookPlace = min(max(0, length - 1), AppModel.savedPlace(item))
             withAnimation(Motion.arrive) { book = opened }
-        } catch { failure = error is JellyfinError ? error.localizedDescription : "This book can't be opened." }
+        } catch { if !Task.isCancelled { failure = error is JellyfinError ? error.localizedDescription : "This book can't be opened." } }
     }
 }
 
@@ -336,30 +339,78 @@ enum BookFile {
     struct Unreadable: Error {}
 
     @MainActor static func open(_ item: Item, client: JellyfinClient) async throws -> BookFile {
-        let file: URL
-        if let local = Downloads.shared.file(for: item.id) { file = local } else {
-            var request = client.request("GET", "/Items/\(item.id)/Download")
-            request.timeoutInterval = 120
-            let (temporary, response) = try await URLSession.shared.download(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard status == 200 else { throw JellyfinError.server(status, status == 403 ? "Your account isn't allowed to download books." : "") }
-            let full = item.path == nil ? try await client.item(item.id) : item
-            let ext = ((full.path ?? "") as NSString).pathExtension.lowercased()
-            file = FileManager.default.temporaryDirectory.appending(path: "bloom-\(item.id).\(ext.isEmpty ? "epub" : ext)")
-            try? FileManager.default.removeItem(at: file)
-            try FileManager.default.moveItem(at: temporary, to: file)
+        if let local = Downloads.shared.file(for: item.id) { return try await read(local) }
+        let kept = KeptBooks(token: client.token), refusals = [401, 403, 404]
+        var request = client.request("GET", "/Items/\(item.id)/Download"), answer: (file: URL, response: URLResponse)?
+        var status: Int { (answer?.response as? HTTPURLResponse)?.statusCode ?? 0 }
+        if let file = kept.file(item.id) {
+            // One byte is enough to hear which file the server has now. When it can't be asked, the one from last time is still there to read.
+            request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            request.timeoutInterval = 5
+            answer = try? await URLSession.shared.download(for: request)
+            try Task.checkCancellation()
+            let isSame = status == 206 && KeptBooks.mark(answer?.response) == KeptBooks.mark(file)
+            if status != 200, let byte = answer?.file { try? FileManager.default.removeItem(at: byte) }
+            if isSame || status == 0 || status >= 500, let book = try? await read(file) { return book }
+            request.setValue(nil, forHTTPHeaderField: "Range")
         }
+        // A server that doesn't know about single bytes has sent all of them.
+        if status != 200, !refusals.contains(status) {
+            request.timeoutInterval = 120
+            do { answer = try await URLSession.shared.download(for: request) } catch {
+                // There's a new one, but the connection doesn't bring all of it. The one from last time is better than none.
+                guard !Task.isCancelled, let file = kept.file(item.id), let book = try? await read(file) else { throw error }
+                return book
+            }
+        }
+        guard let answer, status == 200 else {
+            if refusals.contains(status) { kept.remove(item.id) }
+            // It said that there's a new one and then couldn't send it.
+            if status >= 500, let file = kept.file(item.id), let book = try? await read(file) { return book }
+            throw JellyfinError.server(status, status == 403 ? "Your account isn't allowed to download books." : "")
+        }
+        let full = item.path == nil ? try await client.item(item.id) : item
+        let ext = ((full.path ?? "") as NSString).pathExtension.lowercased()
+        let file = try kept.keep(answer.file, item.id, KeptBooks.mark(answer.response), ext.isEmpty ? "epub" : ext)
+        do {
+            let book = try await read(file)
+            kept.remove(item.id, except: file)
+            return book
+        } catch {
+            // One that was only closed again is still good.
+            if !Task.isCancelled { try? FileManager.default.removeItem(at: file) }
+            throw error
+        }
+    }
+
+    @MainActor private static func read(_ file: URL) async throws -> BookFile {
         if file.pathExtension.lowercased() == "pdf" {
             guard let document = PDFDocument(url: file) else { throw Unreadable() }
             return .pdf(document)
         }
-        return try await Task.detached { try unpack(file, id: item.id) }.value
+        // Always anew, so half of one never passes for all of it. The ones from before go, but none that's still being unpacked.
+        let folder = KeptBooks.unpacked.appending(path: UUID().uuidString)
+        let old = ((try? FileManager.default.contentsOfDirectory(at: KeptBooks.unpacked, includingPropertiesForKeys: nil)) ?? []).filter { !unpacking.contains($0.lastPathComponent) }
+        unpacking.insert(folder.lastPathComponent)
+        defer { unpacking.remove(folder.lastPathComponent) }
+        do {
+            let book = try await Task.detached {
+                for folder in old { try? FileManager.default.removeItem(at: folder) }
+                return try unpack(file, into: folder)
+            }.value
+            try Task.checkCancellation()
+            return book
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
     }
 
+    /// The folders that are being filled at the moment. There can be two, because closing a book doesn't end its unpacking.
+    @MainActor private static var unpacking = Set<String>()
+
     /// Reads zip and rar, and refuses entries that point outside the folder.
-    private nonisolated static func unpack(_ file: URL, id: String) throws -> BookFile {
-        let folder = FileManager.default.temporaryDirectory.appending(path: "bloom-book-\(id)")
-        try? FileManager.default.removeItem(at: folder)
+    private nonisolated static func unpack(_ file: URL, into folder: URL) throws -> BookFile {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         #if os(macOS)
         let tar = Process()
@@ -389,6 +440,57 @@ enum BookFile {
         }
         return tags.filter { $0.name == "itemref" }.compactMap { $0.attributes["idref"] }.compactMap { files[$0] }.map { base.appending(path: $0) }
             .filter { $0.standardizedFileURL.path.hasPrefix(folder.standardizedFileURL.path + "/") && FileManager.default.fileExists(atPath: $0.path) }
+    }
+}
+
+/// Books that were opened before, as the server sent them. The system empties this folder when they haven't been read for long or it needs the space.
+/// Every sign-in has its own: two servers can use the same ID, and what one person may read another may not.
+@MainActor struct KeptBooks {
+    // On a Mac all apps share the temporary folder. Another copy of Bloom mustn't take away the book that's open in this one.
+    static var root = FileManager.default.temporaryDirectory.appending(path: (Bundle.main.bundleIdentifier ?? "bloom") + ".books")
+    static var unpacked: URL { root.appending(path: "open") }
+    let folder: URL
+
+    init(token: String?) {
+        folder = Self.root.appending(path: SHA256.hash(data: Data((token ?? "").utf8)).map { String(format: "%02x", $0) }.joined())
+    }
+
+    /// For when someone signs out.
+    func forget() {
+        try? FileManager.default.removeItem(at: folder)
+        try? FileManager.default.removeItem(at: Self.unpacked)
+    }
+
+    private func files(_ id: String) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).filter { $0.lastPathComponent.hasPrefix(id + " ") }
+    }
+
+    /// The newest one. There can be two when a changed book was closed before it was unpacked.
+    func file(_ id: String) -> URL? {
+        func date(_ file: URL) -> Date { (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast }
+        return files(id).max { date($0) < date($1) }
+    }
+
+    /// Takes a finished download. Its name says which file on the server it was.
+    func keep(_ download: URL, _ id: String, _ mark: String?, _ ext: String) throws -> URL {
+        let file = folder.appending(path: "\(id) \(mark ?? "unknown").\(ext)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: file)
+        try FileManager.default.moveItem(at: download, to: file)
+        return file
+    }
+
+    func remove(_ id: String, except newest: URL? = nil) {
+        for file in files(id) where file.lastPathComponent != newest?.lastPathComponent { try? FileManager.default.removeItem(at: file) }
+    }
+
+    static func mark(_ file: URL) -> String { file.deletingPathExtension().lastPathComponent.split(separator: " ").last.map(String.init) ?? "" }
+
+    /// The size and the date of the file on the server. Another file in its place has another of them, even an older one.
+    static func mark(_ response: URLResponse?) -> String? {
+        guard let response = response as? HTTPURLResponse, let date = response.value(forHTTPHeaderField: "Last-Modified") else { return nil }
+        let size = response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.map(String.init) ?? "\(response.expectedContentLength)"
+        return size + "-" + date.filter { $0.isLetter || $0.isNumber }
     }
 }
 
