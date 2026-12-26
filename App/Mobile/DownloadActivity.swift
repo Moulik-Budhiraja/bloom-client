@@ -203,9 +203,20 @@ final class DownloadActivity {
             state.began = now - (whole - left)
             state.ends = now + left
             state.isLateWhenOld = state.now == nil || left < correction
-        } else if !isAwake, phase == .coming, let shown, shown.phase == .coming, shown.ends != nil, (shown.title, shown.lasting) == (state.title, state.lasting) {
-            // Woken for a moment, the app hasn't seen yet how fast it goes. What it said before it fell asleep still counts, and once that end has passed it's late.
-            (state.share, state.began, state.ends, state.isLateWhenOld) = (shown.share, shown.began, shown.ends, true)
+        } else if phase == .coming || phase == .waiting, let shown, shown.title == state.title {
+            if !isAwake, phase == .coming, shown.phase == .coming, shown.ends != nil, shown.lasting == state.lasting {
+                // Woken for a moment, the app hasn't seen yet how fast it goes. What it said before it fell asleep still counts, and once that end has passed it's late.
+                (state.share, state.began, state.ends, state.isLateWhenOld) = (shown.share, shown.began, shown.ends, true)
+            } else if !isAwake, phase == .coming, shown.phase == .waiting, let gone = shown.gone, let span = shown.span {
+                // What it waited for is there, and the app falls asleep again before it knows more.
+                (state.began, state.ends, state.isLateWhenOld) = (now - gone, now + (span - gone), true)
+                state.share = max(overview.share, gone / span)
+            } else if let began = shown.began, let ends = shown.ends {
+                state.span = max(1, ends.timeIntervalSince(began))
+                state.gone = min(max(0, now.timeIntervalSince(began)), state.span!)
+            } else { (state.gone, state.span) = (shown.gone, shown.span) }
+            // The bar went on while the app was asleep, so what the app heard last is behind that.
+            if !isAwake, phase == .waiting, let share = state.share, let gone = state.gone, let span = state.span { state.share = max(share, gone / span) }
         }
         return state
     }

@@ -142,9 +142,40 @@ final class DownloadCardTests: XCTestCase {
         var waiting = one(0.4)
         waiting.waits = .server
         XCTAssertNil(DownloadActivity.state(waiting, isAwake: false, after: old, now: later).ends)
-        // The card was about something else, or that one had come to a standstill.
+        // It stood still when the app fell asleep, or the card was about something else.
         XCTAssertNil(DownloadActivity.state(season(done: 3), isAwake: false, after: old, now: later).ends)
         XCTAssertNil(DownloadActivity.state(one(0.4), isAwake: false, after: DownloadActivity.state(one(0.4), now: now), now: later).ends)
+    }
+
+    /// The server started again while the phone was locked. The download went on at once, and the bar stood still until it was over.
+    func testTheBarGoesOnAfterAWait() throws {
+        let old = DownloadActivity.state(one(0.3, left: 700, speed: 4_600_000), isAwake: false, now: now)
+        for wait in [Overview.Wait.answer, .server] {
+            var waiting = one(0.3)
+            waiting.waits = wait
+            let stopped = DownloadActivity.state(waiting, isAwake: false, after: old, now: now + 350), still = DownloadActivity.state(waiting, isAwake: true, after: stopped, now: now + 5000)
+            XCTAssertNil(stopped.ends)
+            if wait == .answer { XCTAssertEqual(try XCTUnwrap(stopped.share), 0.65, accuracy: 0.001, "the bar stays where it was") } else { XCTAssertNil(stopped.share) }
+            XCTAssertFalse(DownloadActivity.isWorthSending(DownloadActivity.state(waiting, isAwake: false, after: stopped, now: now + 5000), after: stopped, age: 4650, now: now + 5000))
+            // The app may have been started for this, and hasn't heard anything yet.
+            for share in [0, 0.3] {
+                let next = DownloadActivity.state(one(share), isAwake: false, after: still, now: now + 6000)
+                XCTAssertEqual(next.phase, .coming)
+                XCTAssertEqual(try XCTUnwrap(next.ends).timeIntervalSince(now), 6350, accuracy: 0.01)
+                XCTAssertEqual(try XCTUnwrap(next.ends).timeIntervalSince(XCTUnwrap(next.began)), 1000, accuracy: 0.01)
+                XCTAssertGreaterThan(try XCTUnwrap(next.share), 0)
+                XCTAssertEqual(next.detail(isOld: true), "Still downloading")
+                XCTAssertEqual(DownloadActivity.state(one(share), isAwake: false, after: next, now: now + 6100), next)
+            }
+        }
+        // It took longer than it should have before it had to wait.
+        var waiting = one(0.9)
+        waiting.waits = .answer
+        let late = DownloadActivity.state(one(0.9), isAwake: false, after: DownloadActivity.state(waiting, isAwake: false, after: old, now: now + 900), now: now + 1000)
+        XCTAssertEqual(try XCTUnwrap(late.ends).timeIntervalSince(now), 1000, accuracy: 0.01)
+        // A card from the version before has nothing to go on from, and can still be read.
+        let before = try JSONDecoder().decode(DownloadActivity.State.self, from: Data(#"{"title":"A film","lasting":"4.2 GB","done":0,"phase":"waiting","isLateWhenOld":false}"#.utf8))
+        XCTAssertNil(DownloadActivity.state(one(0.3), isAwake: false, after: before, now: now).ends)
     }
 
     func testWhatWaitsOrIsOver() {
