@@ -445,7 +445,7 @@ struct LibraryPage: View {
             header
             if showsFilters { FilterPanel(options: $options, filters: filters, kind: kind).transition(.opacity.combined(with: .offset(y: -10))) }
             if let failure, list.key != wanted || list.items.count < min(list.count ?? 1, PagedItems.size + 1) {
-                EmptyMessage(text: failure, button: "Try again") { model.libraryChanged() }.padding(.top, 20)
+                EmptyMessage(text: failure, button: "Try again") { model.refreshLibrary() }.padding(.top, 20)
             } else if list.count == 0 {
                 EmptyMessage(text: options.filterCount > 0 ? "Nothing matches those filters." : "There's nothing here yet.",
                              button: options.filterCount > 0 ? "Clear filters" : nil) { options.clearFilters() }.padding(.top, 20)

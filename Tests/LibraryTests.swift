@@ -644,7 +644,7 @@ import XCTest
     /// Films from A to Z with a server of their own, which counts letters as Jellyfin does.
     private final class Films: @unchecked Sendable {
         private let lock = NSLock()
-        private var films: [Item], refused: String?
+        private var films: [Item], refused: String?, offline = false
         init(_ names: [String]) {
             films = names.enumerated().map { index, name in
                 var film = Item(id: String(index), name: name, type: "Movie")
@@ -660,8 +660,10 @@ import XCTest
         func edit(at place: Int, _ change: (inout Item) -> Void) { lock.withLock { change(&films[place]) } }
         /// A letter that isn't counted.
         func refuse(_ letter: String?) { lock.withLock { refused = letter } }
+        func setOffline(_ value: Bool) { lock.withLock { offline = value } }
 
         func answer(_ request: FakeServer.Request) -> FakeServer.Reply {
+            if lock.withLock({ offline }) { return .status(503) }
             guard request.path == "/Items" else { return .json(#"{"Items":[],"TotalRecordCount":0}"#) }
             let (all, refused) = lock.withLock { (self.films, self.refused) }
             var films = all
@@ -754,6 +756,7 @@ import XCTest
         /// Where the pages began that were asked for, and how often letters were counted.
         var pages: [Int] { asked.filter { $0["nameLessThan"] == nil }.compactMap { $0["startIndex"].flatMap { Int($0) } } }
         var letters: Int { asked.filter { $0["nameLessThan"] != nil }.count }
+        var catalogs: Int { server.requests.filter { $0.path == "/Items" && $0.query["includeItemTypes"] == "Movie,Series,BoxSet" }.count }
         @MainActor var first: ItemsResult? { PageStore.shared.value(key(.usual(for: Self.library))) }
         @MainActor var offsets: [String: Int]? {
             let saved: [(letter: String, index: Int)]? = PageStore.shared.value("letters/" + key(.usual(for: Self.library)))
@@ -832,8 +835,10 @@ import XCTest
         XCTAssertEqual(rig.letters, 52)
     }
 
+    private var longList: Films { Films((1000 ..< 3100).map { "b \($0)" } + ["y only", "z last"]) }
+
     func testARenameOnAnUnseenPageSurvivesAWatchedUpdate() async throws {
-        let films = Films((1000 ..< 3100).map { "b \($0)" } + ["y only", "z last"])
+        let films = longList
         let rig = try Rig(FakeServer { films.answer($0) }, "unseen")
         defer { rig.close() }
         rig.open()
@@ -854,6 +859,71 @@ import XCTest
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(rig.first?.items.first?.userData?.played, true)
         XCTAssertEqual(rig.pages, [0, 0, 0])
+        XCTAssertEqual(rig.letters, 52)
+    }
+
+    func testReturningAfterAMissedRenameChecksLettersWithoutLoadingTheCatalog() async throws {
+        let films = longList, rig = try Rig(FakeServer { films.answer($0) }, "return")
+        defer { rig.close() }
+        rig.model.requests.use(rig.model.client, account: rig.model.accounts.current)
+        await rig.model.requests.loadLibrary()
+        XCTAssertTrue(rig.model.requests.knowsLibrary)
+        XCTAssertEqual(rig.catalogs, 1)
+        rig.open()
+        _ = await eventually { rig.offsets?["Z"] == 2101 }
+        let before = try XCTUnwrap(rig.first)
+        XCTAssertEqual(rig.offsets?["Y"], 2100)
+        films.edit(at: 2100) { $0.name = "z first" }
+        rig.model.returned()
+        // A watched update replaces the pending reload before it starts.
+        rig.model.libraryChanged()
+        _ = await eventually(within: 5) { rig.offsets?["Z"] == 2100 }
+        XCTAssertEqual(rig.first?.items, before.items)
+        XCTAssertEqual(rig.first?.totalRecordCount, 2102)
+        XCTAssertEqual(rig.offsets, ["B": 0, "Z": 2100])
+        XCTAssertEqual(rig.pages, [0, 0])
+        XCTAssertEqual(rig.letters, 52)
+        XCTAssertEqual(rig.catalogs, 1)
+        // An actual title notification still reloads the catalog.
+        rig.model.libraryChanged(titles: true)
+        _ = await eventually(within: 5) { rig.catalogs == 2 && rig.letters == 78 }
+        XCTAssertEqual(rig.catalogs, 2)
+    }
+
+    func testReconnectingTheSameAccountChecksUnseenLetters() async throws {
+        let films = longList, rig = try Rig(FakeServer { films.answer($0) }, "reconnect")
+        defer { rig.close() }
+        await rig.model.connectionChanged()
+        rig.open()
+        _ = await eventually { rig.offsets?["Z"] == 2101 }
+        XCTAssertEqual(rig.offsets?["Y"], 2100)
+        films.edit(at: 2100) { $0.sortName = "z first" }
+        // The account reload cancels a pending watched update and refreshes the page itself.
+        rig.model.libraryChanged()
+        await rig.model.connectionChanged()
+        _ = await eventually(within: 5) { rig.offsets?["Z"] == 2100 }
+        XCTAssertEqual(rig.offsets, ["B": 0, "Z": 2100])
+        XCTAssertEqual(rig.pages, [0, 0])
+        XCTAssertEqual(rig.letters, 52)
+    }
+
+    func testAnOfflineRefreshChecksUnseenLettersWhenTheServerAnswers() async throws {
+        let films = longList, rig = try Rig(FakeServer { films.answer($0) }, "offline-refresh")
+        defer { rig.close() }
+        rig.model.network.cancel()
+        rig.open()
+        _ = await eventually { rig.offsets?["Z"] == 2101 }
+        XCTAssertEqual(rig.offsets?["Y"], 2100)
+        films.setOffline(true)
+        await rig.model.loadLibraries()
+        XCTAssertTrue(rig.model.isOffline)
+        films.edit(at: 2100) { $0.name = "z first" }
+        films.setOffline(false)
+        rig.model.libraryChanged()
+        _ = await eventually(within: 5) { !rig.model.isOffline && rig.offsets?["Z"] == 2100 }
+        XCTAssertFalse(rig.model.isOffline)
+        XCTAssertEqual(rig.offsets, ["B": 0, "Z": 2100])
+        XCTAssertEqual(rig.pages, [0, 0])
         XCTAssertEqual(rig.letters, 52)
     }
 

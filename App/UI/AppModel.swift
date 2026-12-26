@@ -180,7 +180,7 @@ final class AppModel {
         socket?.start()
         networkChanged()
         remembered.refresh()
-        libraryChanged()
+        refreshLibrary()
     }
 
     /// Leaving home or coming back can make the server's other address the quicker one. A network comes in several steps, and a Wi-Fi that's still joining would make the one at home look gone, so this waits for a quiet moment.
@@ -197,7 +197,7 @@ final class AppModel {
                 requests.use(client, account: accounts.current)
                 playback.use(client)
                 prefetcher.again()
-                if isOffline { libraryChanged() }
+                if isOffline { refreshLibrary() }
                 guard accounts.leftInDoubt != nil else { break }
             }
             networkTask = nil
@@ -249,7 +249,7 @@ final class AppModel {
         if let id = accounts.current?.id, id == openAccount {
             // The open page goes first. All of this comes with it, so a reload that's still waiting has nothing left to do.
             reloadTask?.cancel()
-            revision += 1
+            refreshPages()
             await loadAccount()
             // It may have been about new titles.
             if hasNewTitles, !Task.isCancelled { hasNewTitles = false; await requests.libraryChanged() }
@@ -316,7 +316,7 @@ final class AppModel {
         account.listSettings = listSettings
         if account != accounts.current { accounts.update(account) }
         // The home page already went by the ones from the last time. Any other page didn't, and may lack the missing episodes.
-        if listSettings != before || isNew && page.route != .home && listSettings.contains("missing") { revision += 1 }
+        if listSettings != before || isNew && page.route != .home && listSettings.contains("missing") { refreshPages() }
     }
 
     func loadLibraries() async {
@@ -749,13 +749,22 @@ final class AppModel {
         }
     }
 
-    /// Reloads open pages soon. Changes arrive in bursts, so wait for a quiet moment.
-    /// - Parameter titles: whether titles may have changed, even if no one has watched them.
+    /// A new address or different list settings can change what's on unseen pages too.
+    private func refreshPages() {
+        titleRevision = revision + 1
+        revision += 1
+    }
+
+    /// Only a known change to titles calls for downloading the recommendation catalog again.
     func libraryChanged(titles: Bool = false) {
-        if titles {
-            hasNewTitles = true
-            titleRevision = revision + 1
-        }
+        if titles { hasNewTitles = true }
+        refreshLibrary(checkTitles: titles || isOffline)
+    }
+
+    /// Check the letter index after a gap in updates. A watched change alone can skip it.
+    func refreshLibrary(checkTitles: Bool = true) {
+        if checkTitles { titleRevision = revision + 1 }
+        // Changes arrive in bursts, so wait for a quiet moment.
         reloadTask?.cancel()
         reloadTask = Task {
             try? await Task.sleep(for: .milliseconds(400))
@@ -995,7 +1004,7 @@ final class AppModel {
         socket.onConnect = { [weak self] in
             guard let self else { return }
             // What's on the screen is from before it went away.
-            if isOffline { isOffline = false; libraryChanged() }
+            if isOffline { isOffline = false; refreshLibrary() }
             Downloads.shared.connect(client)
             Task { try? await client.announce(); await Downloads.shared.sendPlaces(to: client) }
         }
