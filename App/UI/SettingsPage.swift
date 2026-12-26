@@ -221,14 +221,9 @@ struct SettingsPage: View {
 
     private func choice<Value: Equatable>(_ title: String, _ options: [(String, Value)], _ path: WritableKeyPath<Settings, Value>) -> some View {
         let selected = options.firstIndex { preferences.settings[keyPath: path] == $0.1 }
-        return ScrollViewReader { reader in
-            SettingsLine(title, field: .field(path)) {
-                ForEach(Array(options.enumerated()), id: \.offset) { index, option in
-                    TextOption(title: option.0, isOn: selected == index) { preferences.settings[keyPath: path] = option.1 }.id(index)
-                }
-            }
-            .onChange(of: selected, initial: true) { _, new in
-                if let new { reader.scrollTo(new, anchor: .center) }
+        return SettingsLine(title, field: .field(path), selected: selected) {
+            ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                TextOption(title: option.0, isOn: selected == index) { preferences.settings[keyPath: path] = option.1 }.id(index)
             }
         }
     }
@@ -263,17 +258,30 @@ struct SettingsLine<Content: View>: View {
     let title: String
     let content: Content
     let field: Setting?
-    init(_ title: String, field: Setting? = nil, @ViewBuilder content: () -> Content) { self.title = title; self.field = field; self.content = content() }
+    let selected: Int?
+
+    init(_ title: String, field: Setting? = nil, selected: Int? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.field = field
+        self.selected = selected
+        self.content = content()
+    }
+
+    // Move only the options. A reader outside the row can also move the whole page on iOS.
+    private var choices: some View {
+        FadingLine(selected: selected) { HStack(spacing: 0) { content } }
+    }
+
     var body: some View {
         if metrics.isCompact {
             VStack(alignment: .leading, spacing: 0) {
                 if !title.isEmpty { label }
-                FadingLine { HStack(spacing: 0) { content } }.padding(.leading, -11).padding(.trailing, -metrics.margin)
+                choices.padding(.leading, -11).padding(.trailing, -metrics.margin)
             }
             .padding(.bottom, 6)
         } else { HStack(spacing: 14) {
             label.frame(width: min(330, metrics.width * 0.23), alignment: .leading)
-            FadingLine { HStack(spacing: 0) { content } }
+            choices
         }
         .frame(minHeight: 42) }
     }

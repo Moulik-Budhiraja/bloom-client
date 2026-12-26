@@ -363,6 +363,7 @@ struct FadingColumn<Content: View>: View {
 struct FadingLine<Content: View>: View {
     /// For lines that always overflow, such as thousands of tags, so nothing has to measure them.
     var isLong = false
+    var selected: Int? = nil
     @ViewBuilder var content: Content
     @State private var edges = (left: false, right: false)
 
@@ -377,7 +378,16 @@ struct FadingLine<Content: View>: View {
         }
     }
 
-    private var scroller: some View {
+    @ViewBuilder private var scroller: some View {
+        if let selected {
+            ScrollViewReader { reader in
+                line.onAppear { reader.scrollTo(selected, anchor: .center) }
+                    .onChange(of: selected) { _, new in reader.scrollTo(new, anchor: .center) }
+            }
+        } else { line }
+    }
+
+    private var line: some View {
         ScrollView(.horizontal) { content }
             .scrollIndicators(.never)
             .scrollBounceBehavior(.basedOnSize)
