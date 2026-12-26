@@ -248,20 +248,24 @@ final class ServerTests: XCTestCase {
         XCTAssertEqual(choice(0.006, against: 0.001), other)
         XCTAssertEqual(choice(0.0299, against: 0.020), current)
         XCTAssertEqual(choice(0.030, against: 0.020), other)
+        XCTAssertEqual(Discovery.preferred([(0, current, 0.150), (2, other, 0.001)])?.index, 2)
+        XCTAssertEqual(Discovery.preferred([(1, other, 0.150), (0, current, 0.001)])?.index, 0)
         XCTAssertEqual(Discovery.preferred([(1, other, 0.025)])?.info, other)
         XCTAssertNil(Discovery.preferred([]))
     }
 
-    func testTheQuickestAddressIsUsed() async throws {
-        let slow = try FakeServer { _ in .late(#"{"Id":"a","Version":"12.1.0"}"#, seconds: 0.15) }
-        let quick = try publicServer("a"), other = try publicServer("b"), silent = URL(string: "http://192.0.2.1:8096")!
+    func testTheQuickestAddressHasToKnowTheAccount() async throws {
+        let copy = try publicServer("a"), own = try publicServer("a"), other = try publicServer("b")
+        let silent = URL(string: "http://192.0.2.1:8096")!
         let isA: @Sendable (PublicInfo) -> Bool = { $0.id == "a" }
-        let moved = try await Discovery.quickest([slow.url, other.url, quick.url], accepts: isA)
-        XCTAssertEqual(moved.url, quick.url)
-        let kept = try await Discovery.quickest([quick.url, slow.url], accepts: isA)
-        XCTAssertEqual(kept.url, quick.url)
-        let start = Date(), away = try await Discovery.quickest([silent, slow.url], patience: 0.3, accepts: isA)
-        XCTAssertEqual(away.url, slow.url)
+        let knows: @Sendable (URL) async -> Bool? = { $0 == own.url }
+        let moved = try await Discovery.quickest([copy.url, other.url, own.url], accepts: isA, knows: knows)
+        XCTAssertEqual(moved.url, own.url)
+        XCTAssertEqual(moved.strangers, [copy.url])
+        let kept = try await Discovery.quickest([own.url, copy.url], accepts: isA, knows: knows)
+        XCTAssertEqual(kept.url, own.url)
+        let start = Date(), away = try await Discovery.quickest([silent, own.url], patience: 0.3, accepts: isA)
+        XCTAssertEqual(away.url, own.url)
         XCTAssertLessThan(Date().timeIntervalSince(start), 5)
         do { _ = try await Discovery.quickest([other.url, other.url], accepts: isA); XCTFail("Another server was accepted") } catch {}
     }
