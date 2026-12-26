@@ -30,6 +30,8 @@ final class Downloads {
         var batch: Date?
         /// The size it's made smaller to while it comes in. None is the original.
         var size: DownloadSize?
+        /// What's coming in of it is only the rest.
+        var isResumed: Bool?
         /// Smaller copies made by 0.1.7 are in HDR at every size, and don't have this.
         var dropsHDR: Bool?
         var id: String { (account ?? "") + "|" + item.id }
@@ -61,8 +63,6 @@ final class Downloads {
     /// The ones that are on their way.
     private var coming = Set<String>()
     @ObservationIgnored private var tasks: [String: URLSessionDownloadTask] = [:]
-    /// The ones among them that were partly there.
-    @ObservationIgnored private var resumed = Set<String>()
     /// The ones that stop where they are, to go on over another address of the server.
     @ObservationIgnored private var moving = Set<String>()
     @ObservationIgnored private var waiting: [String] = []
@@ -170,7 +170,6 @@ final class Downloads {
                     self.change(id) { $0.failed = nil; $0.isInterrupted = nil }
                     self.running[id] = self.running[id] ?? 0
                     self.tasks[id] = task
-                    self.resumed.insert(id)
                     // The app may have ended while a film needed the connection.
                     if !self.isHeld { task.resume() }
                     if task.countOfBytesReceived > 0 { self.received(id, task.countOfBytesReceived, of: task.countOfBytesExpectedToReceive) }
@@ -235,7 +234,8 @@ final class Downloads {
             entry.failed = nil
             entry.isInterrupted = nil
             entry.batch = batch
-            if entry.size == nil, !isPartlyThere(entry) { entry.fileName = "" }
+            // One that hasn't begun is looked up again, and whether there's room for it.
+            if entry.size == nil ? !isPartlyThere(entry) : bytesThere(of: entry) == nil { entry.fileName = "" }
             all.removeAll { $0.id == entry.id }
             all.append(entry)
             running[entry.id] = running[entry.id] ?? 0
@@ -355,13 +355,22 @@ final class Downloads {
         }
     }
 
-    /// The room for everything that's still to come. How much is missing of one that was begun earlier is only known once more of it comes in.
+    /// The room for everything that's still to come. How much is missing of an original that was begun earlier is only known once more of it comes in.
     private var needed: Int64 {
-        all.filter { isOpen($0) && !$0.fileName.isEmpty }.reduce(0) { sum, entry in
+        // What someone began who has signed out since doesn't come anymore, and nobody else sees it.
+        let gone = Set(all.compactMap(\.account)).filter { $0 != account && (knows == nil ? clients[$0] : knows?($0)) == nil }
+        return all.filter { isOpen($0) && !$0.fileName.isEmpty }.reduce(0) { sum, entry in
+            if let owner = entry.account, owner != account, tasks[entry.id] == nil, gone.contains(owner) || entry.failed != nil { return sum }
+            if entry.size != nil { return sum + max(0, entry.bytes - (bytesThere(of: entry) ?? 0)) }
             if let received = received[entry.id] { return sum + max(0, entry.bytes - received) }
-            let hasBegun = tasks[entry.id] != nil ? resumed.contains(entry.id) : isPartlyThere(entry) || FileManager.default.fileExists(atPath: folder.appending(path: entry.fileName).path)
-            return hasBegun ? sum : sum + entry.bytes
+            return (tasks[entry.id] != nil ? entry.isResumed == true : isPartlyThere(entry)) ? sum : sum + entry.bytes
         }
+    }
+
+    /// How much there is of one that's being made smaller.
+    private func bytesThere(of entry: Entry) -> Int64? {
+        guard !entry.fileName.isEmpty else { return nil }
+        return (try? FileManager.default.attributesOfItem(atPath: folder.appending(path: entry.fileName).path)[.size] as? Int64) ?? nil
     }
 
     private func needsLookUp(_ entry: Entry) -> Bool { entry.fileName.isEmpty && entry.failed == nil && !entry.isComplete && retries[entry.id] == nil }
@@ -669,19 +678,17 @@ final class Downloads {
             guard let entry = all.first(where: { $0.id == id }), let own = client(of: entry) else { continue }
             // One that hasn't been tried yet has no reason to wait.
             let wait = attempts[id] == nil ? 0 : wait
-            let task: URLSessionDownloadTask
-            if let data = try? Data(contentsOf: rest(of: entry)) {
+            let data = try? Data(contentsOf: rest(of: entry)), task: URLSessionDownloadTask
+            if let data {
                 guard id == ready else {
                     if isHanded { ask(entry, own, after: wait) } else { goOn(id, "The server can't be reached.") }
                     continue
                 }
                 try? FileManager.default.removeItem(at: rest(of: entry))
-                resumed.insert(id)
                 task = session.downloadTask(withResumeData: Self.moved(data, to: file(of: entry, on: own), as: own.authorization))
-            } else {
-                resumed.remove(id)
-                task = session.downloadTask(with: own.request("GET", "/Items/\(entry.item.id)/Download"))
-            }
+            } else { task = session.downloadTask(with: own.request("GET", "/Items/\(entry.item.id)/Download")) }
+            // Once the app is started again, only this tells one that has only just gone on from one that hasn't begun.
+            if (entry.isResumed == true) != (data != nil) { change(id) { $0.isResumed = data == nil ? nil : true }; save() }
             task.taskDescription = id
             if wait > 0 { task.earliestBeginDate = .now + wait }
             tasks[id] = task
