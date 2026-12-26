@@ -50,6 +50,8 @@ export interface MediaStream {
   AverageFrameRate?: number
   RealFrameRate?: number
   VideoRange?: string
+  /** How far a picture has to be turned to be upright. */
+  Rotation?: number
   VideoRangeType?: string
   VideoDoViTitle?: string
   ColorTransfer?: string

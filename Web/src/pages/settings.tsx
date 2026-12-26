@@ -35,6 +35,8 @@ export function SettingsPage() {
 // MARK: What the server keeps, which follows the person to every device
 
 function follow(now: User) {
+  // Which sound and subtitles something has goes by these.
+  if (JSON.stringify(now.Configuration) !== JSON.stringify(user.peek()?.Configuration)) playback.forget()
   user.value = now
   const missing = now.Configuration?.DisplayMissingEpisodes === true
   if (missing !== showsMissing.value) { showsMissing.value = missing; store.expire() }
@@ -56,7 +58,7 @@ async function editConfiguration<K extends keyof UserConfiguration>(name: K, val
   set(changed)
   // One after the other, so that the last choice is also the last to arrive.
   const mine = saving = saving.catch(() => {}).then(() => owner.saveConfiguration(changed))
-  try { await mine } catch {
+  try { await mine; playback.forget() } catch {
     if (client.peek() === owner) { set({ ...user.peek()!.Configuration, [name]: before[name] }); show("The server didn't save that.") }
   }
 }

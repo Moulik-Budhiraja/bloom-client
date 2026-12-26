@@ -1,4 +1,5 @@
 // The subtitles of discs, which are pictures. They're read while they arrive, and each is unpacked just before it's due.
+import { dvdMomentsOf, inTurn, lookOf } from './dvd'
 import { keepDrawing, layer, place } from './overlay'
 import type { Rect, Renderer, RendererOptions } from './renderer'
 
@@ -7,7 +8,7 @@ interface Part { id: number; x: number; y: number; cut?: Rect }
 /** A picture as the disc has it. It can be in several pieces. */
 interface Packed { id: number; width: number; height: number; pieces: Uint8Array[] }
 /** All that a moment brings. What it doesn't bring itself comes from the ones before it, back to the last that stands by itself. */
-export interface Moment { time: number; /** How long it stays at least, where the file says so. */ duration: number; number: number; width: number; height: number; standsAlone: boolean; palette: number; parts: Part[]; palettes: { id: number; entries: Uint8Array }[]; objects: Packed[] }
+export interface Moment { time: number; /** How long it stays at least, where the file says so. */ duration: number; number: number; width: number; height: number; standsAlone: boolean; palette: number; parts: Part[]; palettes: { id: number; entries: Uint8Array }[]; objects: Packed[]; /** A picture that needs nothing but itself. */ draw?: () => Picture[] }
 export interface Picture extends Rect { pixels: Uint8ClampedArray<ArrayBuffer> }
 /** The whole of what's shown, and the size of the screen that it was made for. */
 export interface Screen { width: number; height: number; pictures: Picture[] }
@@ -92,7 +93,8 @@ export type Unpacked = Map<Packed, Uint8Array>
 
 /** What's on the screen from that moment on. `hasGaps` says that some of the moments may not be here, so that one isn't put together from what belongs to another. */
 export function screenAt(moments: Moment[], index: number, { unpacked = new Map(), hasGaps = false }: { unpacked?: Unpacked; hasGaps?: boolean } = {}): Screen {
-  const { width, height, palette, parts } = moments[index], pictures: Picture[] = [], used = new Set<Packed>()
+  const { width, height, palette, parts, draw } = moments[index], pictures: Picture[] = [], used = new Set<Packed>()
+  if (draw) return { width, height, pictures: draw() }
   let start = index
   while (start > 0 && !moments[start].standsAlone && !(hasGaps && isMissing(moments[start - 1], moments[start]))) start--
   const past = parts.length ? moments.slice(start, index + 1) : [], colors = new Uint32Array(256)
@@ -187,10 +189,12 @@ export async function openPgs({ url, embedded, host, box, time, isMoving, onFail
   let moments = reader.moments, version = -1, isWhole = false, shown: Moment | null = null, look = ''
   let ready: { of: Moment; width: number; height: number; pictures: { rect: Rect; canvas: HTMLCanvasElement }[] } | null = null
 
+  const dvd = embedded?.kind === 'dvd' ? lookOf(embedded.setup) : null
   const gather = () => {
     if (!embedded || embedded.version() === version) return
     version = embedded.version()
-    moments = embedded.blocks().flatMap((block) => { if (!blocks.has(block)) blocks.set(block, momentsOf(block)); return blocks.get(block)! })
+    moments = embedded.blocks().flatMap((block) => { if (!blocks.has(block)) blocks.set(block, dvd ? dvdMomentsOf(block, dvd) : momentsOf(block)); return blocks.get(block)! })
+    if (dvd) moments = inTurn(moments)
     // What came may be a part of what's shown already.
     ready = null
     look = ''

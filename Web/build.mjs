@@ -10,12 +10,14 @@ const version = process.env.VERSION || JSON.parse(readFileSync(here('package.jso
 const versionOf = (library) => JSON.parse(readFileSync(here(`node_modules/${library}/package.json`))).version
 // Runs beside the page and turns the server's streams into what the browser takes. It has to be a file of its own.
 const worker = `hls.worker-${versionOf('hls.js')}.js`
+// Decode the sound of films that a browser doesn't know. Each is only fetched for a film that has it.
+const decoders = ['ac3', 'dts', 'truehd'], decoderFile = (name) => `${name}-${versionOf('@mediabunny/' + name)}.js`
 const shared = {
   bundle: true,
   format: 'esm',
   jsx: 'automatic',
   jsxImportSource: 'preact',
-  define: { VERSION: JSON.stringify(version), HLS_WORKER: JSON.stringify('/bloom/' + worker) },
+  define: { VERSION: JSON.stringify(version), HLS_WORKER: JSON.stringify('/bloom/' + worker), DECODERS: JSON.stringify(Object.fromEntries(decoders.map((name) => [name, `/bloom/${decoderFile(name)}`]))) },
   logLevel: 'warning',
 }
 
@@ -26,6 +28,13 @@ function copyReaders(bloom) {
   // The parts for browsers without WebAssembly and for scripts in PDFs aren't used.
   for (const folder of ['cmaps', 'iccs', 'standard_fonts', 'wasm']) cpSync(here(`node_modules/pdfjs-dist/${folder}/`), `${pdf}${folder}/`, { recursive: true, filter: (path) => !/fallback|quickjs/i.test(basename(path)) })
   for (const [name, as] of [['worker-bundle.js', 'worker.js'], ['libarchive.wasm', 'libarchive.wasm']]) cpSync(here('node_modules/libarchive.js/dist/' + name), archive + as)
+}
+
+/** The files that a script can't begin without, besides itself. */
+function partsOf({ outputs }, start) {
+  const parts = new Set(), add = (path) => { for (const one of outputs[path].imports) if (one.kind === 'import-statement' && !one.external && !parts.has(one.path)) { parts.add(one.path); add(one.path) } }
+  add(Object.keys(outputs).find((path) => basename(path).startsWith(start) && path.endsWith('.js')))
+  return [...parts].map((path) => basename(path))
 }
 
 /** The web server sends these as they are, so they're packed once and as small as they get. */
@@ -62,7 +71,9 @@ export async function buildApp({ minify = true } = {}) {
   }
   // Draws styled subtitles beside the page, so it's a file of its own as well. libass and the font for files without one come along.
   await make({ 'ass.worker': here('src/player/ass.worker.ts') })
-  const metafile = await make({ bloom: here('src/main.tsx') }, { splitting: true, define: { ...shared.define, ASS_WORKER: JSON.stringify('/bloom/' + named('ass.worker-', '.js')) } })
+  await make({ 'film.worker': here('src/player/film.worker.ts') })
+  const metafile = await make({ bloom: here('src/main.tsx') }, { splitting: true, define: { ...shared.define, ASS_WORKER: JSON.stringify('/bloom/' + named('ass.worker-', '.js')), FILM_WORKER: JSON.stringify('/bloom/' + named('film.worker-', '.js')) } })
+  for (const name of decoders) cpSync(here(`node_modules/@mediabunny/${name}/dist/bundles/mediabunny-${name}.worker.js`), out + 'bloom/' + decoderFile(name))
   cpSync(here('node_modules/hls.js/dist/hls.worker.js'), out + 'bloom/' + worker)
   copyReaders(out + 'bloom/')
   // What index.html and the manifest ask for by a name that stays the same.
@@ -70,6 +81,8 @@ export async function buildApp({ minify = true } = {}) {
   for (const name of ['front.js', 'native.js']) cpSync(here('server/' + name), out + 'bloom/' + name)
   const page = readFileSync(here('app/index.html'), 'utf8')
     .replaceAll('BLOOM.js', named('bloom-', '.js')).replaceAll('BLOOM.css', named('bloom-', '.css')).replaceAll('FONT.woff2', named('InstrumentSans-', '.woff2'))
+    // Without this the browser only learns of the other parts once it has read the first one.
+    .replace('</head>', partsOf(metafile, 'bloom-').map((name) => `<link rel="modulepreload" href="/bloom/${name}">\n`).join('') + '</head>')
   writeFileSync(out + 'index.html', page)
   if (minify) pack(out)
   return { out, version, metafile }

@@ -19,7 +19,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - More than one address for a server, such as one at home and one from outside. The app measures them when it opens and when the network changes, and uses the quickest one that takes your sign-in.
 - On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x
 
-The web version has everything here except requests, several servers, more than one address, and downloads that play without a connection. Download saves the original file there. A browser plays fewer kinds of files than mpv, so the server repackages or converts more of them.
+The web version has everything here except requests, several servers, more than one address, and downloads that play without a connection. Download saves the original file there. It reads MKV and MP4 films by itself and decodes the Dolby and DTS sound that browsers don't know, so most films play from the original file. The server repackages or converts the rest, such as a film whose picture the browser can't decode.
 
 The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. Downloads, SyncPlay and playback speed aren't in it either.
 
@@ -89,4 +89,4 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 
 MPVUI is under the MIT licence. The libmpv build it downloads is under the GPL, which also covers any copy of the app given to other people. Instrument Sans is under the SIL Open Font License.
 
-The web version contains hls.js and PDF.js, which are under the Apache License 2.0, Preact, fflate and libarchive.js, which are under the MIT licence, and libass as JASSUB builds it, which is under the LGPL 2.1 or later. The Liberation Sans font that comes with it is under the SIL Open Font License.
+The web version contains hls.js and PDF.js, which are under the Apache License 2.0, Preact, fflate and libarchive.js, which are under the MIT licence, and libass as JASSUB builds it, which is under the LGPL 2.1 or later. Its decoders for Dolby and DTS sound come from Mediabunny, which is under the Mozilla Public License 2.0, and contain FFmpeg's, which are under the LGPL 2.1 or later. The Liberation Sans font that comes with it is under the SIL Open Font License.
