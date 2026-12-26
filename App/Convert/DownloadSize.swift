@@ -52,6 +52,7 @@ struct Conversion: Equatable, Sendable {
     private let own: String?
     /// MPEG transport and program streams can change resolution and seek between key frames.
     private let isMPEGStream: Bool
+    private let isH264: Bool
 
     /// Nothing when it can't be done, or wouldn't save anything worth the wait. `keepsHDR` is for the ones made when every size had it.
     init?(_ size: DownloadSize, of source: MediaSource, keepsHDR: Bool = false) {
@@ -62,6 +63,7 @@ struct Conversion: Equatable, Sendable {
         // A picture that's a little smaller than a size still counts as one of that size. The one below has to fit it comfortably.
         if scale == 1, let smaller = size.next, wide <= smaller.box.width * 21 / 20, high <= smaller.box.height * 21 / 20 { return nil }
         self.size = size
+        isH264 = ["h264", "h.264", "avc", "avc1", "avc3"].contains(video.codec?.lowercased() ?? "")
         isMPEGStream = [".ts", ".m2ts", ".mts", ".m2t", ".mpegts", ".mpeg", ".mpg", ".vob", ".vro"].contains(source.fileExtension.lowercased())
         isScaled = scale < 0.97
         width = isScaled ? Int((Double(wide) * scale / 2).rounded()) * 2 : wide
@@ -114,6 +116,9 @@ struct Conversion: Equatable, Sendable {
             "ovc": "hevc_videotoolbox", "ovcopts": video,
             "oac": "aac", "oacopts": "b=\(soundBits)", "audio-channels": isSurround ? "5.1,stereo" : "stereo", "audio-samplerate": "48000",
         ]
+        // Some H.264 streams omit the reorder depth. Let the decoder hold enough pictures
+        // from the start, or it can discard an earlier one that arrives after a later one.
+        if isH264 { options["vd-lavc-o"] = "strict=1" }
         // Decode from an earlier key frame, but only write from the cut. Otherwise both tracks
         // can skip ahead to the next key frame in the original.
         if start > 0, isMPEGStream { options["hr-seek-demuxer-offset"] = "15" }
@@ -126,7 +131,7 @@ struct Conversion: Equatable, Sendable {
     /// The same for the sound alone, when the video hardware makes the pictures. `origin` is where the original's times begin.
     func soundOptions(from start: Double, origin: Double) -> [String: String] {
         var options = options(track: 1, from: 0)
-        for name in ["start", "vf", "ovc", "ovcopts"] { options[name] = nil }
+        for name in ["start", "vf", "ovc", "ovcopts", "vd-lavc-o"] { options[name] = nil }
         options["vid"] = "no"
         options["ofopts"] = "mpegts_copyts=1,output_ts_offset=\(TransportFile.offset - origin),mpegts_flags=+initial_discontinuity"
         // It comes with its own times, and begins a little early for the decoder to get going.

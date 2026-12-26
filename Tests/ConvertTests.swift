@@ -82,6 +82,19 @@ final class ConvertTests: XCTestCase {
         XCTAssertNil(new.kept?.video?.rangeLabel)
     }
 
+    func testOnlyH264AsksTheDecoderToWaitForReorderedPictures() throws {
+        var film = source(1920, 1080, gigabytes: 30)
+        let avc = ["h264", "H.264", "AVC", "avc1", "avc3"]
+        for codec in avc + ["hevc", "av1", "vp9", "mpeg2video", ""] {
+            film.mediaStreams?[0].codec = codec
+            let conversion = try XCTUnwrap(Conversion(.hd, of: film))
+            for start in [0.0, 8.0] {
+                XCTAssertEqual(conversion.options(track: 2, from: start)["vd-lavc-o"], avc.contains(codec) ? "strict=1" : nil, codec)
+                XCTAssertNil(conversion.soundOptions(from: start, origin: 0)["vd-lavc-o"])
+            }
+        }
+    }
+
     func testARecordingKeepsOnePictureSizeThroughout() throws {
         var film = source(1920, 1080, gigabytes: 30)
         for container in ["ts", "M2TS", "ts,mpegts", "mpg", "vob", "mp4", "mkv"] {
