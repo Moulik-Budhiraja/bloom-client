@@ -108,8 +108,8 @@ function fetchOnce(name, fetcher, early) {
   job.early.push(early)
   return job.done
 }
-/** Gives `show` the copy there is, and then what the server says if it's different. Keeps small things over launches. `fetcher` can hand over a part that's here early. */
-export async function load(key, fetcher, show, { keeps = false, freshFor = 0 } = {}) {
+/** Gives `show` the copy there is, and then what the server says if it's different. Keeps small things over launches. `fetcher` can hand over a part that's here early. With `merges` there's all of the copy in that part too, so it can take the copy's place. */
+export async function load(key, fetcher, show, { keeps = false, freshFor = 0, merges = false } = {}) {
   const user = app.account.user, name = `page ${key} ${user}`, copy = keeps ? read(name) : (fresh.get(name) || {}).value
   if (copy) show(copy, true)
   const known = fresh.get(name)
@@ -117,7 +117,7 @@ export async function load(key, fetcher, show, { keeps = false, freshFor = 0 } =
   // What there is gets drawn before the server is asked for more.
   if (copy) await new Promise((resolve) => setTimeout(resolve, 40))
   if (!app.account || app.account.user !== user) return copy
-  const value = await fetchOnce(name, fetcher, (part) => { if (!copy && app.account && app.account.user === user) show(part, false) })
+  const value = await fetchOnce(name, fetcher, (part) => { if ((!copy || merges) && app.account && app.account.user === user) show(part, false) })
   if (!app.account || app.account.user !== user) return value
   const words = JSON.stringify(value), isSame = !!copy && JSON.stringify(copy) === words
   // What's shown already stays the same thing, so that a page can tell without looking.
@@ -127,6 +127,20 @@ export async function load(key, fetcher, show, { keeps = false, freshFor = 0 } =
   if (keeps) write(name, value, words)
   show(value, false)
   return value
+}
+/** Puts each answer into `rows` under its name as it comes. One that takes long doesn't hold up the others: `tell` is called a moment after the first of them, and again a moment after there's more. As a rule all of them are in by then. `more` brings others that could only be asked for later, and what's in isn't kept back for those. Gives what went wrong, by name. */
+export async function gather(asked, rows, tell, more) {
+  const failed = {}, start = Date.now()
+  let timer = 0, isAll = !more
+  const say = () => { clearTimeout(timer); timer = 0; tell() }
+  const take = (asked) => Promise.all(Object.keys(asked).map((name) => asked[name].then((found) => {
+    rows[name] = found
+    // On a slow line they come further apart, so the moment is longer by what the first one took, up to twice as long.
+    if (!timer) timer = setTimeout(say, 400 + Math.min(400, Date.now() - start))
+  }, (e) => { failed[name] = e })))
+  await Promise.all([take(asked).then(() => { if (!isAll) say() }), more && more.then((asked) => { isAll = true; return take(asked) })])
+  clearTimeout(timer)
+  return failed
 }
 /** Fetches something a page will want, unless there's a recent copy. */
 export function prepare(key, fetcher, options) {

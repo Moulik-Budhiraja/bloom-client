@@ -415,6 +415,7 @@ export class Player {
     if (app.player === this) app.player = null
     if (!isReplaced && document.documentElement.classList.contains('plays')) {
       document.documentElement.classList.remove('plays')
+      top().reveal(true)
       arrive(document.getElementById('pages'), 260)
     }
     // The page shows the new place at once. The server says so too when it has heard.
