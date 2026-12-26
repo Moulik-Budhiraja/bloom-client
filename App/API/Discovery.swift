@@ -130,6 +130,14 @@ enum Discovery {
         }
     }
 
+    typealias Measurement = (index: Int, info: PublicInfo, seconds: Double)
+
+    /// Prefer the earliest address among those close to the fastest, even if the first never answered.
+    static func preferred(_ answers: [Measurement]) -> Measurement? {
+        guard let best = answers.min(by: { $0.seconds < $1.seconds }) else { return nil }
+        return answers.sorted { $0.index < $1.index }.first { $0.seconds < max(best.seconds * 1.5, best.seconds + 0.005) } ?? best
+    }
+
     /// Settles on the address that answers quickest, such as the one at home instead of the way round through the internet. Those that are about as quick go by their order, so it doesn't go back and forth between them. The first one is in use, or was until it said nothing.
     ///
     /// A server that was copied to another computer keeps its ID, but the copies don't share sign-ins. So each address is also asked whether it takes the sign-in, and `strangers` are the ones that don't while another does.
@@ -139,13 +147,12 @@ enum Discovery {
                          knows: @escaping @Sendable (URL) async -> Bool? = { _ in true }) async throws -> (info: PublicInfo, url: URL, strangers: [URL], isCompared: Bool) {
         func only() async throws -> (PublicInfo, URL, [URL], Bool) { let found = try await reach(urls, accepts: accepts); return (found.info, found.url, [], found.url == urls[0]) }
         guard urls.count > 1 else { return try await only() }
-        typealias Answer = (index: Int, info: PublicInfo, seconds: Double)
-        enum Event: Sendable { case heard, known(Answer), done(Answer?), askAgain, silence, patienceOver }
+        enum Event: Sendable { case heard, known(Measurement), done(Measurement?), askAgain, silence, patienceOver }
         let strangers = OSAllocatedUnfairLock(initialState: Set<Int>()), began = ContinuousClock.now
         let (events, tell) = AsyncStream.makeStream(of: Event.self)
-        @Sendable func measure(_ index: Int, _ url: URL) async -> Answer? {
+        @Sendable func measure(_ index: Int, _ url: URL) async -> Measurement? {
             let client = JellyfinClient(base: url)
-            var best: Answer?
+            var best: Measurement?
             // The first request also has to connect, which says little about the ones after it.
             for _ in 0 ..< 4 {
                 let start = ContinuousClock.now
@@ -162,11 +169,11 @@ enum Discovery {
             }
             return best
         }
-        let answers = await withTaskGroup(of: Void.self) { group -> [Answer] in
+        let answers = await withTaskGroup(of: Void.self) { group -> [Measurement] in
             defer { group.cancelAll() }
             func tellLater(_ event: Event, after seconds: Double) { group.addTask { try? await Task.sleep(for: .seconds(seconds)); tell.yield(event) } }
             for (index, url) in urls.enumerated() { group.addTask { tell.yield(.done(await measure(index, url))) } }
-            var known: [Answer] = [], found: [Answer] = [], waiting = urls.count, isHeard = false
+            var known: [Measurement] = [], found: [Measurement] = [], waiting = urls.count, isHeard = false
             for await event in events {
                 switch event {
                 case .heard: isHeard = true
@@ -194,9 +201,8 @@ enum Discovery {
             }
             return found
         }
-        guard let best = answers.min(by: { $0.seconds < $1.seconds }) else { return try await only() }
+        guard let chosen = preferred(answers) else { return try await only() }
         let others = strangers.withLock { $0 }.sorted().map { urls[$0] }
-        let chosen = answers.sorted { $0.index < $1.index }.first { $0.seconds < max(best.seconds * 1.5, best.seconds + 0.005) } ?? best
         return (chosen.info, urls[chosen.index], others, others.contains(urls[0]) || answers.contains { $0.index == 0 })
     }
 

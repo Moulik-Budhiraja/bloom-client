@@ -35,7 +35,9 @@ The web version and the TV app don't use Seerr, so they search only your library
 
 `build.sh` signs the debug build with the identity in `SIGN_IDENTITY`, and the app it makes has its own settings and accounts. `test.sh` runs the unit tests, including playback against a small server that runs inside them. `build-ios.sh` does the same for the iPhone and iPad app in the simulator. To put that app on a device, open `Bloom.xcodeproj`, pick your team for the `BloomMobile` target and run the `Bloom iOS` scheme. `release.sh` leaves an unsigned release build of the Mac app in `build`.
 
-Pushing a tag like `v1.2.3` on `main` releases both apps to [apps.moulik.dev](https://apps.moulik.dev). `release.yml` signs them and `apps.json` describes the builds, using `release.sh` for the Mac and `release-ios.sh` for iOS. The tag's message is the release notes. Installed copies on the Mac, iPhone and iPad then offer the new version.
+Pushing a tag like `v1.2.3` on `main` releases both apps. A tag like `v-mac-1.2.3` releases just the Mac app. The tag's message is the release notes.
+
+The [Mac download](https://apps.moulik.dev/bloom-mac/) and its update feed use `MacRelease/apps.json`. The iPhone and iPad build uses the private Bloom listing in the root `apps.json`. Run `apps status` from the corresponding directory to check a release.
 
 ## Web
 
@@ -87,6 +89,6 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 
 ## Licences
 
-MPVUI is under the MIT licence. The libmpv build it downloads is under the GPL, which also covers any copy of the app given to other people. Instrument Sans is under the SIL Open Font License.
+MPVUI is under the MIT licence. The Mac app uses a [replaceable build of libmpv](MacRelease/Player/README.md) with GPL features disabled in mpv and FFmpeg. The iOS app still uses MPVUI's GPL build. Instrument Sans is under the SIL Open Font License.
 
 The web version contains hls.js and PDF.js, which are under the Apache License 2.0, Preact, fflate and libarchive.js, which are under the MIT licence, and libass as JASSUB builds it, which is under the LGPL 2.1 or later. The Liberation Sans font that comes with it is under the SIL Open Font License.
