@@ -23,6 +23,8 @@ final class FakeServer: @unchecked Sendable {
         case cut(Data, after: Int)
         /// A file as Jellyfin sends it for downloading, which breaks off at some point if it's told to.
         case file(Data, breaksAt: Int?)
+        /// A complete response for only the given bytes, even when the whole file was requested.
+        case slice(Data, Range<Int>)
         /// All of it, whatever part was asked for.
         case whole(Data)
         /// The same, but nothing more comes after so many bytes and the connection stays.
@@ -101,6 +103,7 @@ final class FakeServer: @unchecked Sendable {
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             guard start < limit else { return make(503, "text/html", Data()) }
             return Data("HTTP/1.1 206 X\r\nContent-Type: application/octet-stream\r\nContent-Length: \(end(data) - start)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(end(data) - 1)/\(data.count)\r\n\r\n".utf8) + data[start ..< min(limit, end(data))]
+        case let .slice(data, bytes): return response(.file(data, breaksAt: nil), range: "bytes=\(bytes.lowerBound)-\(bytes.upperBound - 1)")
         case let .stuck(data, limit): return response(.file(data, breaksAt: limit), range: range)
         case let .file(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0, last = range.flatMap { Int($0.split(separator: "-").dropFirst().first ?? "") }

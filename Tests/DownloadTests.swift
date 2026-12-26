@@ -204,6 +204,35 @@ final class DownloadTests: XCTestCase {
         }
     }
 
+    /// Even a successful response may contain just the beginning or the end of the film.
+    func testPartOfAFileIsNotReadyToWatch() async throws {
+        let body = Data((0 ..< 5000).map { UInt8(truncatingIfNeeded: $0) })
+        for part in [0 ..< 2000, 3000 ..< 5000] {
+            let whole = Flag()
+            let server = try FakeServer { request in
+                if request.path.hasSuffix("/Download") { return .slice(body, whole.isSet ? body.indices : part) }
+                // The catalog still has the old file's length, just as long as the part.
+                return .json(#"{"Id":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":2000}]}"#)
+            }
+            let downloads = Downloads(folder: folder.appending(path: "\(part.lowerBound)"))
+            let client = client(server, "11111111")
+            downloads.waits = []
+            downloads.account = "one"
+            downloads.add([Item(id: "e1")], client: client)
+            let ended = await eventually { downloads.entries.first?.failed != nil || downloads.entries.first?.isComplete == true }
+            XCTAssertTrue(ended)
+            XCTAssertNil(downloads.file(for: "e1"))
+            let entry = try XCTUnwrap(downloads.entries.first)
+            XCTAssertEqual(entry.isInterrupted, true)
+            guard !entry.isComplete else { continue }
+            whole.isSet = true
+            downloads.retry(entry, client: client)
+            let done = await ready(downloads, ["e1"])
+            XCTAssertTrue(done)
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(downloads.file(for: "e1"))), body)
+        }
+    }
+
     /// Whatever keeps the rest from coming, what's there of an original waits for it.
     func testWhatIsThereOutlastsEverything() async throws {
         enum Trouble: CaseIterable { case busy, expired, page, gone }
