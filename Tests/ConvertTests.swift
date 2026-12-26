@@ -1164,6 +1164,26 @@ final class ConvertTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(try TransportFile.cut(job.file)), 4, accuracy: 0.1)
     }
 
+    /// The sound can be further ahead in a film than the pictures. The copy then went on right from the last picture as well.
+    func testSoundThatIsAheadMakesTheLastPictureNoBetter() async throws {
+        try needsAnEncoder()
+        let job = try job(try await both(seconds: 10).mkv, "ahead.ts", seconds: 10), end = await convert(job, usesHardware: false)
+        XCTAssertEqual(end, .finished)
+        let data = try Data(contentsOf: job.file), video = TransportFile.tracks(in: data).video
+        var part = Data(), isLater = false
+        for place in 0 ..< data.count / TransportFile.size {
+            let packet = try XCTUnwrap(TransportFile.Packet(data, place))
+            if packet.track == video, let time = packet.time { isLater = time > 8.2 + TransportFile.offset }
+            if packet.track != video || !isLater { part += data[place * TransportFile.size ..< (place + 1) * TransportFile.size] }
+        }
+        try part.write(to: job.file)
+        // There's one at eight seconds that needs none of the others.
+        let ends = TransportFile.ends(job.file)
+        XCTAssertEqual(try XCTUnwrap(ends.video), 8.2, accuracy: 0.05)
+        XCTAssertGreaterThan(try XCTUnwrap(ends.audio), 9.5)
+        XCTAssertEqual(try XCTUnwrap(try TransportFile.cut(job.file)), 4, accuracy: 0.1)
+    }
+
     /// There's one place to read at, so mpv can't have it twice.
     func testAFilmIsHandedOverOnce() throws {
         let handover = FilmHandover(ConversionStream(folder))

@@ -20,16 +20,16 @@ enum TransportFile {
         if let last = mark(of: url), last.size == data.count { return last.time }
         let tracks = tracks(in: data), count = data.count / size
         guard tracks.video != nil else { return nil }
-        var starts: [Start] = [], heard: Double?, key: Start?
+        var starts: [Start] = [], heard: Double?, seen: Double?, key: Start?
         for place in stride(from: count - 1, through: 0, by: -1) {
             guard let part = Packet(data, place) else { return nil }
             guard part.track == tracks.video || part.track == tracks.audio, let time = part.time else { continue }
             let start = Start(place: place, isKey: part.isKey, isVideo: part.track == tracks.video, time: time)
             starts.append(start)
-            // Sound is complete up to where its last block starts. Without any it's the last picture, because some before that can be missing where a film broke off.
-            if heard == nil, !start.isVideo || tracks.audio == nil { heard = time }
+            // Sound is complete up to where its last block starts. Some pictures before the last can be missing where a film broke off.
+            if start.isVideo { seen = seen ?? time } else { heard = heard ?? time }
             // The sound can end before the pictures. Going on with none of it left, mpv would write nothing at all.
-            if key == nil, start.isVideo, start.isKey, let heard, time <= min(heard - 1, limit + offset) { key = start }
+            if key == nil, start.isVideo, start.isKey, let seen, let sound = tracks.audio == nil ? seen : heard, time <= min(sound - 1, seen - 1, limit + offset) { key = start }
             if let key, tracks.audio == nil || (!start.isVideo && place < key.place && time <= key.time - 1.5 * block) { break }
         }
         // Too little was added since to go on from any of it. Where it was cut last is still good.
