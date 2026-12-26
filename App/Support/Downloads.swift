@@ -314,6 +314,8 @@ final class Downloads {
 
     /// Whether an original is on its way, whoever it belongs to.
     var isLoading: Bool { !tasks.isEmpty }
+    /// Whether anything comes in, or would if no film were in the way.
+    var takesConnection: Bool { isLoading || converting != nil }
 
     /// Keeps what there is of the originals for the next start. On a phone the system has it.
     func close() async {
