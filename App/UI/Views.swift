@@ -546,6 +546,8 @@ struct GridPage<Header: View>: View {
     /// Which card is where. Without it, places stand for themselves.
     var ids: [String]?
     var goTo: GridPlace?
+    /// Told which places are in view, for a list that's fetched as it's looked at.
+    var looked: ((Range<Int>) -> Void)?
     @ViewBuilder var header: Header
     /// The card at a place, or nothing while it's on its way.
     let cell: (Int) -> Card?
@@ -561,20 +563,32 @@ struct GridPage<Header: View>: View {
                             if let ids { ForEach(Array(ids.enumerated()), id: \.element) { index, _ in place(index) } }
                             else { ForEach(0 ..< count, id: \.self) { place($0) } }
                         }
+                        .scrollTargetLayout(isEnabled: looked != nil)
                         .fetchesPages(of: titles)
                     }
                 }
                 .padding(.horizontal, metrics.margin)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            // The grid goes through all the places it ever made whenever a page comes in, so making one says nothing about whether it's in view.
+            .onPlacesInView { looked?($0) }
             .onChange(of: goTo?.asked) { if let goTo { withAnimation(.easeOut(duration: 0.3)) { reader.scrollTo(goTo.index, anchor: .center) } } }
         }
     }
 
     @ViewBuilder private func place(_ index: Int) -> some View { if let card = cell(index) { CardView(card, in: titles) } else { Placeholder(shape: shape) } }
     #else
-    var body: some View { CardPage(count: count, ids: ids, minimum: width, shape: shape, goTo: goTo, header: header, cell: cell) }
+    var body: some View { CardPage(count: count, ids: ids, minimum: width, shape: shape, goTo: goTo, looked: looked, header: header, cell: cell) }
     #endif
+}
+
+extension View {
+    /// Says which places can be seen of a lazy list that's the scroll view's target layout and goes by their numbers.
+    func onPlacesInView(_ act: @escaping (Range<Int>) -> Void) -> some View {
+        onScrollTargetVisibilityChange(idType: Int.self, threshold: 0.01) { places in
+            if let first = places.min(), let last = places.max() { act(first ..< last + 1) }
+        }
+    }
 }
 
 /// A place in a grid that should come into view.

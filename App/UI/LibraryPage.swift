@@ -6,35 +6,91 @@ final class PagedItems {
     private(set) var count: Int?
     private(set) var items: [Int: Item] = [:]
     private(set) var failure: String?
+    /// The list that's about, which doesn't have to be the one that's shown.
+    private(set) var failed: String?
+    /// Goes up when titles of the list that's shown have come, gone or changed places.
+    private(set) var moves = 0
     @ObservationIgnored private var fetch: ((Int, Int) async throws -> ItemsResult)?
+    @ObservationIgnored private var again: (([String]) async throws -> [Item])?
     @ObservationIgnored private var loading = Set<Int>()
-    /// Goes up each time it starts again.
-    private(set) var generation = 0
-    @ObservationIgnored private var key: String?
+    @ObservationIgnored private var generation = 0
+    /// The list that's shown, which is the one before for as long as a new one is on its way.
+    @ObservationIgnored private(set) var key: String?
+    /// Pages from before the list was last fetched. They stay, and are fetched again when they come into view.
+    @ObservationIgnored private var old = Set<Int>()
+    /// The places in view.
+    @ObservationIgnored private var seen = 0 ..< 0
     private var size: Int { Self.size }
     static let size = 100
 
-    /// Starts again with a new query. What's on screen stays until the first page is in, unless there's a copy of the page that's wanted.
-    func reset(key: String, _ fetch: @escaping (Int, Int) async throws -> ItemsResult) async {
-        generation += 1
-        self.fetch = fetch
-        loading = [0]
-        let current = generation
-        if let saved: ItemsResult = PageStore.shared.value(key), items.isEmpty || self.key != key { show(saved) }
-        self.key = key
-        if !items.isEmpty, PageStore.shared.isFresh(key, within: 60) { return loading = [] }
-        do {
-            let first = try await fetch(0, size)
-            guard current == generation else { return }
-            failure = nil
-            show(first)
-            PageStore.shared.set(first, key)
+    /// Shows a list. What's on screen stays until what takes its place is in, unless there's a copy of the list that's wanted.
+    /// When it's the one that's shown already, the pages in view are fetched along with the first, and all of them take their places in one go.
+    /// - Parameters:
+    ///   - root: what the keys of the same titles in any other order begin with.
+    ///   - again: fetches titles by their IDs. It's for lists the server makes up anew each time, which keep their titles for as long as there are as many.
+    func reset(key: String, root: String = "", again: (([String]) async throws -> [Item])? = nil, _ fetch: @escaping (Int, Int) async throws -> ItemsResult) async {
+        if self.key == key, !items.isEmpty { (self.fetch, self.again) = (fetch, again) } else {
+            generation += 1
             loading = []
-        } catch is CancellationError {
-        } catch { if current == generation { withAnimation(Motion.arrive) { failure = error.localizedDescription }; loading = [] } }
+            let current = generation
+            await recall(key)
+            guard current == generation, !Task.isCancelled else { return }
+            // Someone who asks for a random order while the same titles are there in another one wants a new one.
+            let isReordered = self.key?.hasPrefix(root) == true
+            if again == nil || !isReordered, let saved: ItemsResult = PageStore.shared.value(key) { show(saved, key, again, fetch) }
+        }
+        let isShown = self.key == key && !items.isEmpty
+        if isShown, PageStore.shared.isFresh(key, within: 60) {
+            failure = nil
+            return ask()
+        }
+        generation += 1
+        loading = isShown ? [0] : []
+        if isShown { old = Set(items.keys.map { $0 / size }) }
+        let current = generation
+        do {
+            let first = try await fetch(0, size), total = max(first.totalRecordCount ?? 0, first.items.count)
+            guard current == generation, !Task.isCancelled else { return }
+            if !isShown || again != nil && total != count { show(first, key, again, fetch) } else if again == nil {
+                var found = [0: first.items]
+                for page in pages(seen) where old.contains(page) && first.items.count ..< total ~= page * size {
+                    let next = try? await fetch(page * size, size).items
+                    guard current == generation, !Task.isCancelled else { return }
+                    found[page] = next
+                }
+                put(found, total)
+            }
+            failure = nil
+            PageStore.shared.set(first, key)
+            Task { await DiskCache.shared.write(first, key) }
+        } catch is CancellationError { return
+        } catch {
+            guard current == generation else { return }
+            withAnimation(Motion.arrive) { (failure, failed) = (error.localizedDescription, key) }
+        }
+        loading.remove(0)
+        ask()
     }
 
-    private func show(_ first: ItemsResult) {
+    /// Why this list didn't come. What went wrong with another one says nothing about it.
+    func failure(of key: String?) -> String? { failed == key ? failure : nil }
+
+    /// Has the last copy in memory, if there's one on the disk.
+    private func recall(_ key: String) async {
+        // Not in the line for the disk, where all titles for the search can be ahead of it just after a start.
+        guard !PageStore.shared.has(key), let saved = await Task.detached(operation: { DiskCache.shared.readNow(key) as ItemsResult? }).value, !PageStore.shared.has(key) else { return }
+        // Only the server can say that there's nothing.
+        guard !saved.items.isEmpty else { return }
+        PageStore.shared.set(saved, key, date: .distantPast)
+    }
+
+    /// Starts another list, or this one when there was nothing in it.
+    private func show(_ first: ItemsResult, _ key: String, _ again: (([String]) async throws -> [Item])?, _ fetch: @escaping (Int, Int) async throws -> ItemsResult) {
+        self.key = key
+        (self.fetch, self.again) = (fetch, again)
+        generation += 1
+        loading = []
+        old = []
         let new = Dictionary(uniqueKeysWithValues: first.items.enumerated().map { ($0, $1) }), total = max(first.totalRecordCount ?? 0, first.items.count)
         withAnimation(Motion.arrive) {
             if items != new { items = new }
@@ -42,13 +98,101 @@ final class PagedItems {
         }
     }
 
+    /// Puts pages that were fetched again in the place of what was there. When titles have come or gone, the ones from before move along with those that are
+    /// known now, so that none is there twice or a place off until its own page is in.
+    private func put(_ found: [Int: [Item]], _ total: Int) {
+        let new = found.flatMap { page, list in list.enumerated().map { (place: page * size + $0, item: $1) } }
+        old.subtract(new.map { $0.place / size })
+        guard total != count || new.contains(where: { $0.item.id != items[$0.place]?.id }) else { return take(new) }
+        let ids = Set(new.map(\.item.id)), before = Dictionary(items.map { ($1.id, $0) }, uniquingKeysWith: max)
+        // What's up to date stays where it is.
+        var all = items.filter { !old.contains($0 / size) && !ids.contains($1.id) }, shift = 0, moved = old
+        for (place, item) in new { all[place] = item }
+        for page in Set(items.keys.map { $0 / size }).union(found.keys).sorted() {
+            var start = page * size
+            // The end of a page says how far everything behind it has moved. That's the last title but one, because the last can have come from anywhere.
+            // What's behind a page that's up to date moved when that one came.
+            if let list = found[page], !list.isEmpty {
+                shift = list.enumerated().compactMap { offset, item in before[item.id].map { start + offset - $0 } }.suffix(2).first ?? shift
+                start += size - max(0, min(size, shift))
+            } else if !old.contains(page) { shift = 0; continue }
+            for place in start ..< (page + 1) * size {
+                guard let item = items[place], !ids.contains(item.id), place + shift >= 0, all[place + shift] == nil else { continue }
+                all[place + shift] = item
+                moved.insert((place + shift) / size)
+            }
+        }
+        old = moved
+        withAnimation(Motion.arrive) {
+            items = all.filter { 0 ..< total ~= $0.key }
+            count = total
+            moves += 1
+        }
+    }
+
+    /// The same titles where they were, with what's new about them.
+    private func take(_ new: [(place: Int, item: Item)]) {
+        let changed = new.filter { $0.item != items[$0.place] }
+        withAnimation(Motion.arrive) { for (place, item) in changed { items[place] = item } }
+    }
+
+    /// These places are in view now.
+    func look(at places: Range<Int>) {
+        let before = pages(seen)
+        seen = places
+        if pages(places) != before { ask() }
+    }
+
+    /// Asks for what's in view and either missing or from before the list was last fetched.
+    private func ask() {
+        for place in seen where items[place] == nil { need(place) }
+        // While the first page is on its way, those in view come right after it anyway.
+        guard !loading.contains(0) else { return }
+        for page in pages(seen) where old.contains(page) && !loading.contains(page) {
+            let current = generation
+            Task {
+                // A page that's only passed on the way to another one can wait.
+                try? await Task.sleep(for: .milliseconds(100))
+                if current == generation, pages(seen).contains(page) { await renew(page) }
+            }
+        }
+    }
+
+    /// Fetches a page again that's from before.
+    private func renew(_ page: Int) async {
+        guard old.contains(page), loading.insert(page).inserted else { return }
+        let current = generation, places = page * size ..< (page + 1) * size
+        let found = if let again { try? await ItemsResult(items: again(places.compactMap { items[$0]?.id })) } else { try? await fetch?(places.lowerBound, size) }
+        guard current == generation else { return }
+        loading.remove(page)
+        guard let found, !found.items.isEmpty, let count else { return }
+        if again == nil {
+            // Genres come all at once, whatever is asked for.
+            put([found.items.count == found.totalRecordCount ? 0 : page: found.items], found.totalRecordCount ?? count)
+        } else {
+            old.remove(page)
+            take(found.items.compactMap { item in places.first { items[$0]?.id == item.id }.map { ($0, item) } })
+        }
+        if failed == self.key { failure = nil }
+        ask()
+    }
+
+    private func pages(_ places: Range<Int>) -> Range<Int> {
+        let last = min(places.upperBound, count ?? 0)
+        return places.lowerBound < last ? places.lowerBound / size ..< (last - 1) / size + 1 : 0 ..< 0
+    }
+
     /// Brings in the rest of a list of a usual length a page at a time, so that scrolling through it never catches up.
     func needRest() async {
         guard let count, count <= 2000 else { return }
         let current = generation
+        // Songs and photos go on to the next one, so all of them have to be right.
+        let isQueue = items.values.contains { $0.isAudio || $0.isPhoto }
         for start in stride(from: size, to: count, by: size) {
             guard current == generation, !Task.isCancelled else { return }
-            need(start)
+            if isQueue { await renew(start / size) }
+            // The first ones may have moved here from the page before.
+            if let hole = (start ..< min(start + size, count)).first(where: { items[$0] == nil }) { need(hole) }
             while loading.contains(start / size), current == generation, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(30)) }
         }
     }
@@ -63,6 +207,7 @@ final class PagedItems {
             guard current == generation else { return }
             loading.remove(page)
             guard let found = result?.items, !found.isEmpty else { return }
+            old.remove(page)
             // In one go, or everything that shows the list is worked out again for each of them.
             var all = items
             for (offset, item) in found.enumerated() { all[page * size + offset] = item }
@@ -112,9 +257,18 @@ struct LibraryQuery: Sendable {
         }
     }
 
+    /// What its key begins with, whatever the order and the filters.
+    func root(_ client: JellyfinClient) -> String { "library/" + client.userID + library.id + "/" + (isMusic ? tab.rawValue : "") + "/" }
+
     func key(_ client: JellyfinClient) -> String {
         let query = options.query.merging(fixed) { $1 }.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value ?? "")" }.joined(separator: "&")
-        return "library/" + client.userID + library.id + "/" + (isMusic ? tab.rawValue : "") + "/" + query
+        return root(client) + query
+    }
+
+    /// Fetches titles by their IDs, for an order the server makes up anew each time. Genres always come in the same one, and only all together do they have their covers.
+    func again(_ client: JellyfinClient) -> (([String]) async throws -> [Item])? {
+        guard options.sort == .random, !(isMusic && tab == .genres) else { return nil }
+        return { ids in try await client.items(["ids": ids.joined(separator: ","), "enableTotalRecordCount": "false"]).items }
     }
 
     func fetch(_ client: JellyfinClient, _ start: Int, _ limit: Int) async throws -> ItemsResult {
@@ -167,16 +321,18 @@ struct LibraryPage: View {
     @State private var tab = MusicTab.albums
     @State private var place = GridPlace()
     @State private var letters: [(letter: String, index: Int)] = []
+    /// What the letters were counted in. They only change when something did on the server and titles have come, gone or changed places.
+    @State private var counted: (list: String, moves: Int, revision: Int)?
 
     private var query: LibraryQuery { LibraryQuery(library: library, options: options, fixed: fixed, isOwn: key == nil, tab: tab) }
     private var kind: String { query.kind }
     private var isMusic: Bool { query.isMusic }
     private var types: String? { query.types }
 
-    private struct Key: Hashable { var id: String; var options: String; var tab: String; var revision: Int; var ready: Bool }
+    private struct Key: Hashable { var id: String; var options: String; var tab: String; var revision: Int; var moves: Int; var ready: Bool }
     private var account: String { model.accounts.current?.id ?? "" }
     private var tabKey: String { account + "/" + library.id }
-    private var loadKey: Key { Key(id: library.id, options: "\(options.query.sorted { $0.key < $1.key })", tab: tab.rawValue, revision: model.revision, ready: isReady) }
+    private var loadKey: Key { Key(id: library.id, options: "\(options.query.sorted { $0.key < $1.key })", tab: tab.rawValue, revision: model.revision, moves: list.moves, ready: isReady) }
 
     var body: some View {
         Group {
@@ -184,6 +340,7 @@ struct LibraryPage: View {
                 PageScroll {
                     VStack(alignment: .leading, spacing: 22) { top; songs }.padding(.horizontal, metrics.margin).frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .onPlacesInView { list.look(at: $0) }
             } else { grid }
         }
         .afterPlays([.played, .playCount].contains(options.sort) || options.played || options.unplayed) { await load() }
@@ -271,16 +428,19 @@ struct LibraryPage: View {
 
     // MARK: Content
 
+    private var wanted: String? { model.client.map(query.key) }
+    private var failure: String? { list.failure(of: wanted) }
+
     /// Everything over the list itself.
     private var top: some View {
         VStack(alignment: .leading, spacing: 22) {
             header
             if showsFilters { FilterPanel(options: $options, filters: filters, kind: kind).transition(.opacity.combined(with: .offset(y: -10))) }
-            if list.count == 0 {
+            if let failure, list.key != wanted || list.items.count < min(list.count ?? 1, PagedItems.size + 1) {
+                EmptyMessage(text: failure, button: "Try again") { model.libraryChanged() }.padding(.top, 20)
+            } else if list.count == 0 {
                 EmptyMessage(text: options.filterCount > 0 ? "Nothing matches those filters." : "There's nothing here yet.",
                              button: options.filterCount > 0 ? "Clear filters" : nil) { options.clearFilters() }.padding(.top, 20)
-            } else if list.count == nil, let failure = list.failure {
-                EmptyMessage(text: failure, button: "Try again") { model.libraryChanged() }.padding(.top, 20)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -289,16 +449,16 @@ struct LibraryPage: View {
     private var songs: some View {
         LazyVStack(spacing: 0) {
             ForEach(0 ..< (list.count ?? 0), id: \.self) { index in
-                // A row that's on the screen while the list starts again is wanted again.
-                SongRow(item: list.items[index], number: nil, showsArt: true) { playSong(index) }.task(id: list.items[index] == nil ? list.generation : nil) { list.need(index) }
+                SongRow(item: list.items[index], number: nil, showsArt: true) { playSong(index) }.onAppear { list.need(index) }
             }
         }
+        .scrollTargetLayout()
     }
 
     private var grid: some View {
         let shape = shape, items = list.items
         // Empty places until it's known how many there are.
-        return GridPage(width: metrics.card(shape), shape: shape, count: list.count ?? (list.failure == nil ? 24 : 0), goTo: place) { top } cell: { index in
+        return GridPage(width: metrics.card(shape), shape: shape, count: list.count ?? (failure == nil ? 24 : 0), goTo: place, looked: { list.look(at: $0) }) { top } cell: { index in
             guard let item = items[index] else {
                 Task { list.need(index) }
                 return nil
@@ -319,9 +479,11 @@ struct LibraryPage: View {
 
     private func load() async {
         guard isReady, let client = model.client else { return }
-        let query = query
-        await list.reset(key: query.key(client)) { start, limit in try await query.fetch(client, start, limit) }
+        let query = query, moves = list.moves
+        await list.reset(key: query.key(client), root: query.root(client), again: query.again(client)) { start, limit in try await query.fetch(client, start, limit) }
         Stopwatch.note("library there")
+        // This starts again when titles have moved.
+        guard moves == list.moves else { return }
         async let rest: Void = needRest()
         await loadLetters(client)
         await rest
@@ -341,11 +503,12 @@ struct LibraryPage: View {
 
     /// Where each letter starts, found by counting what sorts before it.
     private func loadLetters(_ client: JellyfinClient) async {
-        guard showsLetters else { return letters = [] }
-        let saved = "letters/" + query.key(client)
+        guard showsLetters else { (letters, counted) = ([], nil); return }
+        let saved = "letters/" + query.key(client), now = (list: saved, moves: list.moves, revision: model.revision)
+        if let counted, counted.list == saved, counted.moves == now.moves || counted.revision == now.revision { return }
         if let known: [(letter: String, index: Int)] = PageStore.shared.value(saved) {
             withAnimation(Motion.arrive) { letters = known }
-            if PageStore.shared.isFresh(saved, within: 600) { return }
+            if counted?.list != saved, PageStore.shared.isFresh(saved, within: 600) { return counted = now }
         }
         let options = options, id = library.id, types = types, fixed = fixed, own = key == nil, isArtists = isMusic && tab == .artists
         var found: [(String, Int)] = []
@@ -364,6 +527,9 @@ struct LibraryPage: View {
             for await item in group { if let item { found.append(item) } }
         }
         guard !Task.isCancelled, let count = list.count else { return }
+        // When one of them didn't come, the last ones are better, and all of them are counted again the next time.
+        let isWhole = found.count == 27
+        if !isWhole, PageStore.shared.has(saved) { return }
         let sorted = found.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 < $1.1 }
         // Drop letters that nothing starts with.
         let kept: [(letter: String, index: Int)] = sorted.enumerated().compactMap { place, entry in
@@ -371,7 +537,9 @@ struct LibraryPage: View {
             return next > entry.1 ? (entry.0, entry.1) : nil
         }
         withAnimation(Motion.arrive) { letters = kept }
+        guard isWhole else { return }
         PageStore.shared.set(letters, saved)
+        counted = now
     }
 }
 
