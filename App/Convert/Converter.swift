@@ -1,5 +1,8 @@
 import Foundation
 import MPVUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// Makes a smaller copy of a video while it's read from the server. The original is never kept, and what's done stays done when it breaks off.
 @MainActor
@@ -31,6 +34,12 @@ final class Converter {
     private var usesHardware = true
     /// Whether mpv keeps much more of the film in memory while it waits for the sound to begin.
     private var looksFurther = false
+    /// Whether mpv reads the pictures without the video hardware.
+    private var readsAlone = false
+    /// While mpv makes the pictures.
+    private var alone: (converter: MPVConverter, writer: TransportWriter)?
+    /// Up to where all of them are there, once that's in doubt.
+    private var sure: Double?
     /// Whether it's because of damaged pictures. Asked to go on with this film later, the hardware would only stop at the same one again.
     private(set) var isDamaged = false
 
@@ -44,8 +53,26 @@ final class Converter {
         if let holding { holding(isOn) } else if isOn { stop() }
     }
 
+    /// The system may have taken mpv's encoder away. FFmpeg gets itself a new one, and nobody says whether pictures were still in the old one.
+    /// So the last seconds are made again, once the system is done with it.
+    func doubt() {
+        guard let alone else { return }
+        sure = min(sure ?? .infinity, alone.writer.time)
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            alone.converter.stop()
+        }
+    }
+
     /// Goes on from what's already in the file. Progress is in seconds of the video.
     func run(_ job: Job, progress: @escaping (Double) -> Void) async -> End {
+        #if os(iOS)
+        // That's when it happens.
+        let watches = [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.doubt() } }
+        }
+        defer { for watch in watches { NotificationCenter.default.removeObserver(watch) } }
+        #endif
         var before: Double?
         while true {
             let start = await Self.place(in: job)
@@ -68,8 +95,11 @@ final class Converter {
             var options = job.conversion.options(track: job.track, from: start, table: table)
             // The pictures pile up until then. Once there's sound it keeps 20 seconds of both.
             if looksFurther { (options["demuxer-max-bytes"], options["cache-secs"]) = ("256MiB", "20") }
-            let converter = MPVConverter(url: job.url, headers: job.headers, options: options, output: writer.input)
+            // Damage is no reason for the hardware to stop once more.
+            if readsAlone || isDamaged { options["hwdec"] = "no" }
+            let converter = MPVConverter(url: job.url, headers: job.headers, options: options, output: writer.input, hasBegun: { writer.time > start })
             current = converter.stop
+            alone = (converter, writer)
             let ticks = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(400))
@@ -81,24 +111,31 @@ final class Converter {
             let end = await converter.run()
             ticks.cancel()
             await writer.close()
-            current = nil
-            // What came after the gap can be in the file already, and nobody would notice it there.
-            if end == .leftOut {
-                NSLog("Bloom: pictures are missing shortly before %.1f s", writer.time)
-                _ = await Self.place(in: job, before: max(start, writer.time) - 10)
+            (current, alone) = (nil, nil)
+            // What came after a gap can be in the file already, and nobody would notice it there.
+            let doubt = sure
+            sure = nil
+            if let place = doubt ?? (end == .leftOut || end == .unread ? writer.time : nil) {
+                NSLog("Bloom: pictures can be missing at %.1f s", place)
+                _ = await Self.place(in: job, before: max(start, place) - 10)
             }
             if writer.isFull { return .failed("There isn't enough space.") }
             if isStopped { return .stopped }
+            // That was only to make those again.
+            if doubt != nil, end == .stopped || end == .finished { continue }
             switch end {
             case .stopped: return .stopped
-            // Outside the screen the system takes the encoder away here as well.
             case .leftOut: return .takenAway
-            // A connection that breaks before the sound begins looks the same.
-            case let .silent(reason):
-                NSLog("Bloom: nothing came of the sound: %@", reason ?? "")
-                if reason.map(MPVConverter.isAboutConnection) == true { return .brokeOff("The connection broke.") }
-                // It may begin after more pictures than mpv keeps otherwise.
-                if !looksFurther { looksFurther = true; continue }
+            // Without the hardware, only what's damaged is missing.
+            case .unread: readsAlone = true; continue
+            // It may begin after more pictures than mpv keeps otherwise.
+            case .late where !looksFurther: looksFurther = true; continue
+            case .late, .silent:
+                if case let .silent(reason, place) = end {
+                    NSLog("Bloom: nothing came of the sound: %@", reason ?? "")
+                    // A connection that breaks before the sound begins looks the same, but then the rest of the film never came either.
+                    if reason.map(MPVConverter.isAboutConnection) == true || place.map({ !Self.isWhole($0, job) }) == true { return .brokeOff("The connection broke.") }
+                }
                 // A copy that has some of its sound stays. It would only stop here again.
                 return await Self.ends(job).audio == nil ? silent(job) : .failed(Self.noSound)
             case let .failed(reason):
@@ -117,6 +154,7 @@ final class Converter {
     }
 
     /// Where to go on from in what's already in the file. Nothing stays of it if there's no such place.
+    /// - Parameter limit: Up to where all the pictures are there.
     private static func place(in job: Job, before limit: Double = .infinity) async -> Double {
         await Task.detached(priority: .utility) { () -> Double in
             guard FileManager.default.fileExists(atPath: job.file.path) else { return 0 }
@@ -124,6 +162,8 @@ final class Converter {
             let isSilent = job.track != nil && TransportFile.tracks(of: job.file).audio == nil
             if !isSilent, let place = try? TransportFile.cut(job.file, before: limit) { return place }
             try? FileManager.default.removeItem(at: job.file)
+            // It's still the same try. With no file at all, the downloads would take it for a new one each time and never give up.
+            if limit < .infinity { FileManager.default.createFile(atPath: job.file.path, contents: nil) }
             return 0
         }.value
     }

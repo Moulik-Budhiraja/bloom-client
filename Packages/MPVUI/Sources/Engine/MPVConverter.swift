@@ -1,7 +1,6 @@
 import CMPV
 import Foundation
 import Synchronization
-import VideoToolbox
 
 /// Writes a video again in another size or format with mpv's own encoder, without playing it.
 ///
@@ -11,22 +10,30 @@ public final class MPVConverter: @unchecked Sendable {
     public enum End: Equatable, Sendable {
         case finished, stopped
         /// Nothing could be made of the sound it was asked for. mpv would go on without one that it can't open, and not say so.
-        case silent(String?)
+        /// - Parameter upTo: How far it had read the video by then.
+        case silent(String?, upTo: Double?)
+        /// There was no sound in as much of the video as it keeps in memory.
+        case late
         /// The encoder didn't take a picture, or lost some. mpv would go on, and they'd be missing in the middle.
         case leftOut
+        /// The video hardware couldn't read a picture. It's damaged, or the system took the hardware away.
+        case unread
         case failed(String)
     }
 
     private let url: URL
     private let options: [String: String]
+    private let hasBegun: @Sendable () -> Bool
     private let isStopped = Atomic(false)
 
     /// - Parameters:
     ///   - headers: Sent along with every request, one "Name: value".
     ///   - options: mpv's options for the encoder, such as `ovc` and `oac`.
     ///   - output: Where to write. It stays open.
-    public init(url: URL, headers: String? = nil, options: [String: String], output: Int32) {
+    ///   - hasBegun: Whether any picture has come out yet. After a jump the hardware often can't read the first ones, and they aren't needed.
+    public init(url: URL, headers: String? = nil, options: [String: String], output: Int32, hasBegun: @escaping @Sendable () -> Bool = { true }) {
         self.url = url
+        self.hasBegun = hasBegun
         var all = [
             "config": "no", "terminal": "no", "ytdl": "no", "load-scripts": "no", "osd-level": "0", "keep-open": "no", "idle": "once",
             "sid": "no", "sub-auto": "no", "audio-file-auto": "no", "cover-art-auto": "no", "ocopy-metadata": "no",
@@ -76,12 +83,13 @@ public final class MPVConverter: @unchecked Sendable {
         var arguments: [UnsafePointer<CChar>?] = words.map { UnsafePointer($0) } + [nil]
         guard mpv_command(handle, &arguments) >= 0 else { return .failed("The video couldn't be opened.") }
 
-        var problem: String?, end: (isWhole: Bool, reason: String)?, isHeard = false, quiet = 0, gaps = Gaps()
+        var problem: String?, end: (isWhole: Bool, reason: String)?, isHeard = false, isFull = false, quiet = 0, gaps = Gaps()
         let wantsSound = options["aid"] != nil && options["aid"] != "no", hasPictures = options["vid"] != "no"
         func note(_ event: mpv_event) {
             guard let message = event.data?.assumingMemoryBound(to: mpv_event_log_message.self).pointee, let text = message.text, let source = message.prefix else { return }
             let line = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
-            gaps.read(line, from: String(cString: source))
+            if hasPictures { gaps.read(line, from: String(cString: source), hasBegun: hasBegun) }
+            if line.hasPrefix("Too many packets in the demuxer") { isFull = true }
             guard message.log_level.rawValue <= MPV_LOG_LEVEL_ERROR.rawValue else { return }
             // The first one says what went wrong, and the others follow from it. Only a broken connection counts whenever it shows.
             if problem == nil || !Self.isAboutConnection(problem!) && Self.isAboutConnection(line) { problem = line }
@@ -98,23 +106,23 @@ public final class MPVConverter: @unchecked Sendable {
             if isStopped.load(ordering: .relaxed) {
                 if event.event_id == MPV_EVENT_LOG_MESSAGE { note(event) }
                 readTheRest()
-                return gaps.isThere ? .leftOut : .stopped
+                return gaps.end ?? .stopped
             }
             // Damaged sound comes with a line for every piece of it.
             if event.event_id == MPV_EVENT_LOG_MESSAGE {
                 note(event)
-                if gaps.isThere { return .leftOut }
+                if let end = gaps.end { return end }
                 continue
             }
             if wantsSound, end == nil {
                 // One that only begins later stays chosen.
-                if Self.text(handle, "aid") == "no" { return .silent(problem) }
+                if Self.text(handle, "aid") == "no" { return .silent(problem, upTo: nil) }
                 isHeard = isHeard || Self.text(handle, "current-ao") != nil
                 // mpv doesn't begin with the pictures before it has some sound, and it would wait forever. Once it has read all it can keep, none comes anymore.
                 let isWaiting = hasPictures && !isHeard && event.event_id == MPV_EVENT_NONE && Self.text(handle, "demuxer-cache-idle") == "yes"
                 quiet = isWaiting ? quiet + 1 : 0
                 // That's five seconds, which is plenty for what it has read.
-                if quiet == 20 { return .silent(problem) }
+                if quiet == 20 { return isFull ? .late : .silent(problem, upTo: Self.text(handle, "demuxer-cache-time").flatMap { Double($0) }) }
             }
             switch event.event_id {
             case MPV_EVENT_END_FILE:
@@ -123,7 +131,7 @@ public final class MPVConverter: @unchecked Sendable {
             // This comes once the encoder has written out everything.
             case MPV_EVENT_SHUTDOWN:
                 readTheRest()
-                if gaps.isThere { return .leftOut }
+                if let end = gaps.end { return end }
                 return end?.isWhole == true ? .finished : .failed(problem ?? end?.reason ?? "The converter stopped.")
             default: break
             }
@@ -131,27 +139,27 @@ public final class MPVConverter: @unchecked Sendable {
     }
 
     /// Finds out from mpv's lines whether pictures are missing in what it wrote. It says so nowhere else.
+    ///
+    /// FFmpeg's own lines all go to the oldest player in the app, so they only help when there's no other.
     public struct Gaps {
-        public private(set) var isThere = false
+        /// What it has to end with because of them.
+        public private(set) var end: End?
         /// How far the pictures were when their times went back.
         private var latest = -Double.infinity
-        /// VideoToolbox gives these when the system took the decoder away. Any other error is about the picture.
-        private static let gone = [kVTInvalidSessionErr, kVTVideoDecoderNotAvailableNowErr, kVTVideoDecoderRemovedErr].map(String.init)
 
         public init() {}
 
         /// - Parameter source: Which part of mpv the line is from.
-        public mutating func read(_ line: String, from source: String) {
+        public mutating func read(_ line: String, from source: String, hasBegun: () -> Bool = { true }) {
+            if line.hasPrefix("Error while decoding frame (hardware"), hasBegun() { end = end ?? .unread }
             // The encoder is gone, and what it was at is lost. FFmpeg may get a new one and go on.
-            if line.contains("VT session restarted") || line.contains("Error encoding frame:") { isThere = true }
-            // The same with the decoder.
-            if line.contains("Failed to decode frame") || line.contains("vt decoder cb"), Self.gone.contains(where: line.contains) { isThere = true }
+            if ["VT session restarted", "Error encoding frame:", "Error flushing frames:"].contains(where: { line.contains($0) }) { end = .leftOut }
             // "Invalid video timestamp: 12.500000 -> 3.000000"
             if line.hasPrefix("Invalid video timestamp:"), let time = line.split(separator: " ").dropFirst(3).first.flatMap({ Double($0) }) { latest = max(latest, time) }
             // "error encoding at 12.5". The sound says the same, and a damaged piece of it is no reason to stop.
             guard source.hasPrefix("vo"), line.hasPrefix("error encoding at "), let time = line.split(separator: " ").last.flatMap({ Double($0) }) else { return }
             // No encoder takes a picture from before the last one. That's how the film is, and it will be the same each time.
-            if time > latest + 0.001 { isThere = true }
+            if time > latest + 0.001 { end = .leftOut }
         }
     }
 }

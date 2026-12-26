@@ -668,40 +668,82 @@ final class ConvertTests: XCTestCase {
         }
     }
 
+    /// FFmpeg tells only the oldest player in the app what goes wrong. Here that's one that never gets anything to play, as music would be one.
+    private func besideAnotherPlayer(_ work: () async throws -> Void) async throws {
+        var ends: [Int32] = [0, 0]
+        XCTAssertEqual(pipe(&ends), 0)
+        let nowhere = open("/dev/null", O_WRONLY)
+        let player = MPVConverter(url: URL(string: "fd://\(ends[0])")!, options: ["vid": "no", "aid": "1", "of": "mpegts", "oac": "aac"], output: nowhere)
+        let run = Task { await player.run() }
+        try await Task.sleep(for: .seconds(1))
+        var problem: (any Error)?
+        do { try await work() } catch { problem = error }
+        player.stop()
+        close(ends[1])
+        _ = await run.value
+        close(ends[0])
+        close(nowhere)
+        if let problem { throw problem }
+    }
+
     /// mpv goes on when its encoder doesn't take a picture, and only a line in its log says so.
     func testMpvStopsWhereAPictureIsMissing() async throws {
         try needsAnEncoder()
         _ = try await video(seconds: 4)
         // This encoder takes no second picture for the same moment. It takes none from before the last one either, but that's how the film is, and it will be the same each time.
-        for (name, times, wanted) in [("same", "PREV_OUTPTS+1", MPVConverter.End.leftOut), ("back", "PTS-1/TB", MPVConverter.End.finished)] {
-            let writer = try TransportWriter(folder.appending(path: name + ".ts"), adding: nil)
-            let options = ["of": "mpegts", "orawts": "yes", "aid": "no", "ovc": "mpeg4", "ovcopts": "b=2000000", "vf": "lavfi=[setpts='if(between(N,48,52),\(times),PTS)',format=yuv420p]"]
-            let end = await MPVConverter(url: folder.appending(path: "original.mp4"), options: options, output: writer.input).run()
-            await writer.close()
-            XCTAssertEqual(end, wanted, name)
+        try await besideAnotherPlayer {
+            for (name, times, wanted) in [("same", "PREV_OUTPTS+1", MPVConverter.End.leftOut), ("back", "PTS-1/TB", MPVConverter.End.finished)] {
+                let writer = try TransportWriter(folder.appending(path: name + ".ts"), adding: nil)
+                let options = ["of": "mpegts", "orawts": "yes", "aid": "no", "ovc": "mpeg4", "ovcopts": "b=2000000", "vf": "lavfi=[setpts='if(between(N,48,52),\(times),PTS)',format=yuv420p]"]
+                let end = await MPVConverter(url: folder.appending(path: "original.mp4"), options: options, output: writer.input).run()
+                await writer.close()
+                XCTAssertEqual(end, wanted, name)
+            }
         }
     }
 
     /// The lines are mpv's and FFmpeg's own. Nothing here can take the video hardware away.
     func testWhichLinesSayThatPicturesAreMissing() {
-        func isMissing(_ lines: (source: String, text: String)...) -> Bool {
+        func end(_ lines: (source: String, text: String)...) -> MPVConverter.End? {
             var gaps = MPVConverter.Gaps()
             for line in lines { gaps.read(line.text, from: line.source) }
-            return gaps.isThere
+            return gaps.end
         }
-        XCTAssertTrue(isMissing(("vo/lavc", "error encoding at 12.5")))
-        XCTAssertTrue(isMissing(("ffmpeg", "hevc_videotoolbox: Error encoding frame: -12912")))
-        XCTAssertTrue(isMissing(("ffmpeg", "hevc_videotoolbox: VT session restarted because of a kVTInvalidSessionErr error.")))
-        XCTAssertTrue(isMissing(("ffmpeg/video", "h264: Failed to decode frame (invalid session, -12903)")))
-        XCTAssertTrue(isMissing(("ffmpeg/video", "hevc: vt decoder cb: output image buffer is null: -17690, reconfig 1")))
-        // A damaged picture stays damaged, and so does the sound.
-        XCTAssertFalse(isMissing(("ffmpeg/video", "h264: Failed to decode frame (bad data, -12909)")))
-        XCTAssertFalse(isMissing(("ao/lavc", "error encoding at 12.5")))
+        XCTAssertEqual(end(("vo/lavc", "error encoding at 12.5")), .leftOut)
+        XCTAssertEqual(end(("ffmpeg", "hevc_videotoolbox: Error encoding frame: -12912")), .leftOut)
+        XCTAssertEqual(end(("ffmpeg", "hevc_videotoolbox: Error flushing frames: -12903")), .leftOut)
+        XCTAssertEqual(end(("ffmpeg", "hevc_videotoolbox: VT session restarted because of a kVTInvalidSessionErr error.")), .leftOut)
+        XCTAssertEqual(end(("vd", "Error while decoding frame (hardware decoding)!")), .unread)
+        // That was before the place it begins at.
+        var early = MPVConverter.Gaps()
+        early.read("Error while decoding frame (hardware decoding)!", from: "vd") { false }
+        XCTAssertNil(early.end)
+        // Without the hardware it's damaged, and stays that way. So does the sound.
+        XCTAssertNil(end(("vd", "Error while decoding frame!")))
+        XCTAssertNil(end(("ao/lavc", "error encoding at 12.5")))
         // There was no picture at all.
-        XCTAssertFalse(isMissing(("vo/lavc", "error encoding at EOF")))
+        XCTAssertNil(end(("vo/lavc", "error encoding at EOF")))
         let back = ("cplayer", "Invalid video timestamp: 12.500000 -> 3.000000")
-        XCTAssertFalse(isMissing(back, ("vo/lavc", "error encoding at 3"), ("vo/lavc", "error encoding at 12.5")))
-        XCTAssertTrue(isMissing(back, ("vo/lavc", "error encoding at 12.5417")))
+        XCTAssertNil(end(back, ("vo/lavc", "error encoding at 3"), ("vo/lavc", "error encoding at 12.5")))
+        XCTAssertEqual(end(back, ("vo/lavc", "error encoding at 12.5417")), .leftOut)
+    }
+
+    /// The system can take the encoder away without anyone saying what was in it, such as when the app leaves the screen.
+    func testWhatTheEncoderMayHaveLostIsMadeAgain() async throws {
+        try needsAnEncoder()
+        let job = try job(try await both(seconds: 40).mkv, "doubt.ts", seconds: 40), converter = Converter(usesHardware: false)
+        var places: [Double] = [], asked: Double?
+        let end = await converter.run(job) { place in
+            places.append(place)
+            if asked == nil, place > 11 { asked = place; converter.doubt() }
+        }
+        XCTAssertEqual(end, .finished)
+        let back = zip(places, places.dropFirst()).filter { $1 < $0 }.map(\.1)
+        XCTAssertEqual(back.count, 1, "it goes back once")
+        XCTAssertLessThan(try XCTUnwrap(back.first), try XCTUnwrap(asked) - 9)
+        let made = try pictures(job.file)
+        XCTAssertEqual(made.count, 960)
+        XCTAssertLessThan(zip(made, made.dropFirst()).map { $1 - $0 }.max() ?? 1, 0.05)
     }
 
     /// What comes after missing pictures goes as well. Nobody would notice the gap until the film is watched.
@@ -777,7 +819,7 @@ final class ConvertTests: XCTestCase {
     /// The sound of a film can begin long after its pictures. Until then it looks like one without any.
     func testASoundThatBeginsLaterIsKept() async throws {
         try needsAnEncoder()
-        for isDamaged in [false, true] {
+        for isDamaged in [false, true] { try await besideAnotherPlayer {
             var lost = 0
             let url = try await both(seconds: 8, keys: 12) { parts in
                 parts.removeAll { !$0.isPicture && $0.time < 5 * FilmPart.second }
@@ -801,7 +843,7 @@ final class ConvertTests: XCTestCase {
                 XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), 8, accuracy: 0.1)
                 try FileManager.default.removeItem(at: job.file)
             }
-        }
+        } }
     }
 
     /// mpv keeps 64 MB of a film in memory. A sound that begins after that looked like one that never comes.
