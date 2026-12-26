@@ -23,6 +23,8 @@ final class FakeServer: @unchecked Sendable {
         case cut(Data, after: Int)
         /// A file as Jellyfin sends it for downloading, which breaks off at some point if it's told to.
         case file(Data, breaksAt: Int?)
+        /// The same, but it only breaks off once it's told to. After so many bytes just a little more comes at a time.
+        case held(Data, after: Int, until: Flag)
         /// A complete response for only the given bytes, even when the whole file was requested.
         case slice(Data, Range<Int>)
         /// The connection closing is the only sign that the file has ended.
@@ -87,10 +89,24 @@ final class FakeServer: @unchecked Sendable {
             switch reply { case let .late(_, seconds), let .after(seconds, _): wait = seconds; default: break }
             queue.asyncAfter(deadline: .now() + wait) {
                 let all = self.response(reply, range: header("range"))
+                if case let .held(file, limit, isOver) = reply {
+                    return connection.send(content: all, completion: .contentProcessed { _ in self.drip(connection, file.dropFirst(limit), until: isOver) })
+                }
                 guard case .stuck = reply else { return connection.send(content: all, completion: .contentProcessed { _ in connection.cancel() }) }
                 // How far a download is only gets told when more comes in, so the last of it comes a moment later.
                 connection.send(content: all.dropLast(100), completion: .contentProcessed { _ in self.queue.asyncAfter(deadline: .now() + 0.3) { connection.send(content: all.suffix(100), completion: .contentProcessed { _ in }) } })
             }
+        }
+    }
+
+    /// How far a download is only gets told while more comes in, however slowly that is.
+    private func drip(_ connection: NWConnection, _ rest: Data, until isOver: Flag) {
+        queue.asyncAfter(deadline: .now() + 0.1) {
+            if isOver.isSet { return connection.cancel() }
+            connection.send(content: rest.prefix(100), completion: .contentProcessed { error in
+                if error != nil { return connection.cancel() }
+                self.drip(connection, rest.dropFirst(100), until: isOver)
+            })
         }
     }
 
@@ -127,7 +143,7 @@ final class FakeServer: @unchecked Sendable {
         case let .slice(data, bytes):
             // Byte offsets can have leading zeros.
             return make(206, "application/octet-stream", data[bytes], "Content-Range: bytes 0\(bytes.lowerBound)-\(bytes.upperBound - 1)/\(data.count)\r\n")
-        case let .stuck(data, limit): return response(.file(data, breaksAt: limit), range: range)
+        case let .stuck(data, limit), let .held(data, limit, _): return response(.file(data, breaksAt: limit), range: range)
         case let .file(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0, last = range.flatMap { Int($0.split(separator: "-").dropFirst().first ?? "") }
             let end = min(data.count, (last ?? data.count - 1) + 1)

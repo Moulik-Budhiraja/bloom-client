@@ -360,10 +360,10 @@ final class DownloadTests: XCTestCase {
 
     /// The server answered with an error in the middle, and nothing was left of it. The bar and the room still counted what had been there.
     func testWhatIsLostDoesNotCount() async throws {
-        let body = Data(count: 4_000_000), tries = Mutex(0)
+        let body = Data(count: 4_000_000), tries = Mutex(0), isSeen = Flag()
         let server = try FakeServer { request in
             guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":4000000}]}"#) }
-            return tries.withLock { $0 += 1; return $0 == 1 } ? .file(body, breaksAt: 1_500_000) : .status(500)
+            return tries.withLock { $0 += 1; return $0 == 1 } ? .held(body, after: 1_500_000, until: isSeen) : .status(500)
         }
         let downloads = Downloads(folder: folder)
         downloads.waits = [0.5, 60]
@@ -371,6 +371,8 @@ final class DownloadTests: XCTestCase {
         downloads.add([Item(id: "e1")], client: client(server, "11111111"))
         let hasBegun = await eventually { (downloads.progress(for: "e1") ?? 0) > 0.2 }
         XCTAssertTrue(hasBegun)
+        // Only now, because the system doesn't always say how much had come in when a connection breaks.
+        isSeen.isSet = true
         let isLost = await eventually { downloads.progress(for: "e1") == 0 }
         XCTAssertTrue(isLost)
         XCTAssertEqual(server.requests(to: "/Items/e1/Download").count, 2)
