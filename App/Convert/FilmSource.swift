@@ -164,6 +164,8 @@ final class FilmSource: NSObject, @unchecked Sendable {
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         request.setValue("bytes=\(piece.start + Int64(piece.data.count))-\(piece.start + Int64(piece.count) - 1)", forHTTPHeaderField: "Range")
         let task = session.dataTask(with: request)
+        // A retry can return an error page. Accept no bytes until this reply's range has been checked.
+        piece.limit = 0
         piece.task = task
         if !isHeld { task.resume() }
     }

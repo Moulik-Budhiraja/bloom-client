@@ -29,4 +29,16 @@ final class FilmSourceTests: XCTestCase {
         XCTAssertEqual(try read(server), film)
         XCTAssertEqual(server.requests.count, 4)
     }
+
+    func testAnErrorPageCannotFinishAPart() throws {
+        let film = Data(0 ..< 128)
+        let server = try FakeServer { request in
+            if request.range?.hasPrefix("bytes=0-") == true { return .cut(film, after: 64) }
+            return .page(503, String(repeating: "Unavailable", count: 20))
+        }
+        XCTAssertThrowsError(try read(server)) { error in
+            guard case .connection = error as? FilmError else { return XCTFail("Unexpected error: \(error)") }
+        }
+        XCTAssertTrue(server.requests.contains { $0.range?.hasPrefix("bytes=64-") == true })
+    }
 }
