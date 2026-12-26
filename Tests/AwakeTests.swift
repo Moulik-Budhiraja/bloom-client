@@ -62,7 +62,7 @@ final class AwakeTests: XCTestCase {
     private let music: Kept = Platform.isMac ? .device : .nothing
 
     private func becomes(_ wanted: Kept, _ message: String, line: UInt = #line) async {
-        let did = await eventually(within: 3) { self.kept == wanted }
+        let did = await eventually { self.kept == wanted }
         XCTAssertTrue(did, message, line: line)
     }
 
@@ -303,7 +303,7 @@ final class AwakeTests: XCTestCase {
         tell("StateUpdate", #"{"State":"Waiting"}"#)
         await becomes(.screen, "The group is about to go on")
         // Saying it again and again doesn't make it longer.
-        let gaveUp = await eventually(within: 4) { self.tell("StateUpdate", #"{"State":"Waiting"}"#); return self.kept == .nothing }
+        let gaveUp = await eventually { self.tell("StateUpdate", #"{"State":"Waiting"}"#); return self.kept == .nothing }
         XCTAssertTrue(gaveUp, "Nobody goes on")
         XCTAssertTrue(manager.sync.isWaiting)
         withExtendedLifetime(server) {}

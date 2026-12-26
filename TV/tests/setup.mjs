@@ -53,4 +53,5 @@ export class FakePlane {
   getCurrentStreamInfo() { this.need('READY', 'PLAYING', 'PAUSED'); return this.tracks.filter((x) => x.index === this.sound) }
   setSelectTrack(type, index) { this.need('PLAYING', 'PAUSED'); this.sound = index; this.calls.push(`${type} ${index}`) }
 }
-export const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+/** In small steps, so that everything else has had its turn too after a moment in which a busy computer didn't let the tests run. */
+export const wait = async (ms) => { for (let left = ms; left > 0; left -= 5) await new Promise((resolve) => setTimeout(resolve, Math.min(left, 5))) }

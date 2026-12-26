@@ -282,7 +282,8 @@ function server({ version = '12.1.0', resume = [], next = [], refuses = false, m
       kept.memory = JSON.parse(JSON.parse(body).CustomPrefs.bloom)
       return reply()
     }
-    if (method !== 'GET') {
+    // Getting something ready to play changes nothing.
+    if (method !== 'GET' && !path.includes('/PlaybackInfo')) {
       if (kept.refuses) return { ok: false, status: 500, text: async () => '' }
       kept.sent.push([method, path, body && JSON.parse(body)])
       const id = path.split('?')[0].split('/').find((x) => kept.resume.some((y) => y.Id === x))
