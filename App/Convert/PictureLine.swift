@@ -160,7 +160,7 @@ final class PictureLine: @unchecked Sendable {
         let status = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: first, flags: [], infoFlagsOut: nil) { [weak self] status, _, picture, _, _ in
             self?.lock.withLock { self?.answer = picture == nil && status == noErr ? kVTVideoDecoderMalfunctionErr : status }
         }
-        let answer = status != noErr ? status : lock.withLock { self.answer }
+        let answer: OSStatus? = status != noErr ? status : lock.withLock { self.answer }
         if answer == noErr { return .damaged }
         return answer.map(Self.isGone) == true ? .takenAway : .unsupported("The decoder doesn't work anymore.")
     }
