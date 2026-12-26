@@ -478,7 +478,7 @@ final class ConvertTests: XCTestCase {
         // How long the first part is that's played.
         XCTAssertEqual(try problem(change("elst", track: 1 - track, 8, to: 600)), "Parts of it are left out.")
         // The last picture is bigger than any can be, or longer than what's left. It was left out, and nobody noticed.
-        for size: UInt32 in [0x7FFF_FFFF, 0x0200_0000] { XCTAssertEqual(try problem(change("stsz", track: track, 12 + 4 * (8 * 24 - 1), to: size)), "It ends too early.") }
+        for size: UInt32 in [0x7FFF_FFFF, 0x0200_0000] { XCTAssertEqual(try problem(change("stsz", track: 1 - track, 12 + 4 * (8 * 24 - 1), to: size)), "It ends too early.") }
         // Filmed upright with a phone and copied to the other kind of file, which has its own way to say so.
         try good.write(to: url)
         let film = try Film.open(FilmSource(url), sound: 1), other = folder.appending(path: "turned.mkv")
