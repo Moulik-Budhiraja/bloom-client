@@ -29,6 +29,14 @@ final class FakeServer: @unchecked Sendable {
         case unmeasured(Data)
         /// All of it, whatever part was asked for.
         case whole(Data)
+        /// The same, but it goes away after so many bytes.
+        case cutWhole(Data, after: Int)
+        /// The same in chunks, without saying how much it is.
+        case chunked(Data, after: Int?)
+        /// Exactly this.
+        case raw(String)
+        /// It's somewhere else.
+        case moved(String)
         /// The same, but nothing more comes after so many bytes and the connection stays.
         case stuck(Data, after: Int)
     }
@@ -94,6 +102,7 @@ final class FakeServer: @unchecked Sendable {
         func end(_ data: Data) -> Int { min(data.count, (range?.split(separator: "-", omittingEmptySubsequences: false).last.flatMap { Int($0) }).map { $0 + 1 } ?? data.count) }
         switch reply {
         case let .whole(data): return make(200, "application/octet-stream", data)
+        case let .cutWhole(data, limit): return make(200, "application/octet-stream", data).dropLast(data.count - limit)
         case let .json(text), let .late(text, _): return make(200, "application/json", Data(text.utf8))
         case let .signed(text, cookie): return make(200, "application/json", Data(text.utf8), "Set-Cookie: \(cookie); Path=/; HttpOnly\r\n")
         case let .refusal(code, text): return make(code, "application/json", Data(text.utf8))
@@ -105,6 +114,15 @@ final class FakeServer: @unchecked Sendable {
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             guard start < limit else { return make(503, "text/html", Data()) }
             return Data("HTTP/1.1 206 X\r\nContent-Type: application/octet-stream\r\nContent-Length: \(end(data) - start)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(end(data) - 1)/\(data.count)\r\n\r\n".utf8) + data[start ..< min(limit, end(data))]
+        case let .chunked(data, limit):
+            let size = 100_000, head = Data("HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)
+            let all = stride(from: 0, to: limit ?? data.count, by: size).reduce(into: head) { all, start in
+                let chunk = data[start ..< min(start + size, data.count)]
+                all += Data("\(String(chunk.count, radix: 16))\r\n".utf8) + chunk + Data("\r\n".utf8)
+            }
+            return limit == nil ? all + Data("0\r\n\r\n".utf8) : all
+        case let .raw(text): return Data(text.utf8)
+        case let .moved(place): return make(302, "text/html", Data(), "Location: \(place)\r\n")
         case let .unmeasured(data): return Data("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n".utf8) + data
         case let .slice(data, bytes):
             // Byte offsets can have leading zeros.

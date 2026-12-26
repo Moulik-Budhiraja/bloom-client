@@ -1,5 +1,6 @@
 import CMPV
 import Foundation
+import MPVCore
 import Synchronization
 
 /// Writes a video again in another size or format with mpv's own encoder, without playing it.
@@ -10,8 +11,7 @@ public final class MPVConverter: @unchecked Sendable {
     public enum End: Equatable, Sendable {
         case finished, stopped
         /// Nothing could be made of the sound it was asked for. mpv would go on without one that it can't open, and not say so.
-        /// - Parameter upTo: How far it had read the video by then. It's nil when mpv can't open that kind of sound at all.
-        case silent(String?, upTo: Double?)
+        case silent(String?)
         /// There was no sound in as much of the video as it keeps in memory.
         case late
         /// The encoder didn't take a picture, or lost some. mpv would go on, and they'd be missing in the middle.
@@ -22,23 +22,27 @@ public final class MPVConverter: @unchecked Sendable {
     }
 
     private let url: URL
+    private let source: MPVMediaSource?
+    private let streams = MPVStreamRegistry()
     private let options: [String: String]
     private let hasBegun: @Sendable () -> Bool
     private let isStopped = Atomic(false)
-    private let furthest = Atomic(0)
-    /// How many bytes into the file it was with the last of what it took.
-    public var position: Int64 { Int64(furthest.load(ordering: .relaxed)) }
+    /// Whether the app couldn't read any further for it. When mpv reads by itself, that looks like the end of the video.
+    public var hasLostSource: Bool { streams.primaryFailure != nil }
 
     /// - Parameters:
+    ///   - source: Has the app do the reading. mpv does it by itself without one.
     ///   - headers: Sent along with every request, one "Name: value".
     ///   - options: mpv's options for the encoder, such as `ovc` and `oac`.
     ///   - output: Where to write. It stays open.
     ///   - hasBegun: Whether any picture has come out yet. After a jump the hardware often can't read the first ones, and they aren't needed.
-    public init(url: URL, headers: String? = nil, options: [String: String], output: Int32, hasBegun: @escaping @Sendable () -> Bool = { true }) {
+    public init(url: URL, source: MPVMediaSource? = nil, headers: String? = nil, options: [String: String], output: Int32, hasBegun: @escaping @Sendable () -> Bool = { true }) {
         self.url = url
+        self.source = source
         self.hasBegun = hasBegun
+        // For ordered chapters mpv would open the film again and look for others that belong to it. It's copied as it is in its file.
         var all = [
-            "config": "no", "terminal": "no", "ytdl": "no", "load-scripts": "no", "osd-level": "0", "keep-open": "no", "idle": "once",
+            "config": "no", "terminal": "no", "ytdl": "no", "load-scripts": "no", "osd-level": "0", "keep-open": "no", "idle": "once", "ordered-chapters": "no",
             "sid": "no", "sub-auto": "no", "audio-file-auto": "no", "cover-art-auto": "no", "ocopy-metadata": "no",
             "hwdec": "videotoolbox-copy", "tls-verify": "yes", "network-timeout": "30",
             "cache": "yes", "demuxer-max-bytes": "64MiB", "demuxer-max-back-bytes": "0", "demuxer-readahead-secs": "20",
@@ -62,11 +66,6 @@ public final class MPVConverter: @unchecked Sendable {
 
     public func stop() { isStopped.store(true, ordering: .relaxed) }
 
-    /// Whether a line has to do with reaching the server.
-    public static func isAboutConnection(_ line: String) -> Bool {
-        ["http", "tcp", "tls", "connection", "network", "timed out", "loading failed", "failed to open", "resolve"].contains { line.localizedCaseInsensitiveContains($0) }
-    }
-
     private static func text(_ handle: OpaquePointer, _ name: String) -> String? {
         guard let text = mpv_get_property_string(handle, name) else { return nil }
         defer { mpv_free(text) }
@@ -81,7 +80,12 @@ public final class MPVConverter: @unchecked Sendable {
         for (name, value) in options { mpv_set_option_string(handle, name, value) }
         mpv_request_log_messages(handle, "warn")
         guard mpv_initialize(handle) >= 0 else { return .failed("The converter couldn't be started.") }
-        let words: [UnsafeMutablePointer<CChar>?] = ["loadfile", url.isFileURL ? url.path : url.absoluteString].map { (word: String) in strdup(word) }
+        var place = url.isFileURL ? url.path : url.absoluteString
+        if let source {
+            guard streams.install(on: handle) >= 0 else { return .failed("The converter couldn't be started.") }
+            place = streams.bind(source, as: .primary) { _ in }.absoluteString
+        }
+        let words: [UnsafeMutablePointer<CChar>?] = ["loadfile", place].map { (word: String) in strdup(word) }
         defer { words.forEach { free($0) } }
         var arguments: [UnsafePointer<CChar>?] = words.map { UnsafePointer($0) } + [nil]
         guard mpv_command(handle, &arguments) >= 0 else { return .failed("The video couldn't be opened.") }
@@ -94,8 +98,8 @@ public final class MPVConverter: @unchecked Sendable {
             if hasPictures { gaps.read(line, from: String(cString: source), hasBegun: hasBegun) }
             if line.hasPrefix("Too many packets in the demuxer") { isFull = true }
             guard message.log_level.rawValue <= MPV_LOG_LEVEL_ERROR.rawValue else { return }
-            // The first one says what went wrong, and the others follow from it. Only a broken connection counts whenever it shows.
-            if problem == nil || !Self.isAboutConnection(problem!) && Self.isAboutConnection(line) { problem = line }
+            // The first one says what went wrong, and the others follow from it.
+            if problem == nil { problem = line }
         }
         /// Lines wait for as long as there are other events, and the last one can say that pictures are missing.
         func readTheRest() {
@@ -117,16 +121,15 @@ public final class MPVConverter: @unchecked Sendable {
                 if let end = gaps.end { return end }
                 continue
             }
-            if let place = Self.text(handle, "stream-pos").flatMap({ Int($0) }) { furthest.store(place, ordering: .relaxed) }
             if wantsSound, end == nil {
                 // One that only begins later stays chosen.
-                if Self.text(handle, "aid") == "no" { return .silent(problem, upTo: nil) }
+                if Self.text(handle, "aid") == "no" { return .silent(problem) }
                 isHeard = isHeard || Self.text(handle, "current-ao") != nil
                 // mpv doesn't begin with the pictures before it has some sound, and it would wait forever. Once it has read all it can keep, none comes anymore.
                 let isWaiting = hasPictures && !isHeard && event.event_id == MPV_EVENT_NONE && Self.text(handle, "demuxer-cache-idle") == "yes"
                 quiet = isWaiting ? quiet + 1 : 0
                 // That's five seconds, which is plenty for what it has read.
-                if quiet == 20 { return isFull ? .late : .silent(problem, upTo: Self.text(handle, "demuxer-cache-time").flatMap { Double($0) } ?? 0) }
+                if quiet == 20 { return isFull ? .late : .silent(problem) }
             }
             switch event.event_id {
             case MPV_EVENT_END_FILE:

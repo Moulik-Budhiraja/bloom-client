@@ -388,7 +388,7 @@ final class ConvertTests: XCTestCase {
         let original = MediaSource(id: "f", container: "mp4", size: 900_000_000, runTimeTicks: Int64(seconds * ticksPerSecond), mediaStreams: [
             MediaStream(index: 0, type: "Video", codec: "h264", width: 1280, height: 720, bitDepth: 8, averageFrameRate: 24, videoRange: "SDR"), MediaStream(index: 1, type: "Audio", codec: "aac", channels: 1)])
         let conversion = try XCTUnwrap(Conversion(size, of: original))
-        return .init(url: url, conversion: conversion, track: conversion.track(in: original), file: folder.appending(path: name), seconds: seconds)
+        return .init(url: url, conversion: conversion, track: conversion.track(in: original), file: folder.appending(path: name), seconds: seconds, waits: [1, 1])
     }
 
     /// The same film in both kinds of file is taken apart into the same pictures and sound.
@@ -428,13 +428,13 @@ final class ConvertTests: XCTestCase {
     }
 
     /// The same film as MP4 and as MKV, in the tests' folder.
-    private func both(seconds: Int, later: Int64 = 0, without early: Int64 = 0, soundFirst: Bool = false, keys: Int? = nil, change: (inout [FilmPart]) -> Void = { _ in }) async throws -> (mp4: URL, mkv: URL) {
+    private func both(seconds: Int, later: Int64 = 0, without early: Int64 = 0, soundFirst: Bool = false, keys: Int? = nil, chapters: [Matroska.Chapter] = [], change: (inout [FilmPart]) -> Void = { _ in }) async throws -> (mp4: URL, mkv: URL) {
         _ = try await video(seconds: seconds, keys: keys)
         let url = folder.appending(path: "original.mp4"), other = folder.appending(path: "original.mkv"), film = try Film.open(FilmSource(url), sound: 1)
         var parts: [FilmPart] = []
         while var part = try film.next() { part.time += later; parts.append(part) }
         change(&parts)
-        try Matroska.write(parts.filter { $0.isPicture && $0.time >= early }, format: film.format, sound: parts.filter { !$0.isPicture }, head: XCTUnwrap(film.soundHead), soundFirst: soundFirst, to: other)
+        try Matroska.write(parts.filter { $0.isPicture && $0.time >= early }, format: film.format, sound: parts.filter { !$0.isPicture }, head: XCTUnwrap(film.soundHead), soundFirst: soundFirst, chapters: chapters, to: other)
         return (url, other)
     }
 
@@ -781,16 +781,19 @@ final class ConvertTests: XCTestCase {
                 XCTAssertGreaterThan(try XCTUnwrap(starts.first), 2)
                 XCTAssertEqual(try pictures(job.file).count, 480)
             }
-            // mpv asks for the rest of the file. The server comes back when Bloom asks for just the first part.
-            let restored = Flag()
-            let recovering = try FakeServer { request in
-                if request.isFromTheStart, request.range?.last?.isNumber == true { restored.isSet = true }
-                return restored.isSet ? .data(film) : .cut(film, after: film.count * 37 / 40)
+            // It's only gone for a moment. The film goes on by itself, and nothing is made again.
+            let restored = Flag(), limit = film.count * 37 / 40, recovering = try FakeServer { request in
+                if restored.isSet || request.start > limit { return .data(film) }
+                guard request.start == limit else { return .cut(film, after: limit) }
+                restored.isSet = true
+                return .status(503)
             }
             let resumed = try self.job(recovering.url.appending(path: "stream.mkv"), "recovered.ts", seconds: 20)
-            let result = await convert(resumed, usesHardware: false)
+            var places: [Double] = []
+            let result = await convert(resumed, usesHardware: false) { places.append($0) }
             XCTAssertTrue(restored.isSet)
             XCTAssertEqual(result, .finished)
+            XCTAssertTrue(zip(places, places.dropFirst()).allSatisfy { $0 <= $1 })
             XCTAssertEqual(try pictures(resumed.file).count, 480)
             // A file that really is shorter than advertised still finishes.
             let shorter = try self.job(recovering.url.appending(path: "stream.mkv"), "shorter.ts", seconds: 20.5)
@@ -806,6 +809,305 @@ final class ConvertTests: XCTestCase {
                 XCTAssertEqual(end, .brokeOff("The connection broke."), "\(hasSound)")
             }
         }
+    }
+
+    /// Nearly every film ends a little before the server says, and some have no length at all. The end was made again then, and a connection that broke meanwhile took something from a film that was whole.
+    func testAFilmThatEndsBeforeItsTimeIsLeftAsItIs() async throws {
+        try needsAnEncoder()
+        let film = try Data(contentsOf: try await both(seconds: 7).mkv), server = try FakeServer { _ in .data(film) }
+        for seconds in [7.5, 60, 0] {
+            let job = try job(server.url.appending(path: "stream.mkv"), "\(seconds).ts", seconds: seconds)
+            var places: [Double] = []
+            let end = await convert(job, usesHardware: false) { places.append($0) }
+            XCTAssertEqual(end, .finished, "\(seconds)")
+            XCTAssertTrue(zip(places, places.dropFirst()).allSatisfy { $0 <= $1 }, "nothing is made again")
+            // It was never cut to go on from somewhere.
+            XCTAssertEqual(getxattr(job.file.path, "dev.moulik.Bloom.cut", nil, 0, 0, 0), -1)
+            XCTAssertEqual(try pictures(job.file).count, 168)
+        }
+    }
+
+    /// A film can say in which order to play its chapters, and that some are in other files. mpv then opened it a second time, which counted as a connection that broke. The copy has all that's in the film, in its own order.
+    func testChaptersLeaveNothingOut() async throws {
+        try needsAnEncoder()
+        let film = try Data(contentsOf: try await both(seconds: 8, chapters: [(4, 8, false), (0, 2, true)]).mkv), server = try FakeServer { _ in .data(film) }
+        let job = try job(server.url.appending(path: "stream.mkv"), "chapters.ts", seconds: 8), end = await convert(job, usesHardware: false)
+        XCTAssertEqual(end, .finished)
+        XCTAssertEqual(try pictures(job.file).count, 192)
+    }
+
+    /// A reply that always breaks off in the same place close to the end looked like the end of the film as well. Shorter ones may work.
+    func testAConnectionThatAlwaysBreaksInOnePlaceIsNotTheEnd() async throws {
+        try needsAnEncoder()
+        let film = try Data(contentsOf: try await both(seconds: 20).mkv)
+        for (partsWork, seconds) in [(true, 20.0), (false, 20), (false, 0)] {
+            let isBack = Flag(), server = try FakeServer { request in isBack.isSet || partsWork && request.isForAPart ? .data(film) : .cut(film, after: film.count * 39 / 40) }
+            let job = try job(server.url.appending(path: "stream.mkv"), "\(partsWork) \(seconds).ts", seconds: seconds)
+            var end = await convert(job, usesHardware: false)
+            if !partsWork {
+                XCTAssertEqual(end, .brokeOff("The connection broke."), "\(seconds)")
+                XCTAssertGreaterThan(try pictures(job.file).count, 400)
+                isBack.isSet = true
+                end = await convert(job, usesHardware: false)
+            }
+            XCTAssertEqual(end, .finished, "\(partsWork), \(seconds)")
+            XCTAssertEqual(try pictures(job.file).count, 480)
+        }
+    }
+
+    /// mpv begins a little before the place it goes on from. When the film breaks off in between, it shows the last picture it has, and the whole copy was thrown away because that one didn't belong there.
+    func testAConnectionThatBreaksBeforeThePlaceTakesNothing() async throws {
+        try needsAnEncoder()
+        // The pictures at eight seconds need all the ones before.
+        let film = try await video(seconds: 14, isIndexFirst: true, keys: 240), limit = Flag.Value(film.count), server = try FakeServer { _ in .cut(film, after: limit.value) }
+        for hasSound in [true, false] {
+            var job = try job(server.url.appending(path: "stream.mp4"), "\(hasSound).ts", seconds: 14)
+            if !hasSound { job.track = nil }
+            limit.value = film.count
+            let whole = await convert(job, usesHardware: false), times = try pictures(job.file)
+            XCTAssertEqual(whole, .finished)
+            XCTAssertEqual(times.count, 336)
+            // It broke off somewhere after nine seconds.
+            let made = try Data(contentsOf: job.file)
+            try made.prefix(made.count * 3 / 4).write(to: job.file)
+            let place = try XCTUnwrap(try TransportFile.cut(job.file)), kept = try Data(contentsOf: job.file)
+            XCTAssertGreaterThan(place, 7)
+            for share in [0.3, 0.4, 0.5] {
+                limit.value = Int(Double(film.count) * share)
+                let end = await convert(job, usesHardware: false)
+                XCTAssertEqual(end, .brokeOff("The connection broke."), "\(hasSound), \(share)")
+                XCTAssertEqual(try Data(contentsOf: job.file), kept, "\(hasSound), \(share)")
+            }
+            limit.value = film.count
+            var starts: [Double] = []
+            let end = await convert(job, usesHardware: false) { starts.append($0) }
+            XCTAssertEqual(end, .finished)
+            XCTAssertEqual(starts.first, place)
+            let again = try pictures(job.file)
+            XCTAssertEqual(again.count, times.count)
+            XCTAssertEqual(zip(again, times).map { abs($0 - $1) }.max() ?? 1, 0, accuracy: 0.002)
+        }
+    }
+
+    /// Some servers send nothing but whole files. mpv can't go on in the middle of one, so it began at the start again, and the film was in there twice.
+    func testAServerThatOnlySendsWholeFilesGivesNoFilmTwice() async throws {
+        try needsAnEncoder()
+        let film = try Data(contentsOf: try await both(seconds: 12).mkv), limit = film.count * 19 / 20, isBroken = Flag(), times = Flag.Value(0)
+        let server = try FakeServer { request in
+            guard request.path.contains("unmeasured") else { return isBroken.isSet ? .cutWhole(film, after: limit) : .whole(film) }
+            if !request.isForAPart { times.value += 1 }
+            return .unmeasured(times.value == 1 ? Data(film.prefix(limit)) : film)
+        }, url = server.url.appending(path: "stream.mkv")
+        // It's a little shorter than the server says.
+        let whole = try job(url, "whole.ts", seconds: 12.5)
+        var places: [Double] = []
+        let end = await convert(whole, usesHardware: false) { places.append($0) }
+        XCTAssertEqual(end, .finished)
+        XCTAssertTrue(zip(places, places.dropFirst()).allSatisfy { $0 <= $1 }, "nothing is made again")
+        let made = try pictures(whole.file)
+        XCTAssertEqual(made.count, 288)
+        // One that broke off begins again.
+        for usesHardware in [true, false] {
+            let job = try job(url, "\(usesHardware).ts", seconds: 12), all = try Data(contentsOf: whole.file)
+            try all.prefix(all.count * 2 / 3).write(to: job.file)
+            var starts: [Double] = []
+            let end = await convert(job, usesHardware: usesHardware) { starts.append($0) }
+            XCTAssertEqual(end, .finished, "\(usesHardware)")
+            XCTAssertGreaterThan(try XCTUnwrap(starts.first), 2)
+            XCTAssertTrue(starts.contains(0))
+            let again = try pictures(job.file)
+            XCTAssertEqual(again.count, 288, "\(usesHardware)")
+            XCTAssertEqual(zip(again, made).map { abs($0 - $1) }.max() ?? 1, 0, accuracy: 0.002)
+        }
+        // It always goes away shortly before the end.
+        isBroken.isSet = true
+        let part = try job(url, "part.ts", seconds: 12), broken = await convert(part, usesHardware: false)
+        XCTAssertEqual(broken, .brokeOff("The connection broke."))
+        // Another one doesn't even say how long the file is. The first time it goes away shortly before the end, and that looks just like it.
+        let unmeasured = try job(server.url.appending(path: "unmeasured.mkv"), "unmeasured.ts", seconds: 12.5), first = await convert(unmeasured, usesHardware: false)
+        XCTAssertEqual(first, .brokeOff("The connection broke."))
+        let last = await convert(unmeasured, usesHardware: false)
+        XCTAssertEqual(last, .finished)
+        XCTAssertEqual(try pictures(unmeasured.file).count, 288)
+    }
+
+    /// Everything a film is made from comes in order and once, and one that breaks off is no film.
+    func testAWholeFileIsReadFromStartToEnd() throws {
+        let film = (0 ..< 40).reduce(into: Data()) { $0 += Data(repeating: UInt8($1), count: 1 << 20) }, limit = 30 << 20, server = try FakeServer { request in
+            switch request.path {
+            case "/unmeasured": .unmeasured(film)
+            case "/chunks": .chunked(film, after: nil)
+            case "/cut": .cutWhole(film, after: limit)
+            case "/cut-chunks": .chunked(film, after: limit)
+            case "/moved": .moved("/elsewhere")
+            default: .whole(film)
+            }
+        }
+        for name in ["whole", "unmeasured", "chunks", "cut", "cut-chunks", "moved"] {
+            let source = WholeFilm(server.url.appending(path: name)), isCut = name.hasPrefix("cut"), buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 300_000, alignment: 1)
+            defer { source.cancel(); buffer.deallocate() }
+            try source.open()
+            XCTAssertEqual(source.byteCount, ["whole", "cut", "moved"].contains(name) ? Int64(film.count) : .max, name)
+            var read = Data()
+            do {
+                while read.count <= film.count, case let count = try source.read(at: Int64(read.count), into: buffer), count > 0 { read += buffer[..<count] }
+                XCTAssertFalse(isCut, name)
+                XCTAssertEqual(read.count, film.count, name)
+            } catch {
+                XCTAssertTrue(isCut, "\(name): \(error)")
+                XCTAssertLessThan(read.count, film.count, name)
+            }
+            XCTAssertGreaterThan(read.count, 0, name)
+            XCTAssertTrue(read == film.prefix(read.count), name)
+            // There's no way back.
+            XCTAssertThrowsError(try source.read(at: 0, into: buffer))
+            XCTAssertEqual(server.requests(to: "/" + name).count, 1, name)
+        }
+    }
+
+    /// Only what's certainly the end is the end of a film.
+    func testAnAnswerThatMakesNoSenseIsNotTheEnd() throws {
+        // What comes after the first line, and how many bytes of a film that is.
+        let answers: [(String, Int?)] = [
+            ("Transfer-Encoding: chunked\r\n\r\n3;name=value\r\nabc\r\n2 \r\nde\r\n0;last\r\nName: value\r\n\r\n", 5),
+            ("Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", 3),
+            ("Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0junk\r\n\r\n", nil),
+            ("Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n-0\r\n\r\n", nil),
+            ("Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n;last\r\n\r\n", nil),
+            ("Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n", nil),
+            ("Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nName: value\r\n", nil),
+            ("Transfer-Encoding: chunked\r\n\r\n3\r\nabc0\r\n\r\n", nil),
+            ("Transfer-Encoding: chunked\r\n\r\n3\r\nabcde\r\n0\r\n\r\n", nil),
+            ("Transfer-Encoding: chunked\r\n\r\n3\r\nab", nil),
+            ("X-Empty:\r\nContent-Length: 5\r\n\r\nabcde", 5),
+            ("Content-Length: 6\r\n\r\nabcde", nil),
+            ("Content-Length: 5x\r\n\r\nabcde", nil),
+            ("Content-Length: -5\r\n\r\nabcde", nil),
+            ("Content-Length: 5\r\nContent-Length: 6\r\n\r\nabcde", nil),
+            ("Transfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", nil),
+            ("Content-Le", nil),
+        ]
+        for (number, (answer, count)) in answers.enumerated() {
+            let server = try FakeServer { _ in .raw("HTTP/1.1 200 X\r\nConnection: close\r\n" + answer) }, source = WholeFilm(server.url.appending(path: "film"), patience: 5), buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 100, alignment: 1)
+            defer { source.cancel(); buffer.deallocate() }
+            var read = 0
+            do {
+                try source.open()
+                while read < 100, case let more = try source.read(at: Int64(read), into: buffer), more > 0 { read += more }
+                XCTAssertEqual(read, count, "\(number)")
+            } catch { XCTAssertNil(count, "\(number): \(error)") }
+        }
+    }
+
+    /// A server that goes quiet isn't the end of a film, and it can be left at any time.
+    func testAWholeFileThatStopsComingIsNotTheEnd() throws {
+        let film = Data(count: 1 << 20), server = try FakeServer { _ in .stuck(film, after: 500_000) }
+        for isStopped in [true, false] {
+            let source = WholeFilm(server.url.appending(path: "film"), patience: isStopped ? 30 : 2), buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 100_000, alignment: 1), began = Date()
+            defer { source.cancel(); buffer.deallocate() }
+            try source.open()
+            if isStopped { DispatchQueue.global().asyncAfter(deadline: .now() + 1) { source.cancel() } }
+            var read = 0
+            do {
+                while read <= film.count, case let count = try source.read(at: Int64(read), into: buffer), count > 0 { read += count }
+                XCTFail("It came to an end at \(read)")
+            } catch { XCTAssertEqual(error as? FilmError == .stopped, isStopped, "\(error)") }
+            XCTAssertLessThanOrEqual(read, 500_000)
+            XCTAssertLessThan(Date().timeIntervalSince(began), 20)
+        }
+    }
+
+    /// When a server says that a film is elsewhere, the sign-in only goes along if that's the same server.
+    func testTheSignInStaysWithItsServer() throws {
+        let film = Data(count: 1000), other = try FakeServer { _ in .whole(film) }, port = try XCTUnwrap(other.url.port)
+        let server = try FakeServer { request in
+            switch request.path {
+            case "/here": .moved("/film")
+            case "/port": .moved("http://127.0.0.1:\(port)/film")
+            case "/name": .moved("http://localhost:\(port)/film")
+            default: .whole(film)
+            }
+        }
+        for name in ["here", "port", "name"] {
+            let source = WholeFilm(server.url.appending(path: name), header: "Authorization: secret")
+            defer { source.cancel() }
+            try source.open()
+            XCTAssertEqual(source.byteCount, 1000, name)
+        }
+        XCTAssertEqual(server.requests.map(\.authorization), ["secret", "secret", "secret", "secret"])
+        XCTAssertEqual(other.requests.map(\.path), ["/film", "/film"])
+        XCTAssertEqual(other.requests.map(\.authorization), [nil, nil])
+    }
+
+    /// mpv looks for the index at the end of a film first. When that doesn't come, everything before it still does.
+    func testWhatDoesNotComeIsOnlyMissingThere() throws {
+        let film = (0 ..< 30).reduce(into: Data()) { $0 += Data(repeating: UInt8($1), count: 1 << 20) }, limit = film.count * 39 / 40, server = try FakeServer { _ in .cut(film, after: limit) }
+        let source = ConversionStream(server.url.appending(path: "film"), waits: [0]), buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 100_000, alignment: 1)
+        defer { source.cancel(); buffer.deallocate() }
+        try source.open()
+        XCTAssertEqual(source.byteCount, Int64(film.count))
+        XCTAssertThrowsError(try source.read(at: Int64(film.count) - 1000, into: buffer)) { XCTAssertTrue($0 is MPVStreamGap, "\($0)") }
+        var read = Data()
+        do {
+            while read.count <= film.count, case let count = try source.read(at: Int64(read.count), into: buffer), (1 ... buffer.count).contains(count) { read += buffer[..<count] }
+            XCTFail("It came to an end at \(read.count)")
+        } catch { XCTAssertTrue(error is MPVStreamGap, "\(error)") }
+        XCTAssertGreaterThan(read.count, limit - 20_000)
+        XCTAssertLessThanOrEqual(read.count, limit)
+        XCTAssertTrue(read == film.prefix(read.count))
+        source.cancel()
+        XCTAssertThrowsError(try source.read(at: 0, into: buffer)) { XCTAssertEqual($0 as? FilmError, .stopped) }
+    }
+
+    /// mpv could skip a part that doesn't come and go on behind it, and that would be missing in the copy.
+    func testNothingComesAfterAMissingPart() throws {
+        let film = Data(count: 30 << 20), piece = 4 << 20, server = try FakeServer { $0.range?.hasPrefix("bytes=\(3 * piece)-") == true ? .status(503) : .data(film) }
+        let source = ConversionStream(server.url.appending(path: "film"), waits: [0]), buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 100_000, alignment: 1)
+        defer { source.cancel(); buffer.deallocate() }
+        try source.open()
+        XCTAssertGreaterThan(try source.read(at: Int64(5 * piece), into: buffer), 0)
+        for part in [3, 5] { XCTAssertThrowsError(try source.read(at: Int64(part * piece), into: buffer)) { XCTAssertTrue($0 is MPVStreamGap, "\($0)") } }
+        XCTAssertGreaterThan(try source.read(at: Int64(2 * piece), into: buffer), 0)
+    }
+
+    /// Some films have all their sound after the pictures, and mpv goes from one to the other for each picture. Everything that was on its way was thrown away and asked for again each time.
+    func testGoingBackAndForthAsksForNothingTwice() throws {
+        let film = (0 ..< 40).reduce(into: Data()) { $0 += Data(repeating: UInt8($1), count: 1 << 20) }, size = 16 << 10, server = try FakeServer { _ in .data(film) }
+        for (name, places) in [("far", [0, 24 << 20]), ("near", [3 << 20, 6 << 20])] {
+            let source = ConversionStream(server.url.appending(path: name), waits: [0]), buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: 1)
+            defer { source.cancel(); buffer.deallocate() }
+            try source.open()
+            for round in 0 ..< 200 {
+                for place in places {
+                    let offset = place + round * size
+                    XCTAssertEqual(try source.read(at: Int64(offset), into: buffer), size)
+                    XCTAssertTrue(Data(buffer) == film[offset ..< offset + size], "\(name), \(offset)")
+                }
+            }
+            XCTAssertLessThan(server.requests(to: "/" + name).count, 40, name)
+        }
+    }
+
+    /// Where a film breaks off, the decoder still gives out what it has, and some pictures before the last can be missing. Without sound, a copy went on right from the last one.
+    func testWithoutSoundTheLastPictureIsNoPlaceToGoOnFrom() async throws {
+        try needsAnEncoder()
+        var job = try job(try await both(seconds: 9).mkv, "silent.ts", seconds: 9)
+        job.track = nil
+        let end = await convert(job, usesHardware: false)
+        XCTAssertEqual(end, .finished)
+        let data = try Data(contentsOf: job.file), video = TransportFile.tracks(in: data).video, limit = 8.02 + TransportFile.offset
+        // The one at eight seconds needs none of the others.
+        let next = try XCTUnwrap((0 ..< data.count / TransportFile.size).first { TransportFile.Packet(data, $0).map { $0.track == video && ($0.time ?? 0) > limit } == true })
+        try data.prefix(next * TransportFile.size).write(to: job.file)
+        XCTAssertEqual(try pictures(job.file).last ?? 0, 8 + TransportFile.offset, accuracy: 0.02)
+        XCTAssertEqual(try XCTUnwrap(try TransportFile.cut(job.file)), 4, accuracy: 0.1)
+    }
+
+    /// There's one place to read at, so mpv can't have it twice.
+    func testAFilmIsHandedOverOnce() throws {
+        let handover = FilmHandover(ConversionStream(folder))
+        _ = try handover.take()
+        XCTAssertThrowsError(try handover.take())
     }
 
     /// While the system takes the video hardware away, a new encoder would go the same way.
@@ -847,21 +1149,21 @@ final class ConvertTests: XCTestCase {
         }
         let good = try await film(isDamaged: false), bad = try await film(isDamaged: true)
         for isLasting in [false, true] {
-            let hasBegun = Flag(), isGood = Flag()
-            let server = try FakeServer { request in
-                if request.isFromTheStart {
-                    if hasBegun.isSet, !isLasting { isGood.isSet = true }
-                    hasBegun.isSet = true
-                }
-                return .data(isGood.isSet ? good : bad)
-            }
+            let isGood = Flag(), server = try FakeServer { _ in .data(isGood.isSet ? good : bad) }
             let job = try job(server.url.appending(path: "stream.mkv"), "\(isLasting).ts", seconds: 40), converter = Converter(usesHardware: false)
-            let end = await converter.run(job) { _ in }
+            var last = 0.0, times = 0
+            let end = await converter.run(job) { place in
+                // It goes back a little each time it stops at that picture.
+                if place < last {
+                    times += 1
+                    if !isLasting { isGood.isSet = true }
+                }
+                last = place
+            }
             XCTAssertEqual(end, .finished)
             XCTAssertEqual(converter.readsAlone, isLasting)
             // On a busy machine it can take a moment longer until it's clear that it's the same one.
-            let begun = server.requests.filter(\.isFromTheStart).count
-            if isLasting { XCTAssertGreaterThanOrEqual(begun, 3) } else { XCTAssertEqual(begun, 2) }
+            if isLasting { XCTAssertGreaterThanOrEqual(times, 2) } else { XCTAssertEqual(times, 1) }
             let made = try pictures(job.file)
             XCTAssertEqual(made.count, 960, accuracy: isLasting ? 1 : 0)
             XCTAssertLessThan(zip(made, made.dropFirst()).map { $1 - $0 }.max() ?? 1, isLasting ? 0.1 : 0.05)
@@ -1212,8 +1514,8 @@ final class ConvertTests: XCTestCase {
 private extension FakeServer.Request {
     /// Which byte it wants first.
     var start: Int { range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0 }
-    /// mpv asks for that once each time it begins.
-    var isFromTheStart: Bool { start == 0 }
+    /// Whether it says where the part ends.
+    var isForAPart: Bool { range?.last?.isNumber == true }
 }
 
 /// Something that's set from one place and read from another.
@@ -1221,6 +1523,14 @@ final class Flag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
     var isSet: Bool { get { lock.withLock { value } } set { lock.withLock { value = newValue } } }
+
+    /// The same for a number.
+    final class Value: @unchecked Sendable {
+        private let lock = NSLock()
+        private var number: Int
+        init(_ number: Int) { self.number = number }
+        var value: Int { get { lock.withLock { number } } set { lock.withLock { number = newValue } } }
+    }
 }
 
 /// Writes a film as MKV, as far as the tests need it.
@@ -1238,7 +1548,19 @@ enum Matroska {
         return Data(colors.flatMap { withUnsafeBytes(of: $0.bigEndian, Array.init) } + light.flatMap { withUnsafeBytes(of: $0.bigEndian, Array.init) })
     }()
 
-    static func write(_ pictures: [FilmPart], format: CMVideoFormatDescription, sound: [FilmPart], head: Data, soundFirst: Bool = false, turned: Double? = nil, to url: URL) throws {
+    /// From when until when in seconds, and whether it's in another file.
+    typealias Chapter = (from: Int64, to: Int64, isElsewhere: Bool)
+
+    /// Has them played in this order.
+    private static func order(_ chapters: [Chapter]) -> Data {
+        let all = chapters.enumerated().reduce(Data()) { all, next in
+            let (from, to, isElsewhere) = next.element, times = number(0x91, from * 1_000_000_000) + number(0x92, to * 1_000_000_000)
+            return all + element(0xB6, number(0x73C4, Int64(next.offset + 1)) + times + (isElsewhere ? element(0x6E67, Data(repeating: 7, count: 16)) : Data()))
+        }
+        return chapters.isEmpty ? Data() : element(0x1043_A770, element(0x45B9, number(0x45DB, 1) + number(0x45DD, 1) + all))
+    }
+
+    static func write(_ pictures: [FilmPart], format: CMVideoFormatDescription, sound: [FilmPart], head: Data, soundFirst: Bool = false, turned: Double? = nil, chapters: [Chapter] = [], to url: URL) throws {
         let atoms = try XCTUnwrap(CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any]), setup = try XCTUnwrap(atoms["avcC"] as? Data)
         let screen: [Double] = [0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.329, 1000, 0.005]
         let places = Data(screen.enumerated().flatMap { real(0x55D1 + UInt32($0.offset), $0.element) })
@@ -1248,7 +1570,7 @@ enum Matroska {
         // What was made for mpv has the sound's own track in it.
         let own = try XCTUnwrap(head.range(of: Data([0x16, 0x54, 0xAE, 0x6B]))).upperBound + 8
         let info = element(0x1549_A966, number(0x2AD7B1, 1_000_000)), tracks = element(0x1654_AE6B, head[own...] + picture)
-        var cues = Data(), body = info + tracks
+        var cues = Data(), body = info + tracks + order(chapters)
         let keys = pictures.indices.filter { pictures[$0].isKey }
         func start(_ part: FilmPart, _ track: UInt8, _ ticks: Int64) -> Data { Data([track]) + withUnsafeBytes(of: Int16((part.time + 45) / 90 - ticks).bigEndian) { Data($0) } + Data([part.isPicture && !part.isKey ? 0 : 0x80]) }
         /// It comes in a cluster of its own, where it's after the block's first four bytes.

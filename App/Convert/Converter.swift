@@ -77,7 +77,7 @@ final class Converter {
         }
         defer { for watch in watches { NotificationCenter.default.removeObserver(watch) } }
         #endif
-        var before: Double?, unread: Double?, unheard: Double?
+        var before: Double?, unread: Double?, hasMissed = false
         while true {
             let start = await Self.place(in: job)
             guard !isStopped else { return .stopped }
@@ -91,11 +91,19 @@ final class Converter {
             if let range = job.conversion.dropped {
                 do { table = try await Task.detached(priority: .utility) { try ColorTable.file(for: range) }.value } catch { return .failed(error.localizedDescription) }
             }
-            // The system could take a new encoder away as well. If the app comes back or leaves once more meanwhile, that starts over.
-            while Self.settled > .now, !isStopped {
-                do { try await Task.sleep(until: Self.settled, clock: .continuous) } catch { return .stopped }
+            await settle()
+            // This takes the connection right away.
+            if isStopped || isHeld || Task.isCancelled { return .stopped }
+            let film: (any MPVSeekableStream)?
+            do { film = try await open(job) } catch {
+                current = nil
+                if isStopped { return .stopped }
+                NSLog("Bloom: converting broke off: %@", "\(error)")
+                return .brokeOff("The connection broke.")
             }
-            // mpv would take the connection right away. From here on it can be stopped.
+            defer { film?.cancel(); current = nil }
+            // The app can have left the screen while the server took its time.
+            await settle()
             if isStopped || isHeld || Task.isCancelled { return .stopped }
             let writer: TransportWriter
             do { writer = try TransportWriter(job.file, adding: start > 0 ? TransportFile.tracks(of: job.file) : nil) } catch { return .failed(error.localizedDescription) }
@@ -103,14 +111,21 @@ final class Converter {
             // The pictures pile up until then. Once there's sound it keeps 20 seconds of both.
             if looksFurther { (options["demuxer-max-bytes"], options["cache-secs"]) = ("256MiB", "20") }
             // Damage is no reason for the hardware to stop once more.
-            if readsAlone || isDamaged { options["hwdec"] = "no" }
-            let converter = MPVConverter(url: job.url, headers: job.headers, options: options, output: writer.input, hasBegun: { writer.time > start })
+            if readsAlone || isDamaged || hasMissed { options["hwdec"] = "no" }
+            // Decoders can leave out a picture right after they begin, and that mustn't be the one it goes on from.
+            if start > 0, options["hr-seek-demuxer-offset"] == nil { options["hr-seek-demuxer-offset"] = "2" }
+            let source = film.map { film in
+                let handover = FilmHandover(film)
+                return MPVMediaSource(filename: job.url.lastPathComponent) { try handover.take() }
+            }
+            let converter = MPVConverter(url: job.url, source: source, headers: job.headers, options: options, output: writer.input, hasBegun: { writer.time > start })
             current = converter.stop
             alone = (converter, writer)
             let ticks = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(400))
                     if Task.isCancelled { return }
+                    if writer.isElsewhere(than: start) { converter.stop(); continue }
                     if writer.time > start { progress(writer.time) }
                     if writer.isFull { converter.stop() }
                 }
@@ -119,6 +134,9 @@ final class Converter {
             ticks.cancel()
             await writer.close()
             (current, alone) = (nil, nil)
+            // Where the film breaks off before the place, mpv shows the last picture it had. None of what doesn't belong there stays.
+            let isElsewhere = writer.isElsewhere(than: start)
+            if isElsewhere { writer.takeBack() }
             // What came after a gap can be in the file already, and nobody would notice it there.
             let doubt = sure, reached = writer.time
             sure = nil
@@ -128,8 +146,20 @@ final class Converter {
             }
             if writer.isFull { return .failed("There isn't enough space.") }
             if isStopped { return .stopped }
+            if converter.hasLostSource {
+                NSLog("Bloom: converting broke off at %.1f s", reached)
+                return .brokeOff("The connection broke.")
+            }
             // That was only to make those again. What the system took away says nothing about the pictures.
             if doubt != nil, [.stopped, .finished, .leftOut, .unread].contains(end) { continue }
+            if isElsewhere, end == .stopped || end == .finished {
+                NSLog("Bloom: it went on at %.1f s, and not at %.1f s", writer.begin ?? 0, start)
+                // Some servers only send a film from its start. Where they can do more, it's worth another try before the copy goes.
+                let isHopeless = hasMissed || film?.isSeekable == false
+                if isHopeless { Self.empty(job.file) }
+                hasMissed = !isHopeless
+                continue
+            }
             switch end {
             case .stopped: return .stopped
             case .leftOut: return .takenAway
@@ -141,41 +171,56 @@ final class Converter {
             // It may begin after more pictures than mpv keeps otherwise.
             case .late where !looksFurther: looksFurther = true; continue
             case .late, .silent:
-                if case let .silent(reason, place) = end {
-                    NSLog("Bloom: nothing came of the sound: %@", reason ?? "")
-                    if reason.map(MPVConverter.isAboutConnection) == true { return .brokeOff("The connection broke.") }
-                    // A connection that breaks before the sound begins looks the same, but then the rest of the film never came either.
-                    if let place, !Self.isWhole(place, job) {
-                        guard await isAllThere(job, from: converter.position) else { return isStopped ? .stopped : .brokeOff("The connection broke.") }
-                        // If it ends in the same place again, there is no more of it.
-                        guard let last = unheard else { unheard = place; continue }
-                        if abs(place - last) > 2 { return .brokeOff("The connection broke.") }
-                    }
-                }
+                if case let .silent(reason) = end { NSLog("Bloom: nothing came of the sound: %@", reason ?? "") }
                 // A copy that has some of its sound stays. It would only stop here again.
                 return await Self.ends(job).audio == nil ? silent(job) : .failed(Self.noSound)
             case let .failed(reason):
                 NSLog("Bloom: converting broke off at %.1f s: %@", reached, reason)
-                if MPVConverter.isAboutConnection(reason) { return .brokeOff("The connection broke.") }
                 // It worked until here, or the system took the hardware away, so it isn't the video.
-                guard start == 0, reached == 0, before == nil, doubt == nil else { return .takenAway }
-                return await ended(job, at: converter.position, useless(job, "This video can't be converted."))
+                guard start == 0, reached == 0, doubt == nil else { return .takenAway }
+                return useless(job, "This video can't be converted.")
             case .finished: break
             }
+            // mpv got to the end of the film, whatever the server says about its length. Without the picture it goes on from, that place is no good.
+            if start > 0, writer.begin == nil { Self.empty(job.file); continue }
             let ends = await Self.ends(job)
-            guard let video = ends.video else { return await ended(job, at: converter.position, useless(job, "This video can't be converted.")) }
-            // The last timestamp marks the start of a frame. Allow for its length and rounding to milliseconds.
-            let nearEnd = Self.isWhole(video, job)
-            if nearEnd, job.url.isFileURL || video + 1 / job.conversion.pictures + 0.002 >= job.seconds { return finished(job, ends) }
-            // A server that answers again may have come back since mpv stopped. Give mpv a chance to write
-            // the rest before accepting a film that's shorter than advertised.
-            let stoppedHereBefore = before.map { video < $0 + 2 } == true
-            if nearEnd || stoppedHereBefore {
-                guard await isAllThere(job, from: converter.position) else { return isStopped ? .stopped : .brokeOff("The connection broke.") }
-                if stoppedHereBefore { return finished(job, ends) }
+            // Where the server doesn't say how much there is, a connection that breaks still looks like the end. So it has to be there twice.
+            if let whole = film as? WholeFilm, !whole.showsItsEnd, let video = ends.video {
+                guard let last = before else {
+                    before = video
+                    Self.empty(job.file)
+                    continue
+                }
+                if abs(video - last) > 0.05 { return .brokeOff("The connection broke.") }
             }
-            before = video
+            return finished(job, ends)
         }
+    }
+
+    /// The system could take a new encoder away as well. If the app comes back or leaves once more meanwhile, that starts over.
+    private func settle() async {
+        while Self.settled > .now, !isStopped, !Task.isCancelled { try? await Task.sleep(until: Self.settled, clock: .continuous) }
+    }
+
+    /// The film as Bloom reads it for mpv. There's none for a file on this device, which can't break off.
+    private func open(_ job: Job) async throws -> (any MPVSeekableStream)? {
+        if job.url.isFileURL { return nil }
+        let film = ConversionStream(job.url, header: job.headers, waits: job.waits)
+        current = film.cancel
+        do {
+            try await Task.detached(priority: .utility) { try film.open() }.value
+            return film
+        } catch {
+            film.cancel()
+            guard case FilmError.unsupported = error, !isStopped else { throw error }
+        }
+        let whole = WholeFilm(job.url, header: job.headers)
+        current = whole.cancel
+        do { try await Task.detached(priority: .utility) { try whole.open() }.value } catch {
+            whole.cancel()
+            throw error
+        }
+        return whole
     }
 
     /// Where to go on from in what's already in the file. Nothing stays of it if there's no such place.
@@ -186,39 +231,15 @@ final class Converter {
             // Without its sound there's nothing to go on from. Versions up to 0.1.13 began some like that, and so does one that breaks off before its sound begins.
             let isSilent = job.track != nil && TransportFile.tracks(of: job.file).audio == nil
             if !isSilent, let place = try? TransportFile.cut(job.file, before: limit) { return place }
-            try? FileManager.default.removeItem(at: job.file)
-            // It's still the same try. With no file at all, the downloads would take it for a new one each time and never give up.
-            if limit < .infinity { FileManager.default.createFile(atPath: job.file.path, contents: nil) }
+            empty(job.file)
             return 0
         }.value
     }
 
-    /// What to end with where mpv got no further. It doesn't tell a connection that breaks from the end of the film.
-    private func ended(_ job: Job, at place: Int64, _ end: @autoclosure () -> End) async -> End {
-        guard await isAllThere(job, from: place) else { return isStopped ? .stopped : .brokeOff("The connection broke.") }
-        return end()
-    }
-
-    /// Whether the server sends what comes after this place in the file, and its last byte.
-    private func isAllThere(_ job: Job, from place: Int64) async -> Bool {
-        guard !isStopped else { return false }
-        let source = FilmSource(job.url, header: job.headers, waits: [1])
-        // mpv keeps that much in memory, so it can have read further than what it took.
-        let most: Int64 = looksFurther ? 256 << 20 : 64 << 20
-        current = source.stop
-        defer { current = nil }
-        return await Task.detached(priority: .utility) {
-            defer { source.stop() }
-            do {
-                try source.open()
-                source.move(to: min(place, source.size))
-                let end = min(source.size, source.place + most)
-                while source.place < end { _ = try source.read(Int(min(1 << 20, end - source.place))) }
-                source.move(to: max(0, source.size - 1))
-                _ = try source.read(1)
-                return true
-            } catch FilmError.connection, FilmError.stopped { return false } catch { return true }
-        }.value
+    /// It's still the same try. With no file at all, the downloads would take it for a new one each time and never give up.
+    private nonisolated static func empty(_ file: URL) {
+        try? FileManager.default.removeItem(at: file)
+        FileManager.default.createFile(atPath: file.path, contents: nil)
     }
 
     /// The same with the video hardware. Nothing when mpv should go on instead.
@@ -273,6 +294,6 @@ final class Converter {
         return .failed(reason)
     }
 
-    /// Films often end a little before the server says, and short ones not by as much.
-    private static func isWhole(_ time: Double, _ job: Job) -> Bool { time >= job.seconds - max(min(5, job.seconds * 0.1), job.seconds * 0.01) }
+    /// Films often end a little before the server says, and short ones not by as much. Some have no length, so there's no telling.
+    private static func isWhole(_ time: Double, _ job: Job) -> Bool { job.seconds > 0 && time >= job.seconds - max(min(5, job.seconds * 0.1), job.seconds * 0.01) }
 }
