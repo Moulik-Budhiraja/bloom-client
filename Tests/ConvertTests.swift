@@ -254,6 +254,16 @@ final class ConvertTests: XCTestCase {
         return (0 ..< data.count / TransportFile.size).compactMap { TransportFile.Packet(data, $0) }.filter { $0.track == video }.compactMap(\.time)
     }
 
+    /// Every picture is there once, each at its time.
+    private func checkPictures(_ file: URL, seconds: Int, line: UInt = #line) throws {
+        let times = try pictures(file)
+        XCTAssertEqual(times.count, seconds * 24, line: line)
+        for (number, time) in times.enumerated() {
+            let wanted = TransportFile.offset + Double(number) / 24
+            if abs(time - wanted) > 0.002 { return XCTFail("\(time) instead of \(wanted)", line: line) }
+        }
+    }
+
     /// Four fields of one colour each in HDR, as an MP4.
     private func fields(_ colors: [SIMD3<Double>], _ range: Conversion.Range) async throws -> Data {
         let url = folder.appending(path: UUID().uuidString + ".mp4"), writer = try AVAssetWriter(url: url, fileType: .mp4), transfer = range == .hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_SMPTE_ST_2084_PQ
@@ -612,13 +622,9 @@ final class ConvertTests: XCTestCase {
         try await useHardware(one)
         let end = await Converter(usesHardware: false).run(other) { _ in }
         XCTAssertEqual(end, .finished)
-        let made = try pictures(one.file), wanted = try pictures(other.file)
-        XCTAssertEqual(made.count, 288)
-        // mpv leaves out the second picture of this file. Everything else is there at the same time.
-        let missing = made.filter { time in !wanted.contains { abs($0 - time) < 0.002 } }, others = wanted.filter { time in !made.contains { abs($0 - time) < 0.002 } }
-        XCTAssertLessThan(missing.count, 2, "\(missing)")
-        XCTAssertTrue(missing.allSatisfy { $0 < 1.1 }, "\(missing)")
-        XCTAssertEqual(others, [])
+        // The film doesn't say how its pictures have to be put in order, and mpv left out the second one.
+        try checkPictures(one.file, seconds: 12)
+        try checkPictures(other.file, seconds: 12)
         XCTAssertEqual(try XCTUnwrap(TransportFile.ends(one.file).audio), try XCTUnwrap(TransportFile.ends(other.file).audio), accuracy: 0.1)
     }
 
@@ -783,9 +789,7 @@ final class ConvertTests: XCTestCase {
         let back = zip(places, places.dropFirst()).filter { $1 < $0 }.map(\.1)
         XCTAssertEqual(back.count, 1, "it goes back once")
         XCTAssertLessThan(try XCTUnwrap(back.first), try XCTUnwrap(asked) - 9)
-        let made = try pictures(job.file)
-        XCTAssertEqual(made.count, 960)
-        XCTAssertLessThan(zip(made, made.dropFirst()).map { $1 - $0 }.max() ?? 1, 0.05)
+        try checkPictures(job.file, seconds: 40)
     }
 
     /// To mpv a connection that breaks looks like the end of the film. In the same place each time, it looked like a film that's shorter than the server says.
@@ -809,7 +813,7 @@ final class ConvertTests: XCTestCase {
                 let again = await convert(job, usesHardware: false) { starts.append($0) }
                 XCTAssertEqual(again, .finished)
                 XCTAssertGreaterThan(try XCTUnwrap(starts.first), 2)
-                XCTAssertEqual(try pictures(job.file).count, 480)
+                try checkPictures(job.file, seconds: 20)
             }
             // It's only gone for a moment. The film goes on by itself, and nothing is made again.
             let restored = Flag(), limit = film.count * 37 / 40, recovering = try FakeServer { request in
@@ -824,12 +828,12 @@ final class ConvertTests: XCTestCase {
             XCTAssertTrue(restored.isSet)
             XCTAssertEqual(result, .finished)
             XCTAssertTrue(zip(places, places.dropFirst()).allSatisfy { $0 <= $1 })
-            XCTAssertEqual(try pictures(resumed.file).count, 480)
+            try checkPictures(resumed.file, seconds: 20)
             // A file that really is shorter than advertised still finishes.
             let shorter = try self.job(recovering.url.appending(path: "stream.mkv"), "shorter.ts", seconds: 20.5)
             let complete = await convert(shorter, usesHardware: false)
             XCTAssertEqual(complete, .finished)
-            XCTAssertEqual(try pictures(shorter.file).count, 480)
+            try checkPictures(shorter.file, seconds: 20)
             // Before the first picture it looked like one that can't be converted.
             let early = try FakeServer { _ in .cut(film, after: 3000) }
             for hasSound in [true, false] {
@@ -854,7 +858,7 @@ final class ConvertTests: XCTestCase {
             XCTAssertTrue(zip(places, places.dropFirst()).allSatisfy { $0 <= $1 }, "nothing is made again")
             // It was never cut to go on from somewhere.
             XCTAssertEqual(getxattr(job.file.path, "dev.moulik.Bloom.cut", nil, 0, 0, 0), -1)
-            XCTAssertEqual(try pictures(job.file).count, 168)
+            try checkPictures(job.file, seconds: 7)
         }
     }
 
@@ -864,7 +868,7 @@ final class ConvertTests: XCTestCase {
         let film = try Data(contentsOf: try await both(seconds: 8, chapters: [(4, 8, false), (0, 2, true)]).mkv), server = try FakeServer { _ in .data(film) }
         let job = try job(server.url.appending(path: "stream.mkv"), "chapters.ts", seconds: 8), end = await convert(job, usesHardware: false)
         XCTAssertEqual(end, .finished)
-        XCTAssertEqual(try pictures(job.file).count, 192)
+        try checkPictures(job.file, seconds: 8)
     }
 
     /// A reply that always breaks off in the same place close to the end looked like the end of the film as well. Shorter ones may work.
@@ -882,7 +886,7 @@ final class ConvertTests: XCTestCase {
                 end = await convert(job, usesHardware: false)
             }
             XCTAssertEqual(end, .finished, "\(partsWork), \(seconds)")
-            XCTAssertEqual(try pictures(job.file).count, 480)
+            try checkPictures(job.file, seconds: 20)
         }
     }
 
@@ -935,8 +939,7 @@ final class ConvertTests: XCTestCase {
         let end = await convert(whole, usesHardware: false) { places.append($0) }
         XCTAssertEqual(end, .finished)
         XCTAssertTrue(zip(places, places.dropFirst()).allSatisfy { $0 <= $1 }, "nothing is made again")
-        let made = try pictures(whole.file)
-        XCTAssertEqual(made.count, 288)
+        try checkPictures(whole.file, seconds: 12)
         // One that broke off begins again.
         for usesHardware in [true, false] {
             let job = try job(url, "\(usesHardware).ts", seconds: 12), all = try Data(contentsOf: whole.file)
@@ -946,9 +949,7 @@ final class ConvertTests: XCTestCase {
             XCTAssertEqual(end, .finished, "\(usesHardware)")
             XCTAssertGreaterThan(try XCTUnwrap(starts.first), 2)
             XCTAssertTrue(starts.contains(0))
-            let again = try pictures(job.file)
-            XCTAssertEqual(again.count, 288, "\(usesHardware)")
-            XCTAssertEqual(zip(again, made).map { abs($0 - $1) }.max() ?? 1, 0, accuracy: 0.002)
+            try checkPictures(job.file, seconds: 12)
         }
         // It always goes away shortly before the end.
         isBroken.isSet = true
@@ -959,7 +960,7 @@ final class ConvertTests: XCTestCase {
         XCTAssertEqual(first, .brokeOff("The connection broke."))
         let last = await convert(unmeasured, usesHardware: false)
         XCTAssertEqual(last, .finished)
-        XCTAssertEqual(try pictures(unmeasured.file).count, 288)
+        try checkPictures(unmeasured.file, seconds: 12)
     }
 
     /// Everything a film is made from comes in order and once, and one that breaks off is no film.
@@ -1162,7 +1163,7 @@ final class ConvertTests: XCTestCase {
         if ContinuousClock.now - asked < .seconds(2) { XCTAssertTrue(isQuiet, "once more") }
         let end = await run.value
         XCTAssertEqual(end, .finished)
-        XCTAssertEqual(try pictures(job.file).count, 72)
+        try checkPictures(job.file, seconds: 3)
     }
 
     /// The system can take the decoder away, or the connection breaks in the middle of a picture. Only one that can't be read twice is damaged, and without the hardware the rest takes much longer.
@@ -1314,7 +1315,7 @@ final class ConvertTests: XCTestCase {
         XCTAssertGreaterThan(try Data(contentsOf: url, options: .alwaysMapped).count, 72 << 20)
         let job = try job(url, "big.ts", seconds: 5), end = await convert(job, usesHardware: false)
         XCTAssertEqual(end, .finished)
-        XCTAssertEqual(try pictures(job.file).count, 120)
+        try checkPictures(job.file, seconds: 5)
         XCTAssertEqual(try XCTUnwrap(firstSound(job.file)), 4, accuracy: 0.1)
         XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), 5, accuracy: 0.1)
     }
@@ -1327,8 +1328,8 @@ final class ConvertTests: XCTestCase {
             let url = try await both(seconds: 12) { parts in parts.removeAll { !$0.isPicture && Double($0.time) >= last * Double(FilmPart.second) } }.mkv
             let whole = try job(url, "whole.ts", seconds: 12), end = await convert(whole, usesHardware: false)
             XCTAssertEqual(end, .finished)
-            let made = try Data(contentsOf: whole.file), times = try pictures(whole.file)
-            XCTAssertEqual(times.count, 288)
+            let made = try Data(contentsOf: whole.file)
+            try checkPictures(whole.file, seconds: 12)
             // It broke off a second before the end.
             let video = TransportFile.tracks(in: made).video, limit = 11 + TransportFile.offset
             let place = try XCTUnwrap((0 ..< made.count / TransportFile.size).first { place in TransportFile.Packet(made, place).map { $0.track == video && $0.time ?? 0 > limit } == true })
@@ -1340,9 +1341,7 @@ final class ConvertTests: XCTestCase {
                 XCTAssertEqual(end, .finished, "\(last), \(usesHardware)")
                 // At eight seconds there would be a moment of it left, or none.
                 XCTAssertEqual(try XCTUnwrap(starts.first), 4, accuracy: 0.1)
-                let again = try pictures(job.file)
-                XCTAssertEqual(again.count, times.count)
-                XCTAssertEqual(zip(again, times).map { abs($0 - $1) }.max() ?? 1, 0, accuracy: 0.002)
+                try checkPictures(job.file, seconds: 12)
                 XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), try XCTUnwrap(TransportFile.ends(whole.file).audio), accuracy: 0.1)
             }
         }
