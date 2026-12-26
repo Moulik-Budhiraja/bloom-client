@@ -1,13 +1,13 @@
 import type { JSX } from 'preact'
-import { useRef } from 'preact/hooks'
+import { useEffect, useRef } from 'preact/hooks'
 import { isAudio, isChannel, isPhoto, subtitle as subtitleOf, title as titleOf } from '../api/item'
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
 import { actionsFor, isPlayed, open, play, playAll, playFrom, progressOf, selection, selectionActions, showPhoto, toggleSelection, type Action } from '../state/app'
 import type { PagedItems } from '../state/paged'
-import { prefetch } from '../state/requests'
 import { settings } from '../state/preferences'
 import { hashOf as addressOf, routeOf } from '../state/router'
+import { ahead, follow } from './ahead'
 import { artOf, hashOf, pixels, RATIOS, shapeOf, type Shape } from './art'
 import { Icon } from './icons'
 import { closeMenu, openAt, partOf } from './menu'
@@ -41,6 +41,9 @@ export interface CardProps {
   isDim?: boolean
 }
 
+/** Whether there's a name under the picture. */
+export const showsWords = (card: CardProps) => card.isNamed || settings.value.showsNames || (card.shape ?? shapeOf(card.item)) !== 'poster' || card.overview != null
+
 export const ProgressLine = ({ value }: { value: number }) => <span class="progress" role="img" aria-label={`${Math.round(value * 100)} percent watched`}><i style={{ width: `${Math.min(100, Math.max(0, value * 100))}%` }} /></span>
 
 /** Opens the menu of an item with the right button, or by holding a finger on it. The click that ends a hold doesn't count. */
@@ -59,6 +62,14 @@ export function useItemMenu(open: (x: number, y: number) => void, isOn = true) {
   }
 }
 
+/** Tells what someone is about to open or play. */
+export const reaching = (item: Item, plays = false) => ({
+  onPointerEnter: (event: PointerEvent) => { if (event.pointerType === 'mouse') ahead.point(item) },
+  onPointerLeave: (event: PointerEvent) => { if (event.pointerType === 'mouse') ahead.leave(item) },
+  onPointerDown: (event: PointerEvent) => { if (event.button === 0) ahead.press(item, plays) },
+  onPointerCancel: () => ahead.release(),
+})
+
 export function openItemMenu(item: Item, x: number, y: number, { plays, extra, canSelect = true }: { plays?: boolean; extra?: Action[]; canSelect?: boolean } = {}) {
   const chosen = selection.peek()
   if (chosen.length > 1 && chosen.some((one) => one.Id === item.Id)) return openAt(x, y, [partOf(selectionActions.peek())], `${chosen.length} items`)
@@ -72,10 +83,13 @@ export function Card(card: CardProps) {
   const isSeason = item.Type === 'Season' && !!item.SeriesName
   const name = card.title ?? (isSeason ? item.SeriesName! : titleOf(item)), second = card.subtitle ?? (isSeason ? titleOf(item) : subtitleOf(item))
   const isChosen = selection.value.some((one) => one.Id === item.Id), isSelecting = hasMenu && selection.value.length > 0
-  const showsName = card.isNamed || look.showsNames || shape !== 'poster' || card.overview != null
+  const showsName = showsWords(card)
   const isMusic = isAudio(item) || item.MediaType === 'Audio', isWatched = look.showsWatchedMarks && isPlayed(item) && !isMusic && item.Type !== 'MusicAlbum' && item.Type !== 'MusicArtist'
   const progress = isMusic ? null : progressOf(item)
   const { swallow, ...holds } = useItemMenu((x, y) => openItemMenu(item, x, y, { plays: card.plays && !card.isCurrent, extra: card.extra }), hasMenu)
+
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => follow(box.current!, item), [item])
 
   const tap = (isPicture: boolean) => (event: JSX.TargetedMouseEvent<HTMLElement>) => {
     // Links open in a new tab the way they do everywhere.
@@ -108,7 +122,7 @@ export function Card(card: CardProps) {
   )
   const label = card.plays ? `Play ${name}` : name
   return (
-    <div class={`card ${card.isDim ? 'dim' : ''}`} style={card.width ? { width: card.width } : undefined} {...holds} onPointerEnter={() => prefetch(item)}>
+    <div class={`card ${card.isDim ? 'dim' : ''}`} ref={box} style={card.width ? { width: card.width } : undefined} {...holds} {...reaching(item, !!card.plays)}>
       {href && !(card.plays || card.action)
         ? <a class="face" href={href} aria-label={label} draggable={false} onClick={tap(true)}>{picture}</a>
         : <button class="face" type="button" aria-label={label} aria-pressed={isSelecting ? isChosen : undefined} onClick={tap(true)}>{picture}</button>}

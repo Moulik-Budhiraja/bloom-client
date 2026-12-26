@@ -7,10 +7,10 @@ import { open, play, playAll, type Action } from '../state/app'
 import { canHover } from '../state/device'
 import { revision, useIsActive, useLoaded, usePageTitle } from '../state/pages'
 import * as remembered from '../state/remembered'
-import { prefetch, suggestionsRequest, titlesRequest } from '../state/requests'
+import { suggestionsRequest, titlesRequest } from '../state/requests'
 import { memoryOf, remember, topRequests } from '../state/router'
 import { artOf, pixels, poster, shapeOf } from '../ui/art'
-import { openItemMenu, useItemMenu } from '../ui/card'
+import { openItemMenu, reaching, useItemMenu } from '../ui/card'
 import { Icon } from '../ui/icons'
 import { openAt } from '../ui/menu'
 import { cardWidth, metrics } from '../ui/metrics'
@@ -148,7 +148,7 @@ function RecentLine({ entry, item, onSearch }: { entry: remembered.Recent; item?
     setTimeout(() => remembered.opened(item), 600)
   }
   return (
-    <div class="recent-line" {...holds} onPointerEnter={() => item && prefetch(item)}>
+    <div class="recent-line" {...holds} {...(item ? reaching(item, item.Type === 'Episode') : {})}>
       <button type="button" onClick={press}>
         <span class={`recent-art ${isRound ? 'round' : isPoster ? 'upright' : ''}`}>{item ? <Cover item={item} art={owner && (isPoster ? poster(item, owner, pixels(50)) : artOf(item, shape!, owner, pixels(50)))} fit={isChannel(item) ? 'contain' : 'cover'} position={isRound ? 'top' : undefined} /> : <Icon name="search" size={23} />}</span>
         <span class="words"><b>{name}</b>{second && <span>{second}</span>}</span>

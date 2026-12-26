@@ -1,6 +1,6 @@
 // The window: pages that lie over one another, the bar over them, and what lies over everything.
-import { useComputed, useSignalEffect } from '@preact/signals'
-import { useMemo, useRef, useState } from 'preact/hooks'
+import { untracked, useComputed, useSignalEffect } from '@preact/signals'
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { HomePage } from './pages/home'
 import { FavoritesPage } from './pages/favorites'
 import { GenrePage, LibraryPage } from './pages/library'
@@ -11,10 +11,11 @@ import { PasscodePage, SignInPage } from './pages/signin'
 import { TitlePage } from './pages/title'
 import { playback } from './player/playback'
 import { client, current, expired, locked } from './state/accounts'
-import { book, isCovered, photo, trailer } from './state/app'
-import { PageContext } from './state/pages'
+import { book, isCovered, photo, trailer, visibleLibraries } from './state/app'
+import { PageContext, returns, revision } from './state/pages'
 import { page, pages, pageTitle, type Page } from './state/router'
 import { title } from './api/item'
+import { ahead, lookAgain } from './ui/ahead'
 import { TabBar, TopBar, useFooter } from './ui/bar'
 import { fetchLater, later } from './ui/later'
 import { closeMenu, MenuLayer } from './ui/menu'
@@ -23,6 +24,8 @@ import { NoticeLine } from './ui/notice'
 import { usePresence } from './ui/pieces'
 import { KeyContext } from './ui/scroll'
 
+// The first of these is the likeliest to be needed.
+const PlayerView = later(() => import('./player/view').then((one) => one.PlayerView))
 const SettingsPage = later(() => import('./pages/settings').then((one) => one.SettingsPage), true)
 const LiveTVPage = later<{ id: string }>(() => import('./pages/livetv').then((one) => one.LiveTVPage), true)
 const AlbumPage = later<{ id: string }>(() => import('./pages/album').then((one) => one.AlbumPage), true)
@@ -32,7 +35,6 @@ const PlayingBar = later(() => import('./ui/playing-bar').then((one) => one.Play
 const PhotoViewer = later(() => import('./viewers/photo').then((one) => one.PhotoViewer))
 const BookViewer = later(() => import('./viewers/book').then((one) => one.BookViewer))
 const TrailerViewer = later(() => import('./viewers/trailer').then((one) => one.TrailerViewer))
-const PlayerView = later(() => import('./player/view').then((one) => one.PlayerView))
 
 function Contents({ page: { route } }: { page: Page }) {
   switch (route.page) {
@@ -88,6 +90,21 @@ function Player() {
   return isThere ? <div class={isOn ? '' : 'player leaving'}>{isOn && <PlayerView />}</div> : null
 }
 
+/** Has what might be opened next ready, unless a video needs the connection for itself. */
+function useAhead() {
+  useSignalEffect(() => { client.value; ahead.reset() })
+  useSignalEffect(() => { ahead.rest(playback.isActive.value && !playback.isAudio.value || playback.showsPlayer.value) })
+  useSignalEffect(() => { revision.value; untracked(() => ahead.again()) })
+  useSignalEffect(() => { if (returns.value) untracked(lookAgain) })
+  useSignalEffect(() => { if (visibleLibraries.value.length) untracked(() => ahead.places()) })
+  useEffect(() => {
+    let timer = 0
+    const look = () => { clearTimeout(timer); if (document.hidden) timer = window.setTimeout(() => ahead.away(true), 15_000); else ahead.away(false) }
+    document.addEventListener('visibilitychange', look)
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', look) }
+  }, [])
+}
+
 export function App() {
   useFooter()
   useSignalEffect(() => {
@@ -95,7 +112,8 @@ export function App() {
     document.title = name ? `${name} · Bloom` : 'Bloom'
   })
   useSignalEffect(() => { if (isCovered.value || !client.value) closeMenu() })
-  useSignalEffect(() => { if (!client.value) return; const timer = setTimeout(fetchLater, 6000); return () => clearTimeout(timer) })
+  useAhead()
+  useSignalEffect(() => { if (!client.value) return; const timer = setTimeout(fetchLater, 1500); return () => clearTimeout(timer) })
   if (!client.value) return <>{locked.value ? <PasscodePage key={locked.value.userId} /> : <SignInPage key={expired.value?.userId} />}<NoticeLine /><MenuLayer /></>
   return (
     <div class="fill" key={current.value?.userId}>
