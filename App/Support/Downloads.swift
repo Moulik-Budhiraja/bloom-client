@@ -91,7 +91,7 @@ final class Downloads {
     @ObservationIgnored private var reached: [String: Double] = [:]
     /// Goes up whenever one of them gets further than it ever was.
     @ObservationIgnored private(set) var steps = 0
-    /// The ones the video hardware gives up on although nobody took it away, so mpv makes them.
+    /// The ones the video hardware gives up on although nobody took it away, and the ones that are too damaged for it, so mpv makes them.
     @ObservationIgnored private var withoutHardware = Set<String>()
     /// The ones that couldn't be made while the app was away. The others don't wait for them, and they're tried again on the screen.
     @ObservationIgnored private var aside = Set<String>()
@@ -518,6 +518,7 @@ final class Downloads {
                 if !all.contains(where: { $0.fileName == entry.fileName }) { try? FileManager.default.removeItem(at: job.file) }
                 return startNext()
             }
+            if converter.isDamaged { withoutHardware.insert(entry.id) }
             switch end {
             case .finished: converted(entry.id, job.file)
             case .stopped: startNext()

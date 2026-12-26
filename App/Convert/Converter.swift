@@ -29,6 +29,8 @@ final class Converter {
     private var isStopped = false, isHeld = false
     /// The video hardware makes them many times faster. mpv takes over for what it can't read.
     private var usesHardware = true
+    /// Whether it's because of damaged pictures. Asked to go on with this film later, the hardware would leave out just as many again.
+    private(set) var isDamaged = false
 
     init(usesHardware: Bool = true) { self.usesHardware = usesHardware }
 
@@ -129,6 +131,7 @@ final class Converter {
             return .brokeOff("The connection broke.")
         } catch {
             NSLog("Bloom: mpv goes on with converting: %@", "\(error)")
+            isDamaged = error as? FilmError == .damaged
             return nil
         }
     }

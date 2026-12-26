@@ -161,7 +161,10 @@ final class ConvertTests: XCTestCase {
 
     /// Pictures that keep changing, with a tone, as an MP4.
     private func video(seconds: Int, rate: Int32 = 24, isIndexFirst: Bool = false) async throws -> Data {
-        let url = folder.appending(path: "original.mp4"), writer = try AVAssetWriter(url: url, fileType: .mp4)
+        let url = folder.appending(path: "original.mp4")
+        // It doesn't write over the one before.
+        try? FileManager.default.removeItem(at: url)
+        let writer = try AVAssetWriter(url: url, fileType: .mp4)
         let picture = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 1280, AVVideoHeightKey: 720])
         let pixels = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: picture, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720])
         let sound = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64000])
@@ -406,11 +409,12 @@ final class ConvertTests: XCTestCase {
     }
 
     /// The same film as MP4 and as MKV, in the tests' folder.
-    private func both(seconds: Int, later: Int64 = 0, without early: Int64 = 0, soundFirst: Bool = false) async throws -> (mp4: URL, mkv: URL) {
+    private func both(seconds: Int, later: Int64 = 0, without early: Int64 = 0, soundFirst: Bool = false, change: (inout [FilmPart]) -> Void = { _ in }) async throws -> (mp4: URL, mkv: URL) {
         _ = try await video(seconds: seconds)
         let url = folder.appending(path: "original.mp4"), other = folder.appending(path: "original.mkv"), film = try Film.open(FilmSource(url), sound: 1)
         var parts: [FilmPart] = []
         while var part = try film.next() { part.time += later; parts.append(part) }
+        change(&parts)
         try Matroska.write(parts.filter { $0.isPicture && $0.time >= early }, format: film.format, sound: parts.filter { !$0.isPicture }, head: XCTUnwrap(film.soundHead), soundFirst: soundFirst, to: other)
         return (url, other)
     }
@@ -492,6 +496,34 @@ final class ConvertTests: XCTestCase {
         XCTAssertEqual(end, .finished)
         XCTAssertGreaterThan(try XCTUnwrap(TransportFile.ends(job.file).video), 38)
         XCTAssertGreaterThan(try pictures(job.file).count, 800)
+    }
+
+    /// Never many damaged pictures in a row, so the video hardware left them all out and nobody knew. mpv gets something out of each one.
+    func testAFilmWithManyDamagedPlacesIsForMPV() async throws {
+        try needsAnEncoder()
+        /// One in so many pictures says that it's longer than it is.
+        func job(_ name: String, oneIn count: Int) async throws -> Converter.Job {
+            let film = try await both(seconds: 40) { parts in
+                for (number, place) in parts.indices.filter({ parts[$0].isPicture }).enumerated() where number % count == count / 2 && !parts[place].isKey { parts[place].data = Data([0x7F, 0xFF, 0xFF, 0xFF]) + parts[place].data.dropFirst(4) }
+            }
+            return try self.job(film.mkv, name, seconds: 40)
+        }
+        let few = try await job("few.ts", oneIn: 200)
+        try await useHardware(few)
+        let missing = try 960 - pictures(few.file).count
+        XCTAssertGreaterThan(missing, 0)
+        XCTAssertLessThan(missing, 48)
+        let many = try await job("many.ts", oneIn: 12)
+        do {
+            try await FilmConverter(many, from: 0, adding: nil).run()
+            XCTFail("\(try 960 - pictures(many.file).count) pictures are missing")
+        } catch FilmError.damaged {}
+        // From the start again, so that it's as many for the converter too.
+        try FileManager.default.removeItem(at: many.file)
+        let converter = Converter(), end = await converter.run(many) { _ in }
+        XCTAssertEqual(end, .finished)
+        XCTAssertTrue(converter.isDamaged, "or the hardware would begin anew each time it goes on")
+        XCTAssertGreaterThan(try XCTUnwrap(TransportFile.ends(many.file).video), 38)
     }
 
     /// A film that was cut from a longer one can keep its times. mpv counts from its start, and what one of the two began the other goes on with.
