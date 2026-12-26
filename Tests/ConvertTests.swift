@@ -581,6 +581,24 @@ final class ConvertTests: XCTestCase {
         XCTAssertEqual(try pictures(job.file).count, 144)
     }
 
+    /// Waits for as long as the film gets any further, because where the project is checked there's no video hardware and it can take minutes. One that stands still is a fault.
+    private func inTime(_ downloads: Downloads, _ condition: () -> Bool) async -> Bool {
+        let start = Date()
+        var share = downloads.progress(for: "film"), moved = start
+        while !condition() {
+            let now = downloads.progress(for: "film")
+            if now != share { (share, moved) = (now, .now) }
+            guard Date().timeIntervalSince(moved) < 120, Date().timeIntervalSince(start) < 900 else { return false }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return true
+    }
+
+    /// Tells one that's too slow from one that stands still or began again.
+    private func standing(_ downloads: Downloads, _ server: FakeServer) -> String {
+        "\(downloads.entries.first?.failed ?? "No problem"), \(Int((downloads.progress(for: "film") ?? 0) * 100))% done, asked for \(server.requests(to: "/Videos/film/stream.mp4").count) times, waits for \(downloads.pauses)"
+    }
+
     /// The film ends in the middle because the server is gone, and what's there stays.
     func testALostConnectionLosesNothing() async throws {
         try needsAnEncoder()
@@ -594,10 +612,10 @@ final class ConvertTests: XCTestCase {
         downloads.waits = [0.1, 0.1]
         downloads.isAway = true
         downloads.add([Item(id: "film", type: "Movie")], size: .sd, client: client(broken))
-        let hasAsked = await eventually(within: 30) { broken.requests(to: "/Videos/film/stream.mp4").count > 2 }
-        XCTAssertTrue(hasAsked)
-        let hasBegun = await eventually(within: 30) { downloads.conversions?.share ?? 0 > 0 }
-        XCTAssertTrue(hasBegun)
+        let hasAsked = await inTime(downloads) { broken.requests(to: "/Videos/film/stream.mp4").count > 2 }
+        XCTAssertTrue(hasAsked, standing(downloads, broken))
+        let hasBegun = await inTime(downloads) { downloads.conversions?.share ?? 0 > 0 }
+        XCTAssertTrue(hasBegun, standing(downloads, broken))
         isGone.isSet = true
         try await Task.sleep(for: .seconds(1))
         XCTAssertNil(downloads.entries.first?.failed, "nobody looks, so it goes on trying")
@@ -606,8 +624,8 @@ final class ConvertTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(downloads.conversions).share, 1)
         // Home again, or the server is back at another address.
         downloads.connect(client(server))
-        let isDone = await eventually(within: 60) { downloads.file(for: "film") != nil }
-        XCTAssertTrue(isDone, downloads.entries.first?.failed ?? "")
+        let isDone = await inTime(downloads) { downloads.file(for: "film") != nil }
+        XCTAssertTrue(isDone, standing(downloads, server))
         XCTAssertEqual(try pictures(XCTUnwrap(downloads.file(for: "film"))).count, 960)
         XCTAssertEqual(downloads.conversions?.hasFailed, false)
     }
@@ -641,9 +659,8 @@ final class ConvertTests: XCTestCase {
         let server = try server(try await video(seconds: 40), seconds: 40), downloads = Downloads(folder: folder.appending(path: "downloads"))
         downloads.account = "one"
         downloads.add([Item(id: "film", type: "Movie")], size: .sd, client: client(server))
-        // Seconds on a quiet machine, and more than 90 of them when the one that runs the checks is busy.
-        let isDone = await eventually(within: 300) { downloads.file(for: "film") != nil }
-        XCTAssertTrue(isDone, downloads.entries.first?.failed ?? "")
+        let isDone = await inTime(downloads) { downloads.file(for: "film") != nil }
+        XCTAssertTrue(isDone, standing(downloads, server))
         XCTAssertGreaterThan(downloads.steps, 1, "that it gets on is what keeps the system's permission")
         let file = try XCTUnwrap(downloads.file(for: "film"))
         let entry = try XCTUnwrap(downloads.entry(for: "film"))
@@ -702,8 +719,8 @@ final class ConvertTests: XCTestCase {
         let server = try server(try await video(seconds: 12), seconds: 12, claims: 60), downloads = Downloads(folder: folder.appending(path: "downloads"))
         downloads.account = "one"
         downloads.add([Item(id: "film", type: "Movie")], size: .sd, client: client(server))
-        let isDone = await eventually(within: 300) { downloads.file(for: "film") != nil }
-        XCTAssertTrue(isDone, downloads.entries.first?.failed ?? "")
+        let isDone = await inTime(downloads) { downloads.file(for: "film") != nil }
+        XCTAssertTrue(isDone, standing(downloads, server))
         XCTAssertEqual(try pictures(try XCTUnwrap(downloads.file(for: "film"))).count, 288)
     }
 
