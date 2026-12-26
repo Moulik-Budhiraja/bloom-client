@@ -644,25 +644,38 @@ import XCTest
     /// Films from A to Z with a server of their own, which counts letters as Jellyfin does.
     private final class Films: @unchecked Sendable {
         private let lock = NSLock()
-        private var names: [String], refused: String?
-        init(_ count: Int) {
-            let letters = Array("abcdefghijklmnopqrstuvwxyz")
-            names = (0 ..< count).map { number in "\(letters[number * 26 / count]) film " + String(format: "%05d", number) }
+        private var films: [Item], refused: String?
+        init(_ names: [String]) {
+            films = names.enumerated().map { index, name in
+                var film = Item(id: String(index), name: name, type: "Movie")
+                film.imageTags = ["Primary": String(index)]
+                return film
+            }
         }
-        func remove(at place: Int) { _ = lock.withLock { names.remove(at: place) } }
-        func rename(at place: Int) { lock.withLock { names[place] += " again" } }
+        convenience init(_ count: Int) {
+            let letters = Array("abcdefghijklmnopqrstuvwxyz")
+            self.init((0 ..< count).map { number in "\(letters[number * 26 / count]) film " + String(format: "%05d", number) })
+        }
+        func remove(at place: Int) { _ = lock.withLock { films.remove(at: place) } }
+        func edit(at place: Int, _ change: (inout Item) -> Void) { lock.withLock { change(&films[place]) } }
         /// A letter that isn't counted.
         func refuse(_ letter: String?) { lock.withLock { refused = letter } }
 
         func answer(_ request: FakeServer.Request) -> FakeServer.Reply {
-            var names = lock.withLock { self.names }
-            if let ids = request.query["ids"]?.components(separatedBy: ",") { names = names.filter(ids.contains) } else if request.query["parentId"] != "films" { names = [] }
             guard request.path == "/Items" else { return .json(#"{"Items":[],"TotalRecordCount":0}"#) }
-            if request.query["sortBy"] == "Random" { names.shuffle() }
-            if let letter = request.query["nameLessThan"], letter == lock.withLock({ refused }) { return .status(500) }
-            if let letter = request.query["nameLessThan"] { return .json(#"{"Items":[],"TotalRecordCount":\#(names.filter { $0 < letter.lowercased() }.count)}"#) }
-            let items = names.dropFirst(Int(request.query["startIndex"] ?? "") ?? 0).prefix(Int(request.query["limit"] ?? "") ?? 100)
-            return .json(#"{"Items":[\#(items.map { #"{"Id":"\#($0)","Name":"\#($0)","Type":"Movie","ImageTags":{"Primary":"\#($0.suffix(5))"}}"# }.joined(separator: ","))],"TotalRecordCount":\#(names.count)}"#)
+            let (all, refused) = lock.withLock { (self.films, self.refused) }
+            var films = all
+            if let ids = request.query["ids"]?.components(separatedBy: ",") { films = films.filter { ids.contains($0.id) } } else if request.query["parentId"] != "films" { films = [] }
+            if request.query["sortBy"] == "Random" { films.shuffle() }
+            if let letter = request.query["nameLessThan"] {
+                if letter == refused { return .status(500) }
+                let count = films.prefix { ($0.sortName ?? $0.name ?? "") < letter.lowercased() }.count
+                return .json(#"{"Items":[],"TotalRecordCount":\#(count)}"#)
+            }
+            let items = films.dropFirst(Int(request.query["startIndex"] ?? "") ?? 0).prefix(Int(request.query["limit"] ?? "") ?? 100)
+            let result = ItemsResult(items: Array(items), totalRecordCount: films.count)
+            guard let data = try? encodeJSON(result) else { return .status(500) }
+            return .json(String(decoding: data, as: UTF8.self))
         }
     }
 
@@ -741,6 +754,11 @@ import XCTest
         /// Where the pages began that were asked for, and how often letters were counted.
         var pages: [Int] { asked.filter { $0["nameLessThan"] == nil }.compactMap { $0["startIndex"].flatMap { Int($0) } } }
         var letters: Int { asked.filter { $0["nameLessThan"] != nil }.count }
+        @MainActor var first: ItemsResult? { PageStore.shared.value(key(.usual(for: Self.library))) }
+        @MainActor var offsets: [String: Int]? {
+            let saved: [(letter: String, index: Int)]? = PageStore.shared.value("letters/" + key(.usual(for: Self.library)))
+            return saved.map { Dictionary(uniqueKeysWithValues: $0.map { ($0.letter, $0.index) }) }
+        }
         /// How often titles were asked for by their IDs.
         var again: Int { server.requests.filter { $0.query["ids"] != nil }.count }
     }
@@ -764,7 +782,7 @@ import XCTest
         XCTAssertEqual(rig.letters, 26, "letters were counted for a list that's the same")
         // One of them is gone, and another one is new.
         films.remove(at: 550)
-        films.rename(at: 250)
+        films.edit(at: 250) { $0.id = "replacement" }
         rig.model.libraryChanged()
         _ = await eventually { rig.letters == 52 }
         XCTAssertEqual(Array(rig.pages.dropFirst(before)), [0, 500, 0, 500])
@@ -774,6 +792,83 @@ import XCTest
         XCTAssertEqual(rig.pages.last, 200)
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(rig.pages.count, before + 5)
+        XCTAssertEqual(rig.letters, 52)
+    }
+
+    private var titles: [String] { ["a only", "b first", "c", "d", "e", "f"] + (100 ..< 175).map { "g \($0)" } }
+
+    func testARenameCanRemoveALetterWithoutMovingAFilm() async throws {
+        let films = Films(titles), rig = try Rig(FakeServer { films.answer($0) }, "rename")
+        defer { rig.close() }
+        rig.open()
+        _ = await eventually { rig.offsets?["B"] == 1 }
+        let before = try XCTUnwrap(rig.first)
+        XCTAssertEqual(rig.offsets?["A"], 0)
+        XCTAssertEqual(before.items.count, titles.count)
+        films.edit(at: 0) { $0.name = "b earlier" }
+        rig.model.libraryChanged()
+        _ = await eventually(within: 5) { rig.offsets?["B"] == 0 }
+        XCTAssertEqual(rig.first?.items.first?.name, "b earlier")
+        XCTAssertEqual(rig.first?.items.map(\.id), before.items.map(\.id))
+        XCTAssertEqual(rig.first?.totalRecordCount, before.totalRecordCount)
+        XCTAssertEqual(rig.offsets, ["B": 0, "C": 2, "D": 3, "E": 4, "F": 5, "G": 6])
+        XCTAssertEqual(rig.letters, 52)
+    }
+
+    func testChangingOnlyTheSortNameMovesALetter() async throws {
+        let films = Films(titles), rig = try Rig(FakeServer { films.answer($0) }, "sort-name")
+        defer { rig.close() }
+        rig.open()
+        _ = await eventually { rig.offsets?["B"] == 1 }
+        let before = try XCTUnwrap(rig.first)
+        films.edit(at: 0) { $0.sortName = "b earlier" }
+        rig.model.libraryChanged()
+        _ = await eventually(within: 5) { rig.offsets?["B"] == 0 }
+        XCTAssertEqual(rig.first?.items.map(\.name), before.items.map(\.name))
+        XCTAssertEqual(rig.first?.items.map(\.id), before.items.map(\.id))
+        XCTAssertEqual(rig.first?.items.first?.sortName, "b earlier")
+        XCTAssertNil(rig.offsets?["A"])
+        XCTAssertEqual(rig.offsets?["B"], 0)
+        XCTAssertEqual(rig.letters, 52)
+    }
+
+    func testARenameOnAnUnseenPageSurvivesAWatchedUpdate() async throws {
+        let films = Films((1000 ..< 3100).map { "b \($0)" } + ["y only", "z last"])
+        let rig = try Rig(FakeServer { films.answer($0) }, "unseen")
+        defer { rig.close() }
+        rig.open()
+        _ = await eventually { rig.offsets?["Z"] == 2101 }
+        let before = try XCTUnwrap(rig.first)
+        XCTAssertEqual(rig.offsets?["Y"], 2100)
+        films.edit(at: 2100) { $0.name = "z first" }
+        rig.model.handle(.init(type: "LibraryChanged", data: Data()))
+        rig.model.libraryChanged()
+        _ = await eventually(within: 5) { rig.offsets?["Z"] == 2100 }
+        XCTAssertEqual(rig.first?.items, before.items)
+        XCTAssertEqual(rig.first?.totalRecordCount, 2102)
+        XCTAssertEqual(rig.offsets, ["B": 0, "Z": 2100])
+        XCTAssertEqual(rig.letters, 52)
+        films.edit(at: 0) { $0.userData = UserData(played: true) }
+        rig.model.handle(.init(type: "UserDataChanged", data: Data(#"{"UserDataList":[{"ItemId":"0","Played":true}]}"#.utf8)))
+        _ = await eventually { rig.first?.items.first?.userData?.played == true }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(rig.first?.items.first?.userData?.played, true)
+        XCTAssertEqual(rig.pages, [0, 0, 0])
+        XCTAssertEqual(rig.letters, 52)
+    }
+
+    func testAnOldPageCanInvalidateFreshLetterCounts() async throws {
+        let films = Films(titles), rig = try Rig(FakeServer { films.answer($0) }, "old-page")
+        defer { rig.close() }
+        rig.open()
+        _ = await eventually { rig.offsets?["B"] == 1 }
+        let before = try XCTUnwrap(rig.first)
+        PageStore.shared.set(before, rig.key(.usual(for: Rig.library)), date: .now.addingTimeInterval(-90))
+        films.edit(at: 0) { $0.name = "b earlier" }
+        rig.open()
+        _ = await eventually(within: 5) { rig.offsets?["B"] == 0 }
+        XCTAssertEqual(rig.first?.items.first?.name, "b earlier")
+        XCTAssertEqual(rig.offsets?["B"], 0)
         XCTAssertEqual(rig.letters, 52)
     }
 

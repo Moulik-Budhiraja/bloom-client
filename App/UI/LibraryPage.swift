@@ -8,7 +8,7 @@ final class PagedItems {
     private(set) var failure: String?
     /// The list that's about, which doesn't have to be the one that's shown.
     private(set) var failed: String?
-    /// Goes up when titles of the list that's shown have come, gone or changed places.
+    /// Goes up when titles have come, gone, moved or changed names.
     private(set) var moves = 0
     @ObservationIgnored private var fetch: ((Int, Int) async throws -> ItemsResult)?
     @ObservationIgnored private var again: (([String]) async throws -> [Item])?
@@ -58,7 +58,10 @@ final class PagedItems {
                     guard current == generation, !Task.isCancelled else { return }
                     found[page] = next
                 }
+                // The first page ages out sooner than its letters. Keep the old counts only as a fallback.
+                let before = moves
                 put(found, total)
+                if moves != before { PageStore.shared.expire("letters/" + key) }
             }
             failure = nil
             PageStore.shared.set(first, key)
@@ -133,6 +136,11 @@ final class PagedItems {
     /// The same titles where they were, with what's new about them.
     private func take(_ new: [(place: Int, item: Item)]) {
         let changed = new.filter { $0.item != items[$0.place] }
+        // Jellyfin can file a film under another letter without changing its ID or position.
+        if again == nil, changed.contains(where: { place, item in
+            let previous = items[place]
+            return previous?.name != item.name || previous?.sortName != item.sortName
+        }) { moves += 1 }
         withAnimation(Motion.arrive) { for (place, item) in changed { items[place] = item } }
     }
 
@@ -321,7 +329,7 @@ struct LibraryPage: View {
     @State private var tab = MusicTab.albums
     @State private var place = GridPlace()
     @State private var letters: [(letter: String, index: Int)] = []
-    /// What the letters were counted in. They only change when something did on the server and titles have come, gone or changed places.
+    /// Which list and server changes the last complete letter counts cover.
     @State private var counted: (list: String, moves: Int, revision: Int)?
 
     private var query: LibraryQuery { LibraryQuery(library: library, options: options, fixed: fixed, isOwn: key == nil, tab: tab) }
@@ -505,7 +513,11 @@ struct LibraryPage: View {
     private func loadLetters(_ client: JellyfinClient) async {
         guard showsLetters else { (letters, counted) = ([], nil); return }
         let saved = "letters/" + query.key(client), now = (list: saved, moves: list.moves, revision: model.revision)
-        if let counted, counted.list == saved, counted.moves == now.moves || counted.revision == now.revision { return }
+        if let counted, counted.list == saved {
+            // A watched update alone needs no count. One count covers later pages of the same reload.
+            if counted.moves == now.moves, counted.revision >= model.titleRevision { return }
+            if counted.revision == now.revision, PageStore.shared.isFresh(saved, within: 600) { return self.counted = now }
+        }
         if let known: [(letter: String, index: Int)] = PageStore.shared.value(saved) {
             withAnimation(Motion.arrive) { letters = known }
             if counted?.list != saved, PageStore.shared.isFresh(saved, within: 600) { return counted = now }

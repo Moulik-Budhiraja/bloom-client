@@ -83,6 +83,8 @@ final class AppModel {
     @ObservationIgnored private var counted: [String: Bool] = [:]
     /// Goes up when the server's library or someone's progress changes, so open pages reload.
     private(set) var revision = 0 { didSet { PageStore.shared.expire() } }
+    /// The first reload that can account for the latest change to titles, even on pages we haven't fetched.
+    @ObservationIgnored private(set) var titleRevision = 0
     private(set) var isOffline = false {
         // Pages show their last copy, which looks as if nothing's wrong. Without one they say so themselves.
         didSet { if isOffline, !oldValue, !libraries.isEmpty { show("Can't reach \(accounts.current?.serverName ?? "the server").") } }
@@ -748,9 +750,12 @@ final class AppModel {
     }
 
     /// Reloads open pages soon. Changes arrive in bursts, so wait for a quiet moment.
-    /// - Parameter titles: whether something came or went, and it isn't only about what someone has watched.
+    /// - Parameter titles: whether titles may have changed, even if no one has watched them.
     func libraryChanged(titles: Bool = false) {
-        if titles { hasNewTitles = true }
+        if titles {
+            hasNewTitles = true
+            titleRevision = revision + 1
+        }
         reloadTask?.cancel()
         reloadTask = Task {
             try? await Task.sleep(for: .milliseconds(400))
