@@ -105,6 +105,13 @@ final class Loaded<Value: Codable & Equatable & Sendable> {
         withAnimation(Motion.arrive) { value = copy }
         if let key { PageStore.shared.set(copy, key, date: .distantPast) }
     }
+
+    /// What's in so far, while the rest is still being fetched. It counts as old, and isn't written to the disk.
+    func show(_ part: Value, _ animation: Animation? = Motion.arrive) {
+        guard let key else { return }
+        withAnimation(animation) { if part != value { value = part } }
+        PageStore.shared.set(part, key, date: .distantPast)
+    }
 }
 
 /// What each kind of page fetches. A page and the prefetcher ask in the same way, so that what one of them has serves the other.
