@@ -1,4 +1,5 @@
 import AVFoundation
+import MPVUI
 import Observation
 
 /// Plays through AVPlayer while an AirPlay receiver is showing the video, because mpv can't send video to one.
@@ -6,7 +7,7 @@ import Observation
 final class AirPlayEngine {
     private(set) var isActive = false
     /// Whether it's paused, or will be once what's on its way is here.
-    var isPaused: Bool { willBePaused ?? isStopped }
+    var isPaused: Bool { willBePaused ?? pausedDuringHandoff ?? isStopped }
     private var isStopped = false
     private(set) var isBuffering = false
     private(set) var position = 0.0
@@ -25,11 +26,16 @@ final class AirPlayEngine {
     @ObservationIgnored private var opening = 0
     /// Whether what's on its way will be paused. Nothing when nothing is.
     private var willBePaused: Bool?
+    /// The receiver can finish seeking before the local player has finished pausing.
+    private var pausedDuringHandoff: Bool?
+    @ObservationIgnored private var handoff: Task<Void, Never>?
+    private let waitForPause: @MainActor (MPVPlayer) async -> Void
     /// What was asked for last couldn't be opened.
     private(set) var isHalted = false
 
-    init(player: AVPlayer = AVPlayer()) {
+    init(player: AVPlayer = AVPlayer(), waitForPause: @escaping @MainActor (MPVPlayer) async -> Void = { await $0.waitForPendingUpdates() }) {
         self.player = player
+        self.waitForPause = waitForPause
         player.allowsExternalPlayback = true
         observers = [
             player.observe(\.isExternalPlaybackActive) { [weak self] _, _ in Task { @MainActor in self?.routeChanged() } },
@@ -122,7 +128,7 @@ final class AirPlayEngine {
         // Somebody may have paused it in the meantime.
         let plays = willBePaused.map { !$0 } ?? playing
         willBePaused = nil
-        if plays { play() } else { player.pause() }
+        if plays { play() } else { pause() }
         return true
     }
 
@@ -139,11 +145,34 @@ final class AirPlayEngine {
         player.pause()
     }
 
+    private func beginHandoff(from local: MPVPlayer) {
+        // Stop any muted probe. Queue the local pause now so an immediate return queues play after it.
+        player.pause()
+        local.pause()
+        pausedDuringHandoff = false
+        handoff = Task { [weak self, waitForPause] in
+            await waitForPause(local)
+            guard !Task.isCancelled, let self else { return }
+            // The notification that the route was lost can still be waiting on the main actor.
+            guard self.player.isExternalPlaybackActive else { return self.routeChanged() }
+            let ready = self.willBePaused == nil && self.pausedDuringHandoff == false
+            self.handoff = nil
+            self.pausedDuringHandoff = nil
+            if ready { self.play() } else { self.statusChanged() }
+        }
+    }
+
+    private func cancelHandoff() {
+        handoff?.cancel()
+        handoff = nil
+        pausedDuringHandoff = nil
+    }
+
     private func routeChanged() {
         guard let manager else { return }
         if player.isExternalPlaybackActive, !isActive, manager.isActive {
             let neverOpened = manager.error != nil && manager.openedID != manager.item?.id, start = manager.handOver()
-            manager.player?.pause()
+            if let local = manager.player { beginHandoff(from: local) }
             isActive = true
             position = start
             if timeObserver == nil {
@@ -166,6 +195,7 @@ final class AirPlayEngine {
             play()
         } else if !player.isExternalPlaybackActive, isActive {
             let end = position, isChanging = willBePaused != nil, paused = isPaused
+            cancelHandoff()
             isActive = false
             willBePaused = nil
             isHalted = false
@@ -202,15 +232,17 @@ final class AirPlayEngine {
 
     func play() {
         guard willBePaused == nil else { return willBePaused = false }
+        guard pausedDuringHandoff == nil else { return pausedDuringHandoff = false }
         player.play()
         // The player only says so a moment later, and until then this would count as paused.
         statusChanged()
     }
     func pause() {
         if willBePaused != nil { willBePaused = true }
+        if pausedDuringHandoff != nil { pausedDuringHandoff = true }
         player.pause()
     }
-    func setSpeed(_ speed: Double) { player.defaultRate = Float(speed); if willBePaused == nil, !isStopped { player.rate = Float(speed) } }
+    func setSpeed(_ speed: Double) { player.defaultRate = Float(speed); if willBePaused == nil, pausedDuringHandoff == nil, !isStopped { player.rate = Float(speed) } }
     func setVolume(_ volume: Double) { player.volume = Float(volume) }
     func setMuted(_ muted: Bool) { player.isMuted = muted }
 
@@ -222,6 +254,7 @@ final class AirPlayEngine {
     }
 
     func stop() {
+        cancelHandoff()
         isActive = false
         willBePaused = nil
         isHalted = false

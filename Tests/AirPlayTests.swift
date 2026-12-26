@@ -11,8 +11,26 @@ final class AirPlayTests: XCTestCase {
         nonisolated(unsafe) private var isChosen = false, isShowing = false
         nonisolated override var isExternalPlaybackActive: Bool { lock.withLock { isShowing } }
 
+        var willPlay: (() -> Void)?
+        private(set) var starts = 0
+        override func play() {
+            MainActor.assumeIsolated {
+                starts += 1
+                if isExternalPlaybackActive { willPlay?() }
+            }
+            super.play()
+        }
+
         func choose(_ on: Bool) { isChosen = on; update() }
-        override func replaceCurrentItem(with item: AVPlayerItem?) { super.replaceCurrentItem(with: item); update() }
+        /// The route can disappear before its observer gets a turn.
+        func disconnectBeforeNotification() {
+            isChosen = false
+            lock.withLock { isShowing = false }
+        }
+        override func replaceCurrentItem(with item: AVPlayerItem?) {
+            super.replaceCurrentItem(with: item)
+            MainActor.assumeIsolated { update() }
+        }
         private func update() {
             let shows = isChosen && currentItem != nil
             guard shows != isExternalPlaybackActive else { return }
@@ -29,6 +47,8 @@ final class AirPlayTests: XCTestCase {
     private final class Refused: @unchecked Sendable {
         private let lock = NSLock()
         private var held: Set<String> = [], isForReceiver = false, seconds = 0.0
+        private var release: DispatchSemaphore?
+        var gate: DispatchSemaphore? { get { lock.withLock { release } } set { lock.withLock { release = newValue } } }
         var ids: Set<String> { get { lock.withLock { held } } set { lock.withLock { held = newValue } } }
         /// Whether that's only so for a receiver.
         var onlyThere: Bool { get { lock.withLock { isForReceiver } } set { lock.withLock { isForReceiver = newValue } } }
@@ -37,6 +57,7 @@ final class AirPlayTests: XCTestCase {
 
     private var manager: PlaybackManager!
     private var receiver: Receiver!
+    private var holdPause: (() async -> Void)?
     private var server: FakeServer!
     private let refused = Refused()
 
@@ -49,6 +70,7 @@ final class AirPlayTests: XCTestCase {
                 // The player here takes any kind of file, and a receiver only some.
                 let isForReceiver = ((request.json["DeviceProfile"] as? [String: Any])?["DirectPlayProfiles"] as? [[String: Any]])?.first?["Container"] != nil
                 if refused.ids.contains(id), isForReceiver || !refused.onlyThere { return .json("{}") }
+                if let gate = refused.gate { _ = gate.wait(timeout: .now() + 10) }
                 // That's what it says when it's asked for the file of another film.
                 if let file = request.json["MediaSourceId"] as? String, file != id { return .json(#"{"MediaSources":[],"ErrorCode":"NoCompatibleStream"}"#) }
                 return .late(#"{"MediaSources":[{"Id":"\#(id)","Container":"mp4","RunTimeTicks":400000000,"SupportsDirectPlay":true,"MediaStreams":[]}],"PlaySessionId":"s"}"#, seconds: refused.wait)
@@ -63,7 +85,14 @@ final class AirPlayTests: XCTestCase {
         preferences.resumeRewind = 0
         receiver = Receiver()
         receiver.isMuted = true
-        manager = PlaybackManager(preferences: preferences, airPlay: AirPlayEngine(player: receiver))
+        let airPlay = AirPlayEngine(player: receiver) { [weak self] local in
+            await local.waitForPendingUpdates()
+            await self?.holdPause?()
+        }
+        manager = PlaybackManager(preferences: preferences, airPlay: airPlay)
+        receiver.willPlay = { [weak manager] in
+            XCTAssertTrue(manager?.player?.isPaused ?? true, "Pause local playback before starting the receiver")
+        }
         manager.use(JellyfinClient(base: server.url, token: "t", userID: "user", version: "12.4.0"))
     }
 
@@ -117,6 +146,46 @@ final class AirPlayTests: XCTestCase {
         receiver.choose(false)
         await plays("film-a", past: 25.5)
         XCTAssertLessThan(manager.position, 35)
+    }
+
+    func testReturningBeforeTheLocalPauseIsConfirmedKeepsTheReceiverQuiet() async throws {
+        var release: CheckedContinuation<Void, Never>?
+        var returned = false
+        holdPause = {
+            await withCheckedContinuation { release = $0 }
+            returned = true
+        }
+        manager.play([item("film-a")])
+        await plays("film-a")
+        await choose()
+        let waiting = await eventually { release != nil }
+        XCTAssertTrue(waiting)
+        manager.setSpeed(1.5)
+        manager.pause()
+        XCTAssertTrue(manager.isPaused)
+        manager.resume()
+        XCTAssertFalse(manager.isPaused)
+        XCTAssertEqual(receiver.rate, 0)
+        XCTAssertEqual(receiver.starts, 0)
+
+        receiver.choose(false)
+        await plays("film-a")
+        release?.resume()
+        let finished = await eventually { returned }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(receiver.starts, 0)
+        XCTAssertTrue(manager.player?.isPaused == false)
+    }
+
+    func testTheRouteCanDisappearJustAsTheLocalPauseIsConfirmed() async throws {
+        holdPause = { [weak receiver] in receiver?.disconnectBeforeNotification() }
+        manager.play([item("film-a")])
+        await plays("film-a")
+        await choose()
+        let gone = await eventually { !self.receiver.isExternalPlaybackActive }
+        XCTAssertTrue(gone)
+        XCTAssertEqual(receiver.starts, 0)
+        await plays("film-a")
     }
 
     func testSeekingWhileTheReceiverChangesFilmsOnlyMovesTheNewFilm() async throws {
@@ -180,9 +249,18 @@ final class AirPlayTests: XCTestCase {
         let isGone = await eventually { !self.manager.airPlay.isActive }
         XCTAssertTrue(isGone)
         refused.ids = []
+        // The next film can open in less than a frame. Keep it on the server until we've checked the old one.
+        let gate = DispatchSemaphore(value: 0)
+        refused.gate = gate
+        let count = server.requests(to: "/Items/film-b/PlaybackInfo").count
         manager.resume()
-        try await Task.sleep(for: .milliseconds(20))
+        let asked = await eventually { self.server.requests(to: "/Items/film-b/PlaybackInfo").count > count }
+        XCTAssertTrue(asked)
+        await manager.player?.waitForPendingUpdates()
+        XCTAssertNil(manager.openedID)
         XCTAssertNotEqual(manager.player?.state, .playing, "That's the last one")
+        refused.gate = nil
+        gate.signal()
         await plays("film-b", past: 15.3)
     }
 

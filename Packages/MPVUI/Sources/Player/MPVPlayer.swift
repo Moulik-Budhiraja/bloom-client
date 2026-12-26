@@ -389,6 +389,11 @@ public final class MPVPlayer {
         engine?.pause()
     }
 
+    /// Waits for previously queued local commands and their state updates to reach the player.
+    public func waitForPendingUpdates() async {
+        await engine?.synchronizeUpdates()
+    }
+
     /// Toggles between playing and paused.
     public func togglePlayback() {
         if isUsingExternalPlayback {
