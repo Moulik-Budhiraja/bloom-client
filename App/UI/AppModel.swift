@@ -74,6 +74,11 @@ final class AppModel {
     private(set) var userData: [String: UserData] = [:]
     /// What was just taken out of a row on the home page, until the server's list goes without it.
     private(set) var withdrawn: Set<Withdrawal> = []
+    /// Goes up when songs were played here, which only matters to pages that go by that. What came in shortly before may not have counted them yet.
+    private(set) var plays = 0 { didSet { PageStore.shared.expire() } }
+    @ObservationIgnored private var playsTask: Task<Void, Never>?
+    /// The songs that were played here, with their albums and folders, and whether each was a favorite when the server last spoke of it.
+    @ObservationIgnored private var counted: [String: Bool] = [:]
     /// Goes up when the server's library or someone's progress changes, so open pages reload.
     private(set) var revision = 0 { didSet { PageStore.shared.expire() } }
     private(set) var isOffline = false {
@@ -139,7 +144,7 @@ final class AppModel {
         remembered = Remembered(defaults: defaults)
         requests = Requests(defaults: defaults)
         playback.onStart = { [weak self] in self?.started($0) }
-        playback.onLibraryChange = { [weak self] in self?.libraryChanged() }
+        playback.onLibraryChange = { [weak self] in self?.stopped($0) }
         devices.model = self
         requests.model = self
         ImageLoader.screen = Platform.longestSide
@@ -165,6 +170,8 @@ final class AppModel {
     /// Back from the background, where the connection was cut and time passed.
     func returned() {
         guard client != nil else { return }
+        // What the server said meanwhile wasn't heard.
+        counted = [:]
         socket?.stop()
         socket?.start()
         networkChanged()
@@ -264,6 +271,7 @@ final class AppModel {
         playlists = []
         collections = []
         userData = [:]
+        counted = [:]
         withdrawn = []
         user = nil
         move(nil) {
@@ -604,6 +612,8 @@ final class AppModel {
         let before = data
         data.isFavorite = favorite
         withAnimation(Motion.arrive) { userData[item.id] = data }
+        // Lists of favorites load again once the server says so, which mustn't pass for one more play. Films stay out of this, or one that's watched elsewhere would pass for that too.
+        if ["Audio", "MusicAlbum"].contains(item.type) || counted[item.id] != nil { counted[item.id] = !favorite }
         Task {
             do { try await client?.setFavorite(favorite, item.id) } catch {
                 userData[item.id] = before
@@ -689,6 +699,45 @@ final class AppModel {
     private func started(_ item: Item) {
         remembered.change { $0.unhide(item) }
         withdrawn = withdrawn.filter { $0.item != item.id }
+        note(item)
+    }
+
+    /// A song has no place to go on from and no mark for having been played, so its end changes nothing on most pages.
+    /// When the server didn't hear of it, or was away until now, loading them shows how things stand.
+    private func stopped(_ item: Item?) {
+        guard let item, note(item), !isOffline else { return libraryChanged() }
+        songsPlayed()
+    }
+
+    /// Remembers what the server tells about when it counts a song. That's also the album or the folder it's in.
+    @discardableResult private func note(_ item: Item) -> Bool {
+        guard item.type == "Audio", (item.userData?.playbackPositionTicks ?? 0) == 0 else { return false }
+        counted[item.id] = counted[item.id] ?? userData[item.id]?.isFavorite ?? item.userData?.isFavorite ?? false
+        for parent in [item.albumId, item.parentId].compactMap(\.self) { counted[parent] = counted[parent] ?? userData[parent]?.isFavorite ?? false }
+        return true
+    }
+
+    /// Whether the server only says that it counted songs played here. A favorite, or a place to go on from, changes lists.
+    private func isOnlyPlays(_ changes: [UserData]) -> Bool {
+        if let item = playback.item { note(item) }
+        var isOnly = !changes.isEmpty
+        for data in changes {
+            guard let id = data.itemId?.replacingOccurrences(of: "-", with: ""), let known = counted[id] else { isOnly = false; continue }
+            let isFavorite = data.isFavorite ?? false
+            if isFavorite != known || (data.playbackPositionTicks ?? 0) > 0 { isOnly = false }
+            counted[id] = isFavorite
+        }
+        return isOnly
+    }
+
+    /// Pages that go by what's been played load again, and the others when they're next opened. The end of one song and the start of the next count as one.
+    private func songsPlayed() {
+        PageStore.shared.expire()
+        playsTask?.cancel()
+        playsTask = Task {
+            try? await Task.sleep(for: .seconds(1))
+            if !Task.isCancelled { plays += 1 }
+        }
     }
 
     /// Reloads open pages soon. Changes arrive in bursts, so wait for a quiet moment.
@@ -948,16 +997,19 @@ final class AppModel {
     private struct PlaystateRequest: Decodable { var command: String?; var seekPositionTicks: Int64? }
     private struct GeneralCommand: Decodable { var name: String?; var arguments: [String: String]? }
 
-    private func handle(_ message: ServerSocket.Message) {
+    func handle(_ message: ServerSocket.Message) {
         switch message.type {
         case "UserDataChanged":
             PageStore.shared.expire()
+            let changes = (try? JSONDecoder.jellyfin.decode(ChangedData.self, from: message.data))?.userDataList ?? []
+            // Goes by what was known before.
+            let isOnlyPlays = isOnlyPlays(changes)
             var all = userData
-            for data in (try? JSONDecoder.jellyfin.decode(ChangedData.self, from: message.data))?.userDataList ?? [] {
+            for data in changes {
                 if let id = data.itemId { all[id.replacingOccurrences(of: "-", with: "")] = data }
             }
             withAnimation(Motion.arrive) { userData = all }
-            if !playback.showsPlayer { libraryChanged() }
+            if isOnlyPlays { songsPlayed() } else if !playback.showsPlayer { libraryChanged() }
         case "LibraryChanged":
             Task { await loadLibraries() }
             libraryChanged(titles: true)
