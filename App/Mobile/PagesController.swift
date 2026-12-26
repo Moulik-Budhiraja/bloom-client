@@ -192,6 +192,8 @@ final class PagesController: UIViewController {
             return host
         }
         sheet.view.backgroundColor = UIColor(Theme.background)
+        // The artwork behind what's playing is wider than the page, and would be seen beside it while the page moves.
+        sheet.view.clipsToBounds = true
         addChild(sheet.host)
         fit(sheet)
         view.addSubview(sheet.view)

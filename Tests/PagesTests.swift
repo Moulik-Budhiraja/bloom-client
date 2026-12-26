@@ -174,6 +174,7 @@ import XCTest
         finger.pull(100, 0, letsGo: false)
         XCTAssertEqual(pages.subviews.last?.transform.tx, 100, state)
         XCTAssertEqual(try XCTUnwrap(pages.subviews.first { type(of: $0) == UIView.self }).alpha, 0)
+        XCTAssertEqual(pages.subviews.last?.clipsToBounds, true, "What's wider than the page is seen beside it")
     }
 }
 #else
