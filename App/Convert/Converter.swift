@@ -77,7 +77,7 @@ final class Converter {
         }
         defer { for watch in watches { NotificationCenter.default.removeObserver(watch) } }
         #endif
-        var before: Double?, unread: Double?, hasMissed = false
+        var before: (video: Double?, audio: Double?)?, unread: Double?, hasMissed = false
         while true {
             let start = await Self.place(in: job)
             guard !isStopped else { return .stopped }
@@ -102,6 +102,8 @@ final class Converter {
                 return .brokeOff("The connection broke.")
             }
             defer { film?.cancel(); current = nil }
+            // Where the server doesn't say how much there is, a connection that breaks looks like the end.
+            let isUnsure = (film as? WholeFilm).map { !$0.showsItsEnd } ?? false
             // The app can have left the screen while the server took its time.
             await settle()
             if isStopped || isHeld || Task.isCancelled { return .stopped }
@@ -172,26 +174,29 @@ final class Converter {
             case .late where !looksFurther: looksFurther = true; continue
             case .late, .silent:
                 if case let .silent(reason) = end { NSLog("Bloom: nothing came of the sound: %@", reason ?? "") }
+                if isUnsure { return .brokeOff("The connection broke.") }
                 // A copy that has some of its sound stays. It would only stop here again.
                 return await Self.ends(job).audio == nil ? silent(job) : .failed(Self.noSound)
             case let .failed(reason):
                 NSLog("Bloom: converting broke off at %.1f s: %@", reached, reason)
                 // It worked until here, or the system took the hardware away, so it isn't the video.
                 guard start == 0, reached == 0, doubt == nil else { return .takenAway }
+                if isUnsure { return .brokeOff("The connection broke.") }
                 return useless(job, "This video can't be converted.")
             case .finished: break
             }
             // mpv got to the end of the film, whatever the server says about its length. Without the picture it goes on from, that place is no good.
             if start > 0, writer.begin == nil { Self.empty(job.file); continue }
             let ends = await Self.ends(job)
-            // Where the server doesn't say how much there is, a connection that breaks still looks like the end. So it has to be there twice.
-            if let whole = film as? WholeFilm, !whole.showsItsEnd, let video = ends.video {
+            // So the same end has to be there twice.
+            if isUnsure {
+                guard ends.video != nil else { return .brokeOff("The connection broke.") }
                 guard let last = before else {
-                    before = video
+                    before = ends
                     Self.empty(job.file)
                     continue
                 }
-                if abs(video - last) > 0.05 { return .brokeOff("The connection broke.") }
+                guard TransportFile.endAlike(ends, last) else { return .brokeOff("The connection broke.") }
             }
             return finished(job, ends)
         }

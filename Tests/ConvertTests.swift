@@ -963,6 +963,35 @@ final class ConvertTests: XCTestCase {
         try checkPictures(unmeasured.file, seconds: 12)
     }
 
+    /// Without the length of a film, all its pictures can have come before the last of its sound. That copy counted as whole, and one that broke off at once as a film that can't be converted.
+    func testAFilmIsOnlyWholeWithAllItsSound() async throws {
+        try needsAnEncoder()
+        func film(soundUntil end: Int64) async throws -> Data {
+            try Data(contentsOf: try await both(seconds: 12) { parts in parts.removeAll { !$0.isPicture && $0.time >= end * FilmPart.second } }.mkv)
+        }
+        let whole = try await film(soundUntil: 12), short = try await film(soundUntil: 9), silent = try await film(soundUntil: -1)
+        // Its index and the last second of its sound are at the end.
+        let cut = Data(whole.prefix(whole.count * 19 / 20)), broken = Converter.End.brokeOff("The connection broke.")
+        let answers: [(name: String, first: Data, second: Data, end: Converter.End)] = [
+            ("cut", cut, whole, broken), ("less first", short, whole, broken), ("less later", whole, short, broken),
+            ("silent first", silent, whole, broken), ("silent later", whole, silent, broken),
+            ("nothing first", Data(), whole, broken), ("nothing later", whole, Data(), broken),
+            ("ends early", short, short, .finished), ("whole", whole, whole, .finished),
+        ]
+        for answer in answers {
+            let times = Flag.Value(0), server = try FakeServer { request in
+                if !request.isForAPart { times.value += 1 }
+                return .unmeasured(times.value == 2 ? answer.second : answer.first)
+            }
+            let job = try job(server.url.appending(path: "stream.mkv"), answer.name + ".ts", seconds: 12), end = await convert(job, usesHardware: false)
+            XCTAssertEqual(end, answer.end, answer.name)
+            guard answer.end == .finished else { continue }
+            XCTAssertEqual(times.value, 2, answer.name)
+            try checkPictures(job.file, seconds: 12)
+            XCTAssertEqual(try XCTUnwrap(TransportFile.ends(job.file).audio), answer.name == "whole" ? 12 : 9, accuracy: 0.1, answer.name)
+        }
+    }
+
     /// Everything a film is made from comes in order and once, and one that breaks off is no film.
     func testAWholeFileIsReadFromStartToEnd() throws {
         let film = (0 ..< 40).reduce(into: Data()) { $0 += Data(repeating: UInt8($1), count: 1 << 20) }, limit = 30 << 20, server = try FakeServer { request in

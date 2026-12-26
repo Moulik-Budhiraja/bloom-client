@@ -87,6 +87,15 @@ enum TransportFile {
         return (video, audio)
     }
 
+    /// Whether two copies of a film end in the same place. All of the pictures can be there before the last of the sound.
+    static func endAlike(_ one: (video: Double?, audio: Double?), _ other: (video: Double?, audio: Double?)) -> Bool {
+        func isSame(_ first: Double?, _ second: Double?) -> Bool {
+            if let first, let second { return abs(first - second) < block / 2 }
+            return first == nil && second == nil
+        }
+        return isSame(one.video, other.video) && isSame(one.audio, other.audio)
+    }
+
     static func tracks(of url: URL) -> Tracks { (try? Data(contentsOf: url, options: .alwaysMapped)).map(tracks) ?? Tracks() }
 
     /// The tracks, as the table at the start of the file lists them.
