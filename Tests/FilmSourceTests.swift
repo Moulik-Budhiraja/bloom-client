@@ -31,9 +31,12 @@ final class FilmSourceTests: XCTestCase {
     }
 
     func testAnErrorPageCannotFinishAPart() throws {
-        let film = Data(0 ..< 128)
+        // The range promises the whole file. End the body cleanly after the first half,
+        // so URLSession hands it to the reader before the retry gets an error page.
+        let first = "HTTP/1.1 206 X\r\nContent-Range: bytes 0-127/128\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            + "40\r\n" + String(repeating: "x", count: 64) + "\r\n0\r\n\r\n"
         let server = try FakeServer { request in
-            if request.range?.hasPrefix("bytes=0-") == true { return .cut(film, after: 64) }
+            if request.range?.hasPrefix("bytes=0-") == true { return .raw(first) }
             return .page(503, String(repeating: "Unavailable", count: 20))
         }
         XCTAssertThrowsError(try read(server)) { error in
