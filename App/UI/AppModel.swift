@@ -194,8 +194,8 @@ final class AppModel {
             for wait in [1, secondLook] {
                 try? await Task.sleep(for: .seconds(wait))
                 guard !Task.isCancelled else { return }
-                // Coming back from the background looks again anyway.
-                if wait == secondLook, prefetcher.isAway { return networkTask = nil }
+                // Coming back from the background looks again anyway. Only downloads go on until then, and would do that at the slower address.
+                if wait == secondLook, prefetcher.isAway, !Downloads.shared.hasMore { return networkTask = nil }
                 await refreshAddress()
                 guard !Task.isCancelled else { return }
                 requests.use(client, account: accounts.current)
@@ -221,6 +221,8 @@ final class AppModel {
     private func goOnWithDownloads() async {
         accounts.wake()
         await refreshAddress()
+        // The address may only have been slow. It's asked again in a second, and nothing has to move there and back.
+        for _ in 0 ..< 40 where accounts.leftInDoubt != nil && networkTask != nil { try? await Task.sleep(for: .milliseconds(100)) }
         connectDownloads()
         await Downloads.shared.pickedUp()
     }
