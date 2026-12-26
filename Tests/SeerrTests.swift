@@ -193,6 +193,8 @@ import XCTest
     private func signedIn(_ server: FakeServer, _ name: String = #function) throws -> AppModel {
         let model = AppModel(defaults: defaults(name))
         model.requests.port = server.url.port!
+        // It connects to Seerr anew a second after the start, which breaks off what a test on a busy machine is still waiting for.
+        model.network.cancel()
         let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"u\#(name.hashValue)","Name":"Test"}}"#.utf8))
         model.accounts.add(result, info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"seerr","Version":"10.10.0"}"#.utf8)), url: server.url)
         model.user = owner
