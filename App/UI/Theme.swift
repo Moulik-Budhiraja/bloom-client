@@ -36,6 +36,8 @@ struct Metrics: Equatable {
     var isTall: Bool { height > width * 1.05 && !Platform.isMac }
     /// The height of the bar at the top of a page, with whatever the system shows above it.
     var bar: CGFloat { Theme.barHeight + safe.top }
+    /// Where the first thing on a page starts.
+    var top: CGFloat { bar + (isCompact ? 14 : 34) }
     var margin: CGFloat { isCompact ? 20 : max(scaled(32, 0.036, 88), safe.leading, safe.trailing) }
     var gap: CGFloat { isCompact ? 14 : scaled(16, 0.015, 30) }
     var poster: CGFloat { ((isCompact ? 124 : scaled(148, 0.126, 270)) * cards).rounded() }

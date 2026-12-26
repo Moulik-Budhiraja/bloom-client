@@ -74,6 +74,8 @@ final class AppModel {
     private(set) var userData: [String: UserData] = [:]
     /// What was just taken out of a row on the home page, until the server's list goes without it.
     private(set) var withdrawn: Set<Withdrawal> = []
+    /// How many titles are being taken out or put back right now. The rows glide to their new places then, and the page doesn't hold on to what's in view.
+    @ObservationIgnored private(set) var glides = 0
     /// Goes up when songs were played here, which only matters to pages that go by that. What came in shortly before may not have counted them yet.
     private(set) var plays = 0 { didSet { PageStore.shared.expire() } }
     @ObservationIgnored private var playsTask: Task<Void, Never>?
@@ -636,7 +638,7 @@ final class AppModel {
     func withdraw(_ item: Item, from row: HomeRow) {
         // What's left of a half-watched episode would only move over to the row below.
         let hides = row == .next || item.type == "Episode", place = Withdrawal(item: item.id, row: row), before = data(item)
-        withAnimation(Motion.arrive) {
+        glide {
             // What's hidden needs nothing more, and comes back by itself when its show is watched.
             if row != .next { withdrawn.insert(place) }
             if hides { remembered.change { $0.hide(item) } }
@@ -667,11 +669,16 @@ final class AppModel {
     }
 
     private func restore(_ item: Item, _ place: Withdrawal, _ before: UserData?, hides: Bool) {
-        withAnimation(Motion.arrive) {
+        glide {
             withdrawn.remove(place)
             userData[item.id] = before
             if hides { remembered.change { $0.unhide(item) } }
         }
+    }
+
+    private func glide(_ change: () -> Void) {
+        glides += 1
+        withAnimation(Motion.arrive, change) { self.glides -= 1 }
     }
 
     private func setPosition(_ ticks: Int64, _ item: Item) {
