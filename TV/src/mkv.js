@@ -53,8 +53,12 @@ function sizeAt(bytes, at) {
 }
 let begin = 0
 function numberAt(bytes, at, size) { let n = 0; for (let i = 0; i < size; i++) n = n * 256 + bytes[at + i]; return n }
-/** Where the first entry begins in a piece from the middle of the index: there three follow each other. */
-function firstCue(bytes) {
+/** At the beginning the index header gives the offset. In the middle look for three entries in a row. */
+function firstCue(bytes, atStart) {
+  if (atStart) {
+    const head = element(bytes, 0)
+    return head && head.id === ID.cues ? head.start : -1
+  }
   for (let i = 0; i < bytes.length; i++) {
     let at = i, count = 0
     while (count < 3 && bytes[at] === ID.cue) { const size = sizeAt(bytes, at + 1); if (bytes[begin] !== ID.cueTime) break; at = begin + size; count++ }
@@ -205,15 +209,35 @@ export class FileSubtitles {
     for (let tries = 0; tries < 6 && !this.covers(from, time + 90); tries++) {
       if (!length || room < PIECE || room > 40000000 || file.isMixed) return this.all()
       const old = this.covers(from, from) ? this.part : null, start = old ? old.end : Math.round(file.from + Math.max(0, Math.min(room, at)))
-      const bytes = await this.fetch(start, Math.min(PIECE, file.to - start)), skip = old ? 0 : firstCue(bytes), found = scan(bytes, Math.max(0, skip), this.info.number, file.tick)
+      const bytes = await this.fetch(start, Math.min(PIECE, file.to - start)), skip = old ? 0 : firstCue(bytes, start === file.from), found = scan(bytes, Math.max(0, skip), this.info.number, file.tick)
       if (skip < 0 || found.to === skip || found.isMixed || (old ? found.first < old.last - 5 : !found.isShared)) { file.isMixed = true; continue }
       const piece = bytes.subarray(skip, found.to), rate = piece.length / (found.last - found.first || 1)
       this.add(found.cues, !old)
-      this.part = this.session.part = { pieces: old ? old.pieces.concat([piece]) : [piece], first: old ? old.first : start + skip < file.from + 32 ? 0 : found.first, last: found.isEnd || start + found.to >= file.to ? Infinity : found.last, end: start + found.to }
+      this.part = this.session.part = { pieces: old ? old.pieces.concat([piece]) : [piece], start: old ? old.start : start + skip, first: old ? old.first : start === file.from ? 0 : found.first, last: found.isEnd || start + found.to >= file.to ? Infinity : found.last, end: start + found.to }
       // More is said in some parts of a film than in others.
       at = start - file.from - PIECE / 4 + (from > found.last ? PIECE + (from - found.last) * rate : (from - found.first) * rate)
     }
-    if (!this.covers(from, time + 90)) await this.all()
+    if (!this.covers(from, time + 90)) return this.all()
+    // Other tracks can fill the whole piece while an earlier picture is still on screen.
+    for (let tries = 0; this.needsEarlier(time); tries++) {
+      if (this.wanted != null && this.wanted !== time && !this.covers(this.wanted, this.wanted)) return
+      const part = this.part, start = Math.max(file.from, part.start - PIECE)
+      if (tries === 6 || start >= part.start) return this.all()
+      // The right edge is already a cue boundary.
+      const bytes = await this.fetch(start, part.start - start), skip = firstCue(bytes, start === file.from)
+      if (skip < 0) return this.all()
+      const found = scan(bytes, skip, this.info.number, file.tick)
+      if (found.to !== part.start - start || found.isMixed || found.last > part.first + 5) return this.all()
+      this.add(found.cues)
+      this.part = this.session.part = { ...part, pieces: [bytes.subarray(skip), ...part.pieces], start: start + skip, first: start === file.from ? 0 : found.first }
+    }
+  }
+  /** A picture lasts until replaced, and a change of position or colour can use an object from an earlier page. */
+  needsEarlier(time, first) {
+    if (!this.isPictures || this.part.first === 0) return false
+    const cue = this.cues[0]
+    if (!cue || cue.time > time) return true
+    return cue.page && !PGS.isStart(cue.page) && (first === undefined ? this.first(this.last(time)) : first) === 0
   }
   async all() {
     const { bytes, from, to } = await this.whole(this.file.from, ID.cues, []), piece = bytes.subarray(from, to)
@@ -253,7 +277,7 @@ export class FileSubtitles {
   near(time) {
     this.wanted = time
     if (this.isBusy || !this.isOpen || Date.now() < this.restsUntil) return
-    if (!this.covers(Math.max(0, time - 30), time + 90) && !(Date.now() < this.reachesAfter)) {
+    if ((!this.covers(Math.max(0, time - 30), time + 90) || this.needsEarlier(time)) && !(Date.now() < this.reachesAfter)) {
       this.isBusy = true
       // Whatever went wrong, it's asked for again: in a second without a line, and otherwise in ten, with what's known already until then. By now the film may be somewhere else.
       this.reach(time).catch((e) => { if (e instanceof Away) this.restsUntil = Date.now() + 1000; else this.reachesAfter = Date.now() + 10000 }).then(() => { this.isBusy = false; this.near(this.wanted) })
@@ -321,7 +345,7 @@ export class FileSubtitles {
   /** The picture that belongs to a moment, or null. That's also so while it's on its way. */
   pictureAt(time) {
     const last = this.covers(time, time) ? this.last(time) : -1, first = this.first(last)
-    if (last < 0 || !this.cues[first].page) return null
+    if (last < 0 || !this.cues[first].page || this.needsEarlier(time, first)) return null
     // It takes twenty times the room of its page, so only the one on screen is kept.
     const { shown } = this
     if (shown && shown.first === this.cues[first] && shown.last === this.cues[last]) return shown.picture
