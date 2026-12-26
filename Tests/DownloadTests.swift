@@ -791,6 +791,27 @@ final class DownloadTests: XCTestCase {
         }
     }
 
+    func testCancellingALookupLetsTheNextEpisodeStart() async throws {
+        let server = try FakeServer { request in
+            if request.path == "/Items/e1" { return .after(60, .status(403)) }
+            if request.path.hasSuffix("/Download") { return .data(Data(repeating: 4, count: 5000)) }
+            return .json(#"{"Id":"e2","Type":"Episode","MediaSources":[{"Id":"e2","Container":"mkv","Size":5000}]}"#)
+        }
+        let downloads = Downloads(folder: folder)
+        downloads.account = "one"
+        downloads.add([Item(id: "e1"), Item(id: "e2")], client: client(server, "11111111"))
+        let asked = await eventually { !server.requests(to: "/Items/e1").isEmpty }
+        XCTAssertTrue(asked)
+        downloads.remove(item: "e1")
+        // Well before the first request's 20 second timeout.
+        let started = await eventually(within: 8) { !server.requests(to: "/Items/e2").isEmpty }
+        XCTAssertTrue(started)
+        if started {
+            let done = await ready(downloads, ["e2"])
+            XCTAssertTrue(done)
+        }
+    }
+
     func testAReplacedDownloadIgnoresAnOldError() async throws {
         let server = try server(), downloads = Downloads(folder: folder)
         let item = Item(id: "e1"), client = client(server, "11111111")

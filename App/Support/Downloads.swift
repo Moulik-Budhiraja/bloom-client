@@ -85,6 +85,7 @@ final class Downloads {
     @ObservationIgnored private var questions: [String: URLSessionDownloadTask] = [:]
     nonisolated private static let question = "ready?"
     @ObservationIgnored private var preparing: Task<Void, Never>?
+    @ObservationIgnored private var lookingUp: String?
     /// How often each was tried without getting any further.
     @ObservationIgnored private var attempts: [String: Int] = [:]
     @ObservationIgnored private var retries: [String: Task<Void, Never>] = [:]
@@ -354,7 +355,11 @@ final class Downloads {
             let time = Moment()
             defer { time.end() }
             #endif
-            while self.client === client, let entry = entries.first(where: needsLookUp) { await lookUp(entry, client) }
+            while !Task.isCancelled, self.client === client, let entry = entries.first(where: needsLookUp) {
+                lookingUp = entry.id
+                await lookUp(entry, client)
+                lookingUp = nil
+            }
             preparing = nil
             if let now = self.client { gather(now) }
             // Something else can have been added, or someone else signed in, in the last moment.
@@ -714,6 +719,8 @@ final class Downloads {
 
     func remove(_ entry: Entry) {
         guard let entry = all.first(where: { $0.id == entry.id }) else { return }
+        // An unanswered request about this episode would hold up the rest of its season.
+        if lookingUp == entry.id { preparing?.cancel() }
         tasks.removeValue(forKey: entry.id)?.cancel()
         questions.removeValue(forKey: entry.id)?.cancel()
         moving.remove(entry.id)
