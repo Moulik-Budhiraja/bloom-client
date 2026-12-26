@@ -157,7 +157,15 @@ final class PagesController: UIViewController {
         }
         guard isTurning || !gone.isEmpty else { return }
         // The finger has already done this one.
-        if let pulled, before === pulled, gone.contains(where: { $0 === pulled }), now === under { return self.pulled = nil }
+        if let pulled, before === pulled, gone.contains(where: { $0 === pulled }), now === under {
+            for sheet in gone where sheet !== pulled { remove(sheet) }
+            return self.pulled = nil
+        }
+        // A song can also end further back in the stack, leaving both pages of the swipe in place.
+        if !isTurning, let under, known.contains(under.page.id) {
+            for sheet in gone { remove(sheet) }
+            return
+        }
         // The page under the finger left by itself, as it does when the music stops. Letting go mustn't take away the one after it.
         if isTurning, under != nil, [.began, .changed].contains(hand.state) {
             settle()
@@ -282,7 +290,7 @@ final class PagesController: UIViewController {
 
     // MARK: Pulling a page away
 
-    private var canPull: Bool { model.canGoBack && wanted?.isCovered == false && (turning == nil || turning?.state == .active) }
+    private var canPull: Bool { model.canGoBack && front == model.page.id && wanted?.isCovered == false && (turning == nil || turning?.state == .active) }
 
     @objc private func pull(_ swipe: PullRecognizer) {
         guard let top = front.flatMap({ sheets[$0] }), let state = swipe.step() else { return }
@@ -327,7 +335,9 @@ final class PagesController: UIViewController {
     }
 
     private func finish(_ top: Sheet, _ way: CGFloat, _ velocity: CGFloat, leaves: Bool) {
-        guard under != nil else { return settle() }
+        guard let under else { return }
+        // The model may have moved on before its next update reaches this controller.
+        guard top.page == model.page, under.page == model.stack.dropLast().last else { return settle() }
         let left = (leaves ? 1 - way : way) * length
         let animator = UIViewPropertyAnimator(duration: 0, timingParameters: Self.spring(left > 1 ? min(30, max(-30, (leaves ? velocity : -velocity) / left)) : 0))
         animator.addAnimations { [self] in drag(top, leaves ? 1 : 0) }
