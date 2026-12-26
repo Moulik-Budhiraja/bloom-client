@@ -9,6 +9,49 @@ struct HomeData: Codable, Equatable, Sendable {
     var recording: [Item] = []
     var onNow: [Item] = []
     var isEmpty: Bool { resume.isEmpty && next.isEmpty && listen.isEmpty && latest.isEmpty && recording.isEmpty && onNow.isEmpty }
+
+    /// One request, the row its answer goes into, and which titles from before stay there if it fails.
+    typealias Ask = (row: WritableKeyPath<HomeData, [Item]>, keeps: @Sendable (Item) -> Bool, fetch: @Sendable () async throws -> [Item])
+
+    /// Asks for everything at once. What's in is shown a moment after the first answer, and again a moment after there's more, so that one that takes long doesn't hold up the others. As a rule all of them are in by then, and the page comes in one go.
+    /// - Parameter old: the page as it was. A row that can't be fetched stays like that.
+    @MainActor static func gather(_ asks: [Ask], onto old: HomeData, every moment: Duration = .milliseconds(400), show: (HomeData) -> Void) async throws -> HomeData {
+        var data = old, left = asks.count, answers = 0, isWaiting = false, failure: (any Error)?
+        let start = ContinuousClock.now
+        await withTaskGroup(of: (Int?, Result<[Item], any Error>).self) { group in
+            for (index, ask) in asks.enumerated() {
+                let fetch = ask.fetch
+                group.addTask { do { return (index, .success(try await fetch())) } catch { return (index, .failure(error)) } }
+            }
+            while left > 0, let (index, found) = await group.next() {
+                guard let index else { isWaiting = false; if !Task.isCancelled { show(data.arranged) }; continue }
+                left -= 1
+                switch found {
+                case let .success(items):
+                    data[keyPath: asks[index].row] = items
+                    answers += 1
+                    // On a slow line they come further apart, so the moment is longer by what the first one took, up to twice as long.
+                    if !isWaiting { isWaiting = true; group.addTask { try? await Task.sleep(for: moment + min(moment, start.duration(to: .now))); return (nil, .success([])) } }
+                case let .failure(error):
+                    data[keyPath: asks[index].row].removeAll { !asks[index].keeps($0) }
+                    failure = error
+                }
+            }
+            group.cancelAll()
+        }
+        data = data.arranged
+        if let failure, answers == 0 || data.isEmpty { throw failure }
+        return data
+    }
+
+    /// Without rows that have nothing, and with each title in one of the first two only. Both of them can change that, whichever comes last.
+    private var arranged: HomeData {
+        var data = self
+        let seen = Set(resume.map(\.id))
+        data.next.removeAll { seen.contains($0.id) }
+        data.latest.removeAll { $0.items.isEmpty }
+        return data
+    }
 }
 
 struct HomePage: View {
@@ -129,21 +172,12 @@ struct HomePage: View {
         return item.subtitle
     }
 
-    private static func shelves(_ libraries: [Item], _ client: JellyfinClient) async -> [HomeData.Shelf] {
-        await withTaskGroup(of: (Int, HomeData.Shelf?).self) { group in
-            // Something to watch comes before things to read or hear.
-            let order = ["movies": 0, "tvshows": 1, "homevideos": 3, "music": 4, "musicvideos": 5, "books": 6]
-            for (place, library) in libraries.enumerated() where !["livetv", "boxsets", "playlists", "folders"].contains(library.collectionType ?? "") {
-                let index = (order[library.collectionType ?? ""] ?? 2) * 1000 + place
-                group.addTask {
-                    let items = (try? await client.latest(in: library)) ?? []
-                    return (index, items.isEmpty ? nil : HomeData.Shelf(library: library, items: items))
-                }
-            }
-            var found: [(Int, HomeData.Shelf)] = []
-            for await (index, shelf) in group { if let shelf { found.append((index, shelf)) } }
-            return found.sorted { $0.0 < $1.0 }.map(\.1)
-        }
+    /// The libraries that have a row for what's new in them. Something to watch comes before things to read or hear.
+    private static func shelves(_ libraries: [Item]) -> [Item] {
+        let order = ["movies": 0, "tvshows": 1, "homevideos": 3, "music": 4, "musicvideos": 5, "books": 6]
+        return libraries.enumerated().filter { !["livetv", "boxsets", "playlists", "folders"].contains($0.element.collectionType ?? "") }
+            .map { (index: (order[$0.element.collectionType ?? ""] ?? 2) * 1000 + $0.offset, library: $0.element) }
+            .sorted { $0.index < $1.index }.map(\.library)
     }
 
     /// Jellyfin 10.8 lists a title once for each of its files that was started, and again for the title itself. The one with the progress is the one to carry on.
@@ -182,16 +216,31 @@ struct HomePage: View {
         let sections = Set(model.preferences.homeSections), libraries = model.visibleLibraries, preferences = model.preferences
         let excluded = Set(model.listSettings)
         await home.load("home/" + account.id) {
-            let watching = sections.contains(.continueWatching), hasLive = libraries.contains { $0.collectionType == "livetv" }
-            async let resume = watching ? client.resume() : []
-            async let next = watching ? client.nextUp(cutoffDays: preferences.nextUpDays, rewatching: preferences.nextUpRewatching) : []
-            async let listen = sections.contains(.resumeAudio) ? try? client.resume(mediaType: "Audio") : []
-            async let recording = sections.contains(.recordings) && hasLive ? try? client.recordings(inProgress: true) : []
-            async let onNow = sections.contains(.liveTV) && hasLive ? try? client.programs(["isAiring": "true"]) : []
-            let shelves = sections.contains(.latest) ? await Self.shelves(libraries.filter { !excluded.contains($0.id) }, client) : []
-            let resumed = Self.withoutVersions(try await resume), seen = Set(resumed.map(\.id))
-            return HomeData(resume: resumed, next: try await next.filter { !seen.contains($0.id) }, listen: await listen ?? [], latest: shelves,
-                            recording: await recording ?? [], onNow: await onNow ?? [])
+            let old = home.value ?? HomeData(), hasLive = libraries.contains { $0.collectionType == "livetv" }
+            var data = HomeData(), asks: [HomeData.Ask] = []
+            func ask(_ row: WritableKeyPath<HomeData, [Item]>, _ before: [Item], keeps: @escaping @Sendable (Item) -> Bool = { _ in true }, _ fetch: @escaping @Sendable () async throws -> [Item]) {
+                data[keyPath: row] = before
+                asks.append((row, keeps, fetch))
+            }
+            if sections.contains(.continueWatching) {
+                ask(\.resume, old.resume) { Self.withoutVersions(try await client.resume()) }
+                ask(\.next, old.next) { try await client.nextUp(cutoffDays: preferences.nextUpDays, rewatching: preferences.nextUpRewatching) }
+            }
+            if sections.contains(.resumeAudio) { ask(\.listen, old.listen) { try await client.resume(mediaType: "Audio") } }
+            if sections.contains(.recordings), hasLive { ask(\.recording, old.recording, keeps: { _ in false }) { try await client.recordings(inProgress: true) } }
+            if sections.contains(.liveTV), hasLive { ask(\.onNow, old.onNow, keeps: { ($0.programEnd ?? .distantPast) > .now }) { try await client.programs(["isAiring": "true"]) } }
+            if sections.contains(.latest) {
+                for library in Self.shelves(libraries.filter { !excluded.contains($0.id) }) {
+                    data.latest.append(.init(library: library, items: []))
+                    ask(\.latest[data.latest.count - 1].items, old.latest.first { $0.id == library.id }?.items ?? []) { try await client.latest(in: library) }
+                }
+            }
+            // Once the first row is under the bar the page holds on to what's in view, and rows that glide would move it. On the Mac that's a little further down.
+            let held = Platform.isMac ? 1 : (metrics.top - metrics.bar) / 60
+            @MainActor func show(_ data: HomeData) { if !Task.isCancelled, !shown(data).isEmpty { home.show(data, model.barGlass < held ? Motion.arrive : nil) } }
+            data = try await HomeData.gather(asks, onto: data, show: show)
+            show(data)
+            return data
         }
         guard !Task.isCancelled, home.failure == nil, let data = home.value else { return }
         model.settle(.watching, data.resume)
