@@ -781,9 +781,12 @@ final class ConvertTests: XCTestCase {
         // Decoders leave out this part of a picture. It makes the film about 30 MB long, so that it's asked for in several pieces.
         let filler = withUnsafeBytes(of: UInt32(60_000).bigEndian) { Data($0) } + Data([0x0C]) + Data(repeating: 0xFF, count: 59_998) + Data([0x80])
         let film = try Data(contentsOf: try await both(seconds: 20) { parts in for place in parts.indices where parts[place].isPicture { parts[place].data += filler } }.mkv)
-        try await besideAnotherPlayer {
+        // The compiler takes too long over all of this in a closure.
+        func check() async throws {
             // The server can't read a part in the middle, but what comes after it. Or it breaks off so close to the end that the film could be over.
-            for (limit, rest) in [(film.count * 2 / 3, film.count * 3 / 4), (film.count * 37 / 40, film.count), (film.count * 39 / 40, film.count)] {
+            let breaks: [(Int, Int, Int, Int)] = [(2, 3, 3, 4), (37, 40, 1, 1), (39, 40, 1, 1)]
+            for (part, parts, next, nexts) in breaks {
+                let limit = film.count * part / parts, rest = film.count * next / nexts
                 let isBack = Flag(), server = try FakeServer { request in isBack.isSet || request.start > rest ? .data(film) : .cut(film, after: limit) }
                 let job = try self.job(server.url.appending(path: "stream.mkv"), "\(limit).ts", seconds: 20), end = await convert(job, usesHardware: false)
                 XCTAssertEqual(end, .brokeOff("The connection broke."), "\(limit) of \(film.count)")
@@ -823,6 +826,7 @@ final class ConvertTests: XCTestCase {
                 XCTAssertEqual(end, .brokeOff("The connection broke."), "\(hasSound)")
             }
         }
+        try await besideAnotherPlayer(check)
     }
 
     /// Nearly every film ends a little before the server says, and some have no length at all. The end was made again then, and a connection that broke meanwhile took something from a film that was whole.
