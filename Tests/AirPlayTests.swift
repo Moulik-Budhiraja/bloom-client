@@ -21,6 +21,46 @@ final class AirPlayTests: XCTestCase {
             super.play()
         }
 
+        // Keep the opening seek outstanding until the receiver has been chosen.
+        nonisolated(unsafe) private var holdsNextSeek = false, reserved = false
+        nonisolated(unsafe) private var frame: CMTime?
+        nonisolated(unsafe) private var finishSeek: (@Sendable () -> Void)?
+        nonisolated override func currentTime() -> CMTime {
+            if let time = lock.withLock({ frame }) { return time }
+            return super.currentTime()
+        }
+        func holdNextSeek(reporting time: CMTime? = nil) { lock.withLock { holdsNextSeek = true; frame = time } }
+        var hasHeldSeek: Bool { lock.withLock { finishSeek != nil } }
+        func releaseSeek() {
+            let finish = lock.withLock {
+                holdsNextSeek = false
+                reserved = false
+                frame = nil
+                defer { finishSeek = nil }
+                return finishSeek
+            }
+            finish?()
+        }
+        nonisolated override func seek(to time: CMTime, toleranceBefore: CMTime, toleranceAfter: CMTime,
+                                       completionHandler: @escaping @Sendable (Bool) -> Void) {
+            // A handoff seek that was already underway must finish normally.
+            let hold = lock.withLock {
+                guard holdsNextSeek, !reserved else { return false }
+                reserved = true
+                return true
+            }
+            super.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter) { [weak self] finished in
+                guard hold, let self else { return completionHandler(finished) }
+                let held = self.lock.withLock {
+                    guard self.holdsNextSeek else { return false }
+                    self.holdsNextSeek = false
+                    self.finishSeek = { completionHandler(finished) }
+                    return true
+                }
+                if !held { completionHandler(finished) }
+            }
+        }
+
         func choose(_ on: Bool) { isChosen = on; update() }
         /// The route can disappear before its observer gets a turn.
         func disconnectBeforeNotification() {
@@ -437,6 +477,118 @@ final class AirPlayTests: XCTestCase {
         XCTAssertTrue(opened)
         manager.applyPlay()
         await plays("film-a")
+    }
+
+    func testTheGroupWaitsForTheReceiverToFinishSeeking() async throws {
+        tell("GroupJoined", #"{"GroupName":"Friday","Participants":["a","b"]}"#)
+        open(0, 0, "NewPlaylist")
+        let started = await eventually { !self.server.requests(to: "/SyncPlay/Ready").isEmpty }
+        guard started else { return XCTFail("The group did not open the first film") }
+        manager.applyPlay()
+        await plays("film-a")
+        await choose()
+        await isShown("film-a")
+        let before = server.requests(to: "/SyncPlay/Ready").count
+        receiver.holdNextSeek()
+        defer { receiver.releaseSeek() }
+        manager.sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","PlaylistItemId":"p-a","Command":"Seek","PositionTicks":150000000}"#.utf8)))
+        let held = await eventually { self.receiver.hasHeldSeek }
+        guard held else { return XCTFail("The receiver did not hold the seek") }
+        manager.sync.check()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(server.requests(to: "/SyncPlay/Ready").count, before)
+        receiver.releaseSeek()
+        let reported = await eventually { self.server.requests(to: "/SyncPlay/Ready").count > before }
+        XCTAssertTrue(reported)
+        let ready = server.requests(to: "/SyncPlay/Ready")
+        XCTAssertEqual(ready.count, before + 1)
+        let ticks = ready.last?.json["PositionTicks"] as? NSNumber
+        XCTAssertEqual((ticks?.doubleValue ?? 0) / ticksPerSecond, 15, accuracy: 0.3)
+        XCTAssertTrue(manager.isPaused)
+    }
+
+    func testReturningToTheSameFilmUsesTheReceiverFrameBetweenTimeUpdates() async throws {
+        await startGroup()
+        await choose()
+        await isShown("film-a")
+        manager.applyPause()
+        let label = manager.position
+        receiver.holdNextSeek(reporting: CMTime(seconds: label + 0.4, preferredTimescale: 600))
+        defer { receiver.releaseSeek() }
+        await manager.replaceQueue([item("film-a")], at: 0, position: label, paused: true)
+        let held = await eventually { self.receiver.hasHeldSeek }
+        XCTAssertTrue(held)
+    }
+
+    func testAPausedGroupPicksTheReceiverDuringItsOpeningSeek() async throws {
+        await startGroup()
+        manager.applyPause()
+        let paused = await eventually { self.manager.isPaused && self.manager.position > 0 }
+        XCTAssertTrue(paused)
+        let place = manager.resumePlace
+        receiver.holdNextSeek()
+        defer { receiver.releaseSeek() }
+        manager.airPlay.prepare()
+        let held = await eventually { self.receiver.hasHeldSeek }
+        guard held else { return XCTFail("The receiver did not hold the opening seek") }
+        XCTAssertFalse(manager.airPlay.isActive)
+        receiver.defaultRate = 1.5
+        receiver.choose(true)
+        let opening = await eventually { self.manager.airPlay.isActive }
+        XCTAssertTrue(opening)
+        XCTAssertTrue(receiver.hasHeldSeek)
+        XCTAssertTrue(manager.isPaused)
+        XCTAssertEqual(receiver.defaultRate, Float(manager.effectiveSpeed))
+
+        receiver.releaseSeek()
+        let arrived = await eventually {
+            self.receiver.starts > 0 || self.receiver.currentItem?.status == .readyToPlay && abs(self.receiver.currentTime().seconds - place) < 0.3
+        }
+        XCTAssertTrue(arrived)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(receiver.starts, 0)
+        XCTAssertTrue(manager.isPaused)
+        XCTAssertEqual(receiver.rate, 0)
+        manager.applyPlay()
+        await isShown("film-a", past: place)
+    }
+
+    func testAPausedGroupPicksAReceiverHoldingThePreviousFilm() async throws {
+        await startGroup()
+        manager.airPlay.prepare()
+        let prepared = await eventually { self.receiver.currentItem?.status == .readyToPlay }
+        XCTAssertTrue(prepared)
+        open(1, 1, "NextItem")
+        let paused = await eventually {
+            self.manager.openedID == "film-b" && !self.manager.isPreparing && self.manager.isPaused
+        }
+        XCTAssertTrue(paused)
+        XCTAssertEqual(receiver.film, "film-a")
+        let gate = DispatchSemaphore(value: 0)
+        refused.gate = gate
+        defer { gate.signal(); gate.signal() }
+        let asked = server.requests(to: "/Items/film-b/PlaybackInfo").count
+        receiver.defaultRate = 1.5
+        receiver.choose(true)
+        let lookingUp = await eventually { self.server.requests(to: "/Items/film-b/PlaybackInfo").count > asked }
+        XCTAssertTrue(lookingUp)
+        XCTAssertTrue(manager.isPaused)
+        XCTAssertEqual(receiver.defaultRate, Float(manager.effectiveSpeed))
+        gate.signal()
+        let waiting = await eventually { self.server.requests(to: "/Items/film-b/PlaybackInfo").count >= asked + 2 }
+        XCTAssertTrue(waiting)
+        XCTAssertTrue(manager.isPaused)
+        XCTAssertEqual(receiver.starts, 0)
+
+        refused.gate = nil
+        gate.signal()
+        let opened = await eventually { self.receiver.film == "film-b" && !self.manager.isPreparing }
+        XCTAssertTrue(opened, manager.error ?? "Could not open the new film")
+        XCTAssertTrue(manager.isPaused)
+        XCTAssertEqual(receiver.starts, 0)
+        XCTAssertEqual(receiver.rate, 0)
+        manager.sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","PlaylistItemId":"p-b","Command":"Unpause","PositionTicks":0}"#.utf8)))
+        await isShown("film-b")
     }
 
     /// The others didn't wait for it.

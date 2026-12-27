@@ -21,7 +21,10 @@ final class AirPlayEngine {
     /// What the player holds, which can still be what was on before.
     @ObservationIgnored private var held: String?
     /// Counts what's opened. Whatever is still on its way when that has moved on leaves the player alone.
-    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var generation = 0 { didSet { seekInFlight = nil } }
+    // The controls show the destination immediately. The group needs the frame the receiver reached.
+    @ObservationIgnored private var seekInFlight: UUID?
+    var isSeeking: Bool { isActive && (willBePaused != nil || seekInFlight != nil) }
     /// The one of them that's held but not at its place yet.
     @ObservationIgnored private var opening = 0
     /// Whether what's on its way will be paused. Nothing when nothing is.
@@ -111,7 +114,7 @@ final class AirPlayEngine {
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: media, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isActive, self.willBePaused == nil, let manager = self.manager else { return }
-                if manager.sync.isActive { manager.sync.requestNext(automatic: true) } else { manager.next() }
+                if manager.sync.isShared { manager.sync.requestNext(automatic: true) } else { manager.next() }
             }
         }
         player.replaceCurrentItem(with: media)
@@ -172,9 +175,11 @@ final class AirPlayEngine {
         guard let manager else { return }
         if player.isExternalPlaybackActive, !isActive, manager.isActive {
             let neverOpened = manager.error != nil && manager.openedID != manager.item?.id, start = manager.handOver()
+            let pauses = manager.isPaused && manager.sync.isShared
             if let local = manager.player { beginHandoff(from: local) }
             isActive = true
             position = start
+            player.defaultRate = Float(manager.effectiveSpeed)
             if timeObserver == nil {
                 timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] time in
                     MainActor.assumeIsolated { if let self, time.isNumeric, self.willBePaused == nil { self.position = time.seconds } }
@@ -182,17 +187,17 @@ final class AirPlayEngine {
             }
             // The player here can still hold what was on before, and what never opened has no tracks yet.
             guard held == manager.item?.id, !neverOpened else {
-                expect(at: start, paused: false)
+                expect(at: start, paused: pauses)
                 // What's being looked up comes here by itself.
-                if neverOpened { manager.tryAgain() } else if !manager.isLookingUp { manager.reopen(at: start, paused: false) }
+                if neverOpened { manager.tryAgain() } else if !manager.isLookingUp { manager.reopen(at: start, paused: pauses) }
                 return
             }
-            // It begins once it's at its place.
-            if opening == generation { willBePaused = false; return }
+            // A group may still be waiting for the command to play when the seek finishes.
+            if opening == generation { willBePaused = pauses; return }
             // What the menu asked for may still be on its way, and would come paused.
             generation += 1
             seek(to: start)
-            play()
+            if pauses { pause() } else { play() }
         } else if !player.isExternalPlaybackActive, isActive {
             let end = position, isChanging = willBePaused != nil, paused = isPaused
             cancelHandoff()
@@ -211,6 +216,7 @@ final class AirPlayEngine {
                 preparedItem = nil
                 return manager.reopen(at: end, paused: paused)
             }
+            manager.player?.setPlaybackRate(manager.effectiveSpeed)
             manager.applySeek(end)
             if !paused { manager.player?.play() }
         }
@@ -250,7 +256,15 @@ final class AirPlayEngine {
         position = time
         // The opening seek picks up this position, even if it is already in progress.
         guard willBePaused == nil else { return }
-        player.seek(to: CMTime(seconds: time, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        let request = UUID()
+        seekInFlight = request
+        player.seek(to: CMTime(seconds: time, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.seekInFlight == request else { return }
+                self.seekInFlight = nil
+                self.manager?.sync.check()
+            }
+        }
     }
 
     func stop() {

@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Everything a finger can do to the picture:
 /// a tap shows the controls, two taps on a side skip and more taps add to it, holding plays faster, pinching fills or fits the screen,
-/// sliding across looks through the video, and sliding up and down changes the brightness on the left and the volume on the right.
+/// sliding across looks through the video, swiping down in the middle closes it, and sliding up and down at the sides changes brightness and volume.
 struct TouchSurface: UIViewRepresentable {
     let model: AppModel
     let controls: PlayerControls
@@ -17,7 +17,7 @@ struct TouchSurface: UIViewRepresentable {
         // The system's own volume slider is the only way to change the volume, and having it on screen keeps the system's display of it away.
         coordinator.volume.frame = CGRect(x: -400, y: -400, width: 100, height: 40)
         view.addSubview(coordinator.volume)
-        for gesture in [UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.tapped)), UIPanGestureRecognizer(target: coordinator, action: #selector(Coordinator.slid)),
+        for gesture in [UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.tapped)), PlayerPan(target: coordinator, action: #selector(Coordinator.slid)),
                         UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.held)), UIPinchGestureRecognizer(target: coordinator, action: #selector(Coordinator.pinched))] {
             if let pan = gesture as? UIPanGestureRecognizer { pan.maximumNumberOfTouches = 1 }
             view.addGestureRecognizer(gesture)
@@ -62,7 +62,7 @@ struct TouchSurface: UIViewRepresentable {
         private let model: AppModel
         private let controls: PlayerControls
         private var playback: PlaybackManager { model.playback }
-        private enum Slide { case time(Double), brightness(CGFloat), volume(Float) }
+        private enum Slide { case time(Double), brightness(CGFloat), volume(Float), close }
         private var slide: Slide?
         private var lastTap: (side: HorizontalEdge?, date: Date)?
         private var toggleTask: Task<Void, Never>?
@@ -113,7 +113,7 @@ struct TouchSurface: UIViewRepresentable {
             switch gesture.state {
             case .began:
                 if controls.isLocked { controls.isLocked = false; UIImpactFeedbackGenerator(style: .medium).impactOccurred(); return controls.wake() }
-                guard !isAsking, controls.tray == nil, !playback.isPaused, !playback.isLive, playback.speed < model.preferences.holdSpeed else { return }
+                guard !isAsking, controls.tray == nil, !playback.isPaused, !playback.isLive, !playback.sync.isShared, playback.speed < model.preferences.holdSpeed else { return }
                 heldSpeed = playback.speed
                 playback.setSpeed(model.preferences.holdSpeed)
                 controls.hide()
@@ -132,15 +132,22 @@ struct TouchSurface: UIViewRepresentable {
             controls.flash(playback.fit.title)
         }
 
-        @objc func slid(_ gesture: UIPanGestureRecognizer) {
-            guard let view = gesture.view, !controls.isLocked, !isAsking else { return }
+        @objc func slid(_ gesture: PlayerPan) {
+            guard let view = gesture.view, !controls.isLocked, !isAsking, controls.tray == nil else {
+                if case .time = slide { controls.isScrubbing = false; controls.slideTime = nil }
+                slide = nil
+                return
+            }
             let moved = gesture.translation(in: view), size = view.bounds.size
+            let closes = gesture.closes(height: size.height)
             switch gesture.state {
             case .began:
-                let start = gesture.location(in: view), velocity = gesture.velocity(in: view)
+                let point = gesture.location(in: view), velocity = gesture.velocity(in: view)
+                let start = CGPoint(x: point.x - moved.x, y: point.y - moved.y)
                 // The edges belong to the system.
-                guard controls.tray == nil, start.y > 30, start.y < size.height - 30 else { return slide = nil }
+                guard start.y > 30, start.y < size.height - 30 else { return slide = nil }
                 if abs(velocity.x) > abs(velocity.y) { slide = playback.isLive ? nil : .time(playback.position); if slide != nil { controls.isScrubbing = true } }
+                else if velocity.y > 0, PlayerSwipe.inMiddle(start, of: size), !controls.isScrubbing { slide = .close }
                 else if !model.preferences.slidesLevels { slide = nil }
                 else if start.x < size.width / 2 { slide = .brightness(view.window?.screen.brightness ?? 0.5) }
                 else { slide = .volume(slider?.value ?? 0.5) }
@@ -162,9 +169,13 @@ struct TouchSurface: UIViewRepresentable {
                     slider?.value = value
                     slider?.sendActions(for: .valueChanged)
                     controls.flash("Volume \(Int(value * 100))%")
-                case nil: break
+                case .close, nil: break
                 }
             case .ended, .cancelled, .failed:
+                if case .close = slide, closes, !controls.isScrubbing {
+                    toggleTask?.cancel()
+                    model.closePlayer()
+                }
                 if case .time = slide {
                     let target = controls.slideTime, slack = Glide.slack(grain)
                     if let target { playback.seek(to: target, slack: slack) }
@@ -183,5 +194,66 @@ struct TouchSurface: UIViewRepresentable {
         }
 
         private var slider: UISlider? { volume.subviews.compactMap { $0 as? UISlider }.first }
+    }
+}
+
+/// The picture and the button above it use the same thresholds. A cancelled
+/// gesture, including one that became a pinch, never closes the player.
+final class PlayerPan: UIPanGestureRecognizer {
+    private var swipe = PlayerSwipe()
+
+    func closes(height: CGFloat) -> Bool {
+        if state == .began { swipe = PlayerSwipe() }
+        let distance = translation(in: view)
+        switch state {
+        case .began, .changed: swipe.move(distance)
+        case .ended: return swipe.closes(distance, velocity: velocity(in: view).y, height: height)
+        default: break
+        }
+        return false
+    }
+}
+
+/// Recognizing a pan cancels the button press, even when the finger turns
+/// around or lifts before it has gone far enough to leave.
+struct CenterButton: UIViewRepresentable {
+    let model: AppModel
+    let controls: PlayerControls
+    let height: CGFloat
+    @Binding var pressed: Bool
+
+    func makeUIView(context _: Context) -> Button {
+        let button = Button()
+        button.addTarget(button, action: #selector(Button.tap), for: .primaryActionTriggered)
+        let pan = PlayerPan(target: button, action: #selector(Button.slide))
+        pan.maximumNumberOfTouches = 1
+        button.addGestureRecognizer(pan)
+        return button
+    }
+
+    func updateUIView(_ button: Button, context _: Context) {
+        let playback = model.playback
+        button.accessibilityLabel = playback.offersPlay ? "Play" : "Pause"
+        button.isAccessibilityElement = !playback.isBuffering
+        button.height = height
+        button.highlight = { pressed = $0 }
+        button.action = { close in
+            guard playback.showsPlayer, !controls.isLocked, !controls.isScrubbing, controls.tray == nil,
+                  playback.error == nil, !playback.asksStillWatching else { return }
+            if close { model.closePlayer() }
+            else if !playback.isBuffering { playback.togglePlay(); controls.wake() }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView _: Button, context _: Context) -> CGSize? { proposal.replacingUnspecifiedDimensions() }
+
+    final class Button: UIButton {
+        var height: CGFloat = 0
+        var action: ((Bool) -> Void)?
+        var highlight: ((Bool) -> Void)?
+        override var isHighlighted: Bool { didSet { highlight?(isHighlighted) } }
+
+        @objc func tap() { action?(false) }
+        @objc func slide(_ gesture: PlayerPan) { if gesture.closes(height: height) { action?(true) } }
     }
 }

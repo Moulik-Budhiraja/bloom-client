@@ -68,7 +68,7 @@ struct BloomCommands: Commands {
             Divider()
         }
         CommandMenu("Playback") {
-            Button(playback.isPaused ? "Play" : "Pause") { playback.togglePlay() }.disabled(!playback.isActive)
+            Button(playback.offersPlay ? "Play" : "Pause") { playback.togglePlay() }.disabled(!playback.isActive)
             Button("Stop") { playback.stop() }.keyboardShortcut(".").disabled(!playback.isActive)
             Divider()
             Button("Next") { playback.next() }.keyboardShortcut(.rightArrow).disabled(!playback.hasNext)
@@ -80,9 +80,9 @@ struct BloomCommands: Commands {
             Button("Quieter") { playback.setVolume(playback.volume - 5) }.keyboardShortcut(.downArrow)
             Button(playback.isMuted ? "Unmute" : "Mute") { playback.setMuted(!playback.isMuted) }
             Divider()
-            Button("Faster") { playback.setSpeed(playback.speed + 0.25) }.keyboardShortcut("+").disabled(!playback.isActive)
-            Button("Slower") { playback.setSpeed(playback.speed - 0.25) }.keyboardShortcut("-").disabled(!playback.isActive)
-            Button("Normal speed") { playback.setSpeed(1) }.keyboardShortcut("0").disabled(!playback.isActive)
+            Button("Faster") { playback.setSpeed(playback.speed + 0.25) }.keyboardShortcut("+").disabled(!playback.isActive || playback.sync.isShared)
+            Button("Slower") { playback.setSpeed(playback.speed - 0.25) }.keyboardShortcut("-").disabled(!playback.isActive || playback.sync.isShared)
+            Button("Normal speed") { playback.setSpeed(1) }.keyboardShortcut("0").disabled(!playback.isActive || playback.sync.isShared)
             Divider()
             Button(playback.isInPictureInPicture ? "Leave picture in picture" : "Picture in picture") { playback.togglePictureInPicture() }.keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!playback.isVideo)
             Button("Shuffle") { playback.toggleShuffle() }.disabled(!playback.isActive)

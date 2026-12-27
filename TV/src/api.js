@@ -68,14 +68,14 @@ export class Client {
     this.version = account.version || '10.8.0'
     // 10.9 moved what belongs to a user from /Users/{id}/… to paths of its own.
     this.isModern = isAtLeast(this.version, '10.9')
-    this.deviceId = this.user ? `${deviceId}-${this.user.slice(0, 8)}` : deviceId
+    this.deviceId = deviceId
     this.asked = new Map()
   }
 
   get authorization() {
-    const parts = ['Client="Bloom"', `Device="${Client.device}"`, `DeviceId="${this.deviceId}"`, `Version="${VERSION}"`]
-    if (this.token) parts.push(`Token="${this.token}"`)
-    return 'MediaBrowser ' + parts.join(', ')
+    // Jellyfin knows the device from sign-in. The socket uses that same session.
+    if (this.token) return `MediaBrowser Token="${this.token}"`
+    return `MediaBrowser Client="Bloom", Device="${Client.device}", DeviceId="${this.deviceId}", Version="${VERSION}"`
   }
 
   url(path, query) {
@@ -88,7 +88,8 @@ export class Client {
     const headers = { Accept: 'application/json', Authorization: this.authorization }
     if (body !== undefined) headers['Content-Type'] = 'application/json'
     let answer
-    try { answer = await within(wait, fetch(this.url(path, query), { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })) } catch (e) { throw new ServerError(0) }
+    const cache = path === '/GetUtcTime' ? 'no-store' : 'default'
+    try { answer = await within(wait, fetch(this.url(path, query), { method, headers, cache, body: body === undefined ? undefined : JSON.stringify(body) })) } catch (e) { throw new ServerError(0) }
     if (!answer.ok) throw new ServerError(answer.status, answer.status === 401 ? 'Your sign-in has expired.' : '')
     const text = await answer.text()
     if (!text) return null
@@ -106,6 +107,21 @@ export class Client {
   quickConnect(secret) { return this.get('/QuickConnect/Connect', { secret }) }
   finishQuickConnect(secret) { return this.post('/Users/AuthenticateWithQuickConnect', { Secret: secret }) }
   signOut() { return this.post('/Sessions/Logout') }
+
+  // Watching together
+
+  async syncPlayAccess() {
+    const user = await this.get('/Users/Me')
+    return (user && user.Policy && user.Policy.SyncPlayAccess) || 'None'
+  }
+  announce() {
+    return this.post('/Sessions/Capabilities/Full', {
+      PlayableMediaTypes: ['Video'], SupportsPersistentIdentifier: true, SupportsMediaControl: false, SupportedCommands: [],
+    })
+  }
+  syncGroups() { return this.get('/SyncPlay/List') }
+  syncPlay(action, body) { return this.post(`/SyncPlay/${action}`, body) }
+  serverTime() { return this.get('/GetUtcTime', null, 3000) }
 
   // Browsing
 

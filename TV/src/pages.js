@@ -9,6 +9,7 @@ import * as text from './text.js'
 import { Buttons, button, Grid, h, icon, Menu, Page, Row } from './ui.js'
 import * as remembered from './remembered.js'
 import { SignInPage } from './signin.js'
+import { Groups, watchGroup } from './groups.js'
 import { credits, getReady, titleData, TitlePage } from './title.js'
 import { drop, play, ready, still } from './player.js'
 
@@ -109,12 +110,15 @@ function barFor(current) {
   // Home always stays under the others, for Back to go to.
   const go = (make) => (current === 'home' ? open : swap)(make())
   const find = { el: h('div', 'button find', icon('search')), run: () => go(() => new SearchPage()) }
+  const groups = app.sync && button('SyncPlay', () => open(new Groups()))
   const me = { el: h('div', 'button me', (app.account.userName || '?').slice(0, 1).toUpperCase()), run: () => open(new SettingsPage()) }
   const bar = new Buttons([
     { el: h('div', 'button', 'Home'), run: () => { if (current !== 'home') close() }, isOn: () => current === 'home' },
-    ...libraries().map((x) => place(x.Name, x.Id, () => libraryPage(x))), find, me,
+    ...libraries().map((x) => place(x.Name, x.Id, () => libraryPage(x))), find, groups, me,
   ], 'bar')
   bar.isBar = true
+  bar.groups = groups
+  if (current === 'home' || current === 'search') watchGroup(bar)
   bar.refresh()
   return bar
 }
@@ -132,8 +136,11 @@ export class HomePage extends Page {
     this.bar = this.add(barFor('home'))
   }
   shown(isNew) {
-    // Back from a library, the bar is at home again.
-    if (this.line === this.bar) { this.bar.at = 0; this.bar.focus() }
+    // Back from a library goes Home. The SyncPlay menu keeps its place.
+    if (this.line === this.bar) {
+      if (this.bar.list[this.bar.at] !== this.bar.groups) this.bar.at = 0
+      this.bar.focus()
+    }
     this.reveal(true)
     clearTimeout(this.soon)
     // On the way back the page moves first, and then hears what's new.
@@ -466,6 +473,7 @@ export class LibraryPage extends ListPage {
   }
   shown(isNew) {
     this.addBar()
+    watchGroup(this.bar)
     super.shown(isNew)
   }
   /** As new, to be opened once more. */

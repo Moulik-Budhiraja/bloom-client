@@ -1,13 +1,15 @@
 // The pages on screen, one over the other, and what they share.
 import { Client } from './api.js'
+import { SyncPlay } from './syncplay.js'
+import { play } from './player.js'
 import * as art from './art.js'
 import { arrive, depart, quiet } from './motion.js'
-import { h, Message } from './ui.js'
+import { button, h, Message } from './ui.js'
 import { refresh } from './remembered.js'
 import { prefs, usePreferences } from './preferences.js'
 import { forgetPages, read, remove, write } from './store.js'
 
-export const app = { client: null, account: null, libraries: [], pages: [], player: null, home: null, pressedAt: 0 }
+export const app = { sync: null, client: null, account: null, libraries: [], pages: [], player: null, home: null, pressedAt: 0 }
 
 const root = document.getElementById('pages')
 
@@ -71,8 +73,11 @@ export function swap(page) {
 // Accounts
 
 export function useAccount(account) {
+  if (app.player) app.player.leave()
+  if (app.sync) app.sync.destroy()
   app.account = account
   app.client = account ? new Client(account) : null
+  app.sync = account ? new SyncPlay(app.client, app, play, (text) => open(trouble(text, [button('Back', close)]))) : null
   app.libraries = account ? read(`page views ${account.user}`) || [] : []
   art.useClient(app.client)
   usePreferences(account, app.client, (keys) => {
