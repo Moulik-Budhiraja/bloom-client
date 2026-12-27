@@ -789,6 +789,9 @@ final class PlaybackTests: XCTestCase {
         sync.stepAway()
         sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"NotInGroup"}"#.utf8)))
         XCTAssertFalse(sync.isActive)
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-20","PlaylistItemId":"q"}],"PlayingItemIndex":0}}"#.utf8)))
+        XCTAssertFalse(sync.isActive)
         let away = await eventually { !server.requests(to: "/SyncPlay/SetIgnoreWait").isEmpty }
         XCTAssertTrue(away)
         XCTAssertEqual(server.requests(to: "/SyncPlay/Ready").count, 1)

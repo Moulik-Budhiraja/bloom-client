@@ -21,7 +21,7 @@ final class SyncPlay {
     @ObservationIgnored var client: JellyfinClient? {
         didSet {
             guard oldValue !== client else { return }
-            leftGroupID = nil
+            defer { leftGroupID = nil }
             // A queue change still waiting for a reply belongs to the old connection.
             guard isShared, !awaitsQueue, let client, let token = client.token, !token.isEmpty,
                   oldValue?.token == token, oldValue?.userID == client.userID else {
@@ -116,10 +116,9 @@ final class SyncPlay {
         try await client?.syncPlay("Join", ["groupId": group.id])
     }
     func leave() {
-        if let groupID { leftGroupID = groupID }
         let client = client
         Task { try? await client?.syncPlay("Leave") }
-        reset()
+        reset(leaving: true)
     }
 
     /// The video was closed here. Without this the server would hold everyone else up waiting for this device.
@@ -203,7 +202,9 @@ final class SyncPlay {
         return start + max(0, clock.now().timeIntervalSince(when))
     }
 
-    private func reset() {
+    private func reset(leaving: Bool = false) {
+        // Losing membership after Back also ends the option to return in place.
+        if leaving || isAway, let groupID { leftGroupID = groupID }
         groupName = nil
         participants = []
         groupID = nil

@@ -61,9 +61,8 @@ function join(group: Pick<SyncGroup, 'GroupId'>) {
   return client.value!.syncPlay('Join', { GroupId: group.GroupId })
 }
 function leave() {
-  if (groupId) leftGroupId = groupId
   send('Leave')
-  reset()
+  reset(true)
 }
 async function lookUp() { groups.value = await client.value?.syncGroups().catch(() => null) ?? groups.value }
 
@@ -111,7 +110,9 @@ function placeOf(command: Command) {
   return command.Command === 'Unpause' && when ? start + Math.max(0, serverTime() - when.getTime()) / 1000 : start
 }
 
-function reset() {
+function reset(leaving = false) {
+  // Losing membership after Back also ends the option to return in place.
+  if ((leaving || isAway.value) && groupId) leftGroupId = groupId
   opening = null
   rejoining = null
   awaitingSnapshot = false
@@ -447,7 +448,7 @@ function startClock() {
 export const sync = {
   groupName, participants, groups, isWaiting, isActive, isShared, isAway, canRejoin,
   create, join, leave, lookUp, reconnect, stepAway, rejoin, handle, setQueue,
-  reset() { leftGroupId = null; reset() },
+  reset() { reset(); leftGroupId = null },
   requestPlay, requestPause, requestSeek, isStarting,
   requestItem: (at: number) => { const entry = playlist[at]; if (entry) send('SetPlaylistItem', { PlaylistItemId: entry }) },
   // Changes to the list go to everyone, and come back from the server like anyone else's.
