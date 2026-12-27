@@ -1,11 +1,12 @@
 // The browser's own player, fed with a file or with the server's stream.
 import type Hls from 'hls.js/light'
+import type { Film } from './film'
 import { abilities } from './profile'
 import { Pulse } from './pulse'
 
 declare const HLS_WORKER: string
 
-export interface Opening { url: string; isStream: boolean; start: number; isPaused: boolean; isLive: boolean }
+export interface Opening { url: string; isStream: boolean; start: number; isPaused: boolean; isLive: boolean; /** The film's own file, for a browser that can't open it by itself. `url` is then what a television plays. */ film?: Film }
 
 export class Engine {
   readonly video = document.createElement('video')
@@ -20,6 +21,7 @@ export class Engine {
   on = { ready: () => {}, playing: () => {}, paused: () => {}, moved: () => {}, waiting: () => {}, ended: () => {}, /** `isGone` when the server didn't answer, which says nothing about what it would send. */ failed: (_reason: string, _isGone = false) => {}, blocked: () => {}, small: (_isOn: boolean) => {} }
 
   private hls: Hls | null = null
+  private film: Film | null = null
   private turn = 0
   private start = 0
   private repairs = 0
@@ -59,6 +61,10 @@ export class Engine {
 
   private wait(isOn: boolean) { if (this.isWaiting === isOn) return; this.isWaiting = isOn; this.stoodAt = this.element.currentTime; this.on.waiting() }
 
+  /** Whether the browser gets the file in pieces from here. */
+  get isFilm() { return !!this.film }
+  /** Whether nothing comes of a film anymore that hasn't shown a picture yet. */
+  get isSilent() { return !!this.film && !this.hasPicture && Date.now() - this.film.heardAt > 12_000 }
   /** Notices when it stands still without having said so. Answers whether it has been stuck for so long that it has to be opened again. */
   watch() {
     const state = this.pulse.look({ time: this.element.currentTime, loaded: this.loadedTo, isRunning: this.isOpen && !this.element.paused && !this.isEnded && !this.element.ended }, Date.now())
@@ -66,7 +72,7 @@ export class Engine {
     return state === 'stuck'
   }
 
-  async open({ url, isStream, start, isPaused, isLive }: Opening, isAudio: boolean) {
+  async open({ url, isStream, start, isPaused, isLive, film }: Opening, isAudio: boolean) {
     const turn = ++this.turn
     this.close(false)
     this.element = isAudio ? this.audio : this.video
@@ -77,7 +83,11 @@ export class Engine {
     this.repairs = 0
     this.pulse.reset(Date.now())
     this.wait(true)
-    if (isStream && !abilities().playsHls) {
+    if (film) {
+      this.film = film
+      film.on.failed = (reason, isGone) => { if (this.film === film) this.on.failed(reason, isGone) }
+      film.attach(this.video, url)
+    } else if (isStream && !abilities().playsHls) {
       const { default: Player } = await import('hls.js/light')
       if (turn !== this.turn) return
       if (!Player.isSupported()) return this.on.failed('This browser can\'t play streams.')
@@ -126,6 +136,8 @@ export class Engine {
     this.isOpen = false
     this.hls?.destroy()
     this.hls = null
+    this.film?.close()
+    this.film = null
     for (const element of [this.video, this.audio]) {
       if (!element.src && !element.currentSrc) continue
       element.pause()

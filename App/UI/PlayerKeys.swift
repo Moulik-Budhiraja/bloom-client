@@ -16,7 +16,7 @@ final class PlayerKeys {
         // With a question on screen, Return and Space answer it and the playback keys wait.
         if playback.asksStillWatching || playback.error != nil {
             switch key {
-            case .space, .enter: if playback.asksStillWatching { playback.keepWatching() } else { playback.reload() }
+            case .space, .enter: if playback.asksStillWatching { playback.keepWatching() } else { playback.tryAgain() }
             case .letter("f"): Platform.toggleFullScreen()
             default: break
             }
@@ -62,7 +62,7 @@ final class PlayerKeys {
 
     private func resizeSubtitles(_ change: Double) { model.preferences.settings.resizeSubtitles(by: change); controls.flash("Subtitles \(Int(model.preferences.subtitleSize))%") }
 
-    private func speed(_ change: Double) { model.playback.setSpeed(model.playback.speed + change); controls.flash("\(model.playback.speed.formatted())×") }
+    private func speed(_ change: Double) { guard !model.playback.sync.isShared else { return }; model.playback.setSpeed(model.playback.speed + change); controls.flash("\(model.playback.speed.formatted())×") }
 
     private func toggleSubtitles() {
         let playback = model.playback

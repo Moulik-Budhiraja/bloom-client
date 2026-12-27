@@ -8,11 +8,11 @@ import { contents, sent } from '../player/queue'
 import { playback } from '../player/playback'
 import { NEAR, sync } from '../player/syncplay'
 import { beforeSignOut, client, current, expire, openDashboard, returnToLast, showSignIn, update } from './accounts'
-import { settings } from './preferences'
+import { refreshSettings, settings } from './preferences'
 import type { PagedItems } from './paged'
-import { fetchAhead, returns, revision, store } from './pages'
+import { returns, revision, store } from './pages'
 import * as remembered from './remembered'
-import { showsMissing, suggestionsRequest, titlesRequest } from './requests'
+import { showsMissing } from './requests'
 import { addLayer, back, dropLayer, leaveLayers, note, onTurn, open as openRoute, pageTitle, restart, routeOf, route, uncovered, type Route } from './router'
 import { disk, session } from './storage'
 
@@ -476,9 +476,10 @@ async function refreshData() {
   userData.value = all
 }
 /** The connection was gone for a while, or this browser was. What's on the screen is from before, and what changed in the meantime was never heard of. */
-function catchUp() { hasMissed = true; returns.value++; libraryChanged(); remembered.refresh(); playback.locate() }
+function catchUp() { hasMissed = true; returns.value++; libraryChanged(); remembered.refresh(); refreshSettings(); playback.locate() }
 
-async function loadLibraries() {
+/** `saved` is done once those from last time are in. */
+async function loadLibraries(saved?: Promise<void>) {
   const owner = client.value, account = current.value
   if (!owner || !account) return
   try {
@@ -489,6 +490,8 @@ async function loadLibraries() {
     if (JSON.stringify(views) !== JSON.stringify(libraries.value)) libraries.value = views
     disk.write(`${account.userId}/views`, views)
   } catch (error) {
+    // Those from last time are still good, and may only just be coming in.
+    await saved
     if (client.value !== owner) return
     if (error instanceof ServerError && error.kind === 'unauthorized') { show('Your sign-in has expired.'); expire() } else {
       if (!isOffline.value && libraries.value.length) show("Can't reach the server.")
@@ -539,14 +542,13 @@ async function connect() {
     if (account) { openedFor = account.userId; session.set('bloom.pages', openedFor) }
   }
   remembered.refresh()
+  refreshSettings()
   if (!owner || !account) return
-  if (!isSame) {
-    const saved = await disk.read<Item[]>(`${account.userId}/views`)
-    if (client.value === owner && saved && !libraries.value.length) libraries.value = saved
-  }
-  await loadLibraries()
+  const saved = isSame ? undefined : disk.read<Item[]>(`${account.userId}/views`).then((saved) => { if (client.value === owner && saved && !knowsLibraries.value) libraries.value = saved })
+  const isIn = loadLibraries(saved), isKnown = loadUser()
+  await isIn
   if (client.value !== owner) return
-  await loadUser()
+  await isKnown
   if (client.value !== owner) return
   socket = new Socket(owner)
   // Someone who signed in anew had a connection before, and the server took them out of their group with it.
@@ -560,8 +562,6 @@ async function connect() {
   socket.onMessage = handle
   socket.start()
   loadLists()
-  // The server takes a few seconds to make these up, so they're asked for before anyone goes to search.
-  setTimeout(() => { if (client.value === owner) { fetchAhead(suggestionsRequest, owner, 3600); fetchAhead(titlesRequest, owner) } }, 3000)
 }
 
 export function startApp() {
@@ -582,7 +582,7 @@ export function startApp() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { away = Date.now(); return }
     // Time passed, and the connection may have been cut without anyone noticing.
-    if (away && Date.now() - away > 60_000) { socket?.check(); catchUp() }
+    if (away && Date.now() - away > 60_000) { socket?.check(); catchUp() } else refreshSettings()
   })
   addEventListener('online', () => { socket?.restart(); catchUp() })
   // At once, or the last person's page would be drawn for the next one before it's gone.
@@ -600,10 +600,12 @@ function handle({ type, data }: Message) {
       const all = { ...userData.value }
       for (const one of (data?.UserDataList ?? []) as UserData[]) if (one.ItemId) all[one.ItemId.replaceAll('-', '')] = one
       userData.value = all
+      playback.forget((data?.UserDataList ?? []).map((one: UserData) => one.ItemId?.replaceAll('-', '')))
       if (!playback.showsPlayer.value) libraryChanged()
       break
     }
-    case 'LibraryChanged': case 'TimerCreated': case 'TimerCancelled': case 'SeriesTimerCreated': case 'SeriesTimerCancelled': libraryChanged(); break
+    case 'LibraryChanged': playback.forget(); libraryChanged(); break
+    case 'TimerCreated': case 'TimerCancelled': case 'SeriesTimerCreated': case 'SeriesTimerCancelled': libraryChanged(); break
     case 'SyncPlayCommand': case 'SyncPlayGroupUpdate': sync.handle({ type, data }); break
     case 'Play': startFrom(data); break
     case 'Playstate': steer(data); break

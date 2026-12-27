@@ -44,6 +44,7 @@ export function PlayerView() {
 
   // The first click plays or pauses at once, and the second one of a double click puts it back as it was. In a group that would stop everyone for a moment, so there it waits for the second one first.
   const wasPaused = useRef(false), single = useRef(0)
+  useLayoutEffect(() => () => clearTimeout(single.current), [key, isOn])
   const click = (event: MouseEvent) => {
     if (isTouch || (event as PointerEvent).pointerType === 'touch') return
     if (tray) return controls.close()
@@ -128,7 +129,7 @@ function Transport({ isShown }: { isShown: boolean }) {
   return (
     <div class={`transport ${isShown ? '' : 'absent'}`}>
       {!isLive && <IconButton icon="rewind" seconds={skipBack} label={`Back ${skipBack} seconds`} size={42 * scale} box={64 * scale} onClick={skip(-skipBack)} />}
-      <IconButton icon={playback.isPaused.value ? 'play' : 'pause'} label={playback.isPaused.value ? 'Play' : 'Pause'} size={46 * scale} box={92 * scale} class={playback.isBuffering.value || playback.isBlocked.value ? 'absent' : ''} onClick={() => { playback.toggle(); controls.wake() }} />
+      <IconButton icon={playback.offersPlay.value ? 'play' : 'pause'} label={playback.offersPlay.value ? 'Play' : 'Pause'} size={46 * scale} box={92 * scale} class={`center ${playback.isBuffering.value || playback.isBlocked.value ? 'absent' : ''}`} onClick={() => { playback.toggle(); controls.wake() }} />
       {!isLive && <IconButton icon="ahead" seconds={skipForward} label={`Forward ${skipForward} seconds`} size={42 * scale} box={64 * scale} onClick={skip(skipForward)} />}
     </div>
   )
@@ -149,8 +150,12 @@ function Head() {
   const about = !item ? '' : item.Type === 'Episode' ? [item.SeriesName, item.ParentIndexNumber == null ? null : item.ParentIndexNumber === 0 ? 'special' : `season ${item.ParentIndexNumber}`, item.IndexNumber == null ? null : `episode ${item.IndexNumber}`].filter(Boolean).join(', ') : playback.program.value?.Name ?? ''
   return (
     <header class="head">
-      <IconButton icon="back" label="Back" size={26} onClick={close} />
-      <h1 class={metrics.value.width < 500 ? 'narrow' : ''} style={{ fontSize: size }}><b>{item ? title(item) : ''}</b>{about && <span>{about}</span>}</h1>
+      <h1 aria-label={item ? title(item) : ''} style={{ fontSize: size }}>
+        <button type="button" class="leave" aria-label="Back" title="Back" onClick={close}>
+          <span class="icon-button"><Icon name="back" size={26} /></span>
+          <span class={`name ${metrics.value.width < 500 ? 'narrow' : ''}`}><b>{item ? title(item) : ''}</b>{about && <span>{about}</span>}</span>
+        </button>
+      </h1>
       {sync.isActive.value && <span class="together">{sync.isWaiting.value ? 'Waiting for everyone' : `Watching together, ${sync.participants.value.length}`}</span>}
       {canAirPlay.value && <IconButton icon="airplay" label="AirPlay" size={24} isOn={wireless.value} onClick={() => (engine.video as any).webkitShowPlaybackTargetPicker()} />}
       {playback.canBeSmall() && <IconButton icon="small" label="Picture in picture" size={24} onClick={playback.toggleSmall} />}
@@ -165,7 +170,7 @@ function Buttons({ tray }: { tray: Tray | null }) {
   const canFill = playback.canFillScreen() || (isIPhone && !matchMedia('(display-mode: standalone)').matches)
   return (
     <div class="buttons">
-      {!isTouch && <IconButton icon={playback.isPaused.value ? 'play' : 'pause'} label={playback.isPaused.value ? 'Play' : 'Pause'} size={size * 1.24} box={box + 6} onClick={playback.toggle} />}
+      {!isTouch && <IconButton icon={playback.offersPlay.value ? 'play' : 'pause'} label={playback.offersPlay.value ? 'Play' : 'Pause'} size={size * 1.24} box={box + 6} onClick={playback.toggle} />}
       {!isTouch && previous}{!isTouch && next}
       {!isTouch && playback.canSetVolume && <VolumeControl volume={volume} isMuted={muted} size={size} box={box} showsSlider={width > 1000} onChange={playback.setVolume} onMute={() => playback.setMuted(!muted)} />}
       <PlayerClock />
@@ -196,11 +201,13 @@ function Offers() {
 }
 
 function UpNext({ next }: { next: Item }) {
-  const { width, height } = metrics.value, owner = client.value, name = `${next.IndexNumber != null ? `${next.IndexNumber}. ` : ''}${title(next)}`, left = Math.ceil(Math.max(0, playback.duration.value - playback.position.value)), { url } = useArt(owner ? wide(next, owner, 600) : null)
+  const { width, height } = metrics.value, owner = client.value, name = `${next.IndexNumber != null ? `${next.IndexNumber}. ` : ''}${title(next)}`, left = useRef(0), { url } = useArt(owner ? wide(next, owner, 600) : null)
+  // While it fades out, the next one has begun already.
+  if (playback.showsUpNext.value) left.current = Math.ceil(Math.max(0, playback.duration.value - playback.position.value))
   const answers = <div class="answers"><SolidButton title="Play now" icon="play" onClick={playback.next} /><TextOption title="Dismiss" dim={0.85} onClick={() => { playback.dismissedUpNext.value = true }} /></div>
   return (
     <div class={`up-next ${height < 500 ? 'line' : ''}`}>
-      <div class="about"><span>Next in {left}s</span><b>{name}</b>{height >= 500 && answers}</div>
+      <div class="about"><span>Next in {left.current}s</span><b>{name}</b>{height >= 500 && answers}</div>
       {height < 500 ? answers : Math.min(width, height) > 500 && url && <button type="button" class="still" aria-label={`Play ${name}`} onClick={playback.next}><Picture url={url} hash={hashOf(next, 'wide')} /></button>}
     </div>
   )

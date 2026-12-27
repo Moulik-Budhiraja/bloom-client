@@ -81,7 +81,7 @@ final class NowPlayingCenter {
         let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo?[MPMediaItemPropertyPlaybackDuration] = manager.duration
         center.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] = manager.position
-        center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] = manager.isPaused ? 0 : manager.speed
+        center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] = manager.isPaused ? 0 : manager.effectiveSpeed
         center.playbackState = manager.isPaused ? .paused : .playing
     }
 

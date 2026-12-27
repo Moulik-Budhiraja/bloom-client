@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { dvdMomentsOf, inTurn, lookOf } from '../src/player/dvd'
 import { momentAt, momentsOf, placeOf, Reader, screenAt } from '../src/player/pgs'
 
 const word = (value: number) => [value >> 8 & 255, value & 255]
@@ -137,4 +138,48 @@ test("a picture goes where it was on the disc's own screen", () => {
   assert.deepEqual(placeOf(picture, disc, { x: 0, y: 0, width: 1920, height: 810 }), { x: 885, y: 720, width: 150, height: 40.5 })
   // The dots of old discs aren't square.
   assert.deepEqual(placeOf({ x: 360, y: 288, width: 72, height: 57.6 }, { width: 720, height: 576 }, { x: 0, y: 0, width: 1024, height: 576 }), { x: 512, y: 288, width: 102.4, height: 57.6 })
+})
+
+// Those of DVDs
+
+const SETUP = new TextEncoder().encode('# VobSub\nsize: 720x576\npalette: 000000, ff8000, ffffff, 336699, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000\n')
+/** Four dots wide and three high, at 8, 500. The first and the last line are "clear, orange, orange, white", and the one in between is white. */
+function dvd({ stops = 90, more = [] as number[] } = {}) {
+  // Runs of one, two and one, and then the rest of a line of one colour.
+  const odd = [0x49, 0x60], even = [0x00, 0x02], lines = [...odd, ...odd, ...even], end = 4 + lines.length, first = 4 + 1 + 3 + 3 + 7 + 5 + more.length + 1
+  const body = [...lines, ...word(0), ...word(end + first), 1, 3, 0x32, 0x10, 4, 0xff, 0xf0, 5, 0x00, 0x80, 0x0b, 0x1f, 0x41, 0xf6, 6, ...word(4), ...word(8), ...more, 0xff, ...word(stops), ...word(end + first), 2, 0xff]
+  return Uint8Array.from([...word(body.length + 4), ...word(end), ...body])
+}
+test('subtitles of DVDs are drawn in the colours of their file', () => {
+  const look = lookOf(SETUP), [shown, gone] = dvdMomentsOf({ time: 10, duration: 5, data: dvd() }, look), { width, height, pictures } = screenAt([shown], 0)
+  assert.deepEqual([width, height], [720, 576])
+  assert.deepEqual([shown.time, gone.time, gone.parts.length], [10, 10 + 90 * 1024 / 90000, 0])
+  const [{ pixels, ...place }] = pictures, line = (y: number) => Array.from({ length: 4 }, (_, x) => [...pixels.slice((y * 4 + x) * 4, (y * 4 + x) * 4 + 4)].map((one) => one.toString(16).padStart(2, '0')).join(''))
+  assert.deepEqual(place, { x: 8, y: 500, width: 4, height: 3 })
+  assert.deepEqual([line(0), line(2)], [['00000000', 'ff8000ff', 'ff8000ff', 'ffffffff'], ['00000000', 'ff8000ff', 'ff8000ff', 'ffffffff']])
+  assert.deepEqual(line(1), new Array(4).fill('ffffffff'))
+})
+test('a DVD subtitle that fades in looks the way it does in the end', () => {
+  // Nothing covers the picture at first, and then twice as much each time.
+  const look = lookOf(SETUP), clear = dvd(), at = clear.indexOf(4, 14)
+  clear.set([0, 0], at + 1)
+  const more = [4, 0x77, 0x70, 4, 0xff, 0xf0, 3, 0x11, 0x11], data = dvd({ more }), from = data.length - clear.length
+  assert.equal(from, more.length)
+  data.set([0, 0], data.indexOf(4, 14) + 1)
+  const [{ pixels }] = screenAt([dvdMomentsOf({ time: 0, duration: 5, data }, look)[0]], 0).pictures
+  assert.deepEqual([...pixels.slice(4, 16)], [255, 128, 0, 255, 255, 128, 0, 255, 255, 255, 255, 255])
+})
+test('a DVD subtitle goes when it says so, when its file does, or when the next one comes', () => {
+  const look = lookOf(SETUP), at = (time: number, data = dvd(), duration = 5) => dvdMomentsOf({ time, duration, data }, look)
+  assert.deepEqual(at(1, dvd({ stops: 0 })).map((one) => one.time), [1, 6])
+  assert.deepEqual(at(1, dvd({ stops: 0 }), 0).map((one) => one.time), [1])
+  assert.deepEqual(inTurn([...at(1), ...at(1.5), ...at(9)]).map((one) => [one.time, one.parts.length]).filter(([, parts], i) => i < 2 || parts), [[1, 1], [1.5, 1], [9, 1]])
+})
+test('a broken DVD subtitle shows nothing', () => {
+  const look = lookOf(null)
+  assert.equal(look.width, 720)
+  assert.ok(look.colors[15] > look.colors[0])
+  for (const data of [new Uint8Array(0), Uint8Array.of(0, 9, 0, 4, 1, 2, 3), dvd().slice(0, 14)]) assert.ok(dvdMomentsOf({ time: 1, duration: 1, data }, look).every((one) => !one.parts.length))
+  // Lines that go on after the end of it stay empty.
+  assert.equal(screenAt(dvdMomentsOf({ time: 1, duration: 1, data: dvd({ more: [6, 0xff, 0xf0, 0xff, 0xf0] }) }, look), 0).pictures[0].pixels.length, 48)
 })

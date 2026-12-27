@@ -36,12 +36,16 @@
 .quiet .hud { opacity: 0; transition-duration: .35s }
 .player .edges { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: space-between }
 .player:not(.quiet) .head, .player:not(.quiet) .foot, .player:not(.quiet) .transport .icon-button:not(.absent) { pointer-events: auto }
-.player .head { display: flex; align-items: center; gap: 6px; height: var(--bar); padding: var(--safe-top) calc(var(--margin) - 9px) 0 calc(var(--margin) - 12px) }
-.player h1 { display: flex; align-items: baseline; gap: 12px; flex: 1; min-width: 0; font-weight: 500; line-height: 1.25; text-shadow: var(--shade) }
-.player h1.narrow { flex-direction: column; gap: 0; align-items: stretch }
-.player h1 b, .player h1 span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.player .head { display: flex; align-items: center; gap: 6px; height: var(--bar); padding: var(--safe-top) calc(var(--margin) - 9px) 0 0 }
+.player h1 { flex: 1; min-width: 0; align-self: stretch; margin-top: calc(-1 * var(--safe-top)); font-weight: 500; line-height: 1.25; text-shadow: var(--shade) }
+.player .leave { display: flex; align-items: center; gap: 6px; width: 100%; height: 100%; padding: var(--safe-top) 0 0 calc(var(--margin) - 12px); cursor: pointer }
+.player .leave:focus-visible { outline-offset: -3px }
+.player .leave:hover .icon-button { opacity: 1 }
+.player h1 .name { display: flex; align-items: baseline; gap: 12px; min-width: 0 }
+.player h1 .narrow { flex-direction: column; gap: 0; align-items: stretch }
+.player h1 b, .player h1 .name span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .player h1 b { font-weight: 640; flex-shrink: 0; max-width: 100% }
-.player h1 span { color: rgba(var(--rgb), .72) }
+.player h1 .name span { color: rgba(var(--rgb), .72) }
 .player .together { flex: none; font-size: 16px; font-weight: 550; color: var(--soft-on-art); padding-right: 10px }
 .player .foot { position: relative; padding: 0 var(--margin) max(var(--safe-bottom), clamp(14px, 2.2vh, 34px)) }
 .player .buttons { display: flex; align-items: center; gap: 4px; margin-inline: -9px }

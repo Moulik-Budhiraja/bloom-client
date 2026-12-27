@@ -75,8 +75,8 @@ targets:
         NSLocalNetworkUsageDescription: Bloom finds and connects to Jellyfin servers on your network.
         NSAppTransportSecurity: { NSAllowsArbitraryLoads: true }
         UIAppFonts: [Fonts/InstrumentSans.ttf]
-        UIBackgroundModes: [audio]
-        BGTaskSchedulerPermittedIdentifiers: [$(PRODUCT_BUNDLE_IDENTIFIER).convert]
+        UIBackgroundModes: [audio, processing]
+        BGTaskSchedulerPermittedIdentifiers: [$(PRODUCT_BUNDLE_IDENTIFIER).convert, $(PRODUCT_BUNDLE_IDENTIFIER).later]
         NSSupportsLiveActivities: true
         NSSupportsLiveActivitiesFrequentUpdates: true
         CADisableMinimumFrameDurationOnPhone: true

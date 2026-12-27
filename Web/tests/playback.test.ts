@@ -1,4 +1,4 @@
-import { serve, wait, type Asked, type Media } from './setup'
+import { serve, until, wait, type Asked, type Media } from './setup'
 import assert from 'node:assert/strict'
 import { after, beforeEach, test } from 'node:test'
 import type { Item } from '../src/api/types'
@@ -47,7 +47,6 @@ let ahead = 0
 const clock = Date.now
 Date.now = () => clock() + ahead
 /** Waits for something, however busy this computer is. */
-const until = async (isSo: () => unknown) => { for (let i = 0; i < 300 && !isSo(); i++) await wait(10); assert.ok(isSo(), `it never came to ${isSo}`) }
 const asks = (id: string) => sentTo(`/Items/${id}/PlaybackInfo`)
 after(() => { playback.stop(); sync.reset() })
 beforeEach(async () => {
@@ -180,6 +179,303 @@ test('credits that are skipped by themselves are an end like any other', async (
   change({ stillWatchingAfter: 0 })
   await start()
   assert.equal(playback.entry.value?.item.Id, 'two')
+})
+const command = (Command: string, position: number, more = {}) => sync.handle({ type: 'SyncPlayCommand', data: { GroupId: 'group', PlaylistItemId: 'entry-one', Command, PositionTicks: position * TICKS, ...more } })
+const utc = (time: number) => new Date(time).toISOString()
+async function together(serverNow = clock) {
+  server([film('one')], (one) => {
+    if (one.path !== '/GetUtcTime') return
+    const time = utc(serverNow())
+    return { RequestReceptionTime: time, ResponseTransmissionTime: time }
+  })
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => video.src && sentTo('/SyncPlay/Ping').length)
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length)
+}
+
+test('a late start catches up on server time despite a wall clock change, and an older command cannot undo it', async (t) => {
+  const now = clock()
+  t.mock.method(performance, 'now', () => 4000)
+  await together(() => now)
+  ahead += 90_000
+  try {
+    command('Unpause', 20, { When: utc(now - 1200), EmittedAt: utc(now) })
+    assert.ok(!video.paused && Math.abs(video.currentTime - 21.2) < 0.001)
+    command('Pause', 10, { EmittedAt: utc(now - 100) })
+    command('Pause', 12, { GroupId: 'old' })
+    command('Pause', 13, { PlaylistItemId: 'old', EmittedAt: utc(now + 2000) })
+    assert.equal(video.paused, false)
+    command('Pause', 21.25, { EmittedAt: utc(now + 1) })
+    assert.equal(video.paused, true)
+    assert.ok(Math.abs(video.currentTime - 21.25) <= 0.025)
+  } finally { ahead -= 90_000 }
+})
+test('an untagged command while away belongs to the group’s current video until it changes', async () => {
+  server([film('one'), film('two')])
+  joined()
+  group('NewPlaylist', ['one', 'two'], 1)
+  async function ready(count: number) {
+    await until(() => video.src && playback.entry.value)
+    video.arrives()
+    video.tell('canplay')
+    await until(() => sentTo('/SyncPlay/Ready').length === count)
+    return sentTo('/SyncPlay/Ready')[count - 1].body
+  }
+  await ready(1)
+  playback.stop()
+  command('Pause', 12, { PlaylistItemId: undefined, EmittedAt: utc(1000) })
+  command('Pause', 7, { PlaylistItemId: 'entry-one' })
+  group('Queue', ['one', 'two'], 1)
+  await sync.rejoin()
+  const back = await ready(2)
+  assert.equal(back.PlaylistItemId, 'entry-two')
+  assert.equal(back.PositionTicks, 12 * TICKS)
+  playback.stop()
+  group('NextItem', ['one'], 0, { Playlist: [{ ItemId: 'one', PlaylistItemId: 'entry-two' }], StartPositionTicks: 3 * TICKS, LastUpdate: utc(2000) })
+  command('Pause', 12, { PlaylistItemId: undefined, EmittedAt: utc(1000) })
+  command('Pause', 9, { PlaylistItemId: 'entry-two', EmittedAt: utc(1000) })
+  await sync.rejoin()
+  const next = await ready(3)
+  assert.equal(playback.entry.value?.item.Id, 'one')
+  assert.equal(next.PlaylistItemId, 'entry-two')
+  assert.equal(next.PositionTicks, 3 * TICKS)
+  // A Stop from the previous film can arrive before the first command for this one.
+  command('Stop', 0, { PlaylistItemId: undefined, EmittedAt: utc(1000) })
+  assert.equal(playback.isActive.value, true)
+  command('Stop', 0, { PlaylistItemId: undefined, EmittedAt: utc(3000) })
+  assert.equal(playback.isActive.value, false)
+})
+test('returning waits for the server and catches up after the queue moves around the same video', async (t) => {
+  let now = 1000, release!: () => void
+  t.mock.method(performance, 'now', () => now)
+  server([film('one'), film('two')], ({ path, body }) => {
+    if (path === '/SyncPlay/SetIgnoreWait' && !body.IgnoreWait) return new Promise((resolve) => { release = () => resolve({}) })
+  })
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => video.src)
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length)
+  playback.stop()
+  command('Unpause', 20, { When: utc(2000), EmittedAt: utc(2000) })
+  const back = sync.rejoin()
+  await until(() => release)
+  group('Queue', ['two', 'one'], 1)
+  await wait()
+  assert.equal(asks('one').length, 1)
+  now += 5000
+  release()
+  await back
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length === 2)
+  const ready = sentTo('/SyncPlay/Ready')[1].body
+  assert.deepEqual([ready.PlaylistItemId, ready.PositionTicks, playback.index.value], ['entry-one', 25 * TICKS, 1])
+  assert.equal(asks('one').length, 2)
+})
+test('a replacement and seek during a delayed return open just the latest list, after the reply', async () => {
+  let release!: () => void
+  server([film('one'), film('two')], ({ path, body }) => {
+    if (path === '/SyncPlay/SetIgnoreWait' && !body.IgnoreWait) return new Promise((resolve) => { release = () => resolve({}) })
+  })
+  joined()
+  group('NewPlaylist', ['one'])
+  playback.stop()
+  const back = sync.rejoin()
+  await until(() => release)
+  group('NewPlaylist', ['two'])
+  command('Seek', 37, { PlaylistItemId: 'entry-two' })
+  group('Queue', ['one', 'two'], 1)
+  await wait()
+  assert.deepEqual([asks('one').length, asks('two').length], [0, 0])
+  release()
+  await back
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length)
+  assert.deepEqual(sentTo('/SyncPlay/Ready').map(({ body }) => [body.PlaylistItemId, body.PositionTicks]), [['entry-two', 37 * TICKS]])
+  assert.deepEqual([asks('one').length, asks('two').length, playback.index.value], [0, 1, 1])
+})
+test('a scheduled start can be cancelled by the pause button or by closing the video', async (t) => {
+  let now = 2000
+  const time = clock()
+  t.mock.method(performance, 'now', () => now)
+  await together(() => time + now - 2000)
+  playback.toggle()
+  assert.equal(playback.offersPlay.value, false)
+  command('Unpause', 0, { When: utc(time + 100) })
+  assert.equal(video.paused, true)
+  playback.toggle()
+  assert.equal(sentTo('/SyncPlay/Pause').length, 1)
+  now += 150
+  await wait(150)
+  assert.equal(video.paused, true)
+  command('Unpause', 0, { When: utc(time + 250) })
+  playback.stop()
+  now += 150
+  await wait(150)
+  assert.equal(sync.isStarting.value, false)
+  assert.equal(video.paused, true)
+})
+test('a timer that wakes up late starts at the position the group has reached by then', async (t) => {
+  const time = clock()
+  let now = 2000
+  t.mock.method(performance, 'now', () => now)
+  await together(() => time + now - 2000)
+  command('Unpause', 5, { When: utc(time + 60) })
+  assert.equal(video.paused, true)
+  now += 610
+  await until(() => !video.paused)
+  assert.ok(Math.abs(video.currentTime - 5.55) < 0.001)
+})
+test('the new scene opens locally before the server answers and no old clock moves it back', async () => {
+  await together()
+  command('Unpause', 0, { When: utc(clock()) })
+  playback.seek(32)
+  assert.equal(video.currentTime, 32)
+  await wait(270)
+  assert.equal(video.currentTime, 32)
+  video.seeking = true
+  video.tell('seeking')
+  command('Seek', 32)
+  assert.equal(sentTo('/SyncPlay/Ready').length, 1)
+  video.seeking = false
+  video.tell('seeked')
+  assert.equal(sentTo('/SyncPlay/Ready').length, 2)
+  assert.equal(sentTo('/SyncPlay/Ready')[1].body.PositionTicks, 32 * TICKS)
+  command('Seek', 32, { EmittedAt: utc(clock()) })
+  assert.equal(sentTo('/SyncPlay/Ready').length, 3)
+})
+test('a seek received while opening the file supersedes the original start', async () => {
+  server([film('one')])
+  joined()
+  group('NewPlaylist', ['one'])
+  command('Seek', 30)
+  await until(() => video.src)
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length)
+  assert.deepEqual(sentTo('/SyncPlay/Ready').map((one) => one.body.PositionTicks), [30 * TICKS])
+})
+for (const action of ['Seek', 'Unpause']) test(`editing the queue during lookup keeps a pending ${action} for the same entry`, async () => {
+  let release!: () => void
+  server([film('one'), film('two')], ({ query }) => {
+    if (query.get('ids') === 'one') return new Promise((resolve) => { release = () => resolve({ Items: [film('one')] }) })
+  })
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => release)
+  command(action, 35)
+  group('Queue', ['two', 'one'], 1)
+  command(action, 35) // An identical retransmission can't rescue a cancelled command.
+  await until(() => video.src)
+  release()
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length || !video.paused)
+  assert.deepEqual([playback.queue.value.map((one) => one.item.Id), playback.index.value], [['two', 'one'], 1])
+  assert.deepEqual([video.currentTime, video.paused, asks('one').length, asks('two').length], [35, action === 'Seek', 1, 0])
+  assert.deepEqual(sentTo('/SyncPlay/Ready').map(({ body }) => [body.PlaylistItemId, body.PositionTicks]), action === 'Seek' ? [['entry-one', 35 * TICKS]] : [])
+})
+test('Next and Previous during lookup act on the new group entry', async () => {
+  server([film('one'), film('two'), film('three')])
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => video.src)
+  group('NextItem', ['one', 'two', 'three'], 1)
+  playback.next()
+  playback.previous()
+  for (const action of ['NextItem', 'PreviousItem']) {
+    assert.deepEqual(sentTo(`/SyncPlay/${action}`).map(({ body }) => body.PlaylistItemId), ['entry-two'])
+  }
+})
+test('the old video ending while a new one is being looked up cannot skip the new one', async () => {
+  server([film('one'), film('two')])
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => video.src)
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length)
+  command('Unpause', 599)
+  video.tell('seeked')
+  const first = video.src
+  group('NextItem', ['two'])
+  video.tell('ended')
+  await until(() => video.src && video.src !== first)
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length === 2)
+  assert.equal(sentTo('/SyncPlay/NextItem').length, 0)
+  command('Unpause', 599, { PlaylistItemId: 'entry-two' })
+  video.tell('seeked')
+  video.tell('ended')
+  assert.deepEqual(sentTo('/SyncPlay/NextItem').map(({ body }) => body.PlaylistItemId), ['entry-two'])
+})
+test('drift is corrected in both directions and stopping restores normal speed', async (t) => {
+  const now = performance.now(), time = clock()
+  t.mock.method(performance, 'now', () => now)
+  await together(() => time)
+  command('Unpause', 8, { When: utc(time) })
+  video.currentTime = 7.9
+  await until(() => video.playbackRate > 1)
+  assert.equal(video.currentTime, 7.9)
+  video.currentTime = 8.1
+  await until(() => video.playbackRate < 1)
+  video.currentTime = 8
+  await until(() => video.playbackRate === 1)
+  video.currentTime = 6
+  await until(() => video.currentTime > 7.9)
+  video.currentTime = 7.9
+  await until(() => video.playbackRate > 1)
+  command('Pause', 8)
+  assert.equal(video.playbackRate, 1)
+})
+test('a buffering report reaches the server before recovery and the stopped clock is left behind', async (t) => {
+  let now = 1000
+  const time = clock(), origin = now
+  t.mock.method(performance, 'now', () => now)
+  await together(() => time + now - origin)
+  command('Unpause', 12, { When: utc(time) })
+  let release!: () => void
+  const original = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
+    const response = original(...args)
+    if (String(args[0]).endsWith('/Buffering')) await new Promise<void>((resolve) => { release = resolve })
+    return response
+  })
+  video.tell('waiting')
+  now += 850
+  await until(() => sentTo('/SyncPlay/Buffering').length)
+  video.tell('playing')
+  await wait()
+  assert.equal(sentTo('/SyncPlay/Ready').length, 1)
+  release()
+  await until(() => sentTo('/SyncPlay/Ready').length === 2)
+  await wait(250)
+  assert.equal(video.currentTime, 12)
+  now += 1000
+  await until(() => video.currentTime > 12.9)
+})
+test('a stale clock reply after leaving never reaches the next group', async () => {
+  let answer!: (result: unknown) => void
+  server([], (one) => {
+    if (one.path === '/GetUtcTime') return new Promise((resolve) => { answer = resolve })
+  })
+  joined()
+  const first = answer
+  sync.reset()
+  joined()
+  const time = utc(clock())
+  first({ RequestReceptionTime: time, ResponseTransmissionTime: time })
+  await wait()
+  assert.equal(sentTo('/SyncPlay/Ping').length, 0)
+  answer({ RequestReceptionTime: time, ResponseTransmissionTime: time })
+  await until(() => sentTo('/SyncPlay/Ping').length === 1)
 })
 test('in a group, the press on Play starts it right away where a browser insists on a touch', async () => {
   server([film('one')])
@@ -490,6 +786,55 @@ test("a paused film that has to be opened again stays paused, and doesn't bring 
   await wait(20)
   assert.deepEqual([video.paused, sentTo('/Sessions/Playing').map((one) => one.body.PositionTicks / TICKS)], [true, [0, 100, 200]])
 })
+test("the server sends what neither Bloom nor the browser can play from the file, though it's told that it plays", async () => {
+  const streams = (Codec: string) => [{ Index: 0, Type: 'Video', Codec: 'vp9' }, { Index: 1, Type: 'Audio', Codec, Language: 'ita' }, { Index: 2, Type: 'Audio', Codec: 'aac', Language: 'eng' }]
+  const answers = (more: object) => server([film('one')], (one) => (one.path.endsWith('/PlaybackInfo') ? { PlaySessionId: 's', MediaSources: [{ Id: 'one', Container: 'mp4', SupportsDirectPlay: one.body.EnableDirectPlay, TranscodingUrl: '/videos/one/master.m3u8', DefaultAudioStreamIndex: 1, MediaStreams: streams('aac'), ...more }] } : undefined))
+  const open = async () => { playback.playList([film('one')]); await wait(20); return [asks('one').map((one) => [one.body.EnableDirectPlay, one.body.AudioStreamIndex]), playback.method.value] }
+  answers({})
+  assert.deepEqual(await open(), [[[true, undefined]], 'DirectPlay'])
+  // The browser would go on with the first sound.
+  video.arrives()
+  playback.selectAudio(2)
+  await wait(20)
+  assert.deepEqual(asks('one').slice(1).map((one) => [one.body.EnableDirectPlay, one.body.AudioStreamIndex]), [[true, 2], [false, 2]])
+  assert.equal(playback.method.value, 'DirectStream')
+  playback.stop()
+  // A film from somewhere else on the web, which can't be read in parts.
+  answers({ Container: 'mkv', Protocol: 'Http', MediaStreams: streams('dts') })
+  assert.deepEqual(await open(), [[[true, undefined], [false, 1]], 'DirectStream'])
+})
+test('the server only draws the subtitles that nobody draws here, and not while the film plays from its file', async () => {
+  const streams = [{ Index: 0, Type: 'Video', Codec: 'h264' }, { Index: 1, Type: 'Audio', Codec: 'aac' }, { Index: 2, Type: 'Subtitle', Codec: 'dvdsub' }, { Index: 3, Type: 'Subtitle', Codec: 'xsub' }]
+  let isRefused = true
+  server([film('one')], (one) => (one.path.endsWith('/PlaybackInfo') ? { PlaySessionId: 's', MediaSources: [{ Id: 'one', Container: 'mkv', SupportsDirectPlay: one.body.EnableDirectPlay && !isRefused, TranscodingUrl: `/videos/one/master.m3u8${one.body.SubtitleStreamIndex < 0 ? '' : '?TranscodeReasons=SubtitleCodecNotSupported'}`, MediaStreams: streams }] } : undefined))
+  const said = () => asks('one').map(({ body }) => [body.EnableDirectPlay, body.SubtitleStreamIndex, !!body.AlwaysBurnInSubtitleWhenTranscoding, body.DeviceProfile.SubtitleProfiles.length > 0])
+  playback.playList([film('one')])
+  await wait(20)
+  video.arrives()
+  // Bloom draws these itself, also over what the server sends.
+  playback.selectSubtitle(2)
+  await wait(20)
+  playback.reload()
+  await wait(20)
+  assert.deepEqual(said(), [[true, -1, false, true], [true, -1, false, true]])
+  asked.length = 0
+  // Nobody here can draw these.
+  video.arrives()
+  playback.selectSubtitle(3)
+  await wait(20)
+  assert.deepEqual(said().at(-1), [false, 3, true, false])
+  asked.length = 0
+  // And these couldn't be read after all. The server could send the file as it is, but then they'd be missing.
+  isRefused = false
+  video.arrives()
+  playback.selectSubtitle(2)
+  await wait(20)
+  video.arrives()
+  playback.burnSubtitle()
+  await wait(20)
+  assert.deepEqual(said().at(-1), [false, 2, true, false])
+  assert.deepEqual([playback.method.value, playback.isBurnt()], ['Transcode', true])
+})
 test('something that is paused before it is open stays paused', async () => {
   const songs = ['one', 'two'].map((Id) => ({ ...film(Id), Type: 'Audio' }) as Item), sound = engine.audio as unknown as Media
   let isAway = false
@@ -736,6 +1081,93 @@ test('a group watches at the usual speed, and what someone chose is there again 
   group('NewPlaylist', ['one'])
   await wait(20)
   assert.equal(video.playbackRate, 1)
+})
+test('closing wins over the playlist from a Join already sent to the server', async () => {
+  server([film('one'), film('two')])
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => asks('one').length)
+  await sync.reconnect()
+  assert.equal(sentTo('/SyncPlay/Join').length, 1)
+  playback.stop()
+  joined()
+  group('NewPlaylist', ['one'])
+  await wait()
+  assert.equal(sync.canRejoin.value, true)
+  assert.equal(playback.isActive.value, false)
+  assert.equal(sentTo('/SyncPlay/SetIgnoreWait').at(-1)?.body.IgnoreWait, true)
+  group('NewPlaylist', ['two'])
+  await until(() => asks('two').length)
+  assert.equal(sync.isShared.value, true)
+})
+test('losing membership after Back keeps a delayed Join from reopening the player', async () => {
+  server([film('one')])
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => asks('one').length)
+  await sync.reconnect()
+  playback.stop()
+  sync.handle({ type: 'SyncPlayGroupUpdate', data: { Type: 'NotInGroup' } } as never)
+  assert.equal(sync.isActive.value, false)
+  joined()
+  group('NewPlaylist', ['one'])
+  assert.equal(sync.isActive.value, false)
+  assert.equal(playback.isActive.value, false)
+  await sync.join({ GroupId: 'group' })
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => asks('one').length === 2)
+  assert.equal(sync.isShared.value, true)
+})
+test('Leave ignores an earlier Join until the viewer deliberately joins again', async () => {
+  server([film('one')])
+  joined()
+  await sync.reconnect()
+  assert.equal(sentTo('/SyncPlay/Join').length, 1)
+  sync.leave()
+  sync.handle({ type: 'SyncPlayGroupUpdate', data: { Type: 'GroupLeft', GroupId: 'group' } } as never)
+  joined()
+  group('NewPlaylist', ['one'])
+  assert.equal(sync.isActive.value, false)
+  assert.equal(playback.isActive.value, false)
+  await sync.join({ GroupId: 'group' })
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => asks('one').length)
+  assert.equal(sync.isShared.value, true)
+  assert.equal(sentTo('/SyncPlay/Join').length, 2)
+})
+test('an older snapshot after closing leaves the queue intact and the next group selection opens', async () => {
+  server([film('one'), film('two')])
+  joined()
+  group('NewPlaylist', ['one'], 0, { LastUpdate: utc(2000) })
+  await until(() => asks('one').length)
+  await sync.reconnect()
+  playback.stop()
+  joined()
+  group('NewPlaylist', [], 0, { LastUpdate: utc(1000) })
+  assert.equal(sync.canRejoin.value, true)
+  assert.equal(playback.isActive.value, false)
+  group('NewPlaylist', ['two'], 0, { LastUpdate: utc(3000) })
+  assert.equal(sync.isShared.value, true)
+  await until(() => asks('two').length)
+  assert.equal(playback.entry.value?.item.Id, 'two')
+})
+test('closing during reconnect cancels the join and an earlier connection cannot join twice', async () => {
+  server([film('one')])
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => asks('one').length)
+  const old = sync.reconnect(wait(30))
+  await sync.reconnect()
+  await old
+  assert.equal(sentTo('/SyncPlay/Join').length, 1)
+  joined()
+  const returning = sync.reconnect(wait(30))
+  playback.stop()
+  await returning
+  assert.equal(sentTo('/SyncPlay/Join').length, 1)
+  assert.equal(sync.canRejoin.value, true)
 })
 test("someone who closed the video isn't brought back to it by a new connection", async () => {
   server([film('one')])

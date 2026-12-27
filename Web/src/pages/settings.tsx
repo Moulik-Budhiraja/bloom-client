@@ -6,7 +6,7 @@ import { SUBTITLE_FONTS, subtitleStyle } from '../player/subtitle-style'
 import { client } from '../state/accounts'
 import { hiddenLibraries, isLibraryHidden, libraries, show, user } from '../state/app'
 import { store, useIsActive, usePageTitle } from '../state/pages'
-import { change, HOME_SECTIONS, SEGMENT_ACTIONS, settings, SUBTITLE_HEIGHTS, SUBTITLE_SIZES, type HomeSection } from '../state/preferences'
+import { change, HOME_SECTIONS, refreshSettings, SEGMENT_ACTIONS, settings, SUBTITLE_HEIGHTS, SUBTITLE_SIZES, VIDEO_MBPS, type HomeSection } from '../state/preferences'
 import { showsMissing } from '../state/requests'
 import { isCompact, metrics } from '../ui/metrics'
 import { Choices, FadingLine, PageTitle, TextOption } from '../ui/pieces'
@@ -21,7 +21,7 @@ const TABS = (Object.keys(PARTS) as Tab[]).map((one) => [one, one] as const)
 export function SettingsPage() {
   const [tab, setTab] = useState<Tab>('Playback'), isActive = useIsActive(), Part = PARTS[tab]
   usePageTitle('Settings')
-  useEffect(() => { if (isActive) refreshUser() }, [isActive])
+  useEffect(() => { if (isActive) { refreshUser(); refreshSettings() } }, [isActive])
   return (
     <PageScroll>
       <div class="settings inset-x">
@@ -35,6 +35,8 @@ export function SettingsPage() {
 // MARK: What the server keeps, which follows the person to every device
 
 function follow(now: User) {
+  // Which sound and subtitles something has goes by these.
+  if (JSON.stringify(now.Configuration) !== JSON.stringify(user.peek()?.Configuration)) playback.forget()
   user.value = now
   const missing = now.Configuration?.DisplayMissingEpisodes === true
   if (missing !== showsMissing.value) { showsMissing.value = missing; store.expire() }
@@ -56,7 +58,7 @@ async function editConfiguration<K extends keyof UserConfiguration>(name: K, val
   set(changed)
   // One after the other, so that the last choice is also the last to arrive.
   const mine = saving = saving.catch(() => {}).then(() => owner.saveConfiguration(changed))
-  try { await mine } catch {
+  try { await mine; playback.forget() } catch {
     if (client.peek() === owner) { set({ ...user.peek()!.Configuration, [name]: before[name] }); show("The server didn't save that.") }
   }
 }
@@ -73,7 +75,7 @@ function LanguageLine({ title, setting }: { title: string; setting: 'AudioLangua
 
 // MARK: Playback
 
-const BITRATES = [[0, 'Original'], ...[120, 80, 60, 40, 20, 10, 6, 3, 1.5].map((one) => [one * 1e6, `${one} Mbps`] as const)] as const
+const BITRATES = [[0, 'Original'], ...VIDEO_MBPS.map((one) => [one * 1e6, `${one} Mbps`] as const)] as const
 const SEGMENTS = { Intro: 'Intros', Recap: 'Recaps', Outro: 'Credits', Preview: 'Previews', Commercial: 'Ads' }
 const seconds = (...all: number[]) => all.map((one) => [one, `${one} s`] as const)
 
@@ -97,6 +99,7 @@ function PlaybackPart() {
         <Choice title="Skip forward" setting="skipForward" options={seconds(5, 10, 15, 30, 60)} />
         <Choice title="Rewind when resuming" setting="resumeRewind" options={[[0, 'Off'], ...seconds(5, 10, 20)]} />
         <Toggle title="Remember the speed" setting="rememberSpeed" />
+        <Toggle title="Show time left" setting="showsRemainingTime" />
         {playback.canFillScreen() && <Toggle title="Start in full screen" setting="openFullScreen" />}
         {hasTouch && <Choice title="Hold the picture to play at" setting="holdSpeed" options={[[0, 'Off'], [1.5, '1.5×'], [2, '2×'], [3, '3×']]} />}
         <Choice title="Hide the controls after" setting="controlsSeconds" options={seconds(2, 3, 4, 6, 10)} />
@@ -104,7 +107,7 @@ function PlaybackPart() {
       </SettingsBlock>
       <SettingsBlock title="Skipping">
         {Object.entries(SEGMENTS).map(([kind, title]) => (
-          <SettingsLine key={kind} title={title}><Choices label={title} options={SEGMENT_ACTIONS} value={settings.value.segmentActions[kind]} onChange={(action) => change({ segmentActions: { ...settings.value.segmentActions, [kind]: action } })} /></SettingsLine>
+          <SettingsLine key={kind} title={title} setting={`segmentActions.${kind}`}><Choices label={title} options={SEGMENT_ACTIONS} value={settings.value.segmentActions[kind]} onChange={(action) => change({ segmentActions: { ...settings.value.segmentActions, [kind]: action } })} /></SettingsLine>
         ))}
       </SettingsBlock>
     </>
@@ -158,7 +161,8 @@ const lengthIn = (fonts: string) => { pen ??= document.createElement('canvas').g
 const hasFont = (name: string) => SUBTITLE_FONTS[name].split(', ').slice(0, -1).some((font) => ['serif', 'monospace'].some((other) => lengthIn(`${font}, ${other}`) !== lengthIn(other)))
 
 function SubtitlesPart() {
-  const look = settings.value, mode = user.value?.Configuration?.SubtitleMode ?? 'Default', [fonts] = useState(() => FONTS.filter(([name]) => !name || name === look.subtitleFont || hasFont(name)))
+  const look = settings.value, mode = user.value?.Configuration?.SubtitleMode ?? 'Default', [fonts] = useState(() => FONTS.filter(([name]) => !name || hasFont(name)))
+  const selected = FONTS.find(([name]) => name === look.subtitleFont)
   return (
     <>
       <div class="subtitle-preview" role="img" aria-label="Subtitle preview"><p style={{ ...subtitleStyle(look, 620), bottom: 20 + look.subtitlePosition * 1.2 }}>{'What brings you to the land\nof the gatekeepers?'}</p></div>
@@ -170,7 +174,7 @@ function SubtitlesPart() {
       <SettingsBlock title="Look">
         <Percent title="Size" setting="subtitleSize" range={SUBTITLE_SIZES} by={10} />
         <Percent title="Height" setting="subtitlePosition" range={SUBTITLE_HEIGHTS} by={4} less="lower" more="higher" />
-        <Choice title="Font" setting="subtitleFont" options={fonts} />
+        <Choice title="Font" setting="subtitleFont" options={selected && !fonts.includes(selected) ? [...fonts, selected] : fonts} />
         <Choice title="Color" setting="subtitleColor" options={[['#FFFFFF', 'White'], ['#F2E7C9', 'Cream'], ['#FFE34D', 'Yellow'], ['#C8C8C8', 'Gray']]} />
         <Toggle title="Bold" setting="subtitleBold" />
         <Toggle title="Outline" setting="subtitleOutline" />
@@ -210,14 +214,14 @@ function LookPart() {
 function HomePart() {
   return (
     <>
-      <SettingsBlock title="Rows"><HomeRows /></SettingsBlock>
+      <SettingsBlock title="Rows" setting="homeSections"><HomeRows /></SettingsBlock>
       <SettingsBlock title="Next up">
         <Choice title="Forget shows after" setting="nextUpDays" options={[[30, 'A month'], [90, '3 months'], [365, 'A year'], [36500, 'Never']]} />
         <Toggle title="Include shows you're rewatching" setting="nextUpRewatching" />
       </SettingsBlock>
       <SettingsBlock title="Libraries">
         {libraries.value.map((library) => (
-          <SettingsLine key={library.Id} title={titleOf(library)}>
+          <SettingsLine key={library.Id} title={titleOf(library)} setting={`hiddenLibraries.${library.Id}`}>
             <Choices label={titleOf(library)} options={[[false, 'Show'], [true, 'Hide']]} value={isLibraryHidden(library)} onChange={(isHidden) => change({ hiddenLibraries: hiddenLibraries(library, isHidden) })} />
           </SettingsLine>
         ))}

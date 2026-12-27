@@ -1,21 +1,25 @@
 // Everything a finger can do to the picture: a tap shows the controls, two taps on a side skip and more taps add to it,
-// holding plays faster, pinching fills or fits the screen, and sliding across looks through the video.
+// holding plays faster, pinching fills or fits the screen, sliding across seeks and swiping down in the middle closes.
 import { settings } from '../state/preferences'
-import { FITS, controls, speedText, type Side } from './controls'
+import { FITS, close, controls, speedText, type Side } from './controls'
 import { playback } from './playback'
 import { follow } from './previews'
 
 const HOLD = 500, SLOP = 10
-interface Finger { x: number; y: number; startX: number; startY: number }
+interface Finger { x: number; y: number; startX: number; startY: number; onButton: boolean }
 
 export function followFingers(surface: HTMLElement) {
+  // The middle button lies over the picture. A swipe can start on either one.
+  const player = surface.parentElement!
   const fingers = new Map<number, Finger>()
   let isTap = false, holdTimer = 0, tapTimer = 0, rushes = false
   let slide: { from: number } | null = null, pinch: number | null = null
+  let swipe: { at: number; bottom: number } | null = null
   let lastTap: { side: Side | null; at: number } | null = null, skipped = 0
   /** Whether the controls were there before the first of two taps. */
   let wasVisible = false
   const isAsking = () => !!playback.error.value || playback.asksStillWatching.value
+  const canClose = () => !controls.isLocked.value && !controls.tray.value && !controls.isScrubbing.value && !isAsking()
 
   const toggle = () => { if (controls.isVisible.value) controls.hide(); else controls.wake() }
 
@@ -43,6 +47,7 @@ export function followFingers(surface: HTMLElement) {
 
   function hold() {
     isTap = false
+    swipe = null
     if (controls.isLocked.value) { navigator.vibrate?.(15); return controls.unlock() }
     const speed = settings.value.holdSpeed
     if (isAsking() || controls.tray.value || playback.isPaused.value || !playback.canChangeSpeed.value || playback.speed.value >= speed) return
@@ -55,10 +60,22 @@ export function followFingers(surface: HTMLElement) {
   const distance = () => { const [a, b] = [...fingers.values()]; return Math.hypot(a.x - b.x, a.y - b.y) }
   const down = (event: PointerEvent) => {
     if (event.pointerType === 'mouse') return
-    surface.setPointerCapture(event.pointerId)
-    fingers.set(event.pointerId, { x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY })
+    swipe = null
     clearTimeout(holdTimer)
-    if (fingers.size === 1) { isTap = true; holdTimer = window.setTimeout(hold, HOLD) } else { isTap = false; if (!slide && fingers.size === 2) pinch = distance() }
+    const target = event.target === surface ? surface : (event.target as Element).closest('.transport .center, .middle .start')
+    if (!target) return
+    const { clientX: x, clientY: y } = event
+    target.setPointerCapture(event.pointerId)
+    fingers.set(event.pointerId, { x, y, startX: x, startY: y, onButton: target !== surface })
+    isTap = fingers.size === 1
+    if (!isTap) {
+      pressedAt = performance.now()
+      if (!slide && fingers.size === 2) pinch = distance()
+      return
+    }
+    if (target === surface) holdTimer = window.setTimeout(hold, HOLD)
+    const inMiddle = Math.abs(x - surface.clientWidth / 2) <= surface.clientWidth / 4 && Math.abs(y - surface.clientHeight / 2) <= surface.clientHeight * .3
+    if (event.pointerType === 'touch' && event.isPrimary && inMiddle && canClose()) swipe = { at: event.timeStamp, bottom: y }
   }
   const move = (event: PointerEvent) => {
     const finger = fingers.get(event.pointerId)
@@ -66,6 +83,9 @@ export function followFingers(surface: HTMLElement) {
     finger.x = event.clientX
     finger.y = event.clientY
     const across = finger.x - finger.startX, along = finger.y - finger.startY
+    const moved = Math.hypot(across, along) >= SLOP
+    if (swipe && (finger.y < swipe.bottom - SLOP || (moved && along < Math.abs(across)))) swipe = null
+    if (swipe) swipe.bottom = Math.max(swipe.bottom, finger.y)
     if (slide) {
       // Ten minutes from edge to edge, so that a scene can be found by hand. The line below covers the rest.
       const to = Math.min(playback.duration.value, Math.max(0, slide.from + across / surface.clientWidth * Math.min(600, playback.duration.value)))
@@ -73,9 +93,10 @@ export function followFingers(surface: HTMLElement) {
       controls.slideTime.value = to
       return
     }
-    if (!isTap || fingers.size > 1 || Math.hypot(across, along) < SLOP) return
+    if (!isTap || fingers.size > 1 || !moved) return
     isTap = false
     clearTimeout(holdTimer)
+    if (finger.onButton) { pressedAt = performance.now(); return }
     // The edges belong to the system.
     const isAtEdge = finger.startY < 30 || finger.startY > surface.clientHeight - 30
     if (Math.abs(across) <= Math.abs(along) || isAtEdge || controls.isLocked.value || controls.tray.value || isAsking() || playback.isLive.value || !playback.duration.value) return
@@ -100,6 +121,21 @@ export function followFingers(surface: HTMLElement) {
       }
     }
     fingers.delete(event.pointerId)
+    const drop = event.clientY - finger.startY, across = Math.abs(event.clientX - finger.startX)
+    if (Math.hypot(across, drop) >= SLOP) isTap = false
+    if (finger.onButton && !isTap) pressedAt = performance.now()
+    if (swipe) {
+      const { at, bottom } = swipe
+      swipe = null
+      // A quick flick can finish between two frames. A slower drag needs to cover more of the screen.
+      const far = Math.min(96, Math.max(52, surface.clientHeight * .12))
+      const quick = drop >= 36 && drop >= (event.timeStamp - at) * .6
+      if (event.type === 'pointerup' && canClose() && event.clientY >= bottom - SLOP && drop > across * 1.4 && (drop >= far || quick)) {
+        pressedAt = performance.now()
+        clearTimeout(tapTimer)
+        return close()
+      }
+    }
     if (rushes) { rushes = false; playback.rush(null); return }
     if (slide) {
       const target = controls.slideTime.value
@@ -112,18 +148,19 @@ export function followFingers(surface: HTMLElement) {
       const wait = setInterval(() => { if (++rounds > 20 || Math.abs(playback.now() - (target ?? 0)) < 1) { clearInterval(wait); if (controls.slideTime.value === target) controls.slideTime.value = null } }, 100)
       return
     }
-    if (isTap && event.type !== 'pointercancel') { isTap = false; tap(event.clientX) }
+    if (isTap && !finger.onButton && event.type !== 'pointercancel') { isTap = false; tap(event.clientX) }
   }
-  // The controls that a tap brings up are under the finger at once, and the click that the browser makes of the tap would press them.
-  const swallow = (event: TouchEvent) => { if (event.cancelable) event.preventDefault() }
-  surface.addEventListener('touchend', swallow, { passive: false })
-  // On a busy iPhone that can come too late, and the click arrives all the same. One that began on the picture isn't meant for a button.
+  // A tap on the picture can bring up a button under the finger. Neither that tap nor a drag should click it.
   let pressedAt = -Infinity
+  const ignoresClick = () => performance.now() - pressedAt < 2000
   const pressed = (event: PointerEvent) => { pressedAt = event.pointerType !== 'mouse' && event.target === surface ? performance.now() : -Infinity }
-  const clicked = (event: MouseEvent) => { if (event.detail > 0 && performance.now() - pressedAt < 2000) { event.preventDefault(); event.stopPropagation() } }
+  const swallow = (event: TouchEvent) => { if (event.cancelable && (event.target === surface || ignoresClick())) event.preventDefault() }
+  // On a busy iPhone that can come too late, and the click arrives all the same.
+  const clicked = (event: MouseEvent) => { if (event.detail > 0 && ignoresClick()) { event.preventDefault(); event.stopPropagation() } }
+  player.addEventListener('touchend', swallow, { passive: false })
   addEventListener('pointerdown', pressed, true)
   addEventListener('click', clicked, true)
   const events = [['pointerdown', down], ['pointermove', move], ['pointerup', up], ['pointercancel', up]] as const
-  for (const [name, run] of events) surface.addEventListener(name, run)
-  return () => { surface.removeEventListener('touchend', swallow); removeEventListener('pointerdown', pressed, true); removeEventListener('click', clicked, true); for (const [name, run] of events) surface.removeEventListener(name, run); clearTimeout(holdTimer); clearTimeout(tapTimer); if (rushes) playback.rush(null) }
+  for (const [name, run] of events) player.addEventListener(name, run)
+  return () => { player.removeEventListener('touchend', swallow); removeEventListener('pointerdown', pressed, true); removeEventListener('click', clicked, true); for (const [name, run] of events) player.removeEventListener(name, run); clearTimeout(holdTimer); clearTimeout(tapTimer); if (rushes) playback.rush(null) }
 }

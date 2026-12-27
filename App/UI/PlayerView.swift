@@ -65,8 +65,17 @@ final class PlayerControls {
 }
 
 struct PlayerView: View {
+    @State private var overTitle = false
+    #if os(iOS)
+    @State private var overCenter = false
+    @State private var centerPressed = false
+    #endif
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
+    #if os(macOS)
+    /// When the picture was last clicked, by the clock that events have.
+    @State private var lastClick = 0.0
+    #endif
     @Bindable var controls: PlayerControls
 
     private var playback: PlaybackManager { model.playback }
@@ -82,8 +91,23 @@ struct PlayerView: View {
             shades
             captions
             #if os(macOS)
-            Color.clear.contentShape(Rectangle())
-                .onTapGesture(count: 1) { point in tap(point) }
+            if playback.sync.isShared {
+                // Decide whether this is a double click before pausing everyone. A new item discards the first click.
+                Color.clear.contentShape(Rectangle())
+                    .gesture(TapGesture(count: 2).exclusively(before: TapGesture()).onEnded { click in
+                        guard playback.showsPlayer, playback.sync.isShared else { return }
+                        guard controls.tray == nil else { return controls.close() }
+                        guard playback.error == nil, !playback.asksStillWatching else { return }
+                        switch click {
+                        case .first: NSApp.keyWindow?.toggleFullScreen(nil)
+                        case .second: playback.togglePlay(); controls.wake()
+                        }
+                    })
+                    .id(playback.entry?.id)
+            } else {
+                Color.clear.contentShape(Rectangle())
+                    .onTapGesture(count: 1) { point in tap(point) }
+            }
             // The top moves and maximizes the window, with or without the controls on the screen. A double click on the rest of the picture goes to full screen.
             if !model.isFullScreen { WindowHandle().frame(height: Theme.barHeight).frame(maxHeight: .infinity, alignment: .top) }
             #else
@@ -165,9 +189,13 @@ struct PlayerView: View {
 
     #if os(macOS)
     private func tap(_: CGPoint) {
+        let click = NSApp.currentEvent, last = lastClick
+        lastClick = click?.timestamp ?? 0
+        // The first of the two can have been on the button that opened this, and doesn't ask for anything here.
+        if click?.clickCount == 2, lastClick - last > NSEvent.doubleClickInterval * 2 { return }
         guard controls.tray == nil else { return controls.close() }
         guard playback.error == nil, !playback.asksStillWatching else { return }
-        if NSApp.currentEvent?.clickCount == 2 { playback.togglePlay(); return NSApp.keyWindow?.toggleFullScreen(nil) ?? () }
+        if click?.clickCount == 2 { playback.togglePlay(); return NSApp.keyWindow?.toggleFullScreen(nil) ?? () }
         playback.togglePlay()
         controls.wake()
     }
@@ -229,9 +257,15 @@ struct PlayerView: View {
         let scale: CGFloat = min(metrics.width, metrics.height) < 500 ? 1 : 1.3
         return HStack(spacing: 0) {
             if !playback.isLive { SkipButton(seconds: model.preferences.skipBack, isForward: false, scale: scale) { playback.skip(-Double(model.preferences.skipBack)); controls.wake() } }
-            IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36 * scale, box: 92 * scale, weight: .bold) { playback.togglePlay(); controls.wake() }
-                .frame(minWidth: 50, maxWidth: 150 * scale)
+            IconFace(symbol: playback.offersPlay ? "play.fill" : "pause.fill", size: 36 * scale, box: 92 * scale, weight: .bold, isBright: overCenter)
+                .accessibilityHidden(true)
+                .scaleEffect(centerPressed ? 0.93 : 1)
+                .animation(.easeOut(duration: 0.15), value: centerPressed)
                 .opacity(playback.isBuffering ? 0 : 1)
+                .frame(minWidth: 50, maxWidth: 150 * scale)
+                .overlay { CenterButton(model: model, controls: controls, height: metrics.height, pressed: $centerPressed) }
+                .onHover { overCenter = $0 }
+                .help(playback.offersPlay ? "Play" : "Pause")
             if !playback.isLive { SkipButton(seconds: model.preferences.skipForward, isForward: true, scale: scale) { playback.skip(Double(model.preferences.skipForward)); controls.wake() } }
         }
         .padding(.horizontal, 50)
@@ -241,17 +275,36 @@ struct PlayerView: View {
 
     private var head: some View {
         HStack(spacing: 6) {
-            IconButton("chevron.left", "Back", size: 20) { model.closePlayer() }
-            title
-            Spacer()
-            if playback.sync.isActive { Text(playback.sync.isWaiting ? "Waiting for everyone" : "Watching together, \(playback.sync.participants.count)").font(.ui(16, 550)).foregroundStyle(Theme.softOnArt).padding(.trailing, 10) }
-            AirPlayButton(engine: playback.airPlay).frame(width: 40, height: 40).help("AirPlay")
-            if playback.player?.pictureInPicture.isSupported == true {
-                IconButton("pip.enter", "Picture in picture", size: 19) { playback.togglePictureInPicture() }
+            Button { model.closePlayer() } label: {
+                HStack(spacing: 6) {
+                    IconFace(symbol: "chevron.left", size: 20, isBright: overTitle)
+                    title
+                }
+                .padding(.leading, model.isFullScreen ? metrics.margin - 12 : 12)
+                .padding(.trailing, model.isFullScreen ? 0 : 18)
+                .frame(maxWidth: model.isFullScreen ? .infinity : nil, alignment: .leading)
+                .frame(height: Theme.barHeight)
+                .padding(.top, metrics.safe.top)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help("Back")
+            .accessibilityLabel("Back")
+            .accessibilityValue((playback.item ?? playback.entry?.item)?.title ?? "")
+            .onHover { overTitle = $0 }
+            // The window buttons and the empty part of a Mac title bar keep their own clicks and drags.
+            if !model.isFullScreen { Spacer(minLength: 0) }
+            HStack(spacing: 6) {
+                if playback.sync.isActive { Text(playback.sync.isWaiting ? "Waiting for everyone" : "Watching together, \(playback.sync.participants.count)").font(.ui(16, 550)).foregroundStyle(Theme.softOnArt).padding(.trailing, 10) }
+                AirPlayButton(engine: playback.airPlay).frame(width: 40, height: 40).help("AirPlay")
+                if playback.player?.pictureInPicture.isSupported == true {
+                    IconButton("pip.enter", "Picture in picture", size: 19) { playback.togglePictureInPicture() }
+                }
+            }
+            .padding(.top, metrics.safe.top)
         }
-        .padding(.leading, model.isFullScreen ? metrics.margin - 12 : 84).padding(.trailing, metrics.margin - 9)
-        .frame(height: Theme.barHeight).background(WindowHandle()).touchRow().padding(.top, metrics.safe.top)
+        .padding(.leading, model.isFullScreen ? 0 : 72).padding(.trailing, metrics.margin - 9)
+        .frame(height: metrics.bar).background(WindowHandle()).touchRow()
     }
 
     private var title: some View {
@@ -272,7 +325,7 @@ struct PlayerView: View {
         let box = min(60, max(46, metrics.width * 0.029)), size = min(30, max(Platform.isMac ? 21 : 23, metrics.width * 0.0142))
         return HStack(spacing: 4) {
             #if os(macOS)
-            IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: size * 1.25, box: box + 6) { playback.togglePlay() }
+            IconButton(playback.offersPlay ? "play.fill" : "pause.fill", playback.offersPlay ? "Play" : "Pause", size: size * 1.25, box: box + 6) { playback.togglePlay() }
             if playback.hasPrevious { IconButton("backward.end.fill", "Previous", size: size * 0.86, box: box) { playback.goPrevious() } }
             if playback.hasNext { IconButton("forward.end.fill", "Next", size: size * 0.86, box: box) { playback.next() } }
             VolumeControl(volume: playback.volume, isMuted: playback.isMuted, iconSize: size * 0.9, box: box, showsSlider: metrics.width > 1000, set: playback.setVolume, mute: { playback.setMuted(!playback.isMuted) })
@@ -386,7 +439,7 @@ struct PlayerView: View {
             VStack(spacing: 26) {
                 Text(text).font(.ui(metrics.reading, 560)).foregroundStyle(Theme.ink).multilineTextAlignment(.center).frame(maxWidth: 640)
                 HStack(spacing: 10) {
-                    SolidButton(title: "Try again") { playback.reload() }
+                    SolidButton(title: "Try again") { playback.tryAgain() }
                     TextOption(title: "Close", dim: 0.85) { model.closePlayer() }
                 }
             }
@@ -564,6 +617,7 @@ struct Timeline: View {
                     pull.hasMoved = true
                     #endif
                     dragged = time
+                    if pull.hasMoved { playback.look(at: time, grain: duration / max(1, width)) }
                     dragX = Platform.isMac ? value.location.x : duration > 0 ? width * time / duration : 0
                     controls.isScrubbing = true
                     if pull.hasMoved, playback.previews == nil { playback.seek(to: time, exact: false) }
@@ -572,10 +626,13 @@ struct Timeline: View {
                     // A finger that didn't move has nothing to go to.
                     let target = pull.hasMoved ? dragged : nil
                     pull = Pull()
-                    if let target { playback.seek(to: target) } else { dragged = nil }
+                    let slack = Glide.slack(duration / max(1, width))
+                    if let target { playback.seek(to: target, slack: slack) } else { dragged = nil }
+                    // After that, so that what's on its way to this place isn't given up.
+                    playback.look(at: nil)
                     // Stay where it was let go until the video gets there, rather than jumping back first.
                     Task {
-                        for _ in 0 ..< 20 where abs(playback.position - (target ?? 0)) > 1 && dragged == target { try? await Task.sleep(for: .milliseconds(100)) }
+                        for _ in 0 ..< 20 where abs(playback.position - (target ?? 0)) > 1 + slack && dragged == target { try? await Task.sleep(for: .milliseconds(100)) }
                         if dragged == target, !controls.isScrubbing { dragged = nil }
                     }
                     // Let go away from the line: nothing is under the pointer any more.
@@ -583,15 +640,26 @@ struct Timeline: View {
                     dragX = nil
                     controls.isScrubbing = false
                 })
-            .onContinuousHover { phase in if case let .active(point) = phase { hover = point.x } else { hover = nil } }
+            .onContinuousHover { phase in
+                if case let .active(point) = phase { hover = point.x } else { hover = nil }
+                if dragged == nil { playback.look(at: hover.map { min(1, max(0, $0 / max(1, width))) * duration }, grain: duration / max(1, width)) }
+            }
             .overlay(alignment: .topLeading) {
                 if let pointer, duration > 0, !playback.isLive, controls.tray == nil { peek(at: pointer, width: width, duration: duration) }
             }
         }
         .frame(height: 34)
         .onChange(of: pointer != nil && controls.isVisible) { _, new in controls.isPeeking = new }
-        .onDisappear { controls.isPeeking = false }
-        .task(id: Wanted(second: hoverSlot, isReady: playback.previews != nil)) { await loadPreview() }
+        .onDisappear {
+            controls.isPeeking = false
+            if dragX != nil { controls.isScrubbing = false }
+            pull = Pull()
+            dragX = nil
+            dragged = nil
+            hover = nil
+            playback.look(at: nil)
+        }
+        .task(id: Wanted(second: hoverSlot, source: playback.previews.map(ObjectIdentifier.init))) { await loadPreview() }
         .accessibilityElement().accessibilityLabel("Position").accessibilityValue(Format.clock(position))
         .accessibilityAdjustableAction { playback.skip($0 == .increment ? 10 : -10) }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { lineWidth = $0 }
@@ -605,7 +673,7 @@ struct Timeline: View {
 
     @State private var lineWidth: CGFloat = 1
     /// The previews can turn up while the pointer is already waiting for one.
-    private struct Wanted: Equatable { let second: Int?; let isReady: Bool }
+    private struct Wanted: Equatable { let second: Int?; let source: ObjectIdentifier? }
     private var pointer: CGFloat? {
         if let known = dragX ?? hover { return known }
         guard let time = controls.slideTime else { return nil }
@@ -617,8 +685,12 @@ struct Timeline: View {
     private func loadPreview() async {
         guard let time = hoverTime, let previews = model.playback.previews else { return preview = nil }
         let asked = ContinuousClock.now
-        if let near = previews.nearest(to: time) { preview = near }
-        if let image = await previews.image(at: time), !Task.isCancelled { preview = image; Stopwatch.note("preview of \(Int(time)) took \(Int(asked.duration(to: .now) / .milliseconds(1))) ms") }
+        // Nothing is better than the picture of another place. One that's in memory comes right below, before anything is drawn.
+        preview = previews.nearest(to: time)
+        if let image = await previews.image(at: time), !Task.isCancelled, model.playback.previews === previews {
+            preview = image
+            Stopwatch.note("preview of \(Int(time)) took \(Int(asked.duration(to: .now) / .milliseconds(1))) ms")
+        }
     }
 
     private func peek(at x: CGFloat, width: CGFloat, duration: Double) -> some View {

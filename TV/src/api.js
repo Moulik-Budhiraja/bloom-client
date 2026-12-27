@@ -68,14 +68,14 @@ export class Client {
     this.version = account.version || '10.8.0'
     // 10.9 moved what belongs to a user from /Users/{id}/… to paths of its own.
     this.isModern = isAtLeast(this.version, '10.9')
-    this.deviceId = this.user ? `${deviceId}-${this.user.slice(0, 8)}` : deviceId
+    this.deviceId = deviceId
     this.asked = new Map()
   }
 
   get authorization() {
-    const parts = ['Client="Bloom"', `Device="${Client.device}"`, `DeviceId="${this.deviceId}"`, `Version="${VERSION}"`]
-    if (this.token) parts.push(`Token="${this.token}"`)
-    return 'MediaBrowser ' + parts.join(', ')
+    // Jellyfin knows the device from sign-in. The socket uses that same session.
+    if (this.token) return `MediaBrowser Token="${this.token}"`
+    return `MediaBrowser Client="Bloom", Device="${Client.device}", DeviceId="${this.deviceId}", Version="${VERSION}"`
   }
 
   url(path, query) {
@@ -88,7 +88,8 @@ export class Client {
     const headers = { Accept: 'application/json', Authorization: this.authorization }
     if (body !== undefined) headers['Content-Type'] = 'application/json'
     let answer
-    try { answer = await within(wait, fetch(this.url(path, query), { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })) } catch (e) { throw new ServerError(0) }
+    const cache = path === '/GetUtcTime' ? 'no-store' : 'default'
+    try { answer = await within(wait, fetch(this.url(path, query), { method, headers, cache, body: body === undefined ? undefined : JSON.stringify(body) })) } catch (e) { throw new ServerError(0) }
     if (!answer.ok) throw new ServerError(answer.status, answer.status === 401 ? 'Your sign-in has expired.' : '')
     const text = await answer.text()
     if (!text) return null
@@ -106,6 +107,21 @@ export class Client {
   quickConnect(secret) { return this.get('/QuickConnect/Connect', { secret }) }
   finishQuickConnect(secret) { return this.post('/Users/AuthenticateWithQuickConnect', { Secret: secret }) }
   signOut() { return this.post('/Sessions/Logout') }
+
+  // Watching together
+
+  async syncPlayAccess() {
+    const user = await this.get('/Users/Me')
+    return (user && user.Policy && user.Policy.SyncPlayAccess) || 'None'
+  }
+  announce() {
+    return this.post('/Sessions/Capabilities/Full', {
+      PlayableMediaTypes: ['Video'], SupportsPersistentIdentifier: true, SupportsMediaControl: false, SupportedCommands: [],
+    })
+  }
+  syncGroups() { return this.get('/SyncPlay/List') }
+  syncPlay(action, body) { return this.post(`/SyncPlay/${action}`, body) }
+  serverTime() { return this.get('/GetUtcTime', null, 3000) }
 
   // Browsing
 
@@ -127,7 +143,8 @@ export class Client {
     const all = fresh.concat(played.filter((x) => !fresh.some((y) => y.Id === x.Id)))
     return trimAll(all.map((item, i) => ({ item, i, date: date(item) })).sort((a, b) => (a.date === b.date ? a.i - b.i : a.date < b.date ? 1 : -1)).slice(0, 30).map((x) => x.item))
   }
-  async suggestions() { return trimAll((await this.get(this.isModern ? '/Items/Suggestions' : `/Users/${this.user}/Suggestions`, { type: 'Movie,Series', limit: 24, userId: this.isModern ? this.user : null })).Items) }
+  /** A few titles to choose from, other ones each time. The server has an address for this that makes the same choice, but it always looks up everything about each title, which takes it seconds. */
+  async suggestions() { return (await this.items({ includeItemTypes: 'Movie,Series', recursive: true, sortBy: 'Random', limit: 24, excludeLocationTypes: 'Virtual', collapseBoxSetItems: false, enableTotalRecordCount: false })).Items }
   async items(query) {
     const all = await this.get('/Items', Object.assign({ userId: this.user, enableImageTypes: IMAGES, fields: GRID }, query))
     return { Items: trimAll(all.Items), TotalRecordCount: all.TotalRecordCount }
@@ -175,6 +192,12 @@ export class Client {
     try { return JSON.parse(kept.bloom) } catch (e) { return null }
   }
   saveMemory(memory) { return this.post('/DisplayPreferences/bloom', { Client: 'Bloom', CustomPrefs: { bloom: JSON.stringify(memory) } }, { userId: this.user, client: 'Bloom' }) }
+
+  async settings() {
+    const { CustomPrefs } = await this.get('/DisplayPreferences/bloomsettings', { userId: this.user, client: 'Bloom' })
+    return CustomPrefs && CustomPrefs.bloom != null ? JSON.parse(CustomPrefs.bloom) : {}
+  }
+  saveSettings(settings) { return this.post('/DisplayPreferences/bloomsettings', { Client: 'Bloom', CustomPrefs: { bloom: JSON.stringify(settings) } }, { userId: this.user, client: 'Bloom' }) }
 
   // Playing
 

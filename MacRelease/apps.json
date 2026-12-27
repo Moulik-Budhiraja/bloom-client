@@ -1,0 +1,15 @@
+{
+  "app": "bloom-mac",
+  "remote": { "name": "moulik", "url": "https://apps.moulik.dev" },
+  "updater": "sparkle",
+  "tagPrefix": ["v", "v-mac-"],
+  "builds": {
+    "mac": {
+      "kind": "native",
+      "command": "./build.sh",
+      "app": "build/Bloom.app",
+      "entitlements": "build/Bloom.entitlements",
+      "dmgName": "Bloom"
+    }
+  }
+}

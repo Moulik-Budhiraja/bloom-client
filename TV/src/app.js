@@ -1,12 +1,15 @@
 // The pages on screen, one over the other, and what they share.
 import { Client } from './api.js'
+import { SyncPlay } from './syncplay.js'
+import { play } from './player.js'
 import * as art from './art.js'
 import { arrive, depart, quiet } from './motion.js'
-import { h, Message } from './ui.js'
+import { button, h, Message } from './ui.js'
 import { refresh } from './remembered.js'
+import { prefs, usePreferences } from './preferences.js'
 import { forgetPages, read, remove, write } from './store.js'
 
-export const app = { client: null, account: null, libraries: [], pages: [], player: null, home: null, pressedAt: 0 }
+export const app = { sync: null, client: null, account: null, libraries: [], pages: [], player: null, home: null, pressedAt: 0 }
 
 const root = document.getElementById('pages')
 
@@ -70,10 +73,20 @@ export function swap(page) {
 // Accounts
 
 export function useAccount(account) {
+  if (app.player) app.player.leave()
+  if (app.sync) app.sync.destroy()
   app.account = account
   app.client = account ? new Client(account) : null
+  app.sync = account ? new SyncPlay(app.client, app, play, (text) => open(trouble(text, [button('Back', close)]))) : null
   app.libraries = account ? read(`page views ${account.user}`) || [] : []
   art.useClient(app.client)
+  usePreferences(account, app.client, (keys) => {
+    for (const page of app.pages) {
+      if (keys.includes('posters')) page.resizePosters(prefs.posters)
+      if (page.preferencesChanged) page.preferencesChanged(keys)
+    }
+    if (app.player && keys.includes('subtitleSize')) app.player.resizeSubtitles()
+  })
   if (account) refresh()
 }
 
@@ -108,8 +121,8 @@ function fetchOnce(name, fetcher, early) {
   job.early.push(early)
   return job.done
 }
-/** Gives `show` the copy there is, and then what the server says if it's different. Keeps small things over launches. `fetcher` can hand over a part that's here early. */
-export async function load(key, fetcher, show, { keeps = false, freshFor = 0 } = {}) {
+/** Gives `show` the copy there is, and then what the server says if it's different. Keeps small things over launches. `fetcher` can hand over a part that's here early. With `merges` there's all of the copy in that part too, so it can take the copy's place. */
+export async function load(key, fetcher, show, { keeps = false, freshFor = 0, merges = false } = {}) {
   const user = app.account.user, name = `page ${key} ${user}`, copy = keeps ? read(name) : (fresh.get(name) || {}).value
   if (copy) show(copy, true)
   const known = fresh.get(name)
@@ -117,7 +130,7 @@ export async function load(key, fetcher, show, { keeps = false, freshFor = 0 } =
   // What there is gets drawn before the server is asked for more.
   if (copy) await new Promise((resolve) => setTimeout(resolve, 40))
   if (!app.account || app.account.user !== user) return copy
-  const value = await fetchOnce(name, fetcher, (part) => { if (!copy && app.account && app.account.user === user) show(part, false) })
+  const value = await fetchOnce(name, fetcher, (part) => { if ((!copy || merges) && app.account && app.account.user === user) show(part, false) })
   if (!app.account || app.account.user !== user) return value
   const words = JSON.stringify(value), isSame = !!copy && JSON.stringify(copy) === words
   // What's shown already stays the same thing, so that a page can tell without looking.
@@ -127,6 +140,20 @@ export async function load(key, fetcher, show, { keeps = false, freshFor = 0 } =
   if (keeps) write(name, value, words)
   show(value, false)
   return value
+}
+/** Puts each answer into `rows` under its name as it comes. One that takes long doesn't hold up the others: `tell` is called a moment after the first of them, and again a moment after there's more. As a rule all of them are in by then. `more` brings others that could only be asked for later, and what's in isn't kept back for those. Gives what went wrong, by name. */
+export async function gather(asked, rows, tell, more) {
+  const failed = {}, start = Date.now()
+  let timer = 0, isAll = !more
+  const say = () => { clearTimeout(timer); timer = 0; tell() }
+  const take = (asked) => Promise.all(Object.keys(asked).map((name) => asked[name].then((found) => {
+    rows[name] = found
+    // On a slow line they come further apart, so the moment is longer by what the first one took, up to twice as long.
+    if (!timer) timer = setTimeout(say, 400 + Math.min(400, Date.now() - start))
+  }, (e) => { failed[name] = e })))
+  await Promise.all([take(asked).then(() => { if (!isAll) say() }), more && more.then((asked) => { isAll = true; return take(asked) })])
+  clearTimeout(timer)
+  return failed
 }
 /** Fetches something a page will want, unless there's a recent copy. */
 export function prepare(key, fetcher, options) {

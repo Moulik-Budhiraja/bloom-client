@@ -63,9 +63,10 @@ export const logo = (item: Item, client: Client, width = 1280): AnyArt | null =>
   image(client, item.Id, 'Logo', item.ImageTags?.Logo, width) ?? image(client, item.ParentLogoItemId, 'Logo', item.ParentLogoImageTag, width) ?? (hasNoPicture(item) ? { missing: [{ id: item.SeriesId ?? item.Id, kind: 'Logo' }], width } : null)
 
 export const artOf = (item: Item, shape: Shape, client: Client, width: number) => (shape === 'wide' ? wide(item, client, width) : poster(item, client, width))
-/** What lies behind a title's page. A small version is here in no time, and the whole one follows. */
-export const behind = (item: Item, client: Client) => backdrop(item, client, pixels(innerWidth)) ?? wide(item, client, pixels(Math.min(innerWidth, 960)))
-export const behindAtFirst = (item: Item, client: Client) => backdrop(item, client, 900) ?? wide(item, client, 900)
+/** What lies behind a title's page. A small version is here in no time, and the whole one follows.
+ *  The server takes up to a second to make a size it hasn't made before, so these are the ones that the apps for Mac and iPhone ask for too. */
+export const behind = (item: Item, client: Client) => backdrop(item, client, pixels(innerWidth) > 1920 ? 3840 : 1920) ?? wide(item, client, 1920)
+export const behindAtFirst = (item: Item, client: Client) => backdrop(item, client, 960) ?? wide(item, client, 960)
 export const personArt = (person: Person, client: Client, width: number): Art | null => image(client, person.Id, 'Primary', person.PrimaryImageTag, width)
 
 export function hashOf(item: Item, shape: Shape): string | undefined {

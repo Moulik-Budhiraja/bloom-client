@@ -68,7 +68,7 @@ actor ImageLoader {
 
     nonisolated static func cached(_ url: URL) -> CGImage? { memory.object(forKey: url as NSURL) ?? large.object(forKey: url as NSURL) }
 
-    private nonisolated static func keep(_ image: CGImage, _ url: URL) {
+    nonisolated static func keep(_ image: CGImage, _ url: URL) {
         let cost = image.bytesPerRow * image.height
         (cost > largeCost ? large : memory).setObject(image, forKey: url as NSURL, cost: cost)
     }
@@ -202,6 +202,9 @@ actor ImageLoader {
         memory.removeAllObjects()
         large.removeAllObjects()
     }
+
+    /// Whether a picture is on this device, as far as that's known without looking for it on the disk.
+    func has(_ url: URL) -> Bool { Self.cached(url) != nil || fetched.contains(url) }
 
     private func clearDisk() {
         fetched = []

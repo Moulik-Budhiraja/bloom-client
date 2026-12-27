@@ -36,6 +36,8 @@ struct Metrics: Equatable {
     var isTall: Bool { height > width * 1.05 && !Platform.isMac }
     /// The height of the bar at the top of a page, with whatever the system shows above it.
     var bar: CGFloat { Theme.barHeight + safe.top }
+    /// Where the first thing on a page starts.
+    var top: CGFloat { bar + (isCompact ? 14 : 34) }
     var margin: CGFloat { isCompact ? 20 : max(scaled(32, 0.036, 88), safe.leading, safe.trailing) }
     var gap: CGFloat { isCompact ? 14 : scaled(16, 0.015, 30) }
     var poster: CGFloat { ((isCompact ? 124 : scaled(148, 0.126, 270)) * cards).rounded() }
@@ -326,6 +328,7 @@ struct TabLine<Tab: RawRepresentable<String> & CaseIterable & Hashable>: View wh
                     ForEach(Tab.allCases, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { withAnimation(Motion.arrive) { tab = item } }.id(item) }
                 }
             }
+            .onAppear { reader.scrollTo(tab, anchor: .center) }
             .onChange(of: tab) { _, new in withAnimation(.easeOut(duration: 0.25)) { reader.scrollTo(new, anchor: .center) } }
         }
     }
@@ -360,6 +363,7 @@ struct FadingColumn<Content: View>: View {
 struct FadingLine<Content: View>: View {
     /// For lines that always overflow, such as thousands of tags, so nothing has to measure them.
     var isLong = false
+    var selected: Int? = nil
     @ViewBuilder var content: Content
     @State private var edges = (left: false, right: false)
 
@@ -374,7 +378,16 @@ struct FadingLine<Content: View>: View {
         }
     }
 
-    private var scroller: some View {
+    @ViewBuilder private var scroller: some View {
+        if let selected {
+            ScrollViewReader { reader in
+                line.onAppear { reader.scrollTo(selected, anchor: .center) }
+                    .onChange(of: selected) { _, new in reader.scrollTo(new, anchor: .center) }
+            }
+        } else { line }
+    }
+
+    private var line: some View {
         ScrollView(.horizontal) { content }
             .scrollIndicators(.never)
             .scrollBounceBehavior(.basedOnSize)

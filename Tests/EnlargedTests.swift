@@ -54,6 +54,16 @@ final class EnlargedTests: XCTestCase {
         XCTAssertEqual(lie.radius, lie.crop.width / 2, accuracy: 0.001)
     }
 
+    /// Up and down it's thrown away, and to the right a swipe goes back everywhere else.
+    func testWhatPutsThePictureBack() {
+        func isAway(_ x: CGFloat, _ y: CGFloat, thrown: CGFloat = 1) -> Bool { EnlargedView.isAway(CGSize(width: x, height: y), CGSize(width: x * thrown, height: y * thrown)) }
+        for way in [(0.0, 100.0), (0, -100), (100, 0), (100, 30)] { XCTAssertTrue(isAway(way.0, way.1), "\(way)") }
+        for way in [(0.0, 60.0), (0, -60), (60, 0), (-100, 0), (-100, 30), (0, 0)] { XCTAssertFalse(isAway(way.0, way.1), "\(way)") }
+        // A quick flick has further to go than the finger.
+        XCTAssertTrue(isAway(60, 0, thrown: 5))
+        XCTAssertFalse(isAway(-60, 0, thrown: 5))
+    }
+
     /// Whatever the pointer or the fingers are on stays under them.
     func testZoomingGoesToThePointer() {
         let point = CGPoint(x: 180, y: -120)

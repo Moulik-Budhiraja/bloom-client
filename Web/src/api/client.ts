@@ -43,7 +43,7 @@ export class Client {
       if (body !== undefined) headers['Content-Type'] = 'application/json'
       let response: Response
       try {
-        response = await fetch(withQuery(path, query), { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), signal: late.signal, credentials: 'omit' })
+        response = await fetch(withQuery(path, query), { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), signal: late.signal, credentials: 'omit', cache: path === '/GetUtcTime' ? 'no-store' : 'default' })
       } catch (error) {
         if (signal?.aborted) throw error
         throw unreachable()
@@ -246,8 +246,8 @@ export class Client {
 
   // MARK: What Bloom keeps with the account
 
-  preferences() { return this.get<{ CustomPrefs?: Record<string, string>; [other: string]: unknown }>('/DisplayPreferences/bloom', { userId: this.userId, client: 'Bloom' }) }
-  savePreferences(all: unknown) { return this.post('/DisplayPreferences/bloom', { userId: this.userId, client: 'Bloom' }, all) }
+  preferences(shelf = 'bloom') { return this.get<{ CustomPrefs?: Record<string, string>; [other: string]: unknown }>('/DisplayPreferences/' + shelf, { userId: this.userId, client: 'Bloom' }) }
+  savePreferences(all: unknown, shelf = 'bloom') { return this.post('/DisplayPreferences/' + shelf, { userId: this.userId, client: 'Bloom' }, all) }
 }
 
 /** One list out of several, with the newest first. An album or a folder is as new as the last thing in it. */
