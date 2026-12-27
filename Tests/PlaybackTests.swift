@@ -427,6 +427,189 @@ final class PlaybackTests: XCTestCase {
     }
     #endif
 
+    /// A film as big as a real one: 6 Mbit/s, so its first 12 seconds are 9 MB and all of its 60 are 46 MB.
+    private func bigFilm(wait: Double = 0, rate: Double = .infinity, hangsUp: Double? = nil, bitrate: String = #""Bitrate":6144000,"#, answersAfter: Double = 0, breaksAt: Int? = nil) throws -> FakeServer {
+        let film = silence(seconds: 60, rate: 384_000)
+        return try FakeServer { request in
+            if request.path.hasSuffix("/PlaybackInfo") { return .late(#"{"MediaSources":[{"Id":"movie-60","Container":"wav",\#(bitrate)"RunTimeTicks":600000000,"SupportsDirectPlay":true,"MediaStreams":[]}],"PlaySessionId":"s"}"#, seconds: answersAfter) }
+            if request.path.contains("/stream") { return breaksAt.map { $0 == 0 ? .status(404) : .cut(film, after: $0) } ?? .read(film, wait: wait, rate: rate, hangsUp: hangsUp) }
+            return request.path.hasSuffix("/movie-60") ? .json(#"{"Id":"movie-60","Name":"movie-60","Type":"Movie","RunTimeTicks":600000000}"#) : .status(404)
+        }
+    }
+
+    private func opened(_ server: FakeServer) -> Int { server.requests.filter { $0.path.contains("/stream") }.count }
+
+    /// Waits until nothing more is read, and says how much that was.
+    private func settled(_ server: FakeServer) async throws -> Int {
+        var last = -1
+        for _ in 0 ..< 20 {
+            let bytes = server.bytesRead
+            if bytes > 0, bytes == last { return bytes }
+            last = bytes
+            try await Task.sleep(for: .seconds(1.5))
+        }
+        XCTFail("The film never reached a steady byte count")
+        return last
+    }
+
+    /// What's held of a film that may never be played is only its beginning. The rest comes once it plays.
+    func testAFilmThatIsReadyOnlyFetchesItsFirstSeconds() async throws {
+        let server = try bigFilm()
+        start(server)
+        manager.getReady(for: item("movie-60"), opens: true)
+        _ = await eventually { server.bytesRead > 0 }
+        // After three seconds it's decided whether the line is slow.
+        try await Task.sleep(for: .seconds(4))
+        let held = try await settled(server)
+        // What's under way in the connection comes on top.
+        XCTAssertGreaterThan(held, 8_000_000)
+        XCTAssertLessThan(held, 20_000_000)
+        manager.play(item("movie-60"))
+        let whole = await eventually { server.bytesRead > 40_000_000 && self.manager.position > 0 }
+        XCTAssertTrue(whole)
+        XCTAssertEqual(opened(server), 1)
+    }
+
+    /// On a line that's hardly faster than the film, a few seconds would run out. Nor are they counted for a film whose size nobody knows, and those of a very big one are more than 24 MB.
+    func testAFilmThatComesInSlowlyGetsAHeadStart() async throws {
+        for (wait, bitrate) in [(4.0, #""Bitrate":6144000,"#), (0, ""), (0, #""Bitrate":20000000,"#)] {
+            let server = try bigFilm(wait: wait, bitrate: bitrate)
+            start(server)
+            manager.getReady(for: item("movie-60"), opens: true)
+            _ = await eventually { server.bytesRead > 0 }
+            if wait == 0 { try await Task.sleep(for: .seconds(4)) }
+            let held = try await settled(server)
+            XCTAssertGreaterThan(held, 24_000_000, bitrate)
+            XCTAssertLessThan(held, 40_000_000, bitrate)
+            manager.dropReadiness()
+        }
+    }
+
+    /// What a slow line gets before the film plays doesn't hold it back once it does.
+    func testPlayingAFilmThatComesInSlowlyFetchesAllOfIt() async throws {
+        let server = try bigFilm(wait: 4)
+        start(server)
+        manager.getReady(for: item("movie-60"), opens: true)
+        _ = await eventually { self.manager.isReady(for: self.item("movie-60")).open }
+        try await Task.sleep(for: .seconds(1))
+        manager.play(item("movie-60"))
+        let whole = await eventually { server.bytesRead > 40_000_000 && self.manager.position > 0 }
+        XCTAssertTrue(whole, "\(server.bytesRead) bytes")
+        XCTAssertLessThan(manager.position, 10)
+        XCTAssertEqual(opened(server), 1)
+    }
+
+    /// What took long to fetch, or is still coming in, isn't fetched again after a few minutes, and everything else is let go.
+    func testOnlyAFilmThatComesInSlowlyStaysOpen() async throws {
+        PlaybackManager.readyFor = 10
+        defer { PlaybackManager.readyFor = 150 }
+        for (wait, rate, stays) in [(0, .infinity, false), (4, .infinity, true), (0, 1_000_000, true)] as [(Double, Double, Bool)] {
+            let server = try bigFilm(wait: wait, rate: rate)
+            start(server)
+            manager.getReady(for: item("movie-60"), opens: true)
+            let opened = await eventually { self.manager.isReady(for: self.item("movie-60")).open }
+            XCTAssertTrue(opened)
+            if stays {
+                try await Task.sleep(for: .seconds(13))
+                XCTAssertTrue(manager.isReady(for: item("movie-60")).open)
+                // Asking again, as the page does, leaves it alone.
+                let before = server.requests.count
+                manager.getReady(for: item("movie-60"), opens: true)
+                try await Task.sleep(for: .seconds(1))
+                XCTAssertEqual(server.requests.count, before)
+            } else {
+                let isClosed = await eventually(within: 30) { !self.manager.isReady(for: self.item("movie-60")).open }
+                XCTAssertTrue(isClosed)
+            }
+            manager.dropReadiness()
+            XCTAssertFalse(manager.isReady(for: item("movie-60")).open)
+        }
+    }
+
+    /// A film that couldn't be opened, or broke off on the way, is no good to anyone and makes room for a new one.
+    func testAFilmThatFailedIsOpenedAgain() async throws {
+        PlaybackManager.readyFor = 5
+        defer { PlaybackManager.readyFor = 150 }
+        for breaksAt in [0, 3_000_000] {
+            let server = try bigFilm(breaksAt: breaksAt)
+            start(server)
+            manager.getReady(for: item("movie-60"), opens: true)
+            let isOpen = await eventually { self.manager.isReady(for: self.item("movie-60")).open }
+            XCTAssertTrue(isOpen)
+            let isClosed = await eventually(within: 30) { self.manager.isReady(for: self.item("movie-60")) == (known: true, open: false) }
+            XCTAssertTrue(isClosed, "Broke off after \(breaksAt) bytes")
+            // As the page does.
+            let before = opened(server)
+            manager.getReady(for: item("movie-60"), opens: true)
+            let again = await eventually { self.opened(server) > before }
+            XCTAssertTrue(again, "Broke off after \(breaksAt) bytes")
+            manager.dropReadiness()
+        }
+    }
+
+    /// The page asks again a second after a film is let go, even if the server took its time to answer the first time.
+    func testAPageThatStaysOpenHasItsFilmRenewed() async throws {
+        PlaybackManager.readyFor = 10
+        defer { PlaybackManager.readyFor = 150 }
+        let server = try bigFilm(answersAfter: 5), asked = Date()
+        start(server)
+        manager.getReady(for: item("movie-60"), opens: true)
+        let isOpen = await eventually { self.manager.isReady(for: self.item("movie-60")).open }
+        XCTAssertTrue(isOpen)
+        // Ten seconds after it was asked for, and not after the answer, which would be fifteen.
+        let isClosed = await eventually(within: 13 - Date().timeIntervalSince(asked)) { !self.manager.isReady(for: self.item("movie-60")).open }
+        XCTAssertTrue(isClosed)
+        let before = opened(server)
+        manager.getReady(for: item("movie-60"), opens: true)
+        let again = await eventually { self.opened(server) > before }
+        XCTAssertTrue(again)
+    }
+
+    /// The player tries for eleven seconds to get back to a server that went away, and what's held lasts for longer than that.
+    func testAFilmPlaysOnWhileTheServerIsAwayForAMoment() async throws {
+        let server = try bigFilm(hangsUp: 1)
+        start(server)
+        manager.getReady(for: item("movie-60"), opens: true)
+        let isGone = await eventually { server.hungUp > 0 }
+        XCTAssertTrue(isGone)
+        server.isAway = true
+        let start = Date()
+        manager.play(item("movie-60"))
+        let plays = await eventually { self.manager.position > 0.1 }
+        XCTAssertTrue(plays)
+        var last = manager.position, moved = Date(), longest = 0.0
+        while Date().timeIntervalSince(start) < 16 {
+            // Between the fourth second and the eleventh, when it tries the last two times.
+            if Date().timeIntervalSince(start) > 7 { server.isAway = false }
+            try await Task.sleep(for: .milliseconds(50))
+            longest = max(longest, Date().timeIntervalSince(moved))
+            if manager.position > last { last = manager.position; moved = Date() }
+        }
+        XCTAssertLessThan(longest, 3)
+        XCTAssertGreaterThan(server.bytesRead, 20_000_000, "It should have carried on over a new connection")
+        XCTAssertNil(manager.error)
+    }
+
+    /// Some servers close a connection nobody reads from. The film starts from what's held, and goes to a place that isn't over a new one.
+    func testAFilmWhoseConnectionIsGonePlaysAndSeeks() async throws {
+        let server = try bigFilm(hangsUp: 1)
+        start(server)
+        manager.getReady(for: item("movie-60"), opens: true)
+        let isGone = await eventually { server.hungUp > 0 }
+        XCTAssertTrue(isGone)
+        server.isAway = true
+        manager.play(item("movie-60"))
+        let plays = await eventually { self.manager.position > 0.3 }
+        XCTAssertTrue(plays)
+        XCTAssertEqual(opened(server), 1)
+        server.isAway = false
+        manager.seek(to: 45)
+        let moved = await eventually { self.manager.position > 45.3 }
+        XCTAssertTrue(moved)
+        XCTAssertGreaterThan(opened(server), 1)
+        XCTAssertNil(manager.error)
+    }
+
     func testAskingForAnotherPlaceOpensTheFilmThere() async throws {
         let server = try server()
         start(server)

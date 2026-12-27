@@ -806,6 +806,15 @@ final class PlaybackManager {
         reserve?.texts = Set(own.indices.filter { place in own[place].index.map { $0 == subtitleIndex || $0 == secondSubtitleIndex } == true })
     }
 
+    /// The most that's fetched of a video before it plays.
+    private static let headStart: Int64 = 24 << 20
+    /// Twelve seconds of a video, because the player tries for eleven to get back to a server that went away. Most of what's opened ahead is never played.
+    private static func firstBytes(of source: MediaSource) -> Int64 {
+        guard let bitrate = source.bitrate, bitrate > 0 else { return headStart }
+        let bytes = min(headStart, Int64(bitrate) / 8)
+        return bytes > 0 ? min(headStart, bytes * 12) : headStart
+    }
+
     /// How much the player itself holds on to. Little is enough with a reserve behind it.
     private func setCache(of player: MPVPlayer, isAhead: Bool, hasReserve: Bool) {
         let bytes = hasReserve ? Self.littleCache : Self.cacheBytes
@@ -953,7 +962,7 @@ final class PlaybackManager {
     /// What's been looked up, the newest last. At most one of them has its video open, because that takes memory.
     @ObservationIgnored private var ahead: [Readiness] = []
     /// A connection that nothing is read from is closed by the server sooner or later.
-    static let readyFor = 150.0
+    static var readyFor = 150.0
     /// What was looked up holds for longer, and a list says when someone's place has changed.
     static var knownFor = 900.0
     private static let mostKnown = 8
@@ -1008,6 +1017,9 @@ final class PlaybackManager {
         }
         guard opens, ready.opening == nil else { return }
         for other in ahead where other !== ready { other.close() }
+        // Counted from here, however long the server takes, because the page asks again a second after it's let go.
+        let asked = Date()
+        @MainActor func wait(until age: Double) async { try? await Task.sleep(for: .seconds(age - Date().timeIntervalSince(asked))) }
         ready.opening = Task {
             // A trailer goes before the film, so the film itself can wait.
             if let intros = await ready.intros?.value, !intros.isEmpty { return }
@@ -1028,6 +1040,8 @@ final class PlaybackManager {
             #endif
             ready.reserve = newReserve(for: item, source: source, url: url, method: method, start: answer.start, reach: .start)
             setCache(of: player, isAhead: true, hasReserve: ready.reserve != nil)
+            let few = ready.reserve == nil ? Self.firstBytes(of: source) : nil
+            if let few { player.setProperty("demuxer-max-bytes", to: "\(few)") }
             player.setVolume(preferences.volume)
             player.setMuted(preferences.muted)
             player.prepareWithoutView()
@@ -1036,7 +1050,26 @@ final class PlaybackManager {
             Stopwatch.note("ahead: opening")
             ready.source = source.id
             ready.start = answer.start
-            try? await Task.sleep(for: .seconds(Self.readyFor))
+            if let few {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                // A line that hasn't brought half of them by now is hardly faster than the film, which would soon stop without a head start.
+                let isSlow = player.currentBufferStatus.bytesAhead < few * 45 / 100
+                if isSlow { player.setProperty("demuxer-max-bytes", to: "\(Self.headStart)") }
+                await wait(until: Self.readyFor * 0.9)
+                var held = player.currentBufferStatus.bytesAhead
+                await wait(until: Self.readyFor)
+                // A head start takes minutes to fetch, so it's kept even when the connection may be gone. There's plenty to play until there's a new one.
+                // One that failed or broke off on the way is let go, and the page opens another.
+                while isSlow, !Task.isCancelled, player.state.error == nil, Date().timeIntervalSince(ready.made) < Self.knownFor {
+                    let now = player.currentBufferStatus
+                    guard now.bytesAhead > held || now.bytesAhead > Self.headStart * 9 / 10 || now.bufferedDurationAhead > .seconds(55) else { break }
+                    held = now.bytesAhead
+                    try? await Task.sleep(for: .seconds(Self.readyFor * 0.1))
+                }
+            } else {
+                try? await Task.sleep(for: .seconds(Self.readyFor))
+            }
             if !Task.isCancelled { ready.close() }
         }
     }
