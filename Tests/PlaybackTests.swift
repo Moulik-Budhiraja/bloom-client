@@ -641,6 +641,34 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(manager.entry?.item.id, "song-30")
     }
 
+    func testQueueEditsDuringOpeningKeepTheNewSongAndItsFirstSeek() async throws {
+        let server = try server()
+        start(server)
+        let sync = manager.sync
+        func update(_ data: String) { sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(data.utf8))) }
+        update(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#)
+        update(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"a"}],"PlayingItemIndex":0}}"#)
+        let opened = await eventually { !server.requests(to: "/SyncPlay/Ready").isEmpty }
+        guard opened else { return XCTFail("The first song did not open") }
+
+        // The old player ends after the server advances and before the new lookup gets a turn.
+        update(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NextItem","Playlist":[{"ItemId":"song-20","PlaylistItemId":"b"}],"PlayingItemIndex":0}}"#)
+        sync.requestNext(automatic: true)
+        sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","Command":"Seek","PlaylistItemId":"b","PositionTicks":50000000}"#.utf8)))
+        update(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"QueueItem","Playlist":[{"ItemId":"song-5","PlaylistItemId":"c"},{"ItemId":"song-20","PlaylistItemId":"b"},{"ItemId":"song-10","PlaylistItemId":"d"}],"PlayingItemIndex":1}}"#)
+        let ready = await eventually(within: 15) {
+            self.manager.queue.map(\.item.id) == ["song-5", "song-20", "song-10"] &&
+                self.manager.entry?.item.id == "song-20" && abs(self.manager.position - 5) < 0.3 &&
+                server.requests(to: "/SyncPlay/Ready").count == 2
+        }
+        XCTAssertTrue(ready)
+        XCTAssertTrue(manager.isPaused)
+        XCTAssertTrue(server.requests(to: "/SyncPlay/NextItem").isEmpty)
+        sync.requestNext(automatic: true)
+        let sent = await eventually { server.requests(to: "/SyncPlay/NextItem").count == 1 }
+        XCTAssertTrue(sent)
+    }
+
     func testTheGroupFollowsTheAccountToAnotherAddress() async throws {
         let home = try server(), away = try server()
         start(home)
@@ -752,6 +780,23 @@ final class PlaybackTests: XCTestCase {
         sync.reconnect()
         XCTAssertFalse(sync.isActive)
         XCTAssertTrue(away.requests(to: "/SyncPlay/Join").isEmpty)
+    }
+
+    func testSteppingAwayCancelsAnUnansweredReconnect() async throws {
+        let server = try server()
+        start(server)
+        let sync = manager.sync
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#.utf8)))
+        let opened = await eventually { !server.requests(to: "/SyncPlay/Ready").isEmpty && !self.manager.isBuffering }
+        guard opened else { return XCTFail("The song did not open") }
+        sync.reconnect()
+        sync.stepAway()
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"NotInGroup"}"#.utf8)))
+        XCTAssertFalse(sync.isActive)
+        let away = await eventually { !server.requests(to: "/SyncPlay/SetIgnoreWait").isEmpty }
+        XCTAssertTrue(away)
+        XCTAssertTrue(server.requests(to: "/SyncPlay/Join").isEmpty)
     }
 
     func testClosingAGroupBeforeItsFirstFrameCancelsTheLoad() async throws {

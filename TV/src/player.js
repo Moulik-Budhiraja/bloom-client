@@ -241,9 +241,18 @@ export class Player {
     this.giveUp(`${this.item.Name} can’t be played on this TV`)
   }
   giveUp(words) {
-    const { item, now } = this
+    const { item, now, group } = this, id = group && group.id
     this.leave()
-    openPage(trouble(words, [button('Try again', () => { closePage(); play(item, now > 1 ? { from: now } : {}) }), button('Back', closePage)]))
+    const retry = () => {
+      closePage()
+      if (group && app.sync !== group) return
+      if (!app.sync || !app.sync.isActive) return play(item, now > 1 ? { from: now } : {})
+      // A retry on this TV should follow the group to its current film and position.
+      if (group && group.id === id && group.canRejoin) group.rejoin().catch((error) => {
+        if (group.id === id && group.canRejoin) group.warn((error && error.message) || 'Couldn’t reach the group.')
+      })
+    }
+    openPage(trouble(words, [button('Try again', retry), button('Back', closePage)]))
   }
 
   /** What the player can do without while it opens: intros and what comes after. */
@@ -343,12 +352,12 @@ export class Player {
 
   ask(now) {
     const segment = this.segments.find((x) => SKIPS[x.type] && now >= x.start && now < x.end - 1), left = this.length - now
-    if (segment && prefs.intros === 'always' && !this.passed.includes(segment)) { this.passed.push(segment); return this.seek(segment.end) }
+    if (!this.group && segment && prefs.intros === 'always' && !this.passed.includes(segment)) { this.passed.push(segment); return this.seek(segment.end) }
     const credits = this.segments.filter((x) => x.type === 'Outro').pop()
     const isNearEnd = left > 0 && (credits ? now >= credits.start : left <= (this.length > 2400 ? 40 : 30))
     let kind = null
     if (!this.group && this.after && !this.isLive && prefs.next && this.length > 300 && isNearEnd) kind = 'next'
-    else if (segment && prefs.intros === 'ask') kind = segment
+    else if (segment && (prefs.intros === 'ask' || (this.group && prefs.intros === 'always'))) kind = segment
     if (kind && this.passed.includes(kind)) kind = null
     if (kind !== this.asked) this.showPrompt(kind, segment)
     if (kind === 'next') this.when.textContent = left < 60 ? `Next episode in ${Math.ceil(left)}` : 'Next episode'
@@ -381,7 +390,15 @@ export class Player {
 
   next() { if (this.group) return this.group.move(true); const { after, queue } = this; if (after) play(after, { queue: queue.slice(1), from: queue.length ? 0 : undefined }); else this.leave() }
   previous() { if (this.group) return this.group.move(false); if (this.now > 8 && !this.isLive) this.seek(0); else if (this.before) play(this.before) }
-  ended() { this.time = this.length; if (this.group) return this.next(); if (this.after && (prefs.next || this.queue.length) && !this.isLive) this.next(); else this.leave() }
+  ended() {
+    this.time = this.length
+    if (this.group) {
+      // The server may already have advanced while the next title is being fetched.
+      if (!this.group.loading && this.group.player === this) this.next()
+      return
+    }
+    if (this.after && (prefs.next || this.queue.length) && !this.isLive) this.next(); else this.leave()
+  }
 
   // What the remote does
 

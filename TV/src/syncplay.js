@@ -60,12 +60,12 @@ export class SyncPlay {
     clearTimeout(this.clockTimer)
     clearInterval(this.beat)
     clearTimeout(this.offerTimer)
-    clearTimeout(this.retry)
+    this.cancelReconnect()
     this.clock = new GroupClock()
     this.id = this.groupName = this.info = this.last = this.offering = this.loading = null
     this.entrySince = NaN
     this.participants = []
-    this.isWaiting = this.isAway = this.returning = false
+    this.isWaiting = this.isAway = false
     this.error = error
     if (this.player) this.player.detachGroup()
     if (this.joining) this.joining(new Error(error || 'The group has ended.'))
@@ -125,27 +125,28 @@ export class SyncPlay {
     if (!p || !this.entry || this.isWaiting || this.loading || p.isOpening || p.waitsSince) return this.joinAgain()
     this.returning = 'checking'
     clearTimeout(this.retry)
-    this.retry = setTimeout(() => this.joinAgain(), 4000)
-    this.client.syncPlay('Ready', this.state(!p.isPaused)).catch(() => {
-      if (this.returning === 'checking') this.joinAgain()
-    })
+    const retry = () => { if (this.retry === timer) this.joinAgain() }
+    const timer = this.retry = setTimeout(retry, 4000)
+    this.client.syncPlay('Ready', this.state(!p.isPaused)).catch(retry)
   }
   joinAgain() {
-    const id = this.id
+    if (!this.isActive || this.isAway) return
     clearTimeout(this.retry)
     this.returning = 'joining'
     const failed = () => {
-      if (this.returning && this.id === id) this.reset('Couldn’t reconnect to the group.')
+      if (this.retry === timer) this.reset('Couldn’t reconnect to the group.')
     }
-    this.retry = setTimeout(failed, 15000)
-    this.client.syncPlay('Join', { GroupId: id }).catch(failed)
+    const timer = this.retry = setTimeout(failed, 15000)
+    this.client.syncPlay('Join', { GroupId: this.id }).catch(failed)
   }
-  connected() {
+  cancelReconnect() {
     clearTimeout(this.retry)
+    this.retry = null
     this.returning = false
   }
   stepAway() {
     if (!this.isActive || this.isAway) return
+    this.cancelReconnect()
     this.isAway = true
     this.loading = null
     this.cancel()
@@ -154,10 +155,11 @@ export class SyncPlay {
   }
   async rejoin() {
     if (!this.canRejoin) return
-    const info = this.info
+    const mine = this.turn
     await this.client.syncPlay('SetIgnoreWait', { IgnoreWait: false })
-    if (info !== this.info || !this.canRejoin) return
-    const command = this.last
+    if (mine !== this.turn || !this.canRejoin) return
+    // The group may have moved to another title while the server answered.
+    const info = this.info, command = this.last
     this.isAway = false
     const start = command && command.PlaylistItemId === this.entry.PlaylistItemId ? this.place(command) : (info.StartPositionTicks || 0) / TICKS
     await this.load(start)
@@ -181,7 +183,7 @@ export class SyncPlay {
         this.id = about.GroupId || data.GroupId
         this.groupName = about.GroupName || 'Group'
         this.participants = about.Participants || []
-        this.connected()
+        this.cancelReconnect()
         this.error = null
         if (this.joining) this.joining()
         this.measure()
@@ -276,7 +278,7 @@ export class SyncPlay {
       const item = await this.client.item(entry.ItemId.replace(/-/g, ''))
       if (this.loading !== mine) return
       if (!item || item.MediaType === 'Audio' || ['Audio', 'AudioBook', 'Photo', 'Book'].includes(item.Type)) throw new Error('This TV can only join a video.')
-      if (this.player && matches(this.player.item.Id, entry)) this.player.prepareGroup(start)
+      if (this.player && matches(this.player.item.Id, entry) && this.player.engine?.state !== 'ended') this.player.prepareGroup(start)
       else this.open(item, { group: this, from: start })
       this.loading = null
       if (this.pending) this.schedule()
@@ -316,7 +318,7 @@ export class SyncPlay {
       if (command.PlaylistItemId == null) command = Object.assign({}, command, { PlaylistItemId: id })
     }
     if (this.last && emitted < utc(this.last.EmittedAt)) return
-    if (this.returning === 'checking') this.connected()
+    if (this.returning === 'checking') this.cancelReconnect()
     if (this.last && sameCommand(this.last, command)) return
     this.last = command
     this.clock.observe(emitted)

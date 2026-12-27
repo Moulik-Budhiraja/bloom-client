@@ -117,6 +117,8 @@ final class SyncPlay {
     func stepAway() {
         guard isActive, !isAway else { return }
         isAway = true
+        returning = false
+        joining = false
         clearSeek()
         queueTask?.cancel()
         opening = false
@@ -151,7 +153,7 @@ final class SyncPlay {
         startClock()
         returning = true
         joining = false
-        if !opening, !isWaiting, let manager, !manager.isBuffering, let body = stateBody(playing: !manager.isPaused) {
+        if !opening, !isWaiting, let manager, !manager.isBuffering, !manager.airPlay.isSeeking, let body = stateBody(playing: !manager.isPaused) {
             send("Ready", body)
         } else {
             joining = true
@@ -271,11 +273,15 @@ final class SyncPlay {
             open(info, at: Double(info.startPositionTicks ?? 0) / ticksPerSecond, comingBack: comingBack)
         } else if !opening {
             queueTask?.cancel()
-            queueTask = Task {
-                let list = await items(info)
-                guard !Task.isCancelled else { return }
-                manager.updateQueue(list, at: info.playingItemIndex)
-            }
+            updateQueue(info)
+        }
+    }
+
+    private func updateQueue(_ info: QueueInfo) {
+        queueTask = Task {
+            let list = await items(info)
+            guard !Task.isCancelled, isShared else { return }
+            manager?.updateQueue(list, at: info.playingItemIndex)
         }
     }
 
@@ -293,6 +299,10 @@ final class SyncPlay {
             await manager?.replaceQueue(list, at: info.playingItemIndex, position: start, paused: true)
             guard !Task.isCancelled, isShared else { return }
             opening = false
+            // Edits to the rest of the queue must not restart this film or cancel its first command.
+            if let latest = lastQueue, latest.playlist != info.playlist || latest.playingItemIndex != info.playingItemIndex {
+                updateQueue(latest)
+            }
             // Replaying the command after a failed retry mustn't start another retry.
             if manager?.error != nil { pending = nil; return }
             if pending == nil { ready = (start, GroupClock.uptime) }
@@ -505,6 +515,8 @@ final class SyncPlay {
     func requestShuffle(_ on: Bool) { send("SetShuffleMode", ["mode": on ? "Shuffle" : "Sorted"]) }
 
     func requestNext(automatic: Bool = false) {
+        // The previous player can finish after the server has selected the new entry.
+        if automatic && opening { return }
         // After the last one the server has nothing more to say.
         if automatic { goesOnUntil = manager?.nextEntry == nil ? .distantPast : .now + patience }
         if let id = currentEntry { send("NextItem", ["playlistItemId": id]) }
@@ -534,13 +546,14 @@ final class SyncPlay {
                 manager.message = "Couldn't reach the group's position."
                 return
             }
-            guard !manager.isPreparing, !manager.isBuffering, manager.isLive || abs(manager.position - ready.target) < 0.3 else { return }
+            guard !manager.isPreparing, !manager.isBuffering, !manager.airPlay.isSeeking,
+                  manager.isLive || abs(manager.syncPosition - ready.target) < 0.3 else { return }
             self.ready = nil
             report(playing: false)
             return
         }
         guard let playing else { return }
-        if manager.isPreparing || manager.isBuffering {
+        if manager.isPreparing || manager.isBuffering || manager.airPlay.isSeeking {
             // Changing speed can briefly put mpv into seeking. Immediately
             // undoing the change here makes it seek again on every correction.
             let start = stalled ?? now

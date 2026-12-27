@@ -21,7 +21,10 @@ final class AirPlayEngine {
     /// What the player holds, which can still be what was on before.
     @ObservationIgnored private var held: String?
     /// Counts what's opened. Whatever is still on its way when that has moved on leaves the player alone.
-    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var generation = 0 { didSet { seekInFlight = nil } }
+    // The controls show the destination immediately. The group needs the frame the receiver reached.
+    @ObservationIgnored private var seekInFlight: UUID?
+    var isSeeking: Bool { isActive && (willBePaused != nil || seekInFlight != nil) }
     /// The one of them that's held but not at its place yet.
     @ObservationIgnored private var opening = 0
     /// Whether what's on its way will be paused. Nothing when nothing is.
@@ -253,7 +256,15 @@ final class AirPlayEngine {
         position = time
         // The opening seek picks up this position, even if it is already in progress.
         guard willBePaused == nil else { return }
-        player.seek(to: CMTime(seconds: time, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        let request = UUID()
+        seekInFlight = request
+        player.seek(to: CMTime(seconds: time, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.seekInFlight == request else { return }
+                self.seekInFlight = nil
+                self.manager?.sync.check()
+            }
+        }
     }
 
     func stop() {

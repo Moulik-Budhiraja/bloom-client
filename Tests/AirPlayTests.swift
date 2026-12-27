@@ -466,6 +466,29 @@ final class AirPlayTests: XCTestCase {
         await plays("film-a")
     }
 
+    func testTheGroupWaitsForTheReceiverToFinishSeeking() async throws {
+        await startGroup()
+        await choose()
+        await isShown("film-a")
+        let before = server.requests(to: "/SyncPlay/Ready").count
+        receiver.holdNextSeek()
+        defer { receiver.releaseSeek() }
+        manager.sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","PlaylistItemId":"p-a","Command":"Seek","PositionTicks":150000000}"#.utf8)))
+        let held = await eventually { self.receiver.hasHeldSeek }
+        guard held else { return XCTFail("The receiver did not hold the seek") }
+        manager.sync.check()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(server.requests(to: "/SyncPlay/Ready").count, before)
+        receiver.releaseSeek()
+        let reported = await eventually { self.server.requests(to: "/SyncPlay/Ready").count > before }
+        XCTAssertTrue(reported)
+        let ready = server.requests(to: "/SyncPlay/Ready")
+        XCTAssertEqual(ready.count, before + 1)
+        let ticks = ready.last?.json["PositionTicks"] as? NSNumber
+        XCTAssertEqual((ticks?.doubleValue ?? 0) / ticksPerSecond, 15, accuracy: 0.3)
+        XCTAssertTrue(manager.isPaused)
+    }
+
     func testAPausedGroupPicksTheReceiverDuringItsOpeningSeek() async throws {
         await startGroup()
         manager.applyPause()

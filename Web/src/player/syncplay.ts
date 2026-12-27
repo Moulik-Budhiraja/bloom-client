@@ -23,10 +23,10 @@ const isShared = computed(() => isActive.value && !isAway.value && lastQueue.val
 const canRejoin = computed(() => isAway.value && lastQueue.value !== null)
 
 let playlist: string[] = [], lastCommand: Command | null = null, lastQueueUpdate = 0, entrySince = 0
-/** What the group is on hasn't been opened here yet. It stays so when a newer list comes in before that. */
-let hasToLoad = false
+/** A queue edit can replace the list being fetched without replacing the opening or its commands. */
+let opening: { start: number; turn: number; loadingFile: boolean } | null = null
 /** The connection was cut and there's a new one, but the server hasn't let this device back in yet. */
-let isReturning = false
+let returning: symbol | null = null
 /** Goes up with each new list that the group gets. */
 let newLists = 0
 /** Goes up each time the server lets this device into a group, and with each list that this device gives one. */
@@ -42,7 +42,8 @@ let correction = 0, lastJump = -Infinity
 const isStarting = signal(false)
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-const currentEntry = () => playlist[playback.index.value]
+// The previous file can still end while the next one is being fetched.
+const currentEntry = () => opening ? undefined : playlist[playback.index.value]
 const send = (action: string, body?: unknown) => client.value?.syncPlay(action, body).catch(() => {}) ?? Promise.resolve()
 const serverTime = () => clock.now()
 
@@ -61,17 +62,18 @@ async function reconnect(announced?: Promise<unknown>) {
   if (!isActive.value || !id) return
   // They'd all have to wait for someone who isn't watching anymore.
   if (isAway.value) { leave(); return say("You're not watching together anymore.") }
-  isReturning = true
+  const attempt = returning = Symbol()
   await announced
-  if (!isReturning || groupId !== id) return
-  try { await join({ GroupId: id }) } catch { if (groupId === id) { reset(); say("You're not watching together anymore.") } }
+  if (returning !== attempt || groupId !== id) return
+  try { await join({ GroupId: id }) } catch { if (returning === attempt && groupId === id) { reset(); say("You're not watching together anymore.") } }
 }
 
 /** The group's video was closed here. Without this the server would hold everyone else up waiting for this device. */
 function stepAway() {
   if (!isShared.value) return
   isAway.value = true
-  hasToLoad = openingFile = false
+  returning = null
+  opening = null
   cancelCommand()
   send('SetIgnoreWait', { IgnoreWait: true })
 }
@@ -81,14 +83,12 @@ async function rejoin() {
   const info = lastQueue.value
   if (!canRejoin.value || !info) return
   isAway.value = false
-  hasToLoad = true
-  playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
-  await send('SetIgnoreWait', { IgnoreWait: false })
   const command = lastCommand
   const isCurrent = command?.PlaylistItemId === info.Playlist[info.PlayingItemIndex]?.PlaylistItemId
-  if (!isLatest(info)) return
-  const start = command && isCurrent ? placeOf(command) : (info.StartPositionTicks ?? 0) / TICKS
-  if (await load(info, start)) sendReady(start)
+  beginOpening(command && isCurrent ? placeOf(command) : (info.StartPositionTicks ?? 0) / TICKS)
+  playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
+  await send('SetIgnoreWait', { IgnoreWait: false })
+  if (isLatest(info)) await load(info)
 }
 
 /** Where the group is now, going by the last thing the server said. */
@@ -98,9 +98,9 @@ function placeOf(command: Command) {
 }
 
 function reset() {
-  openingFile = false
+  opening = null
   groupId = null; groupName.value = null; participants.value = []; isWaiting.value = false; isAway.value = false; lastQueue.value = null
-  playlist = []; lastCommand = null; lastQueueUpdate = entrySince = 0; hasToLoad = false; isReturning = false
+  playlist = []; lastCommand = null; lastQueueUpdate = entrySince = 0; returning = null
   cancelCommand()
   stopClock()
   stopWatching()
@@ -116,7 +116,7 @@ function handle({ type, data }: Message) {
     case 'GroupJoined':
       if (groupId && groupId !== about?.GroupId) reset()
       if (!isActive.value) clock = new GroupClock()
-      isReturning = false
+      returning = null
       joins++
       groupId = about?.GroupId ?? null
       groupName.value = about?.GroupName ?? 'Group'
@@ -131,7 +131,7 @@ function handle({ type, data }: Message) {
     case 'GroupDoesNotExist': if (isActive.value) say('The group has ended.'); reset(); break
     case 'GroupLeft': reset(); break
     // Anything that's asked between the new connection and coming back in gets this answer.
-    case 'NotInGroup': if (!isReturning) reset(); break
+    case 'NotInGroup': if (!returning) reset(); break
     case 'LibraryAccessDenied': say("You don't have access to what this group is watching."); reset(); break
     case 'StateUpdate': isWaiting.value = about?.State === 'Waiting'; break
     case 'PlayQueue': if (about) follow(about); break
@@ -148,9 +148,9 @@ async function follow(info: QueueInfo) {
   const previous = before?.Playlist[before.PlayingItemIndex], isNew = (info.Reason ?? 'NewPlaylist') === 'NewPlaylist'
   if (isNew) newLists++
   lastQueue.value = info.Playlist.length ? info : null
-  playlist = info.Playlist.map((one) => one.PlaylistItemId)
   if (!info.Playlist[info.PlayingItemIndex]) {
-    hasToLoad = openingFile = false
+    playlist = []
+    opening = null
     cancelCommand()
     lastCommand = null
     return
@@ -163,7 +163,7 @@ async function follow(info: QueueInfo) {
     entrySince = stamp ?? 0
   }
   if (isAway.value && !isNew) return
-  if (changesItem) hasToLoad = true
+  if (changesItem) beginOpening((info.StartPositionTicks ?? 0) / TICKS)
   // Someone picked something new, so everyone's in again.
   if (isAway.value) {
     isAway.value = false
@@ -171,32 +171,29 @@ async function follow(info: QueueInfo) {
     if (!isLatest(info)) return
   }
   playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
-  const start = (info.StartPositionTicks ?? 0) / TICKS
-  if (hasToLoad) { if (await load(info, start)) sendReady(start) } else {
-    const items = await itemsOf(info)
-    if (isLatest(info)) playback.updateQueue(items, info.PlayingItemIndex)
-  }
+  await load(info)
 }
 /** Finding out about the items takes a moment. By then a newer list may be here, or the video was closed. */
 const isLatest = (info: QueueInfo) => lastQueue.value === info && !isAway.value
 
-let loads = 0, openingFile = false
-/** Opens what the group is on. Says whether that's still what it's on afterwards. */
-async function load(info: QueueInfo, start: number) {
-  const mine = ++loads
+function beginOpening(start: number) {
   cancelCommand()
-  openingFile = true
-  const opening = turn
+  opening = { start, turn, loadingFile: false }
+}
+
+async function load(info: QueueInfo) {
   const items = await itemsOf(info)
-  if (!isLatest(info)) return false
-  hasToLoad = false
-  await playback.replaceQueue(items, info.PlayingItemIndex, start, true)
-  if (mine !== loads || !isActive.value || isAway.value) return false
-  openingFile = false
-  if (opening === turn) return true
+  if (!isLatest(info)) return
+  playlist = info.Playlist.map((one) => one.PlaylistItemId)
+  const mine = opening
+  if (!mine || mine.loadingFile) return playback.updateQueue(items, info.PlayingItemIndex)
+  mine.loadingFile = true
+  await playback.replaceQueue(items, info.PlayingItemIndex, mine.start, true)
+  if (opening !== mine) return
+  opening = null
+  if (mine.turn === turn) return sendReady(mine.start)
   // A seek may have arrived while the new file was opening.
   if (pending) schedule()
-  return false
 }
 
 async function itemsOf(info: QueueInfo): Promise<Item[]> {
@@ -244,7 +241,7 @@ function schedule() {
   if (!command) return
   clearTimeout(scheduled)
   scheduled = 0
-  if (command.Command !== 'Stop' && (openingFile || hasToLoad || playback.isPreparing.value)) return
+  if (command.Command !== 'Stop' && (opening || playback.isPreparing.value)) return
   const when = date(command.When)?.getTime(), delay = when ? when - serverTime() : 0
   if (delay > 1) {
     isStarting.value = command.Command === 'Unpause'

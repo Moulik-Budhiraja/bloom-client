@@ -3,7 +3,10 @@ import assert from 'node:assert/strict'
 import { wait } from './setup.mjs'
 import { GroupClock, SyncPlay, utc } from '../src/syncplay.js'
 import { Player } from '../src/player.js'
+import { prefs } from '../src/preferences.js'
 import { TICKS } from '../src/api.js'
+import { app as tv, start, top } from '../src/app.js'
+import { Page } from '../src/ui.js'
 
 const base = Date.parse('2026-01-01T00:00:00Z')
 const date = (ms) => new Date(base + ms).toISOString()
@@ -186,6 +189,49 @@ test('a late command cannot steer a replacement that reuses the entry id', async
   assert.equal(group.player.now, 11)
 })
 
+test('a finish during lookup cannot advance past the next episode', async (t) => {
+  const { group, load, update, calls } = setup(t)
+  const first = await load()
+  update('PlayQueue', { ...list(1), Reason: 'NextItem' })
+  Player.prototype.ended.call(first)
+  await wait(1)
+  assert.equal(group.player.item.Id, 'b')
+  assert.deepEqual(calls.filter(([action]) => action === 'NextItem'), [])
+  group.player.isOpening = false
+  Player.prototype.ended.call(group.player)
+  assert.deepEqual(calls.at(-1), ['NextItem', { PlaylistItemId: 'two' }])
+})
+
+test('repeating a finished title opens a fresh player', async (t) => {
+  const { group, load, update } = setup(t)
+  const first = await load()
+  first.engine.state = 'ended'
+  first.prepareGroup = () => assert.fail('The finished engine cannot seek')
+  update('PlayQueue', { ...list(), Reason: 'NextItem', StartPositionTicks: 0 })
+  await wait(1)
+  assert.notEqual(group.player, first)
+  assert.equal(group.player.item.Id, 'a')
+  assert.equal(group.player.now, 0)
+})
+
+test('automatic intro skipping becomes a manual choice while watching together', async (t) => {
+  const { load } = setup(t)
+  const player = await load(), previous = prefs.intros
+  t.after(() => { prefs.intros = previous })
+  prefs.intros = 'always'
+  const intro = { type: 'Intro', start: 0, end: 15 }, seeks = []
+  Object.assign(player, { segments: [intro], passed: [], showPrompt(kind) { this.asked = kind }, seek(time) { seeks.push(time) } })
+  for (const paused of [true, false]) {
+    player.isPaused = paused
+    Player.prototype.ask.call(player, 5)
+    assert.equal(player.asked, intro)
+    assert.deepEqual(seeks, [])
+  }
+  player.detachGroup()
+  Player.prototype.ask.call(player, 5)
+  assert.deepEqual(seeks, [15])
+})
+
 test('the remote can cancel a scheduled start and change movies without local episodes', async (t) => {
   const { group, calls, load } = setup(t)
   const p = await load()
@@ -278,4 +324,84 @@ test('reconnection checks the existing session first and retries membership only
   group.reset('Lost the connection')
   await group.lookUp()
   assert.equal(group.error, null)
+})
+
+test('Back cancels a reconnect even if the old Ready fails or times out', async (t) => {
+  const { group, client, calls, load } = setup(t)
+  const p = await load()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let fail
+  client.syncPlay = (action, body) => {
+    calls.push([action, body])
+    return action === 'Ready' ? new Promise((resolve, reject) => { fail = reject }) : Promise.resolve()
+  }
+  group.reconnect()
+  p.leave()
+  fail(new Error('Connection lost'))
+  await Promise.resolve()
+  t.mock.timers.tick(20000)
+  assert.deepEqual(calls.slice(1).map(([name]) => name), ['Ready', 'SetIgnoreWait'])
+  assert.equal(group.returning, false)
+  assert.equal(group.canRejoin, true)
+})
+
+test('a late failed Ready cannot interrupt a newer reconnect', async (t) => {
+  const { group, client, calls, load } = setup(t)
+  await load()
+  const failures = []
+  client.syncPlay = (action) => {
+    calls.push([action])
+    return action === 'Ready' ? new Promise((resolve, reject) => failures.push(reject)) : Promise.resolve()
+  }
+  group.reconnect()
+  group.reconnect()
+  failures[0](new Error('Old connection'))
+  await Promise.resolve()
+  assert.deepEqual(calls.slice(1), [['Ready'], ['Ready']])
+  failures[1](new Error('Current connection'))
+  await Promise.resolve()
+  assert.equal(calls.at(-1)[0], 'Join')
+})
+
+function failedPlayer(t, player) {
+  tv.sync = player.group
+  tv.client = tv.sync.client
+  start(new Page())
+  t.after(() => { start(new Page()); tv.sync = tv.client = null })
+  Player.prototype.giveUp.call(player, 'Couldn’t play this film')
+  assert.equal(tv.sync.canRejoin, true)
+}
+
+test('Try again follows the group even when the next film starts while the TV is rejoining', async (t) => {
+  const { group, calls, load, update } = setup(t)
+  failedPlayer(t, await load())
+  top().key('ok')
+  update('PlayQueue', { ...list(1), Reason: 'NextItem' })
+  group.obey({ ...command('Pause', 17, 100), PlaylistItemId: 'two' })
+  await wait(1)
+  assert.deepEqual(calls.slice(1), [['SetIgnoreWait', { IgnoreWait: true }], ['SetIgnoreWait', { IgnoreWait: false }]])
+  assert.equal(group.player.item.Id, 'b')
+  assert.equal(group.player.now, 17)
+})
+
+test('Try again leaves the TV away when the server cannot bring it back', async (t) => {
+  const { group, client, load, warnings } = setup(t)
+  failedPlayer(t, await load())
+  client.syncPlay = async (action) => { if (action === 'SetIgnoreWait') throw new Error('Disconnected') }
+  top().key('ok')
+  await wait(1)
+  assert.deepEqual(warnings, ['Disconnected'])
+  assert.equal(group.player, null)
+  assert.equal(group.canRejoin, true)
+})
+
+test('a group ending during Try again cancels the return to its film', async (t) => {
+  const { group, calls, load, update } = setup(t)
+  failedPlayer(t, await load())
+  top().key('ok')
+  update('GroupLeft')
+  await wait(1)
+  assert.equal(group.isActive, false)
+  assert.equal(group.player, null)
+  assert.deepEqual(calls.map(([action]) => action), ['Ready', 'SetIgnoreWait', 'SetIgnoreWait'])
 })
