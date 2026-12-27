@@ -531,7 +531,7 @@ test('a list of tracks that goes on after the start of the file is put together'
 
 const TRACKS = 14, wide = { item: { Id: 'a' }, length: 7000, source: { Id: 'a', Container: 'mkv', MediaStreams: Array.from({ length: 2 + TRACKS }, (x, Index) => ({ Index })) } }
 /** Nearly two hours in which someone speaks every seven seconds in each of 14 tracks, with an index of 500 KB. `has` leaves lines out of it, `order` moves its entries, and with `isPictures` each is a picture that stays until the next. */
-function longFilm({ has = () => true, order = (cues) => cues, isPictures = false } = {}) {
+function longFilm({ has = () => true, order = (cues) => cues, isPictures = false, page = () => shown } = {}) {
   const info = el(0x1549a966, el(0x2ad7b1, number(1000000, 3))), tracks = el(0x1654ae6b, track(1, 1, 'V_MPEGH/ISO/HEVC'), track(2, 2, 'A_AC3'), ...Array.from({ length: TRACKS }, (x, i) => track(3 + i, 17, isPictures ? 'S_HDMV/PGS' : 'S_TEXT/UTF8')))
   const seek = (at) => el(0x114d9b74, el(0x4dbb, el(0x53ab, 0x1c, 0x53, 0xbb, 0x6b), el(0x53ac, number(at, 4)))), clusters = [], cues = []
   let at = seek(0).length + info.length + tracks.length
@@ -540,14 +540,67 @@ function longFilm({ has = () => true, order = (cues) => cues, isPictures = false
     cues.push({ time: i * 7000, track: 1, at, relative: 0 })
     for (let n = 3; n < 3 + TRACKS; n++) {
       if (has(n, i)) cues.push({ time: i * 7000 + n * 100, track: n, at, relative: inside.reduce((a, x) => a + x.length, 0) })
-      inside.push(el(0xa0, el(0xa1, 0x80 + n, 0, 0, 0, isPictures ? shown : `Track ${n} line ${i}`), el(0x9b, number(5000, 2))))
+      inside.push(el(0xa0, el(0xa1, 0x80 + n, 0, 0, 0, isPictures ? page(n, i) : `Track ${n} line ${i}`), el(0x9b, number(5000, 2))))
     }
     clusters.push(el(0x1f43b675, ...inside)); at = start + clusters[i].length
   }
-  return bytes(el(0x1a45dfa3, el(0x4282, 'matroska')), el(0x18538067, seek(at), info, tracks, ...clusters, el(0x1c53bb6b, ...order(cues).map((x) => el(0xbb, el(0xb3, number(x.time, 4)), el(0xb7, el(0xf7, x.track), el(0xf1, number(x.at, 4)), el(0xf0, number(x.relative, 4))))))))
+  const index = order(cues).map((x) => x === null ? el(0xec, 0) : el(0xbb, el(0xb3, number(x.time, 4)), el(0xb7, el(0xf7, x.track), el(0xf1, number(x.at, 4)), el(0xf0, number(x.relative, 4)))))
+  return bytes(el(0x1a45dfa3, el(0x4282, 'matroska')), el(0x18538067, seek(at), info, tracks, ...clusters, el(0x1c53bb6b, ...index)))
 }
 /** The line of a track that's on screen `after` seconds after the one numbered `i` begins. */
 const lineAt = (subtitles, n, i, after = 1) => { const now = i * 7 + n / 10 + after; return subtitles.lines.filter((x) => now >= x.start && now < x.end).map((x) => x.words).join() }
+
+test('a sparse picture track keeps its last display across index boundaries', async (t) => {
+  byHand(t)
+  // A new position for the object and palette from an earlier page.
+  const moved = bytes(segment(0x16, number(1920, 2), number(1080, 2), 0x10, 0, 2, 0, 0, 0, 1, 0, 7, 0, 0, number(240, 2), number(900, 2)), segment(0x80))
+  const entries = { 3: [300, 530], 4: [100], 5: [300, 490, 530], 6: [530] }
+  const file = longFilm({ isPictures: true, has: (n, i) => !entries[n] || entries[n].includes(i), page: (n, i) => i === 530 ? gone : n === 5 && i === 490 ? moved : shown })
+  for (const [track, start, x] of [[3, 3500, 100], [4, 710, 100], [5, 3500, 240], [6, 3500, null]]) {
+    let reads
+    const asked = serve(file, () => {
+      // Lose the first backward request after the jump. The new window alone cannot tell what to draw.
+      if (reads !== undefined && ++reads === 2) throw new TypeError('Failed to fetch')
+    }), subtitles = new FileSubtitles(Object.assign({}, wide), { Index: track - 1 })
+    assert.equal(await comes(t, subtitles.open(start)), true)
+    const look = async (at) => {
+      await pass(t, 2, () => subtitles.near(at))
+      const picture = subtitles.pictureAt(at)
+      return picture && picture.parts[0].x
+    }
+    if (start < 3500) {
+      assert.equal(await look(start), x)
+      reads = 0
+      await pass(t, 0.4, () => subtitles.near(3500))
+      assert.equal(reads, 2)
+      assert.equal(subtitles.pictureAt(3500), null)
+    }
+    assert.equal(await look(3500), x, `track ${track} at 3500`)
+    if (track === 3 || track === 5) {
+      assert.ok(asked.every((length) => length <= 131072), `read the whole index: ${asked}`)
+      assert.equal(await look(3711), null)
+      assert.equal(await look(3500), x)
+    }
+    subtitles.close()
+  }
+})
+
+test('padding after the first picture does not hide it, even after a jump back', async (t) => {
+  byHand(t)
+  const asked = serve(longFilm({ isPictures: true, has: (n, i) => n !== 3 || i === 0, order: (cues) => [cues[0], cues[1], null, ...cues.slice(2)] }))
+  const subtitles = new FileSubtitles(Object.assign({}, wide), { Index: 2 })
+  assert.equal(await comes(t, subtitles.open(1)), true)
+  await pass(t, 1, () => subtitles.near(1))
+  assert.ok(subtitles.pictureAt(1))
+  assert.ok(!subtitles.part.isAll)
+  asked.length = 0
+  // The first request is on its way, but the rest of that distant index is no longer wanted.
+  subtitles.near(6800)
+  subtitles.near(1)
+  await pass(t, 1, () => subtitles.near(1))
+  assert.ok(subtitles.pictureAt(1))
+  assert.ok(asked.filter((length) => length === 131072).length <= 2, `unnecessary reads: ${asked}`)
+})
 
 test('of a long index only what’s near is read, and another track needs no more of it', async (t) => {
   byHand(t)
