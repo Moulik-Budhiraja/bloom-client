@@ -9,6 +9,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Movies, shows, collections, playlists, music, audiobooks, books, comics, photos, live TV and recordings
 - Audio and subtitle tracks, a second subtitle track, timing for both, subtitle search and subtitle files
 - Chapters, pictures along the timeline for every file, skip intro and credits, the next episode, a sleep timer and speeds from 0.25x to 4x
+- Faster skips and scrubbing. Bloom keeps video on both sides of the playhead and uses your recent skips or the motion of your finger or pointer to fetch likely destinations. It keeps less when space or memory runs low and fetches less on mobile data. To show a picture sooner, a skip can land on a nearby key frame, up to a fifth of the step or four seconds away, whichever is less.
 - Picture in picture, AirPlay, SyncPlay, and remote control in both directions
 - Downloads that play without a connection, show their speed, and carry on while the iPhone app is closed. The Lock Screen and the Dynamic Island show how far they are. When the system or a lost connection stops one, it goes on by itself. A film that's playing from the server gets the connection first.
 - Smaller downloads from 480p to 4K, with an estimate of the space each one takes. The device makes them itself with its video hardware while the original comes in, so the server needs no transcoding. HDR stays HDR at 4K and 1440p, and smaller sizes are SDR.
@@ -79,7 +80,7 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 ## Code
 
 - `App/API` talks to Jellyfin and Seerr.
-- `App/Playback` has the queue, the player and what the server is told about them.
+- `App/Playback` has the queue, the player and what the server is told about them. `Reserve` keeps the parts of a film that are needed soon, and `Foresight` decides which those are.
 - `App/UI` has the pages, which the Mac, iPhone and iPad share.
 - `App/Mac` and `App/Mobile` have what only one of them needs: windows, menus and updates on the Mac, and the tab bar and touch controls on iOS.
 - `Activity` draws the downloads on the Lock Screen and in the Dynamic Island.
@@ -87,7 +88,7 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 - `App/Support` has accounts, settings, recent searches, requests, recommendations, downloads, the artwork cache and what is fetched ahead of time.
 - `Web/src` is the web version, and `Web/server` is what serves it. Its folders have the same parts as the apps: `api`, `player`, `pages`, `ui`, and `state` for accounts and settings. `Web/src/viewers` opens books, photos and trailers.
 - `TV/src` is the TV app, and `TV/install` signs it and puts it on a TV.
-- `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, and a way to take single pictures from a file.
+- `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, seeks that replace the one before, and a way to take single pictures from a file.
 
 ## Licences
 

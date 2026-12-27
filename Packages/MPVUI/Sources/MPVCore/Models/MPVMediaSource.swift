@@ -96,6 +96,17 @@ public protocol MPVSeekableStream: AnyObject, Sendable {
 
     /// Interrupts a pending read and returns promptly. May run concurrently with a read.
     func cancel()
+
+    /// Playback is on its way somewhere else. A read that has been waiting since before `uptime`, in seconds since the system
+    /// started, only delays that, and can end by throwing ``MPVStreamPause`` until another offset is read.
+    func abandonRead(before uptime: TimeInterval)
+}
+
+/// Thrown by a stream that has nothing more to give for now without being broken. Playback takes it for the end of the media
+/// unless it's about to continue at another place.
+public struct MPVStreamPause: Error {
+
+    public init() {}
 }
 
 public extension MPVSeekableStream {
@@ -105,4 +116,7 @@ public extension MPVSeekableStream {
 
     /// Readers whose operations finish promptly can use the default implementation.
     func cancel() {}
+
+    /// Readers whose operations finish promptly can use the default implementation.
+    func abandonRead(before _: TimeInterval) {}
 }

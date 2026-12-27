@@ -186,9 +186,10 @@ final class MPVSampleBufferPictureInPictureController: NSObject {
         refreshNativeCompositionPolicy()
 
         switch player.state {
-        case .idle, .stopped, .failed:
+        case .idle, .stopped:
             stop()
-        case .loading, .ready, .playing, .paused, .buffering, .seeking, .ended:
+        // After a failure the same thing may be opened again in another way, and the window stays for that. The app closes it otherwise.
+        case .loading, .ready, .playing, .paused, .buffering, .seeking, .ended, .failed:
             break
         }
     }

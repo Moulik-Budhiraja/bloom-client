@@ -333,7 +333,8 @@ final class MPVMacPictureInPictureController: NSObject {
         )
 
         switch player.state {
-        case .idle, .stopped, .failed:
+        // After a failure the same thing may be opened again in another way, and the window stays for that. The app closes it otherwise.
+        case .idle, .stopped:
             if hosting != nil {
                 stop()
             }

@@ -12,11 +12,14 @@ package final class MPVStreamRegistry: @unchecked Sendable {
 
     package final class Entry: @unchecked Sendable {
 
+        private struct Reader { weak var stream: (any MPVSeekableStream)? }
+
         let url: URL
         let open: @Sendable () throws -> any MPVSeekableStream
         private let onFailure: @Sendable (Entry) -> Void
         private let lock = NSLock()
         private var firstFailure: String?
+        private var readers: [Reader] = []
 
         var failure: String? {
             lock.withLock { firstFailure }
@@ -26,6 +29,17 @@ package final class MPVStreamRegistry: @unchecked Sendable {
             self.url = url
             self.open = open
             self.onFailure = onFailure
+        }
+
+        func add(_ stream: any MPVSeekableStream) {
+            lock.withLock {
+                readers.removeAll { $0.stream == nil }
+                readers.append(Reader(stream: stream))
+            }
+        }
+
+        func abandonReads(before uptime: TimeInterval) {
+            for reader in lock.withLock({ readers }) { reader.stream?.abandonRead(before: uptime) }
         }
 
         func fail(_ message: String) {
@@ -63,6 +77,7 @@ package final class MPVStreamRegistry: @unchecked Sendable {
                 entry.fail("The stream reported a negative byte count.")
                 return nil
             }
+            entry.add(stream)
         }
 
         func read(_ bytes: UnsafeMutablePointer<CChar>, count: UInt64) -> Int64 {
@@ -86,6 +101,9 @@ package final class MPVStreamRegistry: @unchecked Sendable {
                     entry.fail("Nothing came at offset \(offset).")
                 }
                 return 0
+            } catch is MPVStreamPause {
+                // To mpv this is the end for now. It asks again after the next seek.
+                return cancellation.isCancelled ? -1 : 0
             } catch {
                 return fail(error.localizedDescription)
             }
@@ -128,6 +146,11 @@ package final class MPVStreamRegistry: @unchecked Sendable {
 
     package var primaryFailure: String? {
         lock.withLock { primary }?.failure
+    }
+
+    /// Reads that began before a moment, and are only for a place that playback has already left.
+    func abandonPrimaryReads(before uptime: TimeInterval) {
+        lock.withLock { primary }?.abandonReads(before: uptime)
     }
 
     package func bind(_ source: MPVMediaSource, as role: Role, onFailure: @escaping @Sendable (Entry) -> Void) -> URL {
