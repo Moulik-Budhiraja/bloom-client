@@ -54,8 +54,9 @@ final class PageStore {
 
     func isFresh(_ key: String, within seconds: Double) -> Bool { entries[key].map { Date.now.timeIntervalSince($0.date) < seconds } ?? false }
     func has(_ key: String) -> Bool { entries[key] != nil }
+    func expire(_ key: String) { entries[key]?.date = .distantPast }
     /// Something changed on the server, so everything is fetched again when it's next opened. Until that's in, the last copy still shows.
-    func expire() { for key in entries.keys { entries[key]?.date = .distantPast } }
+    func expire() { for key in entries.keys { expire(key) } }
     func clear() { entries = [:] }
 }
 

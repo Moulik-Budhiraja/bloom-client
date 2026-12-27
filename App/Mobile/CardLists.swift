@@ -21,6 +21,9 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
     /// Draws whatever is above the cards.
     var header: ((UICollectionView, IndexPath) -> UICollectionViewCell)?
     var scrolled: ((UIScrollView) -> Void)?
+    /// Told which places are in view, whenever more come into it.
+    var looked: ((Range<Int>) -> Void)?
+    private var isLooking = false
 
     init(_ model: AppModel, _ titles: SeenTitles, section: Int = 0) {
         self.model = model
@@ -89,8 +92,20 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
         titles.set(item(path.item), at: path.item)
         // It may have been made ahead of time and changed since.
         if let size { (cell as? CardCell)?.show(face(path.item), size, isOnArt: isOnArt) }
+        look()
     }
     func collectionView(_: UICollectionView, didEndDisplaying _: UICollectionViewCell, forItemAt path: IndexPath) { if path.section == section { titles.set(nil, at: path.item) } }
+
+    /// Cards come one by one, so this waits until all of them are there.
+    private func look() {
+        guard looked != nil, !isLooking else { return }
+        isLooking = true
+        Task {
+            isLooking = false
+            let places = view?.indexPathsForVisibleItems.filter { $0.section == section }.map(\.item) ?? []
+            if let first = places.min(), let last = places.max() { looked?(first ..< last + 1) }
+        }
+    }
 
     // MARK: What's about to come into view
 
@@ -317,6 +332,7 @@ struct CardPage<Header: View>: View {
     let minimum: CGFloat
     let shape: Artwork.Shape
     let goTo: GridPlace?
+    let looked: ((Range<Int>) -> Void)?
     let header: Header
     let cell: (Int) -> Card?
     @State private var titles = SeenTitles()
@@ -386,6 +402,7 @@ struct CardPage<Header: View>: View {
             known.environment = context.environment
             if before == nil || before?.size != size || before?.columns != columns || before?.metrics != metrics { view.setCollectionViewLayout(layout, animated: false) }
             if view.contentInset.bottom != foot { view.contentInset.bottom = foot }
+            known.list.looked = page.looked
             known.list.update(count: page.count, ids: page.ids, size: size, metrics: metrics, isOnArt: false, fades: context.transaction.animation != nil, card: page.cell)
             if let cell = known.header {
                 cell.show(top(context.environment), fades: context.transaction.animation != nil)

@@ -59,7 +59,7 @@ struct BloomCommands: Commands {
         CommandGroup(after: .toolbar) {
             Button("Back") { model.back() }.keyboardShortcut("[").disabled(!model.canGoBack)
             Button("Search") { if model.page.route != .search { model.open(.search) } }.keyboardShortcut("f").disabled(model.client == nil)
-            Button("Refresh") { Task { await model.loadLibraries() }; model.libraryChanged() }.keyboardShortcut("r").disabled(model.client == nil)
+            Button("Refresh") { Task { await model.loadLibraries() }; model.refreshLibrary() }.keyboardShortcut("r").disabled(model.client == nil)
             Divider()
             Button("Home") { model.jump(to: .home) }.keyboardShortcut("1").disabled(model.client == nil)
             ForEach(Array(model.visibleLibraries.prefix(8).enumerated()), id: \.element.id) { index, library in

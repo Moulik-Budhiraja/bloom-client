@@ -324,6 +324,7 @@ final class Prefetcher {
                 if PageStore.shared.value(list.key(client), as: ItemsResult.self) == nil {
                     guard let first = try? await list.fetch(client, 0, PagedItems.size), self.client === client else { return }
                     PageStore.shared.set(first, list.key(client))
+                    await DiskCache.shared.write(first, list.key(client))
                 }
                 guard let first: ItemsResult = PageStore.shared.value(list.key(client)) else { return }
                 self.further(first.items, list.shape ?? first.items.first.map(Artwork.shape) ?? .poster, width: width, pages: false)

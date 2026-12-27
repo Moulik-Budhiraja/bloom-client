@@ -83,6 +83,8 @@ final class AppModel {
     @ObservationIgnored private var counted: [String: Bool] = [:]
     /// Goes up when the server's library or someone's progress changes, so open pages reload.
     private(set) var revision = 0 { didSet { PageStore.shared.expire() } }
+    /// The first reload that can account for the latest change to titles, even on pages we haven't fetched.
+    @ObservationIgnored private(set) var titleRevision = 0
     private(set) var isOffline = false {
         // Pages show their last copy, which looks as if nothing's wrong. Without one they say so themselves.
         didSet { if isOffline, !oldValue, !libraries.isEmpty { show("Can't reach \(accounts.current?.serverName ?? "the server").") } }
@@ -186,7 +188,7 @@ final class AppModel {
         networkChanged()
         remembered.refresh()
         preferences.refresh()
-        libraryChanged()
+        refreshLibrary()
     }
 
     /// Leaving home or coming back can make the server's other address the quicker one. A network comes in several steps, and a Wi-Fi that's still joining would make the one at home look gone, so this waits for a quiet moment.
@@ -208,7 +210,7 @@ final class AppModel {
                 #endif
                 playback.use(client)
                 prefetcher.again()
-                if isOffline { libraryChanged() }
+                if isOffline { refreshLibrary() }
                 guard accounts.leftInDoubt != nil else { break }
             }
             networkTask = nil
@@ -282,7 +284,7 @@ final class AppModel {
         if let id = accounts.current?.id, id == openAccount {
             // The open page goes first. All of this comes with it, so a reload that's still waiting has nothing left to do.
             reloadTask?.cancel()
-            revision += 1
+            refreshPages()
             await loadAccount()
             // It may have been about new titles.
             if hasNewTitles, !Task.isCancelled { hasNewTitles = false; await requests.libraryChanged() }
@@ -349,7 +351,7 @@ final class AppModel {
         account.listSettings = listSettings
         if account != accounts.current { accounts.update(account) }
         // The home page already went by the ones from the last time. Any other page didn't, and may lack the missing episodes.
-        if listSettings != before || isNew && page.route != .home && listSettings.contains("missing") { revision += 1 }
+        if listSettings != before || isNew && page.route != .home && listSettings.contains("missing") { refreshPages() }
     }
 
     func loadLibraries() async {
@@ -787,10 +789,22 @@ final class AppModel {
         }
     }
 
-    /// Reloads open pages soon. Changes arrive in bursts, so wait for a quiet moment.
-    /// - Parameter titles: whether something came or went, and it isn't only about what someone has watched.
+    /// A new address or different list settings can change what's on unseen pages too.
+    private func refreshPages() {
+        titleRevision = revision + 1
+        revision += 1
+    }
+
+    /// Only a known change to titles calls for downloading the recommendation catalog again.
     func libraryChanged(titles: Bool = false) {
         if titles { hasNewTitles = true }
+        refreshLibrary(checkTitles: titles || isOffline)
+    }
+
+    /// Check the letter index after a gap in updates. A watched change alone can skip it.
+    func refreshLibrary(checkTitles: Bool = true) {
+        if checkTitles { titleRevision = revision + 1 }
+        // Changes arrive in bursts, so wait for a quiet moment.
         reloadTask?.cancel()
         reloadTask = Task {
             try? await Task.sleep(for: .milliseconds(400))
@@ -1030,7 +1044,7 @@ final class AppModel {
         socket.onConnect = { [weak self] in
             guard let self else { return }
             // What's on the screen is from before it went away.
-            if isOffline { isOffline = false; libraryChanged() }
+            if isOffline { isOffline = false; refreshLibrary() }
             Downloads.shared.connect(client)
             let wasTogether = playback.sync.isActive
             Task { [weak self, weak socket] in
