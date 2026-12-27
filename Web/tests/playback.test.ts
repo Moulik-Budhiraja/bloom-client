@@ -248,6 +248,58 @@ test('an untagged command while away belongs to the group’s current video unti
   command('Stop', 0, { PlaylistItemId: undefined, EmittedAt: utc(3000) })
   assert.equal(playback.isActive.value, false)
 })
+test('returning waits for the server and catches up after the queue moves around the same video', async (t) => {
+  let now = 1000, release!: () => void
+  t.mock.method(performance, 'now', () => now)
+  server([film('one'), film('two')], ({ path, body }) => {
+    if (path === '/SyncPlay/SetIgnoreWait' && !body.IgnoreWait) return new Promise((resolve) => { release = () => resolve({}) })
+  })
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => video.src)
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length)
+  playback.stop()
+  command('Unpause', 20, { When: utc(2000), EmittedAt: utc(2000) })
+  const back = sync.rejoin()
+  await until(() => release)
+  group('Queue', ['two', 'one'], 1)
+  await wait()
+  assert.equal(asks('one').length, 1)
+  now += 5000
+  release()
+  await back
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length === 2)
+  const ready = sentTo('/SyncPlay/Ready')[1].body
+  assert.deepEqual([ready.PlaylistItemId, ready.PositionTicks, playback.index.value], ['entry-one', 25 * TICKS, 1])
+  assert.equal(asks('one').length, 2)
+})
+test('a replacement and seek during a delayed return open just the latest list, after the reply', async () => {
+  let release!: () => void
+  server([film('one'), film('two')], ({ path, body }) => {
+    if (path === '/SyncPlay/SetIgnoreWait' && !body.IgnoreWait) return new Promise((resolve) => { release = () => resolve({}) })
+  })
+  joined()
+  group('NewPlaylist', ['one'])
+  playback.stop()
+  const back = sync.rejoin()
+  await until(() => release)
+  group('NewPlaylist', ['two'])
+  command('Seek', 37, { PlaylistItemId: 'entry-two' })
+  group('Queue', ['one', 'two'], 1)
+  await wait()
+  assert.deepEqual([asks('one').length, asks('two').length], [0, 0])
+  release()
+  await back
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length)
+  assert.deepEqual(sentTo('/SyncPlay/Ready').map(({ body }) => [body.PlaylistItemId, body.PositionTicks]), [['entry-two', 37 * TICKS]])
+  assert.deepEqual([asks('one').length, asks('two').length, playback.index.value], [0, 1, 1])
+})
 test('a scheduled start can be cancelled by the pause button or by closing the video', async (t) => {
   let now = 2000
   const time = clock()
@@ -328,6 +380,18 @@ for (const action of ['Seek', 'Unpause']) test(`editing the queue during lookup 
   assert.deepEqual([playback.queue.value.map((one) => one.item.Id), playback.index.value], [['two', 'one'], 1])
   assert.deepEqual([video.currentTime, video.paused, asks('one').length, asks('two').length], [35, action === 'Seek', 1, 0])
   assert.deepEqual(sentTo('/SyncPlay/Ready').map(({ body }) => [body.PlaylistItemId, body.PositionTicks]), action === 'Seek' ? [['entry-one', 35 * TICKS]] : [])
+})
+test('Next and Previous during lookup act on the new group entry', async () => {
+  server([film('one'), film('two'), film('three')])
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => video.src)
+  group('NextItem', ['one', 'two', 'three'], 1)
+  playback.next()
+  playback.previous()
+  for (const action of ['NextItem', 'PreviousItem']) {
+    assert.deepEqual(sentTo(`/SyncPlay/${action}`).map(({ body }) => body.PlaylistItemId), ['entry-two'])
+  }
 })
 test('the old video ending while a new one is being looked up cannot skip the new one', async () => {
   server([film('one'), film('two')])

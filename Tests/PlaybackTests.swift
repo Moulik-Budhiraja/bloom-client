@@ -796,6 +796,7 @@ final class PlaybackTests: XCTestCase {
         XCTAssertFalse(sync.isActive)
         let away = await eventually { !server.requests(to: "/SyncPlay/SetIgnoreWait").isEmpty }
         XCTAssertTrue(away)
+        XCTAssertEqual(server.requests(to: "/SyncPlay/Ready").count, 1)
         XCTAssertTrue(server.requests(to: "/SyncPlay/Join").isEmpty)
     }
 
@@ -805,12 +806,14 @@ final class PlaybackTests: XCTestCase {
         let sync = manager.sync
         sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
         sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#.utf8)))
+        sync.reconnect()
         manager.stop()
         sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","PlaylistItemId":"p","Command":"Unpause","PositionTicks":10000000}"#.utf8)))
         let ignored = await eventually { !server.requests(to: "/SyncPlay/SetIgnoreWait").isEmpty }
         XCTAssertTrue(ignored)
         XCTAssertFalse(manager.isActive)
         XCTAssertTrue(sync.canRejoin)
+        XCTAssertTrue(server.requests(to: "/SyncPlay/Join").isEmpty)
         XCTAssertTrue(server.requests(to: "/SyncPlay/Ready").isEmpty)
         XCTAssertTrue(server.requests(to: "/SyncPlay/Leave").isEmpty)
         XCTAssertTrue(server.requests(to: "/SyncPlay/Pause").isEmpty)

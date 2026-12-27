@@ -481,7 +481,7 @@ final class PlaybackManager {
         updateQueue(items, at: newIndex)
         guard sameItem else { return await load(newIndex, position: position, paused: paused) }
         if paused { applyPause() }
-        if abs(self.position - position) > 0.025 { applySeek(position) }
+        if abs(syncPosition - position) > 0.025 { applySeek(position) }
     }
 
     /// Changes what comes before and after without touching what's playing.

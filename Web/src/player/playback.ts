@@ -903,7 +903,7 @@ function finished() {
   if (repeat.value === 'RepeatOne' && !sync.isShared.value) { load(index.value, { position: 0 }); return }
   lastPosition = duration.value
   if (sleepTimer.value === 'end') { setSleepTimer(null); return closeAfterEnd() }
-  if (sync.isShared.value) return sync.requestNext()
+  if (sync.isShared.value) return sync.requestNext(true)
   const isLast = !next.value
   if (isLast && repeat.value !== 'RepeatAll') return closeAfterEnd()
   if (current.item.Type === 'Episode') {

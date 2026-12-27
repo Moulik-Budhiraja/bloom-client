@@ -271,8 +271,9 @@ export class SyncPlay {
     this.load((info.StartPositionTicks || 0) / TICKS)
   }
 
-  async load(start) {
+  async load(start, command = null) {
     this.cancel()
+    this.pending = command
     const mine = this.loading = {}, entry = this.entry
     try {
       const item = await this.client.item(entry.ItemId.replace(/-/g, ''))
@@ -345,6 +346,10 @@ export class SyncPlay {
       p.drawState()
       this.timer = setTimeout(() => this.schedule(), Math.min(1000, delay))
       return
+    }
+    // A stopped decoder cannot seek, even when the command names the same title.
+    if (p.engine?.state === 'ended' && (command.Command === 'Seek' || command.Command === 'Unpause')) {
+      return this.load(this.place(command), command)
     }
     this.pending = null
     this.starting = false

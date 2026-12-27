@@ -24,7 +24,9 @@ const canRejoin = computed(() => isAway.value && lastQueue.value !== null)
 
 let playlist: string[] = [], lastCommand: Command | null = null, lastQueueUpdate = 0, entrySince = 0
 /** A queue edit can replace the list being fetched without replacing the opening or its commands. */
-let opening: { start: number; turn: number; loadingFile: boolean } | null = null
+let opening: { start: number; turn: number; loadingFile: boolean; resuming: boolean } | null = null
+/** Don't open a queue update while the server is still letting this player back in. */
+let rejoining: symbol | null = null
 /** The connection was cut and there's a new one, but the server hasn't let this device back in yet. */
 let returning: symbol | null = null
 /** Goes up with each new list that the group gets. */
@@ -42,8 +44,10 @@ let correction = 0, lastJump = -Infinity
 const isStarting = signal(false)
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-// The previous file can still end while the next one is being fetched.
-const currentEntry = () => opening ? undefined : playlist[playback.index.value]
+function currentEntry() {
+  const info = lastQueue.value
+  return info?.Playlist[info.PlayingItemIndex]?.PlaylistItemId
+}
 const send = (action: string, body?: unknown) => client.value?.syncPlay(action, body).catch(() => {}) ?? Promise.resolve()
 const serverTime = () => clock.now()
 
@@ -73,6 +77,7 @@ function stepAway() {
   if (!isShared.value) return
   isAway.value = true
   returning = null
+  rejoining = null
   opening = null
   cancelCommand()
   send('SetIgnoreWait', { IgnoreWait: true })
@@ -83,12 +88,12 @@ async function rejoin() {
   const info = lastQueue.value
   if (!canRejoin.value || !info) return
   isAway.value = false
-  const command = lastCommand
-  const isCurrent = command?.PlaylistItemId === info.Playlist[info.PlayingItemIndex]?.PlaylistItemId
-  beginOpening(command && isCurrent ? placeOf(command) : (info.StartPositionTicks ?? 0) / TICKS)
-  playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
+  const attempt = rejoining = Symbol()
+  beginOpening((info.StartPositionTicks ?? 0) / TICKS)
   await send('SetIgnoreWait', { IgnoreWait: false })
-  if (isLatest(info)) await load(info)
+  if (rejoining !== attempt) return
+  rejoining = null
+  if (lastQueue.value && opening) await load(lastQueue.value)
 }
 
 /** Where the group is now, going by the last thing the server said. */
@@ -99,6 +104,7 @@ function placeOf(command: Command) {
 
 function reset() {
   opening = null
+  rejoining = null
   groupId = null; groupName.value = null; participants.value = []; isWaiting.value = false; isAway.value = false; lastQueue.value = null
   playlist = []; lastCommand = null; lastQueueUpdate = entrySince = 0; returning = null
   cancelCommand()
@@ -162,36 +168,35 @@ async function follow(info: QueueInfo) {
     lastCommand = null
     entrySince = stamp ?? 0
   }
-  if (isAway.value && !isNew) return
-  if (changesItem) beginOpening((info.StartPositionTicks ?? 0) / TICKS)
   // Someone picked something new, so everyone's in again.
   if (isAway.value) {
-    isAway.value = false
-    await send('SetIgnoreWait', { IgnoreWait: false })
-    if (!isLatest(info)) return
+    if (isNew) await rejoin()
+    return
   }
-  playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
-  await load(info)
+  if (changesItem) beginOpening((info.StartPositionTicks ?? 0) / TICKS)
+  if (!rejoining) await load(info)
 }
-/** Finding out about the items takes a moment. By then a newer list may be here, or the video was closed. */
-const isLatest = (info: QueueInfo) => lastQueue.value === info && !isAway.value
 
 function beginOpening(start: number) {
   cancelCommand()
-  opening = { start, turn, loadingFile: false }
+  opening = { start, turn, loadingFile: false, resuming: !!rejoining }
 }
 
 async function load(info: QueueInfo) {
+  playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
+  const expected = opening
   const items = await itemsOf(info)
-  if (!isLatest(info)) return
+  // A closed video can be reopened with the very same list while the first lookup is still running.
+  if (lastQueue.value !== info || isAway.value || (opening && opening !== expected)) return
   playlist = info.Playlist.map((one) => one.PlaylistItemId)
   const mine = opening
   if (!mine || mine.loadingFile) return playback.updateQueue(items, info.PlayingItemIndex)
   mine.loadingFile = true
-  await playback.replaceQueue(items, info.PlayingItemIndex, mine.start, true)
+  const start = mine.resuming && lastCommand && lastCommand.PlaylistItemId === currentEntry() ? placeOf(lastCommand) : mine.start
+  await playback.replaceQueue(items, info.PlayingItemIndex, start, true)
   if (opening !== mine) return
   opening = null
-  if (mine.turn === turn) return sendReady(mine.start)
+  if (mine.turn === turn) return sendReady(start)
   // A seek may have arrived while the new file was opening.
   if (pending) schedule()
 }
@@ -218,7 +223,7 @@ function cancelCommand() {
 
 function obey(command: Command) {
   if (!isActive.value || !command || (command.GroupId && command.GroupId !== groupId) || !['Unpause', 'Pause', 'Seek', 'Stop'].includes(command.Command)) return
-  const info = lastQueue.value, entry = info?.Playlist[info.PlayingItemIndex]?.PlaylistItemId
+  const entry = currentEntry()
   const emitted = date(command.EmittedAt)?.getTime(), previous = date(lastCommand?.EmittedAt)?.getTime()
   if (emitted != null && (emitted < entrySince || (previous != null && emitted < previous))) return
   if (command.Command !== 'Stop') {
@@ -430,5 +435,7 @@ export const sync = {
   requestRemoval: (places: number[]) => { const ids = places.flatMap((at) => playlist[at] ?? []); if (ids.length) send('RemoveFromPlaylist', { PlaylistItemIds: ids, ClearPlaylist: false, ClearPlayingItem: false }) },
   requestMove: (from: number, to: number) => { const entry = playlist[from]; if (entry) send('MovePlaylistItem', { PlaylistItemId: entry, NewIndex: to }) },
   requestRepeat: (mode: string) => { send('SetRepeatMode', { Mode: mode }) }, requestShuffle: (isOn: boolean) => { send('SetShuffleMode', { Mode: isOn ? 'Shuffle' : 'Sorted' }) },
-  requestNext: () => { if (currentEntry()) send('NextItem', { PlaylistItemId: currentEntry() }) }, requestPrevious: () => { if (currentEntry()) send('PreviousItem', { PlaylistItemId: currentEntry() }) },
+  // An old file can still end while we're fetching the next one. The buttons always address the current group entry.
+  requestNext: (automatic = false) => { if ((!automatic || !opening) && currentEntry()) send('NextItem', { PlaylistItemId: currentEntry() }) },
+  requestPrevious: () => { if (currentEntry()) send('PreviousItem', { PlaylistItemId: currentEntry() }) },
 }

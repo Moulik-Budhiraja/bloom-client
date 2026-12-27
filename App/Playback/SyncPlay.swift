@@ -154,7 +154,11 @@ final class SyncPlay {
         returning = true
         joining = false
         if !opening, !isWaiting, let manager, !manager.isBuffering, !manager.airPlay.isSeeking, let body = stateBody(playing: !manager.isPaused) {
-            send("Ready", body)
+            let mine = turn
+            Task { [client] in
+                guard mine == turn, returning, !joining else { return }
+                try? await client?.syncPlay("Ready", body)
+            }
         } else {
             joining = true
             control("Join", ["groupId": id])
@@ -380,7 +384,7 @@ final class SyncPlay {
         }
         pending = nil
         isStarting = false
-        let target = place(of: command), distance = abs(manager.position - target)
+        let target = place(of: command), distance = abs(manager.syncPosition - target)
         switch command.command {
         case "Unpause":
             if let when { playing = (when, Double(command.positionTicks ?? 0) / ticksPerSecond) }
@@ -471,6 +475,8 @@ final class SyncPlay {
     private func control(_ action: String, _ body: (any Encodable & Sendable)? = nil) {
         let mine = turn, client = client
         Task {
+            guard mine == turn else { return }
+            if action == "Join", !returning || !joining { return }
             do { try await client?.syncPlay(action, body) }
             catch {
                 guard mine == turn else { return }

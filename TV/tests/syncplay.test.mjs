@@ -214,6 +214,29 @@ test('repeating a finished title opens a fresh player', async (t) => {
   assert.equal(group.player.now, 0)
 })
 
+for (const action of ['Seek', 'Unpause']) test(`a direct ${action} reopens a finished video before it can play or report ready`, async (t) => {
+  const { group, load, calls, played } = setup(t)
+  const first = await load()
+  first.engine.state = 'ended'
+  first.now = first.length
+  group.obey(command(action, 5, 0))
+  await wait(1)
+  assert.notEqual(group.player, first)
+  assert.equal(group.player.now, 5)
+  assert.deepEqual(played, [])
+  assert.equal(calls.length, 1)
+  group.player.isOpening = false
+  group.check()
+  if (action === 'Seek') {
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1][0], 'Ready')
+    assert.equal(calls[1][1].PositionTicks, 5 * TICKS)
+  } else {
+    assert.deepEqual(played, [true])
+    assert.equal(calls.length, 1)
+  }
+})
+
 test('automatic intro skipping becomes a manual choice while watching together', async (t) => {
   const { load } = setup(t)
   const player = await load(), previous = prefs.intros
