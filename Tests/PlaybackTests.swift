@@ -867,6 +867,32 @@ final class PlaybackTests: XCTestCase {
         }
     }
 
+    func testLeavingIgnoresAnEarlierJoinUntilTheViewerJoinsAgain() async throws {
+        let server = try await openGroupForReconnect()
+        let sync = manager.sync
+        func update(_ data: String) { sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(data.utf8))) }
+        let joined = #"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#
+        let queue = #"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-20","PlaylistItemId":"q"}],"PlayingItemIndex":0}}"#
+        update(#"{"GroupId":"g","Type":"StateUpdate","Data":{"State":"Waiting"}}"#)
+        sync.reconnect()
+        let sent = await eventually { !server.requests(to: "/SyncPlay/Join").isEmpty }
+        guard sent else { return XCTFail("The join was never sent") }
+        sync.leave()
+        manager.stop()
+        update(#"{"GroupId":"g","Type":"GroupLeft"}"#)
+        update(joined)
+        update(queue)
+        XCTAssertFalse(sync.isActive)
+        XCTAssertFalse(manager.isActive)
+        try await sync.join(SyncGroup(groupId: "g"))
+        update(joined)
+        update(queue)
+        let opened = await eventually { self.manager.entry?.item.id == "song-20" }
+        XCTAssertTrue(opened)
+        XCTAssertTrue(sync.isShared)
+        XCTAssertEqual(server.requests(to: "/SyncPlay/Join").count, 2)
+    }
+
     func testAnOlderJoinSnapshotDoesNotHideTheNextGroupSelection() throws {
         let server = try server()
         start(server)

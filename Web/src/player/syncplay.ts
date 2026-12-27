@@ -11,6 +11,7 @@ interface Command { GroupId?: string; PlaylistItemId?: string; When?: string; Po
 interface QueueInfo { Reason?: string; LastUpdate?: string; Playlist: { ItemId: string; PlaylistItemId: string }[]; PlayingItemIndex: number; StartPositionTicks?: number; IsPlaying?: boolean; ShuffleMode?: string; RepeatMode?: string }
 
 let groupId: string | null = null
+let leftGroupId: string | null = null
 const groupName = signal<string | null>(null), participants = signal<string[]>([]), groups = signal<SyncGroup[]>([])
 const isWaiting = signal(false)
 /** Closed the video but stayed in the group, which carries on without this device. */
@@ -55,8 +56,15 @@ const serverTime = () => clock.now()
 // MARK: Joining and leaving
 
 const create = (name: string) => client.value!.syncPlay('New', { GroupName: name })
-const join = (group: Pick<SyncGroup, 'GroupId'>) => client.value!.syncPlay('Join', { GroupId: group.GroupId })
-function leave() { send('Leave'); reset() }
+function join(group: Pick<SyncGroup, 'GroupId'>) {
+  if (leftGroupId === group.GroupId) leftGroupId = null
+  return client.value!.syncPlay('Join', { GroupId: group.GroupId })
+}
+function leave() {
+  if (groupId) leftGroupId = groupId
+  send('Leave')
+  reset()
+}
 async function lookUp() { groups.value = await client.value?.syncGroups().catch(() => null) ?? groups.value }
 
 const say = (text: string) => { playback.message.value = text }
@@ -121,14 +129,17 @@ function handle({ type, data }: Message) {
   if (groupId && data?.GroupId && data.GroupId !== groupId && ['PlayQueue', 'StateUpdate', 'UserJoined', 'UserLeft', 'GroupLeft'].includes(data.Type)) return
   const about = data?.Data
   switch (data?.Type) {
-    case 'GroupJoined':
-      if (groupId && groupId !== about?.GroupId) reset()
+    case 'GroupJoined': {
+      const id = about?.GroupId ?? data.GroupId ?? null
+      // An earlier Join can still be acknowledged after Leave.
+      if (id && id === leftGroupId) return
+      if (groupId && groupId !== id) reset()
       if (!isActive.value) clock = new GroupClock()
       returning = null
       awaitingSnapshot = true
       if (isAway.value) send('SetIgnoreWait', { IgnoreWait: true })
       joins++
-      groupId = about?.GroupId ?? null
+      groupId = id
       groupName.value = about?.GroupName ?? 'Group'
       participants.value = about?.Participants ?? []
       startClock()
@@ -136,6 +147,7 @@ function handle({ type, data }: Message) {
       // Whoever starts a group brings along what they're already watching.
       if (!isAway.value && playback.isVideo.value && participants.value.length <= 1 && !lastQueue.value) setQueue(playback.queue.value.map((one) => one.item.Id), playback.index.value, playback.now()).catch((problem) => { say((problem as Error).message) })
       break
+    }
     case 'UserJoined': if (about && !participants.value.includes(about)) { participants.value = [...participants.value, about]; say(`${about} joined`) } break
     case 'UserLeft': if (about) { participants.value = participants.value.filter((one) => one !== about); say(`${about} left`) } break
     case 'GroupDoesNotExist': if (isActive.value) say('The group has ended.'); reset(); break
@@ -434,7 +446,8 @@ function startClock() {
 
 export const sync = {
   groupName, participants, groups, isWaiting, isActive, isShared, isAway, canRejoin,
-  create, join, leave, lookUp, reconnect, stepAway, rejoin, reset, handle, setQueue,
+  create, join, leave, lookUp, reconnect, stepAway, rejoin, handle, setQueue,
+  reset() { leftGroupId = null; reset() },
   requestPlay, requestPause, requestSeek, isStarting,
   requestItem: (at: number) => { const entry = playlist[at]; if (entry) send('SetPlaylistItem', { PlaylistItemId: entry }) },
   // Changes to the list go to everyone, and come back from the server like anyone else's.

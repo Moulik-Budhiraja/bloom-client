@@ -21,6 +21,7 @@ final class SyncPlay {
     @ObservationIgnored var client: JellyfinClient? {
         didSet {
             guard oldValue !== client else { return }
+            leftGroupID = nil
             // A queue change still waiting for a reply belongs to the old connection.
             guard isShared, !awaitsQueue, let client, let token = client.token, !token.isEmpty,
                   oldValue?.token == token, oldValue?.userID == client.userID else {
@@ -37,6 +38,7 @@ final class SyncPlay {
         }
     }
     @ObservationIgnored private var groupID: String?
+    @ObservationIgnored private var leftGroupID: String?
     @ObservationIgnored private var returning = false
     @ObservationIgnored private var joining = false
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
@@ -109,8 +111,12 @@ final class SyncPlay {
     }
 
     func create(name: String) async throws { try await client?.syncPlay("New", ["groupName": name]) }
-    func join(_ group: SyncGroup) async throws { try await client?.syncPlay("Join", ["groupId": group.id]) }
+    func join(_ group: SyncGroup) async throws {
+        if leftGroupID == group.id { leftGroupID = nil }
+        try await client?.syncPlay("Join", ["groupId": group.id])
+    }
     func leave() {
+        if let groupID { leftGroupID = groupID }
         let client = client
         Task { try? await client?.syncPlay("Leave") }
         reset()
@@ -233,6 +239,8 @@ final class SyncPlay {
         case "GroupJoined":
             guard let info = payload(GroupInfo.self) else { return }
             let id = info.groupId ?? update.groupId
+            // An earlier Join can still be acknowledged after Leave.
+            if let id, id == leftGroupID { return }
             if isActive, groupID != id { reset() }
             groupID = id
             returning = false

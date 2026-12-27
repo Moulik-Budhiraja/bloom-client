@@ -386,6 +386,29 @@ test('Back wins over the playlist from a Join already sent to the server', async
   assert.equal(group.player.item.Id, 'b')
 })
 
+test('Leave ignores an earlier Join until the viewer deliberately joins again', async (t) => {
+  const { group, load, update, calls } = setup(t)
+  const player = await load()
+  group.isWaiting = true
+  group.reconnect()
+  assert.equal(calls.at(-1)[0], 'Join')
+  group.leave()
+  update('GroupJoined', { GroupId: 'room' })
+  update('PlayQueue', list(1))
+  assert.equal(group.isActive, false)
+  assert.equal(player.group, null)
+  assert.equal(group.entry, null)
+  group.socket.start = async () => true
+  const joining = group.join({ GroupId: 'room' })
+  await wait(1)
+  update('GroupJoined', { GroupId: 'room' })
+  await joining
+  update('PlayQueue', list(1))
+  await wait(1)
+  assert.equal(group.isActive, true)
+  assert.equal(group.player.item.Id, 'b')
+})
+
 test('after Back an older snapshot leaves the current queue intact and the next group selection opens', async (t) => {
   const { group, load, update, calls } = setup(t)
   const player = await load()
