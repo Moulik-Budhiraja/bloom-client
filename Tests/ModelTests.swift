@@ -337,6 +337,7 @@ final class ServerTests: XCTestCase {
             }
         }
         let found = try await Discovery.quickest([silent.url, other.url, quick.url], shortest: 1, accepts: isA)
+        XCTAssertEqual(other.requests.count, 4)
         XCTAssertEqual(quick.requests.count, 4)
         XCTAssertEqual(found.url, quick.url)
         XCTAssertFalse(found.isCompared)
