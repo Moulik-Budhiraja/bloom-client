@@ -73,6 +73,10 @@ h2{font-size:34px;line-height:42px;font-weight:600;letter-spacing:-.012em}
 .settings .scroll{padding-top:96px}.settings h1{margin-bottom:46px}
 .settings .buttons{height:76px;margin-bottom:16px}.settings .label{width:486px;-webkit-flex:none;flex:none;font-size:30px;line-height:38px;color:var(--ink)}
 .settings .clip{width:1280px;margin-right:0}
+.settings .languages .button:not(.scope){padding:0 15px}
+.settings .languages .button:first-child{margin-left:11px}
+.settings .button.scope{margin-left:auto;margin-right:0;font-size:24px;min-width:180px;justify-content:center}
+.settings .button.scope.local:not(.f){color:var(--ink)}
 .settings .button{color:rgba(236,234,230,.56);font-weight:500}.settings .button.on{color:var(--ink);font-weight:600}.settings .button.f{color:var(--dark)}
 
 .recent{margin:-14px 0 34px}.recent .button .icon{width:30px;height:30px;margin:0 14px 0 -4px}

@@ -3,6 +3,7 @@ import { app, close, start, top, useAccount } from './app.js'
 import { pause, waitWhile } from './art.js'
 import { hold } from './motion.js'
 import { read } from './store.js'
+import { refreshPreferences } from './preferences.js'
 import { isStarting } from './engines.js'
 import { drop, play } from './player.js'
 import { HomePage } from './pages.js'
@@ -55,7 +56,9 @@ document.addEventListener('keyup', (event) => {
   pause('held', false)
   if (KEYS[event.keyCode] === 'ok' && okWaits) { okWaits = false; clearTimeout(okTimer); press('ok', 0) }
 })
+window.addEventListener('online', refreshPreferences)
 document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshPreferences()
   if (document.hidden) { if (app.player) app.player.sleep(); else drop(true) } else if (app.player) app.player.wake(); else if (top() && top().shown) top().shown(false)
 })
 

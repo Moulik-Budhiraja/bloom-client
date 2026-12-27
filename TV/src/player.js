@@ -4,7 +4,7 @@ import { app, changed, close as closePage, open as openPage, serverName, top, tr
 import * as art from './art.js'
 import { TICKS } from './api.js'
 import { unhide } from './remembered.js'
-import { prefs, setPref } from './store.js'
+import { prefs, ratesIncluding, setPref } from './preferences.js'
 import * as text from './text.js'
 import { Buttons, button, h, icon, picture, put } from './ui.js'
 import { ElementEngine, isStarting, isTV, PlaneEngine } from './engines.js'
@@ -80,7 +80,6 @@ export function play(item, options = {}) {
 
 const SIZES = [38, 48, 60, 74], SIZE_NAMES = ['Small', 'Medium', 'Large', 'Extra large']
 const SKIPS = { Intro: 'Skip intro', Recap: 'Skip recap', Commercial: 'Skip ad', Preview: 'Skip preview' }
-const RATES = [[0, 'Original'], [40, '40 Mbps'], [20, '20 Mbps'], [10, '10 Mbps'], [5, '5 Mbps'], [2, '2 Mbps']]
 
 export class Player {
   constructor(item, options, isNext) {
@@ -90,12 +89,14 @@ export class Player {
     this.timer = setInterval(() => this.tick(), 200)
   }
 
+  resizeSubtitles() { this.subs.style.cssText = sizeOf(prefs.subtitleSize) }
+
   build() {
     this.cover = h('div', 'cover', new Behind(this.item, true).el)
     this.pgs = h('canvas', 'pgs')
     this.pgs.width = 1920; this.pgs.height = 1080
     this.subs = h('div', 'subs')
-    this.subs.style.cssText = sizeOf(prefs.subtitleSize)
+    this.resizeSubtitles()
     this.state = h('span', 'icon state')
     this.done = h('i')
     this.knob = h('em')
@@ -479,7 +480,10 @@ export class Player {
       if (session.subtitle && !session.isBurnedIn) list.push(more('Timing'))
     } else if (name === 'Audio') list = session.audios.map((x) => button(text.track(x, true), () => this.pickAudio(x), () => !!session.audio && session.audio.Index === x.Index))
     else if (name === 'Chapters') list = this.chapters.map((x, i, all) => button(x.name || `Chapter ${i + 1}`, () => this.seek(x.start), () => this.now >= x.start && (!all[i + 1] || this.now < all[i + 1].start)))
-    else if (name === 'Quality') { const rate = session.bitrate == null ? prefs.bitrate : session.bitrate; list = RATES.map(([value, words]) => button(words, () => this.again({ bitrate: value, tries: 0 }), () => value === rate)) } else if (name === 'Size') list = SIZE_NAMES.map((words, i) => button(words, () => { setPref('subtitleSize', i); this.subs.style.cssText = sizeOf(i) }, () => prefs.subtitleSize === i))
+    else if (name === 'Quality') {
+      const rate = session.bitrate == null ? prefs.bitrate : session.bitrate
+      list = ratesIncluding(rate, [40, 20, 10, 5, 2]).map(([value, words]) => button(words, () => this.again({ bitrate: value, tries: 0 }), () => value === rate))
+    } else if (name === 'Size') list = SIZE_NAMES.map((words, i) => button(words, () => setPref('subtitleSize', i), () => prefs.subtitleSize === i))
     else if (name === 'Timing') {
       const value = h('div', 'button plain'), write = () => { value.textContent = this.delay ? `${Math.abs(this.delay).toFixed(1)} s ${this.delay < 0 ? 'earlier' : 'later'}` : 'As in the file' }
       const by = (n) => () => { this.delay = Math.round((this.delay + n) * 10) / 10; this.subtitles.delay = this.delay; write() }

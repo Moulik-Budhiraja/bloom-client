@@ -8,7 +8,7 @@ import { contents, sent } from '../player/queue'
 import { playback } from '../player/playback'
 import { NEAR, sync } from '../player/syncplay'
 import { beforeSignOut, client, current, expire, openDashboard, returnToLast, showSignIn, update } from './accounts'
-import { settings } from './preferences'
+import { refreshSettings, settings } from './preferences'
 import type { PagedItems } from './paged'
 import { returns, revision, store } from './pages'
 import * as remembered from './remembered'
@@ -476,7 +476,7 @@ async function refreshData() {
   userData.value = all
 }
 /** The connection was gone for a while, or this browser was. What's on the screen is from before, and what changed in the meantime was never heard of. */
-function catchUp() { hasMissed = true; returns.value++; libraryChanged(); remembered.refresh(); playback.locate() }
+function catchUp() { hasMissed = true; returns.value++; libraryChanged(); remembered.refresh(); refreshSettings(); playback.locate() }
 
 /** `saved` is done once those from last time are in. */
 async function loadLibraries(saved?: Promise<void>) {
@@ -542,6 +542,7 @@ async function connect() {
     if (account) { openedFor = account.userId; session.set('bloom.pages', openedFor) }
   }
   remembered.refresh()
+  refreshSettings()
   if (!owner || !account) return
   const saved = isSame ? undefined : disk.read<Item[]>(`${account.userId}/views`).then((saved) => { if (client.value === owner && saved && !knowsLibraries.value) libraries.value = saved })
   const isIn = loadLibraries(saved), isKnown = loadUser()
@@ -581,7 +582,7 @@ export function startApp() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { away = Date.now(); return }
     // Time passed, and the connection may have been cut without anyone noticing.
-    if (away && Date.now() - away > 60_000) { socket?.check(); catchUp() }
+    if (away && Date.now() - away > 60_000) { socket?.check(); catchUp() } else refreshSettings()
   })
   addEventListener('online', () => { socket?.restart(); catchUp() })
   // At once, or the last person's page would be drawn for the next one before it's gone.

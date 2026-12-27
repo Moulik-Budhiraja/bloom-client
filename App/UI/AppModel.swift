@@ -141,6 +141,7 @@ final class AppModel {
         Stopwatch.launch("app starts")
         preferences = Preferences(defaults: defaults)
         accounts = Accounts(defaults: defaults)
+        preferences.use(nil, account: accounts.current?.id)
         playback = PlaybackManager(preferences: preferences)
         devices = Devices()
         remembered = Remembered(defaults: defaults)
@@ -184,6 +185,7 @@ final class AppModel {
         socket?.start()
         networkChanged()
         remembered.refresh()
+        preferences.refresh()
         libraryChanged()
     }
 
@@ -198,6 +200,7 @@ final class AppModel {
                 if wait == secondLook, prefetcher.isAway, !Downloads.shared.hasMore { return networkTask = nil }
                 await refreshAddress()
                 guard !Task.isCancelled else { return }
+                preferences.refresh()
                 requests.use(client, account: accounts.current)
                 #if os(iOS)
                 // No page is shown that would follow the server to its other address.
@@ -273,6 +276,7 @@ final class AppModel {
         socket?.stop()
         socket = nil
         playback.use(client)
+        preferences.use(client, account: accounts.current?.id)
         remembered.use(client, account: accounts.current?.id)
         requests.use(client, account: accounts.current)
         if let id = accounts.current?.id, id == openAccount {

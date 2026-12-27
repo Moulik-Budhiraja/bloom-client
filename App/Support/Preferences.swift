@@ -142,12 +142,13 @@ struct Settings: Codable, Equatable {
 
 @MainActor @Observable @dynamicMemberLookup
 final class Preferences {
-    var settings: Settings { didSet { if settings != oldValue { save() } } }
+    var settings: Settings { didSet { if !applying, settings != oldValue { save(from: oldValue) } } }
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        settings = defaults.data(forKey: "settings").flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } ?? Settings()
+        let key = defaults.data(forKey: "deviceSettings") == nil ? "settings" : "deviceSettings"
+        settings = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } ?? Settings()
     }
 
     subscript<T>(dynamicMember path: WritableKeyPath<Settings, T>) -> T {
@@ -155,7 +156,115 @@ final class Preferences {
         set { settings[keyPath: path] = newValue }
     }
 
-    private func save() { if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: "settings") } }
+    @ObservationIgnored private var applying = false
+    @ObservationIgnored private var client: JellyfinClient?
+    @ObservationIgnored private var account: String?
+    @ObservationIgnored private var sending: Task<Void, Never>?
+    @ObservationIgnored private var again = false
+    private var cache = AccountSettingsCache()
+    var isRefreshing: Bool { sending != nil }
+
+    func use(_ client: JellyfinClient?, account: String?) {
+        if self.account != account || self.client !== client {
+            sending?.cancel()
+            sending = nil
+            self.client = client
+        }
+        if self.account != account {
+            self.account = account
+            cache = account.flatMap { defaults.data(forKey: "settings/" + $0) }
+                .flatMap { try? JSONDecoder().decode(AccountSettingsCache.self, from: $0) } ?? AccountSettingsCache()
+            if let account {
+                // An existing account choice always wins over a value from before sync.
+                let first = defaults.string(forKey: "settingsOwner") ?? account
+                if defaults.data(forKey: "settings/" + account) == nil,
+                   let data = defaults.data(forKey: "settings"), let old = try? JSONDecoder().decode(Settings.self, from: data) {
+                    for field in Setting.changes(from: Settings(), to: old, account: account)
+                        where first == account || field.name.hasPrefix("hiddenLibraries.") {
+                        if let value = field.read(old) { cache.shared[field.name] = .init(value: value, updated: 0) }
+                    }
+                }
+                defaults.set(first, forKey: "settingsOwner")
+                persist()
+            }
+            apply()
+        }
+        refresh()
+    }
+
+    func isLocal(_ field: Setting) -> Bool { cache.local[field.name] != nil }
+
+    enum Scope { case local, shared, publish }
+
+    func setScope(_ scope: Scope, for field: Setting) {
+        guard account != nil, let value = field.read(settings) else { return }
+        switch scope {
+        case .local:
+            cache.local[field.name] = value
+        case .shared, .publish:
+            if scope == .publish { cache.publish(value, for: field.name) }
+            cache.local[field.name] = nil
+        }
+        persist()
+        apply()
+        if scope != .local { refresh() }
+    }
+
+    private func save(from old: Settings) {
+        if account == nil && defaults.string(forKey: "settingsOwner") == nil {
+            if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: "settings") }
+            return
+        }
+        if settings.deviceSettings != old.deviceSettings, let data = try? JSONEncoder().encode(settings.deviceSettings) {
+            defaults.set(data, forKey: "deviceSettings")
+        }
+        guard let account else { return }
+        let changed = Setting.changes(from: old, to: settings, account: account)
+        guard !changed.isEmpty else { return }
+        var send = false
+        for field in changed {
+            guard let value = field.read(settings) else { continue }
+            if isLocal(field) { cache.local[field.name] = value }
+            else { cache.publish(value, for: field.name); send = true }
+        }
+        persist()
+        if send { refresh() }
+    }
+
+    private func persist() {
+        if let account, let data = try? JSONEncoder().encode(cache) { defaults.set(data, forKey: "settings/" + account) }
+    }
+
+    private func apply() {
+        let next = cache.resolved(over: settings, account: account ?? "")
+        guard next != settings else { return }
+        applying = true
+        settings = next
+        applying = false
+    }
+
+    /// Merge after the read so an edit made while waiting for Jellyfin is never rolled back.
+    func refresh() {
+        guard let client, let account else { return }
+        guard sending == nil else { again = true; return }
+        sending = Task {
+            defer { if !Task.isCancelled { sending = nil } }
+            do {
+                repeat {
+                    again = false
+                    var remote = try await client.kept(on: "bloomsettings", or: [String: AccountSettingsCache.Entry](), strict: true)
+                    try Task.checkCancellation()
+                    let before = cache.shared
+                    let send = cache.merge(&remote, account: account)
+                    if before != cache.shared { persist(); apply() }
+                    if send { try await client.keep(remote, on: "bloomsettings") }
+                    try Task.checkCancellation()
+                } while again
+            } catch {
+                // The next connection, foreground or edit retries from the copy on disk.
+            }
+        }
+    }
 
     // Sort and filter choices for each library. Two servers can give a library the same ID, so each account keeps its own.
     func libraryOptions(_ id: String, account: String) -> LibraryOptions? {

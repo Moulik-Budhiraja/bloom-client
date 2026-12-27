@@ -246,8 +246,8 @@ export class Client {
 
   // MARK: What Bloom keeps with the account
 
-  preferences() { return this.get<{ CustomPrefs?: Record<string, string>; [other: string]: unknown }>('/DisplayPreferences/bloom', { userId: this.userId, client: 'Bloom' }) }
-  savePreferences(all: unknown) { return this.post('/DisplayPreferences/bloom', { userId: this.userId, client: 'Bloom' }, all) }
+  preferences(shelf = 'bloom') { return this.get<{ CustomPrefs?: Record<string, string>; [other: string]: unknown }>('/DisplayPreferences/' + shelf, { userId: this.userId, client: 'Bloom' }) }
+  savePreferences(all: unknown, shelf = 'bloom') { return this.post('/DisplayPreferences/' + shelf, { userId: this.userId, client: 'Bloom' }, all) }
 }
 
 /** One list out of several, with the newest first. An album or a folder is as new as the last thing in it. */
