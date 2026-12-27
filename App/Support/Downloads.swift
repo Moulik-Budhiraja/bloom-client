@@ -9,7 +9,7 @@ import UIKit
 final class Downloads {
     static let shared = Downloads()
 
-    struct Entry: Codable, Identifiable, Sendable {
+    struct Entry: Codable, Identifiable, Equatable, Sendable {
         var item: Item
         var fileName: String
         var bytes: Int64 = 0
@@ -39,7 +39,10 @@ final class Downloads {
         /// A new download of the same film must ignore replies about a cancelled one.
         /// Older entries still use the name their background transfer was given.
         var downloadID: String?
-        var id: String { downloadID ?? ((account ?? "") + "|" + item.id) }
+        var id: String { downloadID ?? key }
+        /// Every copy has its own transfer, but the card only knows the account and the title.
+        var key: String { Self.key(of: item.id, account) }
+        static func key(of item: String, _ account: String?) -> String { (account ?? "") + "|" + item }
         /// The version of the title that was downloaded.
         var source: MediaSource? { item.mediaSources?.first { $0.id == item.id } ?? item.mediaSources?.first }
         var conversion: Conversion? { size.flatMap { size in source.flatMap { Conversion(size, of: $0, keepsHDR: dropsHDR != true) } } }
@@ -62,8 +65,8 @@ final class Downloads {
     var isBusy: Bool { entries.contains { running[$0.id] != nil } }
 
     private var all: [Entry] = []
-    private var running: [String: Double] = [:] {
-        didSet { if running.count != oldValue.count { coming = Set(running.keys) } }
+    private var running: [String: (key: String, share: Double)] = [:] {
+        didSet { if running.count != oldValue.count { coming = Set(running.values.map(\.key)) } }
     }
     /// The ones that are on their way.
     private var coming = Set<String>()
@@ -94,7 +97,6 @@ final class Downloads {
     private func stopTrying(_ id: String) { retries.removeValue(forKey: id)?.cancel(); asking.remove(id) }
     /// Tests don't wait for real.
     @ObservationIgnored var waits: [Double] = [2, 10, 30, 60, 120]
-    @ObservationIgnored private var received: [String: Int64] = [:]
     /// How many seconds of a video have ever been made smaller. The same few again and again are no progress.
     @ObservationIgnored private var reached: [String: Double] = [:]
     /// Goes up whenever one of them gets further than it ever was.
@@ -104,6 +106,9 @@ final class Downloads {
     /// The ones that couldn't be made while the app was away. The others don't wait for them, and they're tried again on the screen.
     @ObservationIgnored private var aside = Set<String>()
     @ObservationIgnored private var isClosing = false
+    @ObservationIgnored private var received: [String: (bytes: Int64, total: Int64)] = [:]
+    /// Downloads with a progress update due in the next 200 ms.
+    @ObservationIgnored private var showing = Set<String>()
     @ObservationIgnored private var pace = Pace()
     /// The same for each one on its own.
     @ObservationIgnored private var paces: [String: Pace] = [:]
@@ -127,6 +132,10 @@ final class Downloads {
     /// Whether it's known what the system is still doing.
     @ObservationIgnored private var isPickedUp: Bool
     @ObservationIgnored let folder: URL
+    /// The JSON for each download and the entry it came from.
+    @ObservationIgnored private var written: [String: (entry: Entry, data: Data)] = [:]
+    /// How many were put into JSON so far, for the tests.
+    @ObservationIgnored private(set) var encoded = 0
 
     init(folder: URL? = nil) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -164,7 +173,7 @@ final class Downloads {
 
     /// Finds the downloads the system kept going while the app wasn't running.
     private func pickUp() {
-        for entry in all where !entry.isComplete && entry.failed == nil { running[entry.id] = 0 }
+        for entry in all where !entry.isComplete && entry.failed == nil { begin(entry) }
         session.getAllTasks { found in
             let found = found.compactMap { task in (task as? URLSessionDownloadTask).flatMap { task in task.taskDescription.map { ($0, task) } } }
             Task { @MainActor in
@@ -174,7 +183,7 @@ final class Downloads {
                     guard let entry = self.all.first(where: { $0.id == id }), !entry.isComplete, entry.size == nil else { continue }
                     // Whatever was said about it before, it's on its way.
                     self.change(id) { $0.failed = nil; $0.isInterrupted = nil }
-                    self.running[id] = self.running[id] ?? 0
+                    self.begin(entry)
                     self.tasks[id] = task
                     // The app may have ended while a film needed the connection.
                     if !self.isHeld { task.resume() }
@@ -194,14 +203,14 @@ final class Downloads {
     var totalBytes: Int64 { entries.filter(\.isComplete).reduce(0) { $0 + $1.bytes } }
 
     func entry(for item: String) -> Entry? { entries.first { $0.item.id == item } }
-    /// Whether it's on its way. Unlike how far it is, this only changes when it starts and ends.
-    func isComing(_ item: String) -> Bool { entry(for: item).map { coming.contains($0.id) } ?? false }
-    func progress(for item: String) -> Double? { entry(for: item).flatMap { running[$0.id] } }
+    /// Whether it's on its way. Unlike how far it is, this only changes when it starts and ends. Every card asks, so it leaves the list alone.
+    func isComing(_ item: String) -> Bool { !coming.isEmpty && (coming.contains(Entry.key(of: item, account)) || coming.contains(Entry.key(of: item, nil))) }
+    func progress(for item: String) -> Double? { entry(for: item).flatMap { running[$0.id]?.share } }
 
     /// How many bytes come in each second, and the seconds that are left at that pace. Nothing while it stands still. It changes all the time, so whoever shows it asks again.
     func speed(of entry: Entry, at date: Date = .now) -> (bytes: Double, left: Double?)? {
         guard running[entry.id] != nil, let bytes = paces[entry.id]?.perSecond(at: date) else { return nil }
-        let left = Double(entry.bytes - (received[entry.id] ?? 0))
+        let left = Double(entry.bytes - (received[entry.id]?.bytes ?? 0))
         return (bytes, entry.bytes > 0 && left > 0 ? left / bytes : nil)
     }
 
@@ -229,6 +238,10 @@ final class Downloads {
         return others.sorted { ($0.parentIndexNumber ?? 0, $0.indexNumber ?? 0) < ($1.parentIndexNumber ?? 0, $1.indexNumber ?? 0) }
     }
 
+    private func begin(_ entry: Entry) {
+        if running[entry.id] == nil { running[entry.id] = (entry.key, 0) }
+    }
+
     func add(_ items: [Item], size: DownloadSize? = nil, client: JellyfinClient) {
         clients[account ?? ""] = client
         // One that failed in another size has nothing to go on from.
@@ -244,7 +257,7 @@ final class Downloads {
             if entry.size == nil ? !isPartlyThere(entry) : bytesThere(of: entry) == nil { entry.fileName = "" }
             all.removeAll { $0.id == entry.id }
             all.append(entry)
-            running[entry.id] = running[entry.id] ?? 0
+            begin(entry)
             attempts[entry.id] = nil
             if !entry.fileName.isEmpty, entry.size == nil { goOn(entry.id, "The server can't be reached.") }
         }
@@ -277,7 +290,7 @@ final class Downloads {
         for entry in all where isOpen(entry) && (entry.account == account || isOriginal(entry) && self.client(of: entry) != nil) && tasks[entry.id] == nil && converting?.id != entry.id && !waiting.contains(entry.id) && retries[entry.id] == nil {
             change(entry.id) { $0.failed = nil; $0.isInterrupted = nil }
             attempts[entry.id] = nil
-            running[entry.id] = running[entry.id] ?? 0
+            begin(entry)
             if isOriginal(entry) { waiting.append(entry.id) }
         }
         // It connects twice in a row when the app starts. The ones it was just asking about would be last then.
@@ -304,7 +317,7 @@ final class Downloads {
         for entry in all where isOpen(entry) && isOriginal(entry) && tasks[entry.id] == nil && questions[entry.id] == nil && client(of: entry) != nil {
             stopTrying(entry.id)
             change(entry.id) { $0.failed = nil; $0.isInterrupted = nil }
-            running[entry.id] = running[entry.id] ?? 0
+            begin(entry)
             if !waiting.contains(entry.id) { waiting.append(entry.id) }
         }
         save()
@@ -378,7 +391,7 @@ final class Downloads {
         return all.filter { isOpen($0) && !$0.fileName.isEmpty }.reduce(0) { sum, entry in
             if let owner = entry.account, owner != account, tasks[entry.id] == nil, gone.contains(owner) || entry.failed != nil { return sum }
             if entry.size != nil { return sum + max(0, entry.bytes - (bytesThere(of: entry) ?? 0)) }
-            if let received = received[entry.id] { return sum + max(0, entry.bytes - received) }
+            if let received = received[entry.id]?.bytes { return sum + max(0, entry.bytes - received) }
             return (tasks[entry.id] != nil ? entry.isResumed == true : isPartlyThere(entry)) ? sum : sum + entry.bytes
         }
     }
@@ -778,18 +791,32 @@ final class Downloads {
     // MARK: Progress
 
     fileprivate func received(_ id: String, _ done: Int64, of total: Int64) {
-        guard let index = all.firstIndex(where: { $0.id == id }) else { return }
-        let size = total > 0 ? total : all[index].bytes
-        if total > 0, all[index].bytes != total { all[index].bytes = total }
-        let new = done - (received[id] ?? done)
+        let before = received[id]?.bytes
+        // One that was removed can still be heard of.
+        guard before != nil || all.contains(where: { $0.id == id }) else { return }
+        let new = done - (before ?? done)
         pace.add(new)
         paces[id, default: Pace()].add(new)
-        received[id] = done
+        received[id] = (done, total)
         attempts[id] = nil
+        // Pieces come hundreds of times a second, and showing one goes through the whole list. So it's done five times a second, and at once for the first bit and the end.
+        guard let before, before > 0, done != total else { return show(id) }
+        guard showing.insert(id).inserted else { return }
+        Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            showing.remove(id)
+            show(id)
+        }
+    }
+
+    private func show(_ id: String) {
+        guard let (done, total) = received[id], let index = all.firstIndex(where: { $0.id == id }) else { return }
+        let size = total > 0 ? total : all[index].bytes
+        if total > 0, all[index].bytes != total { all[index].bytes = total }
         let value = size > 0 ? min(1, Double(done) / Double(size)) : 0
-        // The first bit counts however small it is, because until then it seems to wait.
-        let shown = running[id] ?? 0
-        if abs(value - shown) > 0.005 || (shown == 0 && value > 0) { running[id] = value }
+        // The first bit counts however small it is, because until then it seems to wait. So does the last.
+        let shown = running[id]?.share ?? 0
+        if abs(value - shown) > 0.005 || (shown == 0 && value > 0) || (value == 1 && shown < 1) { running[id] = (all[index].key, value) }
         changed()
     }
 
@@ -852,7 +879,7 @@ final class Downloads {
         guard let entry = all.first(where: { $0.id == id }), !entry.isComplete else { return startNext() }
         if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
         // The system kept nothing of it, so it begins anew.
-        if isOriginal(entry), !isPartlyThere(entry) { received[id] = nil; running[id] = 0 }
+        if isOriginal(entry), !isPartlyThere(entry) { received[id] = nil; running[id] = (entry.key, 0) }
         // While a film needs the connection they all wait here, in the order they were in.
         let place = isHeld ? all.map(\.id) : [], own = place.firstIndex(of: id) ?? 0
         if isMoving { waiting.insert(id, at: isHeld ? waiting.firstIndex { (place.firstIndex(of: $0) ?? 0) > own } ?? waiting.count : 0); return startNext(ready: id) }
@@ -878,7 +905,7 @@ final class Downloads {
     func stopped(_ id: String, _ error: any Error) {
         let rest = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         // What had come in is gone by now if the system gives nothing back.
-        guard let entry = all.first(where: { $0.id == id }), Self.isFull(error, free: free, missing: rest == nil ? entry.bytes : entry.bytes - (received[id] ?? 0)) else { return brokeOff(id, error.localizedDescription, rest: rest) }
+        guard let entry = all.first(where: { $0.id == id }), Self.isFull(error, free: free, missing: rest == nil ? entry.bytes : entry.bytes - (received[id]?.bytes ?? 0)) else { return brokeOff(id, error.localizedDescription, rest: rest) }
         // Trying again helps nobody until something is deleted, and then someone says so. The system usually keeps nothing of it.
         if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
         end(id, "There isn't enough space for its \(Format.bytes(entry.bytes)).")
@@ -957,7 +984,10 @@ final class Downloads {
     /// Whoever they belong to: the app may have been woken before anyone is signed in.
     private var current: Date { all.compactMap(\.batch).max() ?? .distantPast }
 
-    var overview: Overview? { overview(of: all.filter { $0.batch == current }, pace) }
+    var overview: Overview? {
+        let newest = current
+        return overview(of: all.filter { $0.batch == newest }, pace)
+    }
 
     /// Only what this device makes smaller, which the system shows by itself.
     var conversions: Overview? {
@@ -967,8 +997,8 @@ final class Downloads {
 
     /// How far one is, down to the last byte. What's shown in the app moves in bigger steps.
     private func share(of entry: Entry) -> Double {
-        guard let share = running[entry.id] else { return 0 }
-        return entry.bytes > 0 ? max(share, min(1, Double(received[entry.id] ?? 0) / Double(entry.bytes))) : share
+        guard let share = running[entry.id]?.share else { return 0 }
+        return entry.bytes > 0 ? max(share, min(1, Double(received[entry.id]?.bytes ?? 0) / Double(entry.bytes))) : share
     }
 
     private func overview(of all: [Entry], _ pace: Pace) -> Overview? {
@@ -1034,9 +1064,24 @@ final class Downloads {
         func perSecond(at date: Date) -> Double? { parts.last.flatMap { date.timeIntervalSince($0.date) < 6 ? perSecond : nil } }
     }
 
+    /// The whole list every time. The details of a film take 40 KB, so only what isn't the same as the last time is put into JSON again.
     private func save() {
-        guard let data = try? JSONEncoder().encode(all) else { return }
-        try? data.write(to: folder.appending(path: "downloads.json"), options: .atomic)
+        var list = Data("[".utf8), parts: [String: (entry: Entry, data: Data)] = [:]
+        for entry in all {
+            let old = written[entry.id]
+            guard let data = old?.entry == entry ? old?.data : encode(entry) else { return }
+            if !parts.isEmpty { list.append(UInt8(ascii: ",")) }
+            list.append(data)
+            parts[entry.id] = (entry, data)
+        }
+        written = parts
+        list.append(UInt8(ascii: "]"))
+        try? list.write(to: folder.appending(path: "downloads.json"), options: .atomic)
+    }
+
+    private func encode(_ entry: Entry) -> Data? {
+        encoded += 1
+        return try? JSONEncoder().encode(entry)
     }
 
     @MainActor private final class Watcher: NSObject, URLSessionDownloadDelegate {

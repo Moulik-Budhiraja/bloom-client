@@ -34,6 +34,8 @@ final class FakeServer: @unchecked Sendable {
         case slice(Data, Range<Int>)
         /// The connection closing is the only sign that the file has ended.
         case unmeasured(Data)
+        /// A file in small pieces, one after the other. The server can leave out how long it is, or stop after some of them with the connection still there.
+        case pieces(Data, of: Int, every: Double, saysLength: Bool = true, stopsAfter: Int? = nil)
         /// All of it, whatever part was asked for.
         case whole(Data)
         /// The same, but it goes away after so many bytes.
@@ -99,6 +101,11 @@ final class FakeServer: @unchecked Sendable {
             case let .late(_, seconds), let .after(seconds, _), let .part(_, seconds, _, _, _, _): wait = seconds
             default: break
             }
+            if case let .pieces(data, size, wait, saysLength, stop) = reply {
+                let length = saysLength ? "Content-Length: \(data.count)\r\n" : ""
+                connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\n\(length)Connection: close\r\n\r\n".utf8), completion: .idempotent)
+                return self.send(data, from: 0, size, every: wait, stopsAfter: stop, on: connection)
+            }
             queue.asyncAfter(deadline: .now() + wait) {
                 let all = self.response(reply, range: header("range"))
                 if case let .part(_, _, _, _, _, pace?) = reply { return self.trickle(all, pace, connection) }
@@ -110,6 +117,15 @@ final class FakeServer: @unchecked Sendable {
                 connection.send(content: all.dropLast(100), completion: .contentProcessed { _ in self.queue.asyncAfter(deadline: .now() + 0.3) { connection.send(content: all.suffix(100), completion: .contentProcessed { _ in }) } })
             }
         }
+    }
+
+    private func send(_ data: Data, from start: Int, _ size: Int, every wait: Double, stopsAfter stop: Int?, on connection: NWConnection) {
+        guard start < data.count else { return connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() }) }
+        guard start / size < stop ?? .max else { return }
+        connection.send(content: data[start ..< min(start + size, data.count)], completion: .contentProcessed { [weak self] error in
+            guard let self, error == nil else { return connection.cancel() }
+            queue.asyncAfter(deadline: .now() + wait) { self.send(data, from: start + size, size, every: wait, stopsAfter: stop, on: connection) }
+        })
     }
 
     /// Sends something bit by bit, as much as is due by now.
@@ -140,6 +156,7 @@ final class FakeServer: @unchecked Sendable {
         /// Where a part ends, when that was asked for.
         func end(_ data: Data) -> Int { min(data.count, (range?.split(separator: "-", omittingEmptySubsequences: false).last.flatMap { Int($0) }).map { $0 + 1 } ?? data.count) }
         switch reply {
+        case let .pieces(data, _, _, _, _): return response(.file(data, breaksAt: nil), range: range)
         case let .whole(data): return make(200, "application/octet-stream", data)
         case let .cutWhole(data, limit): return make(200, "application/octet-stream", data).dropLast(data.count - limit)
         case let .json(text), let .late(text, _): return make(200, "application/json", Data(text.utf8))
