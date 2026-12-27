@@ -151,12 +151,12 @@ function handle({ type, data }: Message) {
 
 async function follow(info: QueueInfo) {
   if (!isActive.value) return
-  // Updates can arrive out of order.
+  // Even an out-of-date reply to Join counts as its snapshot.
+  const snapshot = awaitingSnapshot
+  awaitingSnapshot = false
   const stamp = date(info.LastUpdate)?.getTime()
   if (stamp) { if (stamp < lastQueueUpdate) return; lastQueueUpdate = stamp }
   const before = lastQueue.value
-  const snapshot = awaitingSnapshot
-  awaitingSnapshot = false
   const previous = before?.Playlist[before.PlayingItemIndex], isNew = (info.Reason ?? 'NewPlaylist') === 'NewPlaylist'
   if (isNew) newLists++
   lastQueue.value = info.Playlist.length ? info : null

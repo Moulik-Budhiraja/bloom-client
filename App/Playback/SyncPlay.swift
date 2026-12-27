@@ -155,10 +155,13 @@ final class SyncPlay {
         cancelReconnect()
         startClock()
         returning = true
-        if !opening, !isWaiting, let manager, !manager.isBuffering, !manager.airPlay.isSeeking, let body = stateBody(playing: !manager.isPaused) {
+        if !opening, !isWaiting, let manager, !manager.isBuffering, !manager.airPlay.isSeeking, currentEntry != nil {
             let mine = turn
             reconnectTask = Task { [client] in
-                guard !Task.isCancelled, mine == turn, returning, !joining else { return }
+                // A local pause advances the turn before the player reports it.
+                // Still reconnect, with the current position and the new intent.
+                guard !Task.isCancelled, returning, !joining, groupID == id, self.client === client,
+                      let body = stateBody(playing: mine == turn && !manager.isPaused) else { return }
                 try? await client?.syncPlay("Ready", body)
             }
         } else {
@@ -169,7 +172,15 @@ final class SyncPlay {
     private func requestJoin(_ id: String) {
         reconnectTask?.cancel()
         joining = true
-        reconnectTask = control("Join", ["groupId": id])
+        reconnectTask = Task { [client] in
+            guard !Task.isCancelled, returning, joining, groupID == id, self.client === client else { return }
+            do { try await client?.syncPlay("Join", ["groupId": id]) }
+            catch {
+                guard !Task.isCancelled, returning, joining, groupID == id, self.client === client else { return }
+                manager?.message = "Lost contact with the group."
+                leave()
+            }
+        }
     }
 
     private func cancelReconnect() {
@@ -266,13 +277,13 @@ final class SyncPlay {
 
     private func apply(_ info: QueueInfo) {
         guard let manager, isActive else { return }
+        let snapshot = awaitingSnapshot
+        awaitingSnapshot = false
         if let stamp = info.lastUpdate.flatMap(parseDate) {
             guard stamp >= lastQueueUpdate else { return }
             lastQueueUpdate = stamp
         }
         returning = false
-        let snapshot = awaitingSnapshot
-        awaitingSnapshot = false
         let previous = lastQueue.flatMap { $0.playlist[safe: $0.playingItemIndex] }
         guard info.playlist.indices.contains(info.playingItemIndex) else {
             if isShared { manager.stop() }
@@ -492,15 +503,16 @@ final class SyncPlay {
         seekTask = nil
         requested = nil
     }
-    @discardableResult
-    private func control(_ action: String, _ body: (any Encodable & Sendable)? = nil) -> Task<Void, Never> {
+
+    private func control(_ action: String, _ body: (any Encodable & Sendable)? = nil) {
         let mine = turn, client = client
-        return Task {
-            guard !Task.isCancelled, mine == turn else { return }
-            if action == "Join", !returning || !joining { return }
+        Task {
+            // A stale Ready describes the wrong frame. An explicit pause still
+            // belongs to the group even when the viewer immediately leaves.
+            guard self.client === client, action != "Ready" || mine == turn else { return }
             do { try await client?.syncPlay(action, body) }
             catch {
-                guard !Task.isCancelled, mine == turn else { return }
+                guard mine == turn, self.client === client else { return }
                 manager?.message = "Lost contact with the group."
                 leave()
             }

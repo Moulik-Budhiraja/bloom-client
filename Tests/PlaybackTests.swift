@@ -783,13 +783,8 @@ final class PlaybackTests: XCTestCase {
     }
 
     func testSteppingAwayCancelsAnUnansweredReconnect() async throws {
-        let server = try server()
-        start(server)
+        let server = try await openGroupForReconnect()
         let sync = manager.sync
-        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
-        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#.utf8)))
-        let opened = await eventually { !server.requests(to: "/SyncPlay/Ready").isEmpty && !self.manager.isBuffering }
-        guard opened else { return XCTFail("The song did not open") }
         sync.reconnect()
         sync.stepAway()
         sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"NotInGroup"}"#.utf8)))
@@ -798,6 +793,95 @@ final class PlaybackTests: XCTestCase {
         XCTAssertTrue(away)
         XCTAssertEqual(server.requests(to: "/SyncPlay/Ready").count, 1)
         XCTAssertTrue(server.requests(to: "/SyncPlay/Join").isEmpty)
+    }
+
+    private func openGroupForReconnect() async throws -> FakeServer {
+        let server = try server()
+        start(server)
+        let sync = manager.sync
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#.utf8)))
+        let opened = await eventually { !server.requests(to: "/SyncPlay/Ready").isEmpty && !self.manager.isBuffering }
+        XCTAssertTrue(opened)
+        return server
+    }
+
+    private func requestFallbackJoin() {
+        manager.sync.reconnect()
+        manager.sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"NotInGroup"}"#.utf8)))
+    }
+
+    func testPauseDuringReconnectReportsThePausedPositionOnce() async throws {
+        let server = try await openGroupForReconnect()
+        let sync = manager.sync
+        sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","PlaylistItemId":"p","Command":"Unpause","PositionTicks":0}"#.utf8)))
+        let playing = await eventually { !self.manager.isPaused && !self.manager.isBuffering && self.manager.position > 0.15 }
+        guard playing else { return XCTFail("The song did not start") }
+        sync.reconnect()
+        sync.reconnect()
+        sync.requestPause()
+        let sent = await eventually { server.requests(to: "/SyncPlay/Ready").count == 2 && server.requests(to: "/SyncPlay/Pause").count == 1 }
+        XCTAssertTrue(sent)
+        let report = server.requests(to: "/SyncPlay/Ready").last?.json
+        XCTAssertEqual(report?.first { $0.key.lowercased() == "isplaying" }?.value as? Bool, false)
+        XCTAssertGreaterThan(report?.first { $0.key.lowercased() == "positionticks" }?.value as? Int ?? 0, 0)
+        XCTAssertTrue(server.requests(to: "/SyncPlay/Join").isEmpty)
+    }
+
+    func testOnlyTheLatestFallbackJoinSurvivesAPause() async throws {
+        let server = try await openGroupForReconnect()
+        let sync = manager.sync
+        // No suspension until the reconnect, duplicate notification and pause are queued.
+        requestFallbackJoin()
+        requestFallbackJoin()
+        sync.requestPause()
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"NotInGroup"}"#.utf8)))
+        let sent = await eventually { server.requests(to: "/SyncPlay/Join").count == 1 && server.requests(to: "/SyncPlay/Pause").count == 1 }
+        XCTAssertTrue(sent)
+        XCTAssertTrue(sync.isShared)
+        requestFallbackJoin()
+        sync.leave()
+        let left = await eventually { !server.requests(to: "/SyncPlay/Leave").isEmpty }
+        XCTAssertTrue(left)
+        XCTAssertFalse(sync.isActive)
+        XCTAssertEqual(server.requests(to: "/SyncPlay/Ready").count, 1)
+        XCTAssertEqual(server.requests(to: "/SyncPlay/Join").count, 1)
+    }
+
+    func testBackAndChangingAddressCancelQueuedFallbackJoins() async throws {
+        let home = try await openGroupForReconnect()
+        let away = try server()
+        let sync = manager.sync
+        requestFallbackJoin()
+        sync.requestPause()
+        manager.use(JellyfinClient(base: away.url, token: "t", userID: "user"))
+        XCTAssertTrue(sync.isShared)
+        requestFallbackJoin()
+        sync.stepAway()
+        let closed = await eventually { !away.requests(to: "/SyncPlay/SetIgnoreWait").isEmpty }
+        XCTAssertTrue(closed)
+        XCTAssertTrue(sync.canRejoin)
+        for server in [home, away] {
+            XCTAssertTrue(server.requests(to: "/SyncPlay/Join").isEmpty)
+            XCTAssertTrue(server.requests(to: "/SyncPlay/Pause").isEmpty)
+        }
+    }
+
+    func testAnOlderJoinSnapshotDoesNotHideTheNextGroupSelection() throws {
+        let server = try server()
+        start(server)
+        let sync = manager.sync
+        func update(_ data: String) { sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(data.utf8))) }
+        let joined = #"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#
+        update(joined)
+        update(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","LastUpdate":"2026-01-01T00:00:02Z","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#)
+        manager.stop()
+        update(joined)
+        update(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","LastUpdate":"2026-01-01T00:00:01Z","Playlist":[],"PlayingItemIndex":0}}"#)
+        XCTAssertTrue(sync.canRejoin)
+        XCTAssertFalse(manager.isActive)
+        update(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","LastUpdate":"2026-01-01T00:00:03Z","Playlist":[{"ItemId":"song-20","PlaylistItemId":"q"}],"PlayingItemIndex":0}}"#)
+        XCTAssertTrue(sync.isShared)
     }
 
     func testAJoinAlreadySentCannotReopenAClosedPlayer() async throws {

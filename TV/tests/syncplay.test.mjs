@@ -386,6 +386,25 @@ test('Back wins over the playlist from a Join already sent to the server', async
   assert.equal(group.player.item.Id, 'b')
 })
 
+test('after Back an older snapshot leaves the current queue intact and the next group selection opens', async (t) => {
+  const { group, load, update, calls } = setup(t)
+  const player = await load()
+  group.isWaiting = true
+  group.reconnect()
+  assert.equal(calls.at(-1)[0], 'Join')
+  player.leave()
+  update('GroupJoined', { GroupId: 'room', Participants: ['Lee'] })
+  update('PlayQueue', { ...list(1), LastUpdate: date(-100) })
+  assert.equal(group.entry.ItemId, 'a')
+  assert.equal(group.canRejoin, true)
+  assert.equal(group.player, null)
+  update('PlayQueue', list(1))
+  await wait(1)
+  assert.equal(group.isAway, false)
+  assert.equal(group.player.item.Id, 'b')
+  assert.deepEqual(calls.at(-1), ['SetIgnoreWait', { IgnoreWait: false }])
+})
+
 test('a late failed Ready cannot interrupt a newer reconnect', async (t) => {
   const { group, client, calls, load } = setup(t)
   await load()

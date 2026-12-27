@@ -249,9 +249,11 @@ export class SyncPlay {
   }
 
   follow(info) {
-    if (!Array.isArray(info.Playlist) || (this.info && utc(info.LastUpdate) < utc(this.info.LastUpdate))) return
-    const previous = this.entry, snapshot = this.awaitingSnapshot
+    if (!Array.isArray(info.Playlist)) return
+    const snapshot = this.awaitingSnapshot
     this.awaitingSnapshot = false
+    if (this.info && utc(info.LastUpdate) < utc(this.info.LastUpdate)) return
+    const previous = this.entry
     this.info = info
     const fresh = info.Reason === 'NewPlaylist' || !info.Reason
     if (fresh) { this.offering = null; clearTimeout(this.offerTimer) }
