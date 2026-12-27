@@ -890,6 +890,53 @@ import XCTest
         XCTAssertEqual(rig.catalogs, 2)
     }
 
+    func testATitleChangeDuringAListRefreshStillUpdatesTheCatalog() async throws {
+        let waiting = Flag()
+        let rig = try Rig(FakeServer { request in
+            if request.query["includeItemTypes"] == "Playlist", !waiting.isSet {
+                waiting.isSet = true
+                return .late(#"{"Items":[]}"#, seconds: 10)
+            }
+            if waiting.isSet, request.query["includeItemTypes"] == "Movie,Series,BoxSet" {
+                return .json(#"{"Items":[{"Id":"new","Name":"New","Type":"Movie"}]}"#)
+            }
+            return .json(#"{"Items":[]}"#)
+        }, "pending-title")
+        defer { rig.close() }
+        rig.model.requests.use(rig.model.client, account: rig.model.accounts.current)
+        await rig.model.requests.loadLibrary()
+        XCTAssertTrue(rig.model.requests.knowsLibrary)
+        rig.model.libraryChanged()
+        let started = await eventually { waiting.isSet }
+        guard started else { return XCTFail("The first refresh never asked for playlists") }
+        rig.model.libraryChanged(titles: true)
+        let refreshed = await eventually(within: 5) { rig.model.requests.catalog.first?.id == "new" }
+        XCTAssertTrue(refreshed)
+    }
+
+    func testAWatchedUpdateDuringACatalogRequestKeepsTheTitleChange() async throws {
+        let removed = Flag(), waiting = Flag()
+        let rig = try Rig(FakeServer { request in
+            guard request.query["includeItemTypes"] == "Movie,Series,BoxSet" else { return .json(#"{"Items":[]}"#) }
+            if !removed.isSet { return .json(#"{"Items":[{"Id":"old","Name":"Old","Type":"Movie"}]}"#) }
+            if waiting.isSet { return .json(#"{"Items":[]}"#) }
+            waiting.isSet = true
+            return .late(#"{"Items":[]}"#, seconds: 10)
+        }, "pending-catalog")
+        defer { rig.close() }
+        rig.model.requests.use(rig.model.client, account: rig.model.accounts.current)
+        await rig.model.requests.loadLibrary()
+        XCTAssertEqual(rig.model.requests.catalog.first?.id, "old")
+        removed.isSet = true
+        rig.model.libraryChanged(titles: true)
+        let started = await eventually { waiting.isSet }
+        guard started else { return XCTFail("The catalog request never started") }
+        rig.model.libraryChanged()
+        let retried = await eventually(within: 5) { rig.model.requests.catalog.isEmpty }
+        XCTAssertTrue(retried)
+        XCTAssertEqual(rig.catalogs, 3)
+    }
+
     func testReconnectingTheSameAccountChecksUnseenLetters() async throws {
         let films = longList, rig = try Rig(FakeServer { films.answer($0) }, "reconnect")
         defer { rig.close() }
