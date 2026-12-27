@@ -57,9 +57,8 @@ import XCTest
     private func open(_ shelf: Shelf, _ key: String, at places: Range<Int>) async -> PagedItems {
         let list = await new(key)
         await reset(list, shelf, key)
-        for place in stride(from: 0, to: shelf.films.count, by: 100) { list.need(place) }
-        let isIn = await eventually { list.items.count == shelf.films.count }
-        XCTAssertTrue(isIn)
+        await list.needRest()
+        XCTAssertEqual(list.items.count, shelf.films.count)
         list.look(at: places)
         shelf.forget()
         return list
@@ -448,6 +447,73 @@ import XCTest
             assert(list, has: shelf)
             XCTAssertEqual(shelf.asked, [0])
         }
+    }
+
+    /// A server can have a title on two pages. The one that came in last used to take it away from the other, which left an empty place.
+    func testATitleOnTwoPagesStaysOnBoth() async {
+        let shelf = Shelf(300), list = await open(shelf, #function, at: 0 ..< 30)
+        shelf.films[210] = shelf.films[190]
+        PageStore.shared.expire()
+        await reset(list, shelf, #function)
+        list.look(at: 180 ..< 220)
+        _ = await eventually { self.isRight(list, 100 ..< 300, shelf) }
+        try? await Task.sleep(for: .milliseconds(300))
+        assert(list, has: shelf)
+        XCTAssertEqual(shelf.asked, [0, 1, 2])
+    }
+
+    /// The last page has room for more, so one that's there already can lack its end when the list turns out to be longer.
+    func testTheEndOfALongerListIsAskedFor() async {
+        for place in [350, 220] {
+            let key = "\(#function)\(place)", shelf = Shelf(350), list = await open(shelf, key, at: 310 ..< 340)
+            PageStore.shared.expire()
+            await reset(list, shelf, key)
+            XCTAssertEqual(shelf.asked, [0, 3])
+            shelf.films.insert(Shelf.film("new"), at: place)
+            list.look(at: 210 ..< 240)
+            _ = await eventually { list.count == 351 }
+            list.look(at: 321 ..< 351)
+            _ = await eventually { shelf.asked.count == 4 && self.isRight(list, 0 ..< 351, shelf) }
+            assert(list, has: shelf)
+            XCTAssertEqual(shelf.asked, [0, 3, 2, 3])
+        }
+    }
+
+    /// A page can come from a moment when there were more titles.
+    func testNothingComesInBehindTheEndOfAShorterList() async {
+        let shelf = Shelf(2201), list = await new(#function)
+        await reset(list, shelf, #function)
+        list.need(500)
+        _ = await eventually { list.items[500] != nil }
+        PageStore.shared.expire()
+        await reset(list, shelf, #function)
+        shelf.holds = true
+        list.need(2200)
+        _ = await eventually { shelf.held == [22] }
+        shelf.films.remove(at: 520)
+        list.look(at: 510 ..< 540)
+        await shelf.letGo(5)
+        _ = await eventually { list.count == 2200 }
+        XCTAssertEqual(list.count, 2200)
+        await shelf.letGo(22)
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(list.items[2200])
+        // The one after what's in view.
+        await shelf.letGo(6)
+    }
+
+    /// A title that moved to the second page doesn't mean that page is there. In a list this long only scrolling brings it.
+    func testAPageWithOnlyATitleThatMovedThereComesAhead() async {
+        let shelf = Shelf(2500), list = await new(#function)
+        await reset(list, shelf, #function)
+        shelf.films.insert(Shelf.film("new"), at: 5)
+        PageStore.shared.expire()
+        await reset(list, shelf, #function)
+        XCTAssertEqual(list.items.count, 101)
+        list.look(at: 0 ..< 30)
+        list.look(at: 7 ..< 37)
+        _ = await eventually { list.items.count == 200 }
+        assert(list, 0 ..< 200, has: shelf)
     }
 
     /// Songs go on to the next one, so a list of them has to be right to its end.
