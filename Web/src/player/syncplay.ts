@@ -29,6 +29,7 @@ let opening: { start: number; turn: number; loadingFile: boolean; resuming: bool
 let rejoining: symbol | null = null
 /** The connection was cut and there's a new one, but the server hasn't let this device back in yet. */
 let returning: symbol | null = null
+let awaitingSnapshot = false
 /** Goes up with each new list that the group gets. */
 let newLists = 0
 /** Goes up each time the server lets this device into a group, and with each list that this device gives one. */
@@ -105,6 +106,7 @@ function placeOf(command: Command) {
 function reset() {
   opening = null
   rejoining = null
+  awaitingSnapshot = false
   groupId = null; groupName.value = null; participants.value = []; isWaiting.value = false; isAway.value = false; lastQueue.value = null
   playlist = []; lastCommand = null; lastQueueUpdate = entrySince = 0; returning = null
   cancelCommand()
@@ -123,6 +125,8 @@ function handle({ type, data }: Message) {
       if (groupId && groupId !== about?.GroupId) reset()
       if (!isActive.value) clock = new GroupClock()
       returning = null
+      awaitingSnapshot = true
+      if (isAway.value) send('SetIgnoreWait', { IgnoreWait: true })
       joins++
       groupId = about?.GroupId ?? null
       groupName.value = about?.GroupName ?? 'Group'
@@ -130,7 +134,7 @@ function handle({ type, data }: Message) {
       startClock()
       watchBuffering()
       // Whoever starts a group brings along what they're already watching.
-      if (playback.isVideo.value && participants.value.length <= 1 && !lastQueue.value) setQueue(playback.queue.value.map((one) => one.item.Id), playback.index.value, playback.now()).catch((problem) => { say((problem as Error).message) })
+      if (!isAway.value && playback.isVideo.value && participants.value.length <= 1 && !lastQueue.value) setQueue(playback.queue.value.map((one) => one.item.Id), playback.index.value, playback.now()).catch((problem) => { say((problem as Error).message) })
       break
     case 'UserJoined': if (about && !participants.value.includes(about)) { participants.value = [...participants.value, about]; say(`${about} joined`) } break
     case 'UserLeft': if (about) { participants.value = participants.value.filter((one) => one !== about); say(`${about} left`) } break
@@ -151,6 +155,8 @@ async function follow(info: QueueInfo) {
   const stamp = date(info.LastUpdate)?.getTime()
   if (stamp) { if (stamp < lastQueueUpdate) return; lastQueueUpdate = stamp }
   const before = lastQueue.value
+  const snapshot = awaitingSnapshot
+  awaitingSnapshot = false
   const previous = before?.Playlist[before.PlayingItemIndex], isNew = (info.Reason ?? 'NewPlaylist') === 'NewPlaylist'
   if (isNew) newLists++
   lastQueue.value = info.Playlist.length ? info : null
@@ -170,7 +176,8 @@ async function follow(info: QueueInfo) {
   }
   // Someone picked something new, so everyone's in again.
   if (isAway.value) {
-    if (isNew) await rejoin()
+    // A late Join sends the existing playlist too. Closing still takes precedence.
+    if (isNew && !snapshot) await rejoin()
     return
   }
   if (changesItem) beginOpening((info.StartPositionTicks ?? 0) / TICKS)

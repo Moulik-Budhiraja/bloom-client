@@ -66,6 +66,7 @@ export class SyncPlay {
     this.entrySince = NaN
     this.participants = []
     this.isWaiting = this.isAway = false
+    this.awaitingSnapshot = false
     this.error = error
     if (this.player) this.player.detachGroup()
     if (this.joining) this.joining(new Error(error || 'The group has ended.'))
@@ -179,7 +180,13 @@ export class SyncPlay {
     if (this.id && data.GroupId && data.GroupId !== this.id && ['PlayQueue', 'StateUpdate', 'UserJoined', 'UserLeft', 'GroupLeft'].includes(data.Type)) return
     switch (data.Type) {
       case 'GroupJoined':
+        if (this.isAway && about && this.id === (about.GroupId || data.GroupId)) {
+          this.awaitingSnapshot = true
+          this.send('SetIgnoreWait', { IgnoreWait: true })
+          return
+        }
         if (!about || (!this.joining && !this.returning)) return
+        this.awaitingSnapshot = true
         this.id = about.GroupId || data.GroupId
         this.groupName = about.GroupName || 'Group'
         this.participants = about.Participants || []
@@ -243,7 +250,8 @@ export class SyncPlay {
 
   follow(info) {
     if (!Array.isArray(info.Playlist) || (this.info && utc(info.LastUpdate) < utc(this.info.LastUpdate))) return
-    const previous = this.entry
+    const previous = this.entry, snapshot = this.awaitingSnapshot
+    this.awaitingSnapshot = false
     this.info = info
     const fresh = info.Reason === 'NewPlaylist' || !info.Reason
     if (fresh) { this.offering = null; clearTimeout(this.offerTimer) }
@@ -260,7 +268,7 @@ export class SyncPlay {
       return
     }
     if (this.isAway) {
-      if (!fresh) return
+      if (!fresh || snapshot) return
       this.isAway = false
       this.send('SetIgnoreWait', { IgnoreWait: false })
     }

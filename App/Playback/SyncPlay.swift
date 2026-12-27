@@ -31,6 +31,7 @@ final class SyncPlay {
             // A different address for the same account still belongs to this group.
             // Ignore failures from the old connection while the new socket reconnects.
             turn += 1
+            cancelReconnect()
             clearSeek()
             if pending == nil { isStarting = false }
         }
@@ -38,6 +39,8 @@ final class SyncPlay {
     @ObservationIgnored private var groupID: String?
     @ObservationIgnored private var returning = false
     @ObservationIgnored private var joining = false
+    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var awaitingSnapshot = false
     var canGoBack: Bool { isShared }
     @ObservationIgnored private var seekTask: Task<Void, Never>?
     @ObservationIgnored private var requested: (place: Double, step: Double?, at: TimeInterval)?
@@ -117,8 +120,7 @@ final class SyncPlay {
     func stepAway() {
         guard isActive, !isAway else { return }
         isAway = true
-        returning = false
-        joining = false
+        cancelReconnect()
         clearSeek()
         queueTask?.cancel()
         opening = false
@@ -150,19 +152,31 @@ final class SyncPlay {
     func reconnect() {
         guard isActive, let id = groupID else { return }
         if isAway { return leave() }
+        cancelReconnect()
         startClock()
         returning = true
-        joining = false
         if !opening, !isWaiting, let manager, !manager.isBuffering, !manager.airPlay.isSeeking, let body = stateBody(playing: !manager.isPaused) {
             let mine = turn
-            Task { [client] in
-                guard mine == turn, returning, !joining else { return }
+            reconnectTask = Task { [client] in
+                guard !Task.isCancelled, mine == turn, returning, !joining else { return }
                 try? await client?.syncPlay("Ready", body)
             }
         } else {
-            joining = true
-            control("Join", ["groupId": id])
+            requestJoin(id)
         }
+    }
+
+    private func requestJoin(_ id: String) {
+        reconnectTask?.cancel()
+        joining = true
+        reconnectTask = control("Join", ["groupId": id])
+    }
+
+    private func cancelReconnect() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        returning = false
+        joining = false
     }
 
     /// Where the group is now, going by the last thing the server said.
@@ -179,8 +193,8 @@ final class SyncPlay {
         offers += 1
         awaitsQueue = false
         clearSeek()
-        joining = false
-        returning = false
+        cancelReconnect()
+        awaitingSnapshot = false
         queueTask?.cancel()
         opening = false
         cancelCommand()
@@ -211,12 +225,16 @@ final class SyncPlay {
             if isActive, groupID != id { reset() }
             groupID = id
             returning = false
+            // A Join can reach Jellyfin just before the viewer closes the player.
+            // The first queue describes the group, even when labelled NewPlaylist.
+            awaitingSnapshot = true
+            if isAway { send("SetIgnoreWait", ["ignoreWait": true]) }
             groupName = info.groupName ?? "Group"
             participants = info.participants ?? []
             startClock()
             watchBuffering()
             // Whoever starts a group brings along what they're already watching.
-            if let manager, manager.isVideo, lastQueue == nil, participants.count <= 1 {
+            if !isAway, let manager, manager.isVideo, lastQueue == nil, participants.count <= 1 {
                 let ids = manager.queue.map(\.item.id), index = manager.index, position = manager.position
                 Task { await setQueue(ids, at: index, position: position) }
             }
@@ -226,7 +244,7 @@ final class SyncPlay {
             if let name = payload(String.self), !participants.contains(name) { participants.append(name); manager?.message = "\(name) joined" }
         case "UserLeft": if let name = payload(String.self) { participants.removeAll { $0 == name }; manager?.message = "\(name) left" }
         case "NotInGroup" where returning:
-            if !joining, let groupID { joining = true; control("Join", ["groupId": groupID]) }
+            if !joining, let groupID { requestJoin(groupID) }
         case "GroupLeft", "NotInGroup", "GroupDoesNotExist": reset()
         case "LibraryAccessDenied":
             manager?.message = "You don't have access to what this group is watching."
@@ -253,6 +271,8 @@ final class SyncPlay {
             lastQueueUpdate = stamp
         }
         returning = false
+        let snapshot = awaitingSnapshot
+        awaitingSnapshot = false
         let previous = lastQueue.flatMap { $0.playlist[safe: $0.playingItemIndex] }
         guard info.playlist.indices.contains(info.playingItemIndex) else {
             if isShared { manager.stop() }
@@ -270,7 +290,7 @@ final class SyncPlay {
             lastCommand = nil
             entrySince = info.lastUpdate.flatMap(parseDate) ?? .distantPast
         }
-        guard !isAway || fresh else { return }
+        guard !isAway || (fresh && !snapshot) else { return }
         let comingBack = isAway
         isAway = false
         if changesItem {
@@ -472,14 +492,15 @@ final class SyncPlay {
         seekTask = nil
         requested = nil
     }
-    private func control(_ action: String, _ body: (any Encodable & Sendable)? = nil) {
+    @discardableResult
+    private func control(_ action: String, _ body: (any Encodable & Sendable)? = nil) -> Task<Void, Never> {
         let mine = turn, client = client
-        Task {
-            guard mine == turn else { return }
+        return Task {
+            guard !Task.isCancelled, mine == turn else { return }
             if action == "Join", !returning || !joining { return }
             do { try await client?.syncPlay(action, body) }
             catch {
-                guard mine == turn else { return }
+                guard !Task.isCancelled, mine == turn else { return }
                 manager?.message = "Lost contact with the group."
                 leave()
             }

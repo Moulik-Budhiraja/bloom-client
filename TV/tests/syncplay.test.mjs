@@ -368,6 +368,24 @@ test('Back cancels a reconnect even if the old Ready fails or times out', async 
   assert.equal(group.canRejoin, true)
 })
 
+test('Back wins over the playlist from a Join already sent to the server', async (t) => {
+  const { group, load, update, calls } = setup(t)
+  const player = await load()
+  group.isWaiting = true
+  group.reconnect()
+  assert.equal(calls.at(-1)[0], 'Join')
+  player.leave()
+  update('GroupJoined', { GroupId: 'room', Participants: ['Lee'] })
+  update('PlayQueue', list())
+  await wait(1)
+  assert.equal(group.canRejoin, true)
+  assert.equal(group.player, null)
+  assert.deepEqual(calls.at(-1), ['SetIgnoreWait', { IgnoreWait: true }])
+  update('PlayQueue', list(1))
+  await wait(1)
+  assert.equal(group.player.item.Id, 'b')
+})
+
 test('a late failed Ready cannot interrupt a newer reconnect', async (t) => {
   const { group, client, calls, load } = setup(t)
   await load()

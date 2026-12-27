@@ -800,6 +800,37 @@ final class PlaybackTests: XCTestCase {
         XCTAssertTrue(server.requests(to: "/SyncPlay/Join").isEmpty)
     }
 
+    func testAJoinAlreadySentCannotReopenAClosedPlayer() async throws {
+        let media = try server()
+        let group = try FakeServer { request in
+            request.path == "/SyncPlay/Join" ? .late("{}", seconds: 2) : .json("{}")
+        }
+        start(media)
+        let sync = manager.sync
+        sync.client = JellyfinClient(base: group.url, token: "t", userID: "user")
+        func update(_ data: String) { sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(data.utf8))) }
+        let joined = #"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#
+        let queue = #"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#
+        update(joined)
+        update(queue)
+        let ready = await eventually { !group.requests(to: "/SyncPlay/Ready").isEmpty }
+        guard ready else { return XCTFail("The song did not open") }
+        update(#"{"GroupId":"g","Type":"StateUpdate","Data":{"State":"Waiting"}}"#)
+        sync.reconnect()
+        let sent = await eventually { !group.requests(to: "/SyncPlay/Join").isEmpty }
+        guard sent else { return XCTFail("The join was never sent") }
+        manager.stop()
+        update(joined)
+        update(queue)
+        let away = await eventually { group.requests(to: "/SyncPlay/SetIgnoreWait").count == 2 }
+        XCTAssertTrue(away)
+        XCTAssertTrue(sync.canRejoin)
+        XCTAssertFalse(manager.isActive)
+        sync.rejoin()
+        let reopened = await eventually { self.manager.entry?.item.id == "song-30" && self.manager.isActive }
+        XCTAssertTrue(reopened)
+    }
+
     func testClosingAGroupBeforeItsFirstFrameCancelsTheLoad() async throws {
         let server = try server()
         start(server)
