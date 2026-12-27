@@ -245,6 +245,8 @@ final class AppModel {
     var client: JellyfinClient? { accounts.client }
     var page: Page { _ = moves; return stack[stack.count - 1] }
     var canGoBack: Bool { stack.count > 1 }
+    /// Whether there's a page or something open over it to go back from.
+    var goesBack: Bool { canGoBack || enlarged?.isLeaving == false || sizes != nil || requests.seasons != nil || !selection.isEmpty }
     /// The bar already says where you are on its own places, and an arrow there would push them all aside.
     var showsBack: Bool {
         if usesTabs { return canGoBack }
@@ -424,8 +426,12 @@ final class AppModel {
         if requests.seasons != nil { return requests.closeSeasons() }
         if !selection.isEmpty { return selection = [] }
         guard canGoBack else { return }
-        move(turning) { leavePage(); stack.removeLast() }
+        let open = page
+        move(turning) { leavePage(); leave(open) }
     }
+
+    /// Only this page goes. When the music stops at the same moment, the page about it leaves by itself, and taking away the last one after that would take away home.
+    private func leave(_ page: Page) { stack.removeAll { $0 == page } }
 
     /// Sends the picture that's enlarged back into its place.
     func shrink() { enlarged?.isLeaving = true }
@@ -445,7 +451,8 @@ final class AppModel {
     /// The page has already been swiped away by hand.
     func finishSwipe() {
         guard canGoBack else { return }
-        move(nil) { hasBrightArt = false; stack.removeLast() }
+        let open = page
+        move(nil) { leavePage(); leave(open) }
     }
 
     func select(_ new: Tab) {

@@ -645,6 +645,9 @@ struct QueueList: View {
                     .padding(.vertical, 5).contentShape(Rectangle())
                     .onTapGesture { playback.jump(to: entry) }
                     .contextMenu { if !isCurrent { Button("Remove from queue") { playback.remove(entry) } } }
+                    #if os(iOS)
+                    .swipeActions(edge: .trailing) { if !isCurrent { Button("Remove", role: .destructive) { playback.remove(entry) }.tint(Theme.recording) } }
+                    #endif
                     .listRowBackground(Color.clear).listRowSeparator(.hidden).listRowInsets(.init(top: 0, leading: 0, bottom: 0, trailing: 10))
                     .id(entry.id)
                 }

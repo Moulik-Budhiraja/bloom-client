@@ -50,6 +50,9 @@ struct SignInPage: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .scrollBounceBehavior(.basedOnSize)
+            #if os(iOS)
+            .modifier(SwipedBack(isOn: server != nil || model.accounts.canReturn) { goBack() })
+            #endif
             WindowHandle().frame(height: Theme.barHeight)
             if server != nil || model.accounts.canReturn {
                 IconButton("chevron.left", "Back", size: 20) { goBack() }.barInsets(metrics, isFullScreen: model.isFullScreen)
