@@ -10,13 +10,16 @@ struct PageScroll<Content: View>: View {
     #if os(iOS)
     @Environment(\.pageGlass) private var pageGlass
     @State private var position = ScrollPosition(edge: .top)
+    @State private var held = Held()
     #endif
 
     var body: some View {
-        ScrollView(.vertical) { content.padding(.top, metrics.bar + (metrics.isCompact ? 14 : 34)).padding(.bottom, model.footerHeight + (metrics.isCompact ? 34 : 70)) }
+        ScrollView(.vertical) { content.padding(.top, metrics.top).padding(.bottom, model.footerHeight + (metrics.isCompact ? 34 : 70)).scrollsWithKeys().coordinateSpace(.named("page")) }
             .scrollIndicators(.automatic)
             #if os(iOS)
             .scrollPosition($position)
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { held.y = $1 }
+            .onPreferenceChange(RowPlaces.self) { hold($0) }
             .onChange(of: model.topRequests) { if isActive { withAnimation(.easeOut(duration: 0.35)) { position.scrollTo(edge: .top) } } }
             .scrollDismissesKeyboard(.immediately)
             #endif
@@ -33,6 +36,20 @@ struct PageScroll<Content: View>: View {
             }
             .onChange(of: isActive) { _, active in if active { model.barGlass = glass } }
     }
+
+    #if os(iOS)
+    /// How far the page is scrolled, and where its rows were.
+    private final class Held { var y: CGFloat = 0; var rows = RowPlaces.defaultValue }
+
+    /// What's in view stays where it is when rows come or go above it. The Mac's rows see to it by themselves.
+    private func hold(_ rows: [AnyHashable: CGRect]) {
+        let before = held.rows, edge = held.y + metrics.bar
+        held.rows = rows
+        guard model.glides == 0, before.keys != rows.keys, before.values.contains(where: { $0.minY < edge }),
+              let top = before.filter({ $0.value.maxY > edge && rows[$0.key] != nil }).min(by: { $0.value.minY < $1.value.minY }), let now = rows[top.key], now.minY != top.value.minY else { return }
+        position.scrollTo(y: held.y + now.minY - top.value.minY)
+    }
+    #endif
 }
 
 extension EnvironmentValues {
@@ -85,12 +102,21 @@ struct Card {
     /// A poster says what it is by itself, and a missing one has the name in its place. Everything else needs its name.
     @MainActor func showsName(_ model: AppModel) -> Bool { isNamed || model.preferences.showsNames || (shape ?? Artwork.shape(item)) != .poster || overview != nil }
     @MainActor func isSelected(_ model: AppModel) -> Bool { model.selection.contains { $0.id == item.id } }
+    /// Nothing can be done to several titles at once when they aren't there.
+    var canSelect: Bool { hasMenu && !item.isListed }
+    @MainActor func mark(_ model: AppModel) -> CardMark? { item.isListed ? CardMark(model.requests.standing(item)) : nil }
+    /// What the mark and the line on its picture say.
+    @MainActor func state(_ model: AppModel) -> String {
+        if let mark = mark(model) { return mark.label }
+        if isMarkedWatched(model) { return "Watched" }
+        return item.isAudio ? "" : model.progress(item).map { "\(Int($0 * 100)) percent watched" } ?? ""
+    }
     @MainActor func isMarkedWatched(_ model: AppModel) -> Bool { model.preferences.showsWatchedMarks && model.isPlayed(item) && !item.isAudio && item.type != "MusicAlbum" && item.type != "MusicArtist" }
     @MainActor func url(_ model: AppModel, _ metrics: Metrics) -> URL? { model.client.flatMap { Artwork.url(item, shape ?? Artwork.shape(item), client: $0, width: Artwork.pixels(width ?? metrics.poster)) } }
     @MainActor func menuItems(_ model: AppModel) -> [Item] { isSelected(model) && model.selection.count > 1 ? model.selection : [item] }
 
     @MainActor func tap(picture: Bool, _ model: AppModel) {
-        if hasMenu, Platform.isSelecting || !model.selection.isEmpty { return model.toggleSelection(item) }
+        if hasMenu, Platform.isSelecting || !model.selection.isEmpty { return canSelect ? model.toggleSelection(item) : () }
         opened?()
         if picture, let action { return action() }
         if picture, plays { return model.play(item) }
@@ -107,9 +133,12 @@ struct CardView: View {
     @Environment(\.metrics) private var metrics
     @Environment(\.softInk) private var soft
     let card: Card
+    let titles: SeenTitles
+    /// This card, whichever title it shows. In a library the cards are known by their place, so a title can move from one to another.
+    @State private var place = UUID()
     @State private var hovering = false
 
-    init(_ card: Card) { self.card = card }
+    init(_ card: Card, in titles: SeenTitles) { self.card = card; self.titles = titles }
 
     var body: some View {
         let item = card.item, shape = card.shape ?? Artwork.shape(item), radius = Theme.radius
@@ -123,7 +152,7 @@ struct CardView: View {
                 .overlay(alignment: .bottomLeading) { if let progress = model.progress(item), !item.isAudio { ProgressLine(value: progress).padding(12) } }
                 .overlay(alignment: .topTrailing) { badge }
                 .overlay(alignment: .topLeading) {
-                    if !model.selection.isEmpty, card.hasMenu {
+                    if !model.selection.isEmpty, card.canSelect {
                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle").font(.system(size: 25, weight: .medium))
                             .symbolRenderingMode(.palette).foregroundStyle(isSelected ? Theme.darkInk : Color.white, Theme.ink)
                             .background(Circle().fill(Color.black.opacity(isSelected ? 0 : 0.35))).shadow(color: .black.opacity(0.5), radius: 4)
@@ -140,6 +169,7 @@ struct CardView: View {
             }
             .buttonStyle(PlainPress(scale: 0.985) { if card.plays { model.prefetcher.press(item) } })
             .accessibilityLabel(card.name)
+            .accessibilityValue(card.state(model))
             .accessibilityHint(card.plays ? "Plays" : "Opens")
 
             if card.showsName(model) { Button { card.tap(picture: false, model) } label: {
@@ -160,9 +190,10 @@ struct CardView: View {
         .frame(width: card.width)
         .opacity(card.isDim ? 0.5 : 1)
         .onHover { hovering = $0; model.prefetcher.point(at: item, $0) }
-        .onAppear { model.prefetcher.shown(item) }
-        .onDisappear { model.prefetcher.hidden(item) }
-        .contextMenu { if card.hasMenu { ItemMenu(items: card.menuItems(model), canSelect: true, plays: card.plays && !card.isCurrent, extra: card.extra) } }
+        .onAppear { titles.set(item, at: place) }
+        .onDisappear { titles.set(nil, at: place) }
+        .onChange(of: item.id) { titles.set(item, at: place) }
+        .contextMenu { if card.hasMenu { ItemMenu(items: card.menuItems(model), canSelect: card.canSelect, plays: card.plays && !card.isCurrent, extra: card.extra) } }
         .draggable(item.title)
     }
 
@@ -177,7 +208,9 @@ struct CardView: View {
     }
 
     @ViewBuilder private var badge: some View {
-        if card.isRecording {
+        if let mark = card.mark(model) {
+            MarkBadge(mark: mark).padding(9)
+        } else if card.isRecording {
             Circle().fill(Theme.recording).frame(width: 12, height: 12).padding(12).accessibilityLabel("Set to record")
         } else if card.isMarkedWatched(model) {
             Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.darkInk)
@@ -193,6 +226,8 @@ struct CardView: View {
 struct ProgressLine: View {
     let value: Double
     var height: CGFloat = 4
+    /// What VoiceOver says has been done with that much of it.
+    var done = "watched"
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
@@ -202,7 +237,7 @@ struct ProgressLine: View {
         }
         .frame(height: height)
         .shadow(color: .black.opacity(0.5), radius: 5)
-        .accessibilityLabel("\(Int(value * 100)) percent watched")
+        .accessibilityLabel("\(Int(value * 100)) percent \(done)")
     }
 }
 
@@ -262,6 +297,28 @@ extension AppModel {
 
 // MARK: - Rows
 
+extension View {
+    /// Has the pages of the titles in a row or grid fetched ahead of time, while they're on the screen.
+    func fetchesPages(of titles: SeenTitles, isRow: Bool = false) -> some View { modifier(PageFetching(titles: titles, isRow: isRow)) }
+}
+
+private struct PageFetching: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(\.isActivePage) private var isActive
+    let titles: SeenTitles
+    let isRow: Bool
+    @State private var isInView = false
+
+    func body(content: Content) -> some View {
+        Group {
+            // The rows of a page are all made at once, and most are further down. A grid only makes what can be seen.
+            if isRow { content.onScrollVisibilityChange(threshold: 0.05) { isInView = $0 } } else { content.onAppear { isInView = true } }
+        }
+        .onChange(of: isActive && isInView) { _, isSeen in titles.seen(by: isSeen ? model.prefetcher : nil) }
+        .onDisappear { isInView = false; titles.seen(by: nil) }
+    }
+}
+
 /// A titled line of cards that scrolls sideways.
 struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: Identifiable, Data.Index == Int {
     @Environment(\.metrics) private var metrics
@@ -273,29 +330,28 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
     var cell: (Data.Element) -> Card
     #if os(macOS)
     @State private var position = ScrollPosition(edge: .leading)
-    @State private var reach = Reach()
+    @State private var reach = RowReach()
+    /// Goes up in every frame while an arrow's glide runs, which makes the row again. Without that, SwiftUI jumps there on every other click and stops one margin too far.
+    @State private var frame = 0
+    @State private var titles = SeenTitles()
 
-    private struct Reach { var offset: CGFloat = 0, view: CGFloat = 0 }
     /// Worked out here, because a lazy row only guesses its length until every card has been on screen.
     private var length: CGFloat { CGFloat(data.count) * (cellWidth + metrics.gap) - metrics.gap + 2 * metrics.margin }
 
     var body: some View {
+        let _ = frame
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 2) {
                 label
                 Spacer(minLength: 20)
-                if reach.view > 0, length > reach.view + 4 {
-                    IconButton("chevron.left", "Back", size: 16, box: 34) { page(-1) }.opacity(reach.offset > 4 ? 1 : 0.3).disabled(reach.offset <= 4)
-                    IconButton("chevron.right", "Forward", size: 16, box: 34) { page(1) }
-                        .opacity(reach.offset + reach.view < length - 4 ? 1 : 0.3).disabled(reach.offset + reach.view >= length - 4)
-                }
+                RowArrows(reach: reach, page: page)
             }
             .buttonStyle(.plain)
             .padding(.horizontal, metrics.margin)
             .frame(height: 34)
 
             ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: metrics.gap) { ForEach(data) { element in CardView(cell(element)).id(element.id) } }
+                LazyHStack(alignment: .top, spacing: metrics.gap) { ForEach(data) { element in CardView(cell(element), in: titles).id(element.id) } }
                     .scrollTargetLayout()
                     .padding(.vertical, 8)
             }
@@ -304,11 +360,17 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
             .scrollIndicators(.never)
             .scrollClipDisabled()
             .scrollPosition($position)
-            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x + $0.contentInsets.leading } action: { _, new in reach.offset = new }
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x + $0.contentInsets.leading } action: { _, new in
+                reach.offset = new
+                if reach.isGliding { frame += 1 }
+            }
+            .onScrollPhaseChange { _, new in reach.isGliding = new == .animating }
             // The scroll view's own idea of its width leaves the margins out.
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { reach.view = $0 }
+            .onChange(of: length, initial: true) { reach.length = length }
             .onAppear { if let start, start != data.first?.id { position.scrollTo(id: start, anchor: .leading) } }
             .onChange(of: start) { _, new in if let new { position.scrollTo(id: new, anchor: .leading) } }
+            .fetchesPages(of: titles, isRow: true)
         }
     }
 
@@ -329,6 +391,38 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
     #endif
 }
 
+#if os(macOS)
+/// How far a row is scrolled. It's an object that only tells its arrows, and only when one of them changes, because the row would make its cards again in every frame.
+@MainActor @Observable
+final class RowReach {
+    @ObservationIgnored var offset: CGFloat = 0 { didSet { update() } }
+    @ObservationIgnored var view: CGFloat = 0 { didSet { update() } }
+    @ObservationIgnored var length: CGFloat = 0 { didSet { update() } }
+    @ObservationIgnored var isGliding = false
+    private(set) var isLong = false
+    private(set) var canGoBack = false
+    private(set) var canGoForward = false
+
+    private func update() {
+        let long = view > 0 && length > view + 4, back = offset > 4, forward = offset + view < length - 4
+        if isLong != long { isLong = long }
+        if canGoBack != back { canGoBack = back }
+        if canGoForward != forward { canGoForward = forward }
+    }
+}
+
+private struct RowArrows: View {
+    let reach: RowReach
+    let page: (CGFloat) -> Void
+    var body: some View {
+        if reach.isLong {
+            IconButton("chevron.left", "Back", size: 16, box: 34) { page(-1) }.opacity(reach.canGoBack ? 1 : 0.3).disabled(!reach.canGoBack)
+            IconButton("chevron.right", "Forward", size: 16, box: 34) { page(1) }.opacity(reach.canGoForward ? 1 : 0.3).disabled(!reach.canGoForward)
+        }
+    }
+}
+#endif
+
 /// Rows one under the other. The Mac makes them as they come into view. A phone would stumble over that while it scrolls, so there
 /// the ones below the first screen are made ahead, one at a time, as soon as the page is still.
 struct RowStack<Line: Identifiable, Content: View>: View {
@@ -341,19 +435,36 @@ struct RowStack<Line: Identifiable, Content: View>: View {
     var body: some View { LazyVStack(alignment: .leading, spacing: metrics.rowSpacing) { ForEach(lines) { row($0) } } }
     #else
     @Environment(\.isSettledPage) private var isSettled
-    @State private var ready = 3
+    /// Those that were on the page before stay when another comes in above them.
+    @State private var made: Set<Line.ID> = []
     var body: some View {
-        VStack(alignment: .leading, spacing: metrics.rowSpacing) { ForEach(lines.prefix(ready)) { row($0) } }
-            .task(id: isSettled ? lines.count : 0) {
-                while isSettled, ready < lines.count {
+        VStack(alignment: .leading, spacing: metrics.rowSpacing) {
+            ForEach(lines.enumerated().filter { $0.offset < 3 || made.contains($0.element.id) }.map(\.element)) { line in
+                row(line).background { GeometryReader { Color.clear.preference(key: RowPlaces.self, value: [line.id: $0.frame(in: .named("page"))]) } }
+            }
+        }
+            .task(id: isSettled ? lines.map(\.id) : []) {
+                guard isSettled else { return }
+                var all = made.union(lines.prefix(3).map(\.id))
+                for line in lines where !all.contains(line.id) {
                     try? await Task.sleep(for: .milliseconds(40))
                     if Task.isCancelled { return }
-                    ready += 1
+                    all.insert(line.id)
+                    made = all
                 }
+                if made != all { made = all }
             }
     }
     #endif
 }
+
+#if os(iOS)
+/// Where each row is in its page.
+private struct RowPlaces: PreferenceKey {
+    static let defaultValue: [AnyHashable: CGRect] = [:]
+    static func reduce(value: inout [AnyHashable: CGRect], nextValue: () -> [AnyHashable: CGRect]) { value.merge(nextValue()) { $1 } }
+}
+#endif
 
 struct RowTitle: View {
     @Environment(\.metrics) private var metrics
@@ -365,16 +476,19 @@ struct RowTitle: View {
 struct PageTitle: View {
     @Environment(\.metrics) private var metrics
     let text: String
-    init(_ text: String) { self.text = text }
-    var body: some View { Text(text).font(.ui(metrics.title, 640)).tracking(-0.6).foregroundStyle(Theme.ink).lineLimit(1).accessibilityAddTraits(.isHeader) }
+    let lines: Int
+    init(_ text: String, lines: Int = 3) { self.text = text; self.lines = lines }
+    var body: some View { Text(text).font(.ui(metrics.title, 640)).tracking(-0.6).foregroundStyle(Theme.ink).lineLimit(lines).accessibilityAddTraits(.isHeader) }
 }
 
 /// The title of one of the app's places, unless the bar already has it.
 struct PlaceTitle: View {
     @Environment(\.barHasTitle) private var barHasTitle
+    @Environment(\.metrics) private var metrics
     let text: String
     init(_ text: String) { self.text = text }
-    var body: some View { if !barHasTitle { PageTitle(text) } }
+    /// Beside its options there's only room for one line.
+    var body: some View { if !barHasTitle { PageTitle(text, lines: metrics.isCompact ? 3 : 1) } }
 }
 
 /// Side by side, or one under the other where there's only a phone's width.
@@ -411,10 +525,12 @@ struct CardGrid: View {
     let cell: (Int) -> Card
     #if os(macOS)
     @Environment(\.metrics) private var metrics
+    @State private var titles = SeenTitles()
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: width), spacing: metrics.gap, alignment: .top)], alignment: .leading, spacing: metrics.gridSpacing) {
-            ForEach(Array(ids.enumerated()), id: \.element) { index, _ in CardView(cell(index)) }
+            ForEach(Array(ids.enumerated()), id: \.element) { index, _ in CardView(cell(index), in: titles) }
         }
+        .fetchesPages(of: titles)
     }
     #else
     var body: some View { CardBlock(ids: ids, minimum: width, cell: cell) }
@@ -430,10 +546,13 @@ struct GridPage<Header: View>: View {
     /// Which card is where. Without it, places stand for themselves.
     var ids: [String]?
     var goTo: GridPlace?
+    /// Told which places are in view, for a list that's fetched as it's looked at.
+    var looked: ((Range<Int>) -> Void)?
     @ViewBuilder var header: Header
     /// The card at a place, or nothing while it's on its way.
     let cell: (Int) -> Card?
     #if os(macOS)
+    @State private var titles = SeenTitles()
     var body: some View {
         ScrollViewReader { reader in
             PageScroll {
@@ -444,19 +563,32 @@ struct GridPage<Header: View>: View {
                             if let ids { ForEach(Array(ids.enumerated()), id: \.element) { index, _ in place(index) } }
                             else { ForEach(0 ..< count, id: \.self) { place($0) } }
                         }
+                        .scrollTargetLayout(isEnabled: looked != nil)
+                        .fetchesPages(of: titles)
                     }
                 }
                 .padding(.horizontal, metrics.margin)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            // The grid goes through all the places it ever made whenever a page comes in, so making one says nothing about whether it's in view.
+            .onPlacesInView { looked?($0) }
             .onChange(of: goTo?.asked) { if let goTo { withAnimation(.easeOut(duration: 0.3)) { reader.scrollTo(goTo.index, anchor: .center) } } }
         }
     }
 
-    @ViewBuilder private func place(_ index: Int) -> some View { if let card = cell(index) { CardView(card) } else { Placeholder(shape: shape) } }
+    @ViewBuilder private func place(_ index: Int) -> some View { if let card = cell(index) { CardView(card, in: titles) } else { Placeholder(shape: shape) } }
     #else
-    var body: some View { CardPage(count: count, ids: ids, minimum: width, shape: shape, goTo: goTo, header: header, cell: cell) }
+    var body: some View { CardPage(count: count, ids: ids, minimum: width, shape: shape, goTo: goTo, looked: looked, header: header, cell: cell) }
     #endif
+}
+
+extension View {
+    /// Says which places can be seen of a lazy list that's the scroll view's target layout and goes by their numbers.
+    func onPlacesInView(_ act: @escaping (Range<Int>) -> Void) -> some View {
+        onScrollTargetVisibilityChange(idType: Int.self, threshold: 0.01) { places in
+            if let first = places.min(), let last = places.max() { act(first ..< last + 1) }
+        }
+    }
 }
 
 /// A place in a grid that should come into view.

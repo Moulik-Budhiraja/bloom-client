@@ -36,6 +36,8 @@ struct Metrics: Equatable {
     var isTall: Bool { height > width * 1.05 && !Platform.isMac }
     /// The height of the bar at the top of a page, with whatever the system shows above it.
     var bar: CGFloat { Theme.barHeight + safe.top }
+    /// Where the first thing on a page starts.
+    var top: CGFloat { bar + (isCompact ? 14 : 34) }
     var margin: CGFloat { isCompact ? 20 : max(scaled(32, 0.036, 88), safe.leading, safe.trailing) }
     var gap: CGFloat { isCompact ? 14 : scaled(16, 0.015, 30) }
     var poster: CGFloat { ((isCompact ? 124 : scaled(148, 0.126, 270)) * cards).rounded() }
@@ -148,6 +150,25 @@ struct PlainPress: ButtonStyle {
     }
 }
 
+/// An icon the way every button shows it.
+struct IconFace: View {
+    let symbol: String
+    var size: CGFloat = 19
+    var box: CGFloat = 40
+    var weight = Font.Weight.medium
+    let isBright: Bool
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: size, weight: weight))
+            .contentTransition(.symbolEffect(.replace.offUp.byLayer, options: .speed(2)))
+            .foregroundStyle(Theme.ink)
+            .opacity(isBright ? 1 : 0.8)
+            .artShadow(0.5)
+            .frame(width: box, height: box)
+    }
+}
+
 struct IconButton: View {
     let symbol: String
     let label: String
@@ -169,23 +190,15 @@ struct IconButton: View {
     }
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: size, weight: weight))
-                .contentTransition(.symbolEffect(.replace.offUp.byLayer, options: .speed(2)))
-                .foregroundStyle(Theme.ink)
-                .opacity(hovering || isOn ? 1 : 0.8)
-                .artShadow(0.5)
-                .frame(width: box, height: box)
-        }
-        .buttonStyle(PlainPress(scale: 0.93))
-        // The checkmark symbol calls itself selected whether it's on or not.
-        .accessibilityRemoveTraits(isOn ? [] : .isSelected)
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.18), value: hovering)
-        .help(label)
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(isOn ? .isSelected : [])
+        Button(action: action) { IconFace(symbol: symbol, size: size, box: box, weight: weight, isBright: hovering || isOn) }
+            .buttonStyle(PlainPress(scale: 0.93))
+            // The checkmark symbol calls itself selected whether it's on or not.
+            .accessibilityRemoveTraits(isOn ? [] : .isSelected)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.18), value: hovering)
+            .help(label)
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }
 
@@ -315,6 +328,7 @@ struct TabLine<Tab: RawRepresentable<String> & CaseIterable & Hashable>: View wh
                     ForEach(Tab.allCases, id: \.self) { item in TextOption(title: item.rawValue, isOn: tab == item, size: metrics.nav) { withAnimation(Motion.arrive) { tab = item } }.id(item) }
                 }
             }
+            .onAppear { reader.scrollTo(tab, anchor: .center) }
             .onChange(of: tab) { _, new in withAnimation(.easeOut(duration: 0.25)) { reader.scrollTo(new, anchor: .center) } }
         }
     }
@@ -349,6 +363,7 @@ struct FadingColumn<Content: View>: View {
 struct FadingLine<Content: View>: View {
     /// For lines that always overflow, such as thousands of tags, so nothing has to measure them.
     var isLong = false
+    var selected: Int? = nil
     @ViewBuilder var content: Content
     @State private var edges = (left: false, right: false)
 
@@ -363,7 +378,16 @@ struct FadingLine<Content: View>: View {
         }
     }
 
-    private var scroller: some View {
+    @ViewBuilder private var scroller: some View {
+        if let selected {
+            ScrollViewReader { reader in
+                line.onAppear { reader.scrollTo(selected, anchor: .center) }
+                    .onChange(of: selected) { _, new in reader.scrollTo(new, anchor: .center) }
+            }
+        } else { line }
+    }
+
+    private var line: some View {
         ScrollView(.horizontal) { content }
             .scrollIndicators(.never)
             .scrollBounceBehavior(.basedOnSize)

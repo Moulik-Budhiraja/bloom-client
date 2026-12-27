@@ -16,6 +16,8 @@ struct MPVSeekCoordinator {
 
         let destination: Destination
         let advanceFromPrecedingKeyframe: Bool
+        /// In seconds since the system started.
+        let submitted: TimeInterval
         var sawSeek = false
     }
 
@@ -85,9 +87,24 @@ struct MPVSeekCoordinator {
         queued = nil
     }
 
-    mutating func didSubmit(_ destination: Destination, advanceFromPrecedingKeyframe: Bool = false) {
+    /// Whether the newest destination can take the place of the command that's under way.
+    ///
+    /// Absolute seeks replace each other in mpv, which still shows a frame of the earlier one when that takes no more than
+    /// a moment. Relative ones would add up, and before mpv has begun with a command its events can't be told apart.
+    var replacesInFlight: Bool {
+        guard let queued, let inFlight else { return false }
+
+        return inFlight.sawSeek && !inFlight.advanceFromPrecedingKeyframe
+            && !inFlight.destination.prefersFollowingKeyframe && !queued.prefersFollowingKeyframe
+    }
+
+    mutating func didSubmit(
+        _ destination: Destination,
+        advanceFromPrecedingKeyframe: Bool = false,
+        at submitted: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
         queued = nil
-        inFlight = NativeCommand(destination: destination, advanceFromPrecedingKeyframe: advanceFromPrecedingKeyframe)
+        inFlight = NativeCommand(destination: destination, advanceFromPrecedingKeyframe: advanceFromPrecedingKeyframe, submitted: submitted)
     }
 
     mutating func didSeek() {

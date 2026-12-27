@@ -19,6 +19,8 @@ struct CardFace: Equatable {
     var isWatched = false
     var isComing = false
     var isRecording = false
+    /// How far along something is that isn't in the library.
+    var mark: CardMark?
     var isCurrent = false
     var isDim = false
     /// Nothing while nothing is being selected.
@@ -41,9 +43,10 @@ struct CardFace: Equatable {
         isWatched = card.isMarkedWatched(model)
         isComing = Downloads.shared.isComing(item.id)
         isRecording = card.isRecording
+        mark = card.mark(model)
         isCurrent = card.isCurrent
         isDim = card.isDim
-        isSelected = model.selection.isEmpty || !card.hasMenu ? nil : card.isSelected(model)
+        isSelected = model.selection.isEmpty || !card.canSelect ? nil : card.isSelected(model)
     }
 }
 
@@ -177,7 +180,7 @@ final class CardCell: UICollectionViewCell {
         picture.backgroundColor = UIColor(white: 0.13, alpha: 1).cgColor
         accessibilityLabel = [face.title, face.overview ?? face.second].filter { !$0.isEmpty }.joined(separator: ", ")
         accessibilityHint = face.plays ? "Plays" : "Opens"
-        accessibilityValue = face.isWatched ? "Watched" : face.progress.map { "\(Int($0 * 100)) percent watched" }
+        accessibilityValue = face.mark != nil ? face.mark?.label : face.isWatched ? "Watched" : face.progress.map { "\(Int($0 * 100)) percent watched" }
         accessibilityTraits = face.isSelected == true || face.isCurrent ? [.button, .selected] : .button
         if before?.url != face.url || before == nil || shown == nil { load(face) }
         setNeedsLayout()
@@ -223,7 +226,7 @@ final class CardCell: UICollectionViewCell {
     }
 
     private func show(badge face: CardFace) {
-        let image = face.isRecording ? Self.recordingImage : face.isWatched ? Self.watchedImage : nil
+        let image = face.mark.map(Self.image) ?? (face.isRecording ? Self.recordingImage : face.isWatched ? Self.watchedImage : nil)
         if image != nil, badge == nil { badge = add(UIImageView()) }
         badge?.image = image
         badge?.isHidden = image == nil
@@ -462,6 +465,30 @@ final class CardCell: UICollectionViewCell {
         UIColor.ink.setFill()
         UIBezierPath(ovalIn: box).fill()
         symbol("checkmark", 12, .bold, .darkInk, in: box)
+    }
+
+    private static var marks: [CardMark: UIImage] = [:]
+
+    /// Each of these is drawn once. A ring is another picture for every fiftieth it fills.
+    private static func image(_ mark: CardMark) -> UIImage {
+        if let known = marks[mark] { return known }
+        let image = drawn(CardMark.size) { box in
+            UIColor(CardMark.back).setFill()
+            UIBezierPath(ovalIn: box).fill()
+            if let name = mark.symbol { return symbol(name, 13, .bold, .ink, in: box) }
+            guard case let .downloading(part) = mark else { return }
+            func arc(_ part: Double, _ color: UIColor) {
+                let path = UIBezierPath(arcCenter: CGPoint(x: box.midX, y: box.midY), radius: CardMark.ring / 2, startAngle: -.pi / 2, endAngle: (2 * part - 0.5) * .pi, clockwise: true)
+                path.lineWidth = CardMark.line
+                path.lineCapStyle = .round
+                color.setStroke()
+                path.stroke()
+            }
+            arc(1, .ink.withAlphaComponent(0.28))
+            arc(max(0.04, Double(part) / 50), .ink)
+        }
+        marks[mark] = image
+        return image
     }
 
     private static let recordingImage = drawn(12) { box in UIColor(Theme.recording).setFill(); UIBezierPath(ovalIn: box).fill() }

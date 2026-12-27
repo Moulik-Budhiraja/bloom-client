@@ -1,3 +1,4 @@
+import CryptoKit
 import PDFKit
 import SwiftUI
 import WebKit
@@ -12,54 +13,141 @@ struct PhotoShow: Equatable {
     }
 }
 
-/// Pinch to zoom and drag to look around. At its own size a drag sideways turns to the next one, on a touch screen.
+/// Zooms and moves around in a picture. At its own size a drag sideways turns to the next one, on a touch screen.
 private struct Zoomable: ViewModifier {
     let page: String
     var doubleTap = true
     let turn: (Int) -> Void
     var tap: (() -> Void)?
     var dismiss: (() -> Void)?
-    @State private var zoom: CGFloat = 1
-    @State private var baseZoom: CGFloat = 1
-    @State private var offset = CGSize.zero
-    @State private var baseOffset = CGSize.zero
-    @State private var size = CGSize.zero
+    @State private var zoom = Zoom()
+    #if os(iOS)
+    @Environment(\.coverHold) private var hold
+    #endif
 
     func body(content: Content) -> some View {
         content
-            .scaleEffect(zoom).offset(offset)
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
-            .contentShape(Rectangle())
-            .gesture(MagnifyGesture().onChanged { zoom = min(8, max(1, baseZoom * $0.magnification)); offset = held(offset) }.onEnded { _ in baseZoom = zoom; baseOffset = offset; if zoom == 1 { reset() } })
-            .simultaneousGesture(DragGesture().onChanged {
-                if zoom > 1 { offset = held(CGSize(width: baseOffset.width + $0.translation.width, height: baseOffset.height + $0.translation.height)) }
-            }.onEnded { drag in
-                baseOffset = offset
-                #if os(iOS)
-                guard zoom == 1 else { return }
-                let (x, y) = (drag.translation.width, drag.translation.height)
-                if abs(x) > abs(y) { if abs(x) > 50 { turn(x < 0 ? 1 : -1) } } else if y > 90 { dismiss?() }
-                #endif
-            })
-            .modifier(Taps(double: doubleTap ? { withAnimation(.easeOut(duration: 0.25)) { if zoom > 1 { reset() } else { zoom = 2.5; baseZoom = 2.5 } } } : nil, single: tap))
-            .onChange(of: page) { reset() }
+            .scaleEffect(zoom.scale).offset(zoom.offset)
+            .modifier(ZoomGestures(zoom: $zoom, doubleTap: doubleTap, dragged: Platform.isMac ? nil : dragged, tap: tap))
+            .onChange(of: page) { zoom = Zoom() }
+            #if os(iOS)
+            .onChange(of: zoom.scale > 1) { _, isZoomed in hold?.isOn = isZoomed }
+            #endif
     }
 
-    /// Keeps the picture from being dragged off the screen.
-    private func held(_ offset: CGSize) -> CGSize {
-        let (x, y) = (size.width * (zoom - 1) / 2, size.height * (zoom - 1) / 2)
-        return CGSize(width: min(x, max(-x, offset.width)), height: min(y, max(-y, offset.height)))
+    private func dragged(_ way: CGSize, _ thrown: CGSize?) {
+        guard thrown != nil else { return }
+        if abs(way.width) > abs(way.height) { if abs(way.width) > 50 { turn(way.width < 0 ? 1 : -1) } } else if way.height > 90 { dismiss?() }
     }
-    private func reset() { zoom = 1; baseZoom = 1; offset = .zero; baseOffset = .zero }
+}
 
-    private struct Taps: ViewModifier {
-        let double: (() -> Void)?, single: (() -> Void)?
-        func body(content: Content) -> some View {
-            switch (double, single) {
-            case let (double?, single?): content.onTapGesture(count: 2, perform: double).onTapGesture(perform: single)
-            case let (double?, nil): content.onTapGesture(count: 2, perform: double)
-            case let (nil, single?): content.onTapGesture(perform: single)
-            default: content
+/// The photo that's looked at and the ones next to it. Only these stay in memory, and what's on its way for any other stops.
+@MainActor @Observable
+final class NearPhotos {
+    /// A photo at one width.
+    struct Copy: Hashable { let id: String, width: Int, url: URL }
+
+    /// The sharpest there is of each so far, and the width it stands for.
+    private(set) var here: [String: (image: CGImage, width: Int, url: URL)] = [:]
+    @ObservationIgnored private var coming: [Copy: Task<Void, Never>] = [:]
+    @ObservationIgnored private var latest = (id: "", since: ContinuousClock.now)
+    private let fetch: @Sendable (URL) async -> CGImage?
+
+    /// Unlike a picture that waits in the loader's line, one that's fetched like this stops as soon as nobody needs it.
+    init(fetch: @escaping @Sendable (URL) async -> CGImage? = { url in
+        guard let data = await ImageLoader.shared.data(url), !Task.isCancelled else { return nil }
+        return ImageLoader.decode(data, maxPixels: ImageLoader.screen)
+    }) { self.fetch = fetch }
+
+    /// Brings a photo, one copy after the other, and then the ones next to it. What doesn't come is asked for again for as long as someone looks.
+    /// - Parameters:
+    ///   - first: a small copy to look at meanwhile.
+    ///   - next: the ones next to it. They stay when they're here already, also when they aren't to be fetched.
+    func look(at copies: [Copy], first: Copy, next: [Copy], fetchesNext: @autoclosure () -> Bool = true) async {
+        let id = first.id, near = Set([id] + next.map(\.id))
+        if !here.keys.allSatisfy(near.contains) { here = here.filter { near.contains($0.key) } }
+        // Until the photo itself is in, everything else would only hold it up.
+        let wanted = Set([first] + copies + (has(copies[0]) ? next : []))
+        for (copy, task) in coming where !wanted.contains(copy) { stop(copy, task) }
+        if id != latest.id {
+            let isFlicking = latest.since.duration(to: .now) < .milliseconds(250) && !latest.id.isEmpty
+            latest = (id, .now)
+            // The server would make a picture of every photo that's only flicked past.
+            if isFlicking, !has(copies[0]) { try? await Task.sleep(for: .milliseconds(150)) }
+        }
+        var pause = 2.0
+        while !Task.isCancelled {
+            if here[id] == nil { start(first) }
+            var isIn = true
+            for copy in copies where isIn && !Task.isCancelled { isIn = await bring(copy) }
+            for copy in next where !Task.isCancelled && fetchesNext() { await bring(copy) }
+            if isIn { return }
+            try? await Task.sleep(for: .seconds(pause))
+            pause = min(60, pause * 2)
+        }
+    }
+
+    /// The place a slideshow goes on to: the next photo, once it's in and this one was there for a while. After the last one it starts over.
+    /// One that doesn't come is passed over. It's tried again first the next time, so after an outage it goes on where it was.
+    func next(after place: Int, of count: Int, stay: Duration = .seconds(5), copy: (Int) -> Copy) async -> Int? {
+        let end = ContinuousClock.now + stay
+        var reach = 1
+        await bring(copy(place))
+        while !Task.isCancelled {
+            var next: Int?
+            for place in (1 ... reach).map({ (place + $0) % count }) where next == nil && !Task.isCancelled { if await bring(copy(place)) { next = place } }
+            if let next { try? await Task.sleep(until: end, clock: .continuous); return Task.isCancelled ? nil : next }
+            try? await Task.sleep(for: stay)
+            reach = min(reach + 1, 20, max(1, count - 1))
+        }
+        return nil
+    }
+
+    /// Keeps what a card has shown of a photo already.
+    func keep(_ image: CGImage, as copy: Copy) { if here[copy.id] == nil { here[copy.id] = (image, copy.width, copy.url) } }
+
+    func stop() { for (copy, task) in coming { stop(copy, task) } }
+
+    private func stop(_ copy: Copy, _ task: Task<Void, Never>) {
+        task.cancel()
+        coming[copy] = nil
+    }
+
+    private func has(_ copy: Copy) -> Bool { here[copy.id].map { $0.width >= copy.width } ?? false }
+
+    /// - Returns: Whether the photo is here now, at least as sharp as this copy.
+    @discardableResult private func bring(_ copy: Copy) async -> Bool {
+        if !has(copy) { await start(copy).value }
+        return has(copy)
+    }
+
+    @discardableResult private func start(_ copy: Copy) -> Task<Void, Never> {
+        if let task = coming[copy] { return task }
+        let task = Task {
+            let asked = ContinuousClock.now, image = await fetch(copy.url)
+            guard !Task.isCancelled else { return }
+            coming[copy] = nil
+            guard let image else { return }
+            // One that isn't as wide as it should be is the original, or fills the biggest screen from top to bottom. There's nothing sharper.
+            let width = abs(image.width - copy.width) > 2 ? Int.max : copy.width
+            guard width > here[copy.id]?.width ?? 0 else { return }
+            Stopwatch.note("photo, \(image.width) wide")
+            withAnimation(asked.duration(to: .now) < Picture.instant ? nil : Motion.arrive) { here[copy.id] = (image, width, copy.url) }
+            for (other, task) in coming where other.id == copy.id && other.width <= width { stop(other, task) }
+        }
+        coming[copy] = task
+        return task
+    }
+}
+
+/// A photo that gets sharper in its place. The better copy fades in over the one before.
+private struct SharpeningPhoto: View {
+    let photo: (image: CGImage, width: Int)?
+    var body: some View {
+        ZStack {
+            if let photo {
+                Image(decorative: photo.image, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+                    .id(photo.width).transition(.held(Motion.seconds)).zIndex(Double(photo.width))
             }
         }
     }
@@ -68,7 +156,10 @@ private struct Zoomable: ViewModifier {
 struct PhotoViewer: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
+    @Environment(\.displayScale) private var scale
     let show: PhotoShow
+    @State private var photos = NearPhotos()
+    @State private var isZoomed = false
     @State private var controlsVisible = true
     @State private var isPlaying = false
     @State private var hideTask: Task<Void, Never>?
@@ -79,10 +170,23 @@ struct PhotoViewer: View {
         ZStack {
             Color.black
             if let client = model.client {
-                Picture(url: client.imageURL(item.id, .primary, tag: item.imageTags?["Primary"], width: 3840, fill: false), contentMode: .fit)
+                let copies = [fitting(item, client)] + (isZoomed ? [copy(item, 3840, client)] : [])
+                SharpeningPhoto(photo: photos.here[item.id].map { ($0.image, $0.width) } ?? glance(item, client).map { ($0.image, $0.copy.width) })
                     .id(item.id).transition(.opacity)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onGeometryChange(for: Bool.self) { $0.frame(in: .global).width > $0.size.width * 1.01 } action: { isZoomed = $0 }
                     .modifier(Zoomable(page: item.id, turn: step, tap: toggle, dismiss: close))
+                    .task(id: copies) {
+                        if let glance = glance(item, client) { photos.keep(glance.image, as: glance.copy) }
+                        let ahead = isPlaying ? (show.index + 1) % show.items.count : show.index + 1
+                        let next = [ahead, show.index - 1].filter(show.items.indices.contains).map { fitting(show.items[$0], client) }
+                        // On a mobile connection they'd cost data for nothing, and a video in the small window needs the connection for itself.
+                        await photos.look(at: copies, first: copy(item, Artwork.pixels(metrics.poster), client), next: next, fetchesNext: !model.prefetcher.isMetered && !model.playback.isVideo)
+                    }
+                    .task(id: isPlaying ? copies[0] : nil) {
+                        guard isPlaying, let next = await photos.next(after: show.index, of: show.items.count, copy: { fitting(show.items[$0], client) }) else { return }
+                        withAnimation(.easeOut(duration: next > 0 ? 0.3 : 0.4)) { model.photo?.index = next }
+                    }
             }
             VStack {
                 HStack(spacing: 8) {
@@ -116,15 +220,35 @@ struct PhotoViewer: View {
         }
         .onContinuousHover { if case .active = $0 { wake() } }
         .onAppear { wake() }
+        .onDisappear {
+            photos.stop()
+            // So that it's sharp at once when it's opened again.
+            if let last = photos.here[item.id] { ImageLoader.keep(last.image, last.url) }
+        }
         #if os(iOS)
         .statusBarHidden(!controlsVisible)
         #endif
-        .task(id: "\(isPlaying)\(show.index)") {
-            guard isPlaying else { return }
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled else { return }
-            show.index < show.items.count - 1 ? step(1) : withAnimation(.easeOut(duration: 0.4)) { model.photo?.index = 0 }
+    }
+
+    private func copy(_ item: Item, _ width: Int, _ client: JellyfinClient) -> NearPhotos.Copy {
+        .init(id: item.id, width: width, url: client.imageURL(item.id, .primary, tag: item.imageTags?["Primary"], width: width, fill: false))
+    }
+
+    /// What's in memory of it, from the last time or from a card.
+    private func glance(_ item: Item, _ client: JellyfinClient) -> (image: CGImage, copy: NearPhotos.Copy)? {
+        for width in [3840, 2560, 1920, 1280, 900, 600, 400, 240] {
+            let copy = copy(item, width, client)
+            if let image = ImageLoader.cached(copy.url) { return (image, copy) }
         }
+        return nil
+    }
+
+    /// The copy with as many pixels as the photo covers on this screen.
+    private func fitting(_ item: Item, _ client: JellyfinClient) -> NearPhotos.Copy {
+        // The server turns a photo the way the camera was held, but gives the shape it had before. So what's here of it counts first.
+        let image = photos.here[item.id]?.image ?? glance(item, client)?.image
+        let shape = image.map { CGFloat($0.width) / CGFloat($0.height) } ?? CGFloat(item.primaryImageAspectRatio ?? 0)
+        return copy(item, Artwork.pixels(shape > 0 ? min(metrics.width, metrics.height * shape) : metrics.width, scale: scale), client)
     }
 
     private var details: String? {
@@ -203,11 +327,13 @@ struct BookReader: View {
         guard let client = model.client else { return }
         do {
             let opened = try await BookFile.open(item, client: client)
+            // It can take a while, and the place belongs to whichever book is open by now.
+            guard !Task.isCancelled, model.book?.id == item.id else { return }
             let length = switch opened { case let .pdf(document): document.pageCount; case let .pages(files): files.count; case let .chapters(files, _): files.count }
             model.bookLength = length
             model.bookPlace = min(max(0, length - 1), AppModel.savedPlace(item))
             withAnimation(Motion.arrive) { book = opened }
-        } catch { failure = error is JellyfinError ? error.localizedDescription : "This book can't be opened." }
+        } catch { if !Task.isCancelled { failure = error is JellyfinError ? error.localizedDescription : "This book can't be opened." } }
     }
 }
 
@@ -219,30 +345,78 @@ enum BookFile {
     struct Unreadable: Error {}
 
     @MainActor static func open(_ item: Item, client: JellyfinClient) async throws -> BookFile {
-        let file: URL
-        if let local = Downloads.shared.file(for: item.id) { file = local } else {
-            var request = client.request("GET", "/Items/\(item.id)/Download")
-            request.timeoutInterval = 120
-            let (temporary, response) = try await URLSession.shared.download(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard status == 200 else { throw JellyfinError.server(status, status == 403 ? "Your account isn't allowed to download books." : "") }
-            let full = item.path == nil ? try await client.item(item.id) : item
-            let ext = ((full.path ?? "") as NSString).pathExtension.lowercased()
-            file = FileManager.default.temporaryDirectory.appending(path: "bloom-\(item.id).\(ext.isEmpty ? "epub" : ext)")
-            try? FileManager.default.removeItem(at: file)
-            try FileManager.default.moveItem(at: temporary, to: file)
+        if let local = Downloads.shared.file(for: item.id) { return try await read(local) }
+        let kept = KeptBooks(token: client.token), refusals = [401, 403, 404]
+        var request = client.request("GET", "/Items/\(item.id)/Download"), answer: (file: URL, response: URLResponse)?
+        var status: Int { (answer?.response as? HTTPURLResponse)?.statusCode ?? 0 }
+        if let file = kept.file(item.id) {
+            // One byte is enough to hear which file the server has now. When it can't be asked, the one from last time is still there to read.
+            request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            request.timeoutInterval = 5
+            answer = try? await URLSession.shared.download(for: request)
+            try Task.checkCancellation()
+            let isSame = status == 206 && KeptBooks.mark(answer?.response) == KeptBooks.mark(file)
+            if status != 200, let byte = answer?.file { try? FileManager.default.removeItem(at: byte) }
+            if isSame || status == 0 || status >= 500, let book = try? await read(file) { return book }
+            request.setValue(nil, forHTTPHeaderField: "Range")
         }
+        // A server that doesn't know about single bytes has sent all of them.
+        if status != 200, !refusals.contains(status) {
+            request.timeoutInterval = 120
+            do { answer = try await URLSession.shared.download(for: request) } catch {
+                // There's a new one, but the connection doesn't bring all of it. The one from last time is better than none.
+                guard !Task.isCancelled, let file = kept.file(item.id), let book = try? await read(file) else { throw error }
+                return book
+            }
+        }
+        guard let answer, status == 200 else {
+            if refusals.contains(status) { kept.remove(item.id) }
+            // It said that there's a new one and then couldn't send it.
+            if status >= 500, let file = kept.file(item.id), let book = try? await read(file) { return book }
+            throw JellyfinError.server(status, status == 403 ? "Your account isn't allowed to download books." : "")
+        }
+        let full = item.path == nil ? try await client.item(item.id) : item
+        let ext = ((full.path ?? "") as NSString).pathExtension.lowercased()
+        let file = try kept.keep(answer.file, item.id, KeptBooks.mark(answer.response), ext.isEmpty ? "epub" : ext)
+        do {
+            let book = try await read(file)
+            kept.remove(item.id, except: file)
+            return book
+        } catch {
+            // One that was only closed again is still good.
+            if !Task.isCancelled { try? FileManager.default.removeItem(at: file) }
+            throw error
+        }
+    }
+
+    @MainActor private static func read(_ file: URL) async throws -> BookFile {
         if file.pathExtension.lowercased() == "pdf" {
             guard let document = PDFDocument(url: file) else { throw Unreadable() }
             return .pdf(document)
         }
-        return try await Task.detached { try unpack(file, id: item.id) }.value
+        // Always anew, so half of one never passes for all of it. The ones from before go, but none that's still being unpacked.
+        let folder = KeptBooks.unpacked.appending(path: UUID().uuidString)
+        let old = ((try? FileManager.default.contentsOfDirectory(at: KeptBooks.unpacked, includingPropertiesForKeys: nil)) ?? []).filter { !unpacking.contains($0.lastPathComponent) }
+        unpacking.insert(folder.lastPathComponent)
+        defer { unpacking.remove(folder.lastPathComponent) }
+        do {
+            let book = try await Task.detached {
+                for folder in old { try? FileManager.default.removeItem(at: folder) }
+                return try unpack(file, into: folder)
+            }.value
+            try Task.checkCancellation()
+            return book
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
     }
 
+    /// The folders that are being filled at the moment. There can be two, because closing a book doesn't end its unpacking.
+    @MainActor private static var unpacking = Set<String>()
+
     /// Reads zip and rar, and refuses entries that point outside the folder.
-    private nonisolated static func unpack(_ file: URL, id: String) throws -> BookFile {
-        let folder = FileManager.default.temporaryDirectory.appending(path: "bloom-book-\(id)")
-        try? FileManager.default.removeItem(at: folder)
+    private nonisolated static func unpack(_ file: URL, into folder: URL) throws -> BookFile {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         #if os(macOS)
         let tar = Process()
@@ -272,6 +446,57 @@ enum BookFile {
         }
         return tags.filter { $0.name == "itemref" }.compactMap { $0.attributes["idref"] }.compactMap { files[$0] }.map { base.appending(path: $0) }
             .filter { $0.standardizedFileURL.path.hasPrefix(folder.standardizedFileURL.path + "/") && FileManager.default.fileExists(atPath: $0.path) }
+    }
+}
+
+/// Books that were opened before, as the server sent them. The system empties this folder when they haven't been read for long or it needs the space.
+/// Every sign-in has its own: two servers can use the same ID, and what one person may read another may not.
+@MainActor struct KeptBooks {
+    // On a Mac all apps share the temporary folder. Another copy of Bloom mustn't take away the book that's open in this one.
+    static var root = FileManager.default.temporaryDirectory.appending(path: (Bundle.main.bundleIdentifier ?? "bloom") + ".books")
+    static var unpacked: URL { root.appending(path: "open") }
+    let folder: URL
+
+    init(token: String?) {
+        folder = Self.root.appending(path: SHA256.hash(data: Data((token ?? "").utf8)).map { String(format: "%02x", $0) }.joined())
+    }
+
+    /// For when someone signs out.
+    func forget() {
+        try? FileManager.default.removeItem(at: folder)
+        try? FileManager.default.removeItem(at: Self.unpacked)
+    }
+
+    private func files(_ id: String) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).filter { $0.lastPathComponent.hasPrefix(id + " ") }
+    }
+
+    /// The newest one. There can be two when a changed book was closed before it was unpacked.
+    func file(_ id: String) -> URL? {
+        func date(_ file: URL) -> Date { (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast }
+        return files(id).max { date($0) < date($1) }
+    }
+
+    /// Takes a finished download. Its name says which file on the server it was.
+    func keep(_ download: URL, _ id: String, _ mark: String?, _ ext: String) throws -> URL {
+        let file = folder.appending(path: "\(id) \(mark ?? "unknown").\(ext)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: file)
+        try FileManager.default.moveItem(at: download, to: file)
+        return file
+    }
+
+    func remove(_ id: String, except newest: URL? = nil) {
+        for file in files(id) where file.lastPathComponent != newest?.lastPathComponent { try? FileManager.default.removeItem(at: file) }
+    }
+
+    static func mark(_ file: URL) -> String { file.deletingPathExtension().lastPathComponent.split(separator: " ").last.map(String.init) ?? "" }
+
+    /// The size and the date of the file on the server. Another file in its place has another of them, even an older one.
+    static func mark(_ response: URLResponse?) -> String? {
+        guard let response = response as? HTTPURLResponse, let date = response.value(forHTTPHeaderField: "Last-Modified") else { return nil }
+        let size = response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.map(String.init) ?? "\(response.expectedContentLength)"
+        return size + "-" + date.filter { $0.isLetter || $0.isNumber }
     }
 }
 

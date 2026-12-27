@@ -27,10 +27,3 @@ export function remove(key) {
 export function forgetPages() {
   for (const key of Object.keys(localStorage)) if (key.startsWith('page ')) localStorage.removeItem(key)
 }
-
-const usual = { subtitles: 'default', subtitleLanguage: '', audioLanguage: '', subtitleSize: 1, posters: 1, next: true, intros: 'ask', bitrate: 0 }
-export const prefs = Object.assign({}, usual, read('prefs'))
-export function setPref(key, value) {
-  prefs[key] = value
-  write('prefs', prefs)
-}

@@ -14,6 +14,22 @@ enum Artwork {
         }
     }
 
+    // MARK: Titles that aren't on the server
+
+    /// TMDB has every picture in a few sizes, and these are the ones that are close to what's asked for.
+    private static func listed(_ path: String?, _ size: String) -> URL? { path.flatMap { $0.isEmpty ? nil : URL(string: "https://image.tmdb.org/t/p/\(size)\($0)") } }
+
+    private static func listedCover(_ listing: Listing, _ width: Int) -> URL? {
+        listed(listing.poster, width <= 200 ? "w185" : width <= 400 ? "w342" : width <= 600 ? "w500" : "w780")
+    }
+
+    private static func listedBackdrop(_ listing: Listing, _ width: Int) -> URL? {
+        // The original can be ten megabytes, which only a big window makes anything of.
+        listed(listing.backdrop, width <= 780 ? "w780" : width <= 1280 ? "w1280" : Platform.isMac && width > 1920 ? "original" : "w1920_and_h1080_bestv2")
+    }
+
+    // MARK: Titles that are
+
     private static func primary(_ item: Item, _ client: JellyfinClient, _ width: Int) -> URL? {
         if let tag = item.imageTags?["Primary"] { return client.imageURL(item.id, .primary, tag: tag, width: width, fill: false) }
         if let id = item.parentPrimaryImageItemId, let tag = item.parentPrimaryImageTag { return client.imageURL(id, .primary, tag: tag, width: width, fill: false) }
@@ -21,6 +37,7 @@ enum Artwork {
     }
 
     static func poster(_ item: Item, client: JellyfinClient, width: Int) -> URL? {
+        if let listing = item.listing { return listedCover(listing, width) }
         if item.type == "Episode", let series = item.seriesId, let tag = item.seriesPrimaryImageTag {
             return client.imageURL(series, .primary, tag: tag, width: width, fill: false)
         }
@@ -37,12 +54,13 @@ enum Artwork {
 
     /// Whether the server has nothing at all for a title that could be looked up. One that only lacks some kinds of picture is left as it is.
     private static func hasNoPicture(_ item: Item) -> Bool {
-        ["Movie", "Series", "Season", "Episode", "BoxSet"].contains(item.type ?? "") && item.extraType == nil && (item.imageTags ?? [:]).isEmpty && (item.backdropImageTags ?? []).isEmpty
+        !item.isListed && ["Movie", "Series", "Season", "Episode", "BoxSet"].contains(item.type ?? "") && item.extraType == nil && (item.imageTags ?? [:]).isEmpty && (item.backdropImageTags ?? []).isEmpty
             && item.seriesPrimaryImageTag == nil && item.parentPrimaryImageTag == nil && (item.parentBackdropImageTags ?? []).isEmpty && item.parentThumbImageTag == nil
     }
 
     /// A 16:9 picture: the episode's still, or a film's backdrop.
     static func wide(_ item: Item, client: JellyfinClient, width: Int) -> URL? {
+        if let listing = item.listing { return listedBackdrop(listing, width) ?? listedCover(listing, width) }
         let own = ["Episode", "Video", "MusicVideo", "Photo", "Recording", "Trailer", "Program", "LiveTvProgram", "CollectionFolder", "UserView", "Folder", "PhotoAlbum"].contains(item.type ?? "") || item.extraType != nil
         if own, let url = primary(item, client, width) { return url }
         return backdrop(item, client: client, width: width)
@@ -58,6 +76,7 @@ enum Artwork {
     }
 
     static func backdrop(_ item: Item, client: JellyfinClient, width: Int) -> URL? {
+        if let listing = item.listing { return listedBackdrop(listing, width) }
         if let tag = item.backdropImageTags?.first { return client.imageURL(item.id, .backdrop, tag: tag, width: width, index: 0, fill: false) }
         if let id = item.parentBackdropItemId, let tag = item.parentBackdropImageTags?.first {
             return client.imageURL(id, .backdrop, tag: tag, width: width, index: 0, fill: false)
@@ -67,7 +86,8 @@ enum Artwork {
 
     /// Whether an upright cover is all there is, which would be blown up past recognition behind a whole window.
     static func hasOnlyCover(_ item: Item, client: JellyfinClient) -> Bool {
-        shape(item) == .poster && item.imageTags?["Primary"] != nil && item.imageTags?["Thumb"] == nil && item.parentThumbImageTag == nil && backdrop(item, client: client, width: 400) == nil
+        if let listing = item.listing { return listing.backdrop == nil && listing.poster != nil }
+        return shape(item) == .poster && item.imageTags?["Primary"] != nil && item.imageTags?["Thumb"] == nil && item.parentThumbImageTag == nil && backdrop(item, client: client, width: 400) == nil
     }
 
     /// Whether there's nothing at all to show behind a title.
@@ -98,6 +118,14 @@ enum Artwork {
     static func person(_ person: Person, client: JellyfinClient, width: Int) -> URL? {
         guard let id = person.id, let tag = person.primaryImageTag else { return nil }
         return client.imageURL(id, .primary, tag: tag, width: width, fill: false)
+    }
+
+    /// The same picture in the best size the server has.
+    static func best(_ url: URL) -> URL {
+        if url.host() == "image.tmdb.org" { return url.deletingLastPathComponent().deletingLastPathComponent().appending(path: "original/" + url.lastPathComponent) }
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false), let query = parts.percentEncodedQueryItems else { return url }
+        parts.percentEncodedQueryItems = query.filter { !["maxWidth", "maxHeight", "fillWidth", "fillHeight"].contains($0.name) }
+        return parts.url ?? url
     }
 
     /// Rounds up to a few sizes, so the same picture isn't fetched again for every window width.

@@ -3,7 +3,7 @@ import Network
 import SwiftUI
 
 enum Route: Hashable {
-    case home, search, favorites, downloads, settings
+    case home, search, favorites, downloads, requests, settings
     case library(Item)
     case detail(Item)
     case collection(Item)
@@ -32,8 +32,6 @@ struct ItemAction: Identifiable {
     var id: String { title }
 }
 
-enum BarMenu: Equatable { case account, devices, together }
-
 /// A question or a message, shown as a line at the foot of the window.
 struct Notice: Identifiable {
     struct Answer: Identifiable { var title: String; var run: @MainActor () -> Void; var id: String { title } }
@@ -43,6 +41,8 @@ struct Notice: Identifiable {
     /// Asks for a line of text when set.
     var placeholder: String?
     var isSecret = false
+    /// Takes what was typed as it is, also spaces and nothing at all. An account doesn't have to have a password.
+    var isExact = false
     var submit: (@MainActor (String) -> Void)?
 }
 
@@ -53,6 +53,7 @@ final class AppModel {
     let playback: PlaybackManager
     let devices: Devices
     let remembered: Remembered
+    let requests: Requests
 
     var libraries: [Item] = []
     private(set) var stack: [Page] = [Page(route: .home)]
@@ -73,8 +74,17 @@ final class AppModel {
     private(set) var userData: [String: UserData] = [:]
     /// What was just taken out of a row on the home page, until the server's list goes without it.
     private(set) var withdrawn: Set<Withdrawal> = []
+    /// How many titles are being taken out or put back right now. The rows glide to their new places then, and the page doesn't hold on to what's in view.
+    @ObservationIgnored private(set) var glides = 0
+    /// Goes up when songs were played here, which only matters to pages that go by that. What came in shortly before may not have counted them yet.
+    private(set) var plays = 0 { didSet { PageStore.shared.expire() } }
+    @ObservationIgnored private var playsTask: Task<Void, Never>?
+    /// The songs that were played here, with their albums and folders, and whether each was a favorite when the server last spoke of it.
+    @ObservationIgnored private var counted: [String: Bool] = [:]
     /// Goes up when the server's library or someone's progress changes, so open pages reload.
     private(set) var revision = 0 { didSet { PageStore.shared.expire() } }
+    /// The first reload that can account for the latest change to titles, even on pages we haven't fetched.
+    @ObservationIgnored private(set) var titleRevision = 0
     private(set) var isOffline = false {
         // Pages show their last copy, which looks as if nothing's wrong. Without one they say so themselves.
         didSet { if isOffline, !oldValue, !libraries.isEmpty { show("Can't reach \(accounts.current?.serverName ?? "the server").") } }
@@ -84,7 +94,6 @@ final class AppModel {
     /// The library that's about to be shown with its newest first.
     var newestFirst: String?
 
-    var barMenu: BarMenu?
     var notice: Notice?
     /// Set while someone picks how big a download may be.
     var sizes: SizeChoice?
@@ -95,6 +104,8 @@ final class AppModel {
     /// Whether anything of the window's own is in the corner of the bar.
     var isFullScreen = !Platform.isMac
     var photo: PhotoShow?
+    /// A picture that was clicked on its page, for as long as it's away from there.
+    var enlarged: Enlarged?
     var book: Item?
     /// The page or chapter that's open in the reader, and how many there are.
     var bookPlace = 0
@@ -105,6 +116,12 @@ final class AppModel {
     static func savedPlace(_ item: Item) -> Int { UserDefaults.standard.integer(forKey: "book/" + item.id) }
     /// A trailer that lives on the web.
     var trailer: URL?
+    #if os(macOS)
+    /// What's open on the page in front, the last one opened at the end.
+    @ObservationIgnored var unfolded: [Unfolded] = []
+    /// Something on the page in front, whose scroll view the keys move.
+    @ObservationIgnored weak var scrolled: NSView?
+    #endif
     @ObservationIgnored let themes = Themes()
     @ObservationIgnored private(set) lazy var prefetcher = Prefetcher(self)
     /// Items chosen with ⌘-click.
@@ -114,23 +131,27 @@ final class AppModel {
     @ObservationIgnored private var networkTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingTitleChange: UUID?
     @ObservationIgnored private var openAccount: String?
     /// The account whose home page was read while the app started.
     @ObservationIgnored private var startedWith: String?
     /// Where to go once someone is signed in.
     @ObservationIgnored private var landing: Route?
-    @ObservationIgnored private let network = NWPathMonitor()
+    @ObservationIgnored let network = NWPathMonitor()
 
     init(defaults: UserDefaults = .standard) {
         Stopwatch.launch("app starts")
         preferences = Preferences(defaults: defaults)
         accounts = Accounts(defaults: defaults)
+        preferences.use(nil, account: accounts.current?.id)
         playback = PlaybackManager(preferences: preferences)
         devices = Devices()
         remembered = Remembered(defaults: defaults)
+        requests = Requests(defaults: defaults)
         playback.onStart = { [weak self] in self?.started($0) }
-        playback.onLibraryChange = { [weak self] in self?.libraryChanged() }
+        playback.onLibraryChange = { [weak self] in self?.stopped($0) }
         devices.model = self
+        requests.model = self
         ImageLoader.screen = Platform.longestSide
         network.pathUpdateHandler = { [weak self] path in
             let isMetered = path.isExpensive || path.isConstrained
@@ -147,43 +168,90 @@ final class AppModel {
                 startedWith = account
             }
         }
+        ConvertingOutside.shared.reconnect = { [weak self] in await self?.goOnWithDownloads() }
+        ConvertingOutside.shared.film = { [weak self] in (self?.playback.isVideo ?? false, self?.playback.playsOutside ?? false) }
         #endif
+        Downloads.shared.knows = { [weak self] in self?.accounts.client(for: $0) }
+        // One that waits for the app to come back needs nothing until then, and the system would leave the downloads alone for as long.
+        playback.askForConnection = { [weak self] in Downloads.shared.hold($0 && (!Downloads.shared.isAway || self?.playback.playsOutside == true)) }
         Stopwatch.launch("model made")
     }
 
     /// Back from the background, where the connection was cut and time passed.
     func returned() {
+        accounts.wake()
         guard client != nil else { return }
+        // What the server said meanwhile wasn't heard.
+        counted = [:]
         socket?.stop()
         socket?.start()
         networkChanged()
         remembered.refresh()
-        libraryChanged()
+        preferences.refresh()
+        refreshLibrary()
     }
 
-    /// Leaving home or coming back can make the server's other address the quicker one.
+    /// Leaving home or coming back can make the server's other address the quicker one. A network comes in several steps, and a Wi-Fi that's still joining would make the one at home look gone, so this waits for a quiet moment.
     private func networkChanged() {
         networkTask?.cancel()
         networkTask = Task {
-            try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled else { return }
-            await refreshAddress()
-            guard !Task.isCancelled else { return }
-            playback.use(client)
-            prefetcher.again()
-            if isOffline { libraryChanged() }
+            for wait in [1, secondLook] {
+                try? await Task.sleep(for: .seconds(wait))
+                guard !Task.isCancelled else { return }
+                // Coming back from the background looks again anyway. Only downloads go on until then, and would do that at the slower address.
+                if wait == secondLook, prefetcher.isAway, !Downloads.shared.hasMore { return networkTask = nil }
+                await refreshAddress()
+                guard !Task.isCancelled else { return }
+                preferences.refresh()
+                requests.use(client, account: accounts.current)
+                #if os(iOS)
+                // No page is shown that would follow the server to its other address.
+                if Downloads.shared.isAway { connectDownloads() }
+                #endif
+                playback.use(client)
+                prefetcher.again()
+                if isOffline { refreshLibrary() }
+                guard accounts.leftInDoubt != nil else { break }
+            }
+            networkTask = nil
+            accounts.leftInDoubt = nil
         }
     }
+
+    /// An address that said nothing may only have been slow, as when the server or the Wi-Fi is still waking up. So once it's been left, it's asked again this many seconds later, counted anew when the network changes in between. That's all, or it would go on for as long as someone is away.
+    @ObservationIgnored var secondLook = 4.0
+
+    #if os(iOS)
+    /// The system gave the app some time while nobody looks at it, maybe somewhere else than where it was left.
+    private func goOnWithDownloads() async {
+        accounts.wake()
+        await refreshAddress()
+        // The address may only have been slow. It's asked again in a second, and nothing has to move there and back.
+        for _ in 0 ..< 40 where accounts.leftInDoubt != nil && networkTask != nil { try? await Task.sleep(for: .milliseconds(100)) }
+        connectDownloads()
+        await Downloads.shared.pickedUp()
+    }
+
+    private func connectDownloads() {
+        // One behind a passcode isn't opened for this.
+        guard let account = (accounts.current ?? accounts.locked)?.id, let client = accounts.client(for: account) else { return }
+        if Downloads.shared.account == nil { Downloads.shared.account = account }
+        Downloads.shared.connect(client)
+    }
+    #endif
 
     /// Moves to the server's quickest address, and says so when one turned out to be another server.
     func refreshAddress() async {
         let gone = await accounts.refresh().map { $0.host() ?? $0.absoluteString }
         if !gone.isEmpty { show("Removed \(gone.formatted()). It's a different copy of your server.") }
+        if accounts.leftInDoubt != nil, networkTask == nil { networkChanged() }
     }
 
     var client: JellyfinClient? { accounts.client }
-    var page: Page { stack[stack.count - 1] }
+    var page: Page { _ = moves; return stack[stack.count - 1] }
     var canGoBack: Bool { stack.count > 1 }
+    /// Whether there's a page or something open over it to go back from.
+    var goesBack: Bool { canGoBack || enlarged?.isLeaving == false || sizes != nil || requests.seasons != nil || !selection.isEmpty }
     /// The bar already says where you are on its own places, and an arrow there would push them all aside.
     var showsBack: Bool {
         if usesTabs { return canGoBack }
@@ -210,10 +278,15 @@ final class AppModel {
         socket?.stop()
         socket = nil
         playback.use(client)
+        preferences.use(client, account: accounts.current?.id)
         remembered.use(client, account: accounts.current?.id)
+        requests.use(client, account: accounts.current)
         if let id = accounts.current?.id, id == openAccount {
+            // The open page goes first. All of this comes with it, so a reload that's still waiting has nothing left to do.
+            reloadTask?.cancel()
+            refreshPages()
             await loadAccount()
-            if !Task.isCancelled { revision += 1 }
+            await refreshCatalogIfNeeded()
             return
         }
         openAccount = accounts.current?.id
@@ -229,39 +302,55 @@ final class AppModel {
         }
         PageStore.shared.clear()
         prefetcher.reset()
-        devices.disconnect()
+        devices.forget()
         Downloads.shared.account = accounts.current?.id
         isOffline = false
         libraries = []
         playlists = []
         collections = []
         userData = [:]
+        counted = [:]
         withdrawn = []
-        selection = []
         user = nil
-        barMenu = nil
-        stack = [Page(route: .home)]
-        parked = [:]
-        tab = .home
+        move(nil) {
+            leavePage()
+            stack = [Page(route: .home)]
+            parked = [:]
+            tab = .home
+        }
         if let landing { self.landing = nil; jump(to: landing) }
         guard let account = accounts.current else { return }
         if let saved: [Item] = await DiskCache.shared.read("views/" + account.id) { withAnimation(Motion.arrive) { libraries = saved } }
         await loadAccount()
     }
 
+    /// What someone set on the server that changes what pages ask for: the libraries they keep out of the latest titles, and "missing" to see missing episodes. Until the server has said who this is, it's what it was the last time.
+    var listSettings: [String] {
+        guard let user else { return accounts.current?.listSettings ?? [] }
+        return (user.configuration?.latestItemsExcludes ?? []) + (user.configuration?.displayMissingEpisodes == true ? ["missing"] : [])
+    }
+
     private func loadAccount() async {
-        guard let client, let account = accounts.current else { return }
+        guard let client else { return }
         await loadLibraries()
         guard self.client === client else { return }
-        user = try? await client.me()
-        if let user {
-            var changed = account
-            changed.userName = user.name ?? account.userName
-            changed.userImageTag = user.primaryImageTag
-            if changed != accounts.current { accounts.update(changed) }
-        }
+        await loadUser()
+        guard self.client === client else { return }
         connect(client)
         await loadLists()
+    }
+
+    /// Whoever was there before stays when the server can't say.
+    private func loadUser() async {
+        guard let client, let found = try? await client.me(), self.client === client, var account = accounts.current else { return }
+        let before = listSettings, isNew = user == nil
+        user = found
+        account.userName = found.name ?? account.userName
+        account.userImageTag = found.primaryImageTag
+        account.listSettings = listSettings
+        if account != accounts.current { accounts.update(account) }
+        // The home page already went by the ones from the last time. Any other page didn't, and may lack the missing episodes.
+        if listSettings != before || isNew && page.route != .home && listSettings.contains("missing") { refreshPages() }
     }
 
     func loadLibraries() async {
@@ -299,26 +388,58 @@ final class AppModel {
 
     // MARK: Moving around
 
+    /// Whether the page that's open now came with a movement, and wasn't just there.
+    @ObservationIgnored private(set) var movesPages = false
+
+    /// Counts what `animate` has done. Whoever asks for the page also looks at this, so the window always does.
+    private var moves = 0
+
+    /// When something has just changed without an animation, SwiftUI draws in the middle of the first change that comes with one. It still sees the value from before, and never
+    /// hears that there's a new one. So a number that nobody sees goes first, and everything after that is noticed.
+    private func animate(_ animation: Animation?, _ change: () -> Void) {
+        var transaction = Transaction(animation: animation)
+        transaction.disablesAnimations = animation == nil
+        withTransaction(transaction) { moves += 1; change() }
+    }
+
+    /// Changes which page is open, together with everything that changes along with it.
+    private func move(_ animation: Animation?, _ change: () -> Void) {
+        movesPages = animation != nil
+        animate(animation, change)
+    }
+
+    /// What belongs to the page that's being left.
+    private func leavePage() { enlarged = nil; selection = []; hasBrightArt = false }
+
     func open(_ route: Route) {
         guard page.route != route else { return }
-        sizes = nil
         Stopwatch.begin("open")
         // Before the page goes, or the keyboard comes back along with it.
         if !Platform.isMac { Platform.endEditing() }
-        barMenu = nil
-        selection = []
-        hasBrightArt = false
-        withAnimation(turning) { stack.append(Page(route: route)); barGlass = 0 }
+        move(turning) {
+            sizes = nil
+            requests.seasons = nil
+            leavePage()
+            barGlass = 0
+            stack.append(Page(route: route))
+        }
     }
 
     func back() {
+        if let enlarged, !enlarged.isLeaving { return shrink() }
         if sizes != nil { return closeSizes() }
-        if barMenu != nil { return closeBarMenu() }
+        if requests.seasons != nil { return requests.closeSeasons() }
         if !selection.isEmpty { return selection = [] }
         guard canGoBack else { return }
-        hasBrightArt = false
-        withAnimation(turning) { _ = stack.removeLast() }
+        let open = page
+        move(turning) { leavePage(); leave(open) }
     }
+
+    /// Only this page goes. When the music stops at the same moment, the page about it leaves by itself, and taking away the last one after that would take away home.
+    private func leave(_ page: Page) { stack.removeAll { $0 == page } }
+
+    /// Sends the picture that's enlarged back into its place.
+    func shrink() { enlarged?.isLeaving = true }
 
     /// How pages change places: they slide on a phone and fade everywhere else.
     private var turning: Animation { usesTabs ? .spring(response: 0.3, dampingFraction: 1) : Motion.turn }
@@ -335,27 +456,27 @@ final class AppModel {
     /// The page has already been swiped away by hand.
     func finishSwipe() {
         guard canGoBack else { return }
-        hasBrightArt = false
-        var still = Transaction()
-        still.disablesAnimations = true
-        withTransaction(still) { _ = stack.removeLast() }
+        let open = page
+        move(nil) { leavePage(); leave(open) }
     }
 
     func select(_ new: Tab) {
-        barMenu = nil
-        selection = []
-        if new == tab {
-            if canGoBack { withAnimation(turning) { stack = [stack[0]] } } else { topRequests += 1 }
-            return
-        }
-        var still = Transaction()
-        still.disablesAnimations = true
-        withTransaction(still) {
-            hasBrightArt = false
-            parked[tab] = stack
-            stack = parked[new] ?? [Page(route: root(of: new))]
-            parked[new] = nil
-            tab = new
+        if new != tab { go(to: new) } else if canGoBack { goToRoot() } else { leavePage(); topRequests += 1 }
+    }
+
+    private func goToRoot() { move(turning) { leavePage(); stack = [stack[0]] } }
+
+    /// Changes to another place, with the pages that were open there or only the one that's given.
+    private func go(to new: Tab, _ only: Page? = nil) {
+        move(nil) {
+            leavePage()
+            if new != tab {
+                parked[tab] = stack
+                stack = parked[new] ?? [Page(route: root(of: new))]
+                parked[new] = nil
+                tab = new
+            }
+            if let only { stack = [only] }
         }
     }
 
@@ -373,6 +494,7 @@ final class AppModel {
     /// Moves between the layout with a bar of places at the bottom and the one with it at the top, without losing the page that's open.
     func useTabs(_ on: Bool) {
         guard usesTabs != on else { return }
+        movesPages = false
         if on {
             guard stack.count > 1 else { return usesTabs = true }
             tab = switch stack[1].route {
@@ -392,9 +514,12 @@ final class AppModel {
 
     /// The page about the current song has nothing to show once the music is over or a video took its place.
     func leaveNowPlaying() {
-        for (tab, pages) in parked { parked[tab] = pages.filter { $0.route != .nowPlaying } }
-        guard stack.contains(where: { $0.route == .nowPlaying }) else { return }
-        withAnimation(turning) { stack.removeAll { $0.route == .nowPlaying } }
+        func isIt(_ page: Page) -> Bool { page.route == .nowPlaying }
+        guard stack.contains(where: isIt) || parked.values.contains(where: { $0.contains(where: isIt) }) else { return }
+        move(turning) {
+            for tab in parked.keys { parked[tab]?.removeAll(where: isIt) }
+            stack.removeAll(where: isIt)
+        }
     }
 
     /// Opens a library with its newest first, where the row of what was just added goes on.
@@ -406,11 +531,9 @@ final class AppModel {
     /// Goes straight to one of the places in the bar.
     func jump(to route: Route) {
         Stopwatch.begin("jump")
-        barMenu = nil
-        selection = []
-        hasBrightArt = false
         if usesTabs { return jumpInTabs(to: route) }
-        withAnimation(Motion.turn) {
+        move(Motion.turn) {
+            leavePage()
             barGlass = 0
             stack = route == .home ? [Page(route: .home)] : [stack.first { $0.route == .home } ?? Page(route: .home), Page(route: route)]
         }
@@ -418,31 +541,30 @@ final class AppModel {
 
     private func jumpInTabs(to route: Route) {
         switch route {
-        case .home:
-            if tab != .home { select(.home) }
-            if canGoBack { withAnimation(turning) { stack = [stack[0]] } }
+        case .home: if tab != .home { go(to: .home, parked[.home]?.first) } else if canGoBack { goToRoot() } else { leavePage() }
         case .search: select(.search)
-        case .downloads: if tab != .downloads { select(.downloads) }
+        case .downloads: if tab != .downloads { go(to: .downloads) } else { leavePage() }
         case .library, .liveTV, .favorites:
-            if tab != .library { select(.library) }
-            guard stack[0].route != route || canGoBack else { return }
+            // The one that's open there already keeps its place.
+            let before = (tab == .library ? stack : parked[.library])?.first
+            go(to: .library, before?.route == route ? before : Page(route: route))
             switch route {
             case .library(let item), .liveTV(let item): preferences.lastLibrary[accounts.current?.id ?? ""] = item.id
             default: break
             }
-            var still = Transaction()
-            still.disablesAnimations = true
-            withTransaction(still) { stack = [stack[0].route == route ? stack[0] : Page(route: route)] }
         default: open(route)
         }
     }
 
     func open(_ item: Item) {
+        // What came from Seerr may have arrived in the meantime.
+        let item = requests.resolve(item)
+        if let id = requests.place(of: item) { return open(id: id, name: item.title, type: item.type ?? "Movie") }
         switch item.type {
         case "MusicAlbum", "Playlist": open(.album(item))
         case "MusicArtist": open(.artist(item))
         case "Person": open(.person(item))
-        case "Genre", "MusicGenre": open(.genre(item, library: nil))
+        case "Genre", "MusicGenre", "Studio": open(.genre(item, library: nil))
         case "BoxSet": open(.collection(item))
         case "CollectionFolder", "UserView", "Folder", "PhotoAlbum", "AggregateFolder", "ManualPlaylistsFolder":
             open(item.collectionType == "livetv" ? .liveTV(item) : .library(item))
@@ -452,7 +574,9 @@ final class AppModel {
         case "Season":
             guard let series = item.seriesId else { return open(.detail(item)) }
             Task { if let full = try? await client?.item(series) { open(.detail(full)) } }
-        default: open(.detail(item))
+        default:
+            prefetcher.opening(item)
+            open(.detail(item))
         }
     }
 
@@ -460,12 +584,6 @@ final class AppModel {
         guard let id else { return }
         open(Item(id: id, name: name, type: type))
     }
-
-    func toggleBarMenu(_ menu: BarMenu) {
-        withAnimation(.easeOut(duration: 0.22)) { barMenu = barMenu == menu ? nil : menu }
-    }
-
-    func closeBarMenu() { withAnimation(.easeOut(duration: 0.18)) { barMenu = nil } }
 
     // MARK: Playing
 
@@ -537,6 +655,8 @@ final class AppModel {
         let before = data
         data.isFavorite = favorite
         withAnimation(Motion.arrive) { userData[item.id] = data }
+        // Lists of favorites load again once the server says so, which mustn't pass for one more play. Films stay out of this, or one that's watched elsewhere would pass for that too.
+        if ["Audio", "MusicAlbum"].contains(item.type) || counted[item.id] != nil { counted[item.id] = !favorite }
         Task {
             do { try await client?.setFavorite(favorite, item.id) } catch {
                 userData[item.id] = before
@@ -559,7 +679,7 @@ final class AppModel {
     func withdraw(_ item: Item, from row: HomeRow) {
         // What's left of a half-watched episode would only move over to the row below.
         let hides = row == .next || item.type == "Episode", place = Withdrawal(item: item.id, row: row), before = data(item)
-        withAnimation(Motion.arrive) {
+        glide {
             // What's hidden needs nothing more, and comes back by itself when its show is watched.
             if row != .next { withdrawn.insert(place) }
             if hides { remembered.change { $0.hide(item) } }
@@ -590,11 +710,16 @@ final class AppModel {
     }
 
     private func restore(_ item: Item, _ place: Withdrawal, _ before: UserData?, hides: Bool) {
-        withAnimation(Motion.arrive) {
+        glide {
             withdrawn.remove(place)
             userData[item.id] = before
             if hides { remembered.change { $0.unhide(item) } }
         }
+    }
+
+    private func glide(_ change: () -> Void) {
+        glides += 1
+        withAnimation(Motion.arrive, change) { self.glides -= 1 }
     }
 
     private func setPosition(_ ticks: Int64, _ item: Item) {
@@ -622,10 +747,70 @@ final class AppModel {
     private func started(_ item: Item) {
         remembered.change { $0.unhide(item) }
         withdrawn = withdrawn.filter { $0.item != item.id }
+        note(item)
     }
 
-    /// Reloads open pages soon. Changes arrive in bursts, so wait for a quiet moment.
-    func libraryChanged() {
+    /// A song has no place to go on from and no mark for having been played, so its end changes nothing on most pages.
+    /// When the server didn't hear of it, or was away until now, loading them shows how things stand.
+    private func stopped(_ item: Item?) {
+        guard let item, note(item), !isOffline else { return libraryChanged() }
+        songsPlayed()
+    }
+
+    /// Remembers what the server tells about when it counts a song. That's also the album or the folder it's in.
+    @discardableResult private func note(_ item: Item) -> Bool {
+        guard item.type == "Audio", (item.userData?.playbackPositionTicks ?? 0) == 0 else { return false }
+        counted[item.id] = counted[item.id] ?? userData[item.id]?.isFavorite ?? item.userData?.isFavorite ?? false
+        for parent in [item.albumId, item.parentId].compactMap(\.self) { counted[parent] = counted[parent] ?? userData[parent]?.isFavorite ?? false }
+        return true
+    }
+
+    /// Whether the server only says that it counted songs played here. A favorite, or a place to go on from, changes lists.
+    private func isOnlyPlays(_ changes: [UserData]) -> Bool {
+        if let item = playback.item { note(item) }
+        var isOnly = !changes.isEmpty
+        for data in changes {
+            guard let id = data.itemId?.replacingOccurrences(of: "-", with: ""), let known = counted[id] else { isOnly = false; continue }
+            let isFavorite = data.isFavorite ?? false
+            if isFavorite != known || (data.playbackPositionTicks ?? 0) > 0 { isOnly = false }
+            counted[id] = isFavorite
+        }
+        return isOnly
+    }
+
+    /// Pages that go by what's been played load again, and the others when they're next opened. The end of one song and the start of the next count as one.
+    private func songsPlayed() {
+        PageStore.shared.expire()
+        playsTask?.cancel()
+        playsTask = Task {
+            try? await Task.sleep(for: .seconds(1))
+            if !Task.isCancelled { plays += 1 }
+        }
+    }
+
+    /// A new address or different list settings can change what's on unseen pages too.
+    private func refreshPages() {
+        titleRevision = revision + 1
+        revision += 1
+    }
+
+    /// Only a known change to titles calls for downloading the recommendation catalog again.
+    func libraryChanged(titles: Bool = false) {
+        if titles { pendingTitleChange = UUID() }
+        refreshLibrary(checkTitles: titles || isOffline)
+    }
+
+    /// A replacement refresh still needs the catalog if this one was cancelled or another title changed.
+    private func refreshCatalogIfNeeded() async {
+        guard let change = pendingTitleChange, !Task.isCancelled else { return }
+        await requests.libraryChanged()
+        if !Task.isCancelled, pendingTitleChange == change { pendingTitleChange = nil }
+    }
+
+    /// Check the letter index after a gap in updates. A watched change alone can skip it.
+    func refreshLibrary(checkTitles: Bool = true) {
+        if checkTitles { titleRevision = revision + 1 }
+        // Changes arrive in bursts, so wait for a quiet moment.
         reloadTask?.cancel()
         reloadTask = Task {
             try? await Task.sleep(for: .milliseconds(400))
@@ -633,7 +818,9 @@ final class AppModel {
             revision += 1
             // The first playlist or collection adds a library of its own.
             await loadLibraries()
+            if user == nil, !isOffline { await loadUser() }
             await loadLists()
+            await refreshCatalogIfNeeded()
         }
     }
 
@@ -650,18 +837,18 @@ final class AppModel {
         }
     }
 
-    func ask(_ text: String, placeholder: String, secret: Bool = false, submit: @escaping @MainActor (String) -> Void) {
-        present(Notice(text: text, placeholder: placeholder, isSecret: secret, submit: submit))
+    func ask(_ text: String, placeholder: String, secret: Bool = false, isExact: Bool = false, submit: @escaping @MainActor (String) -> Void) {
+        present(Notice(text: text, placeholder: placeholder, isSecret: secret, isExact: isExact, submit: submit))
     }
 
     private func present(_ new: Notice) {
         noticeTask?.cancel()
-        withAnimation(.easeOut(duration: 0.25)) { notice = new }
+        animate(.easeOut(duration: 0.25)) { notice = new }
     }
 
     func dismissNotice() {
         noticeTask?.cancel()
-        withAnimation(.easeOut(duration: 0.25)) { notice = nil }
+        animate(.easeOut(duration: 0.25)) { notice = nil }
     }
 
     // MARK: What can be done to an item
@@ -669,6 +856,8 @@ final class AppModel {
     /// A card that plays when it's pressed (`plays`) has no other sure way to its page than its name.
     /// - Parameter extra: what only makes sense where the item is shown. It goes above the longer list of things that are always there.
     func actions(for item: Item, onPage: Bool = false, plays: Bool = false, extra: [ItemAction] = []) -> [ItemAction] {
+        let item = requests.resolve(item)
+        if item.isListed { return listedActions(for: item) + extra }
         var list: [ItemAction] = []
         let isMedia = item.isVideo || item.isAudio || item.isPlayableFolder
         if !onPage, isMedia || item.isChannel || item.isBook {
@@ -699,6 +888,9 @@ final class AppModel {
             if !item.isAudio, item.type != "MusicAlbum", item.type != "MusicArtist", item.type != "Playlist" {
                 list.append(ItemAction(title: item.isBook ? (played ? "Mark as unread" : "Mark as read") : played ? "Mark as unwatched" : "Mark as watched") { self.setPlayed(!played, item) })
             }
+        }
+        if item.type == "Series", requests.isOn, let known = item.titleID == nil ? requests.copies[item.id] : item, known.titleID != nil {
+            list.append(ItemAction(title: "Request more seasons…") { self.requests.request(known) })
         }
         list += extra
         if !onPage {
@@ -757,7 +949,7 @@ final class AppModel {
             guard self.client === client else { return }
             guard let choice = SizeChoice(all, free: Downloads.shared.free) else { return start(all, size: nil) }
             dismissNotice()
-            withAnimation(.easeOut(duration: 0.25)) { sizes = choice }
+            animate(.easeOut(duration: 0.25)) { sizes = choice }
         }
     }
 
@@ -767,7 +959,7 @@ final class AppModel {
         start(choice.items, size: option.size)
     }
 
-    func closeSizes() { withAnimation(.easeOut(duration: 0.2)) { sizes = nil } }
+    func closeSizes() { animate(.easeOut(duration: 0.2)) { sizes = nil } }
 
     private func start(_ items: [Item], size: DownloadSize?) {
         guard let client else { return }
@@ -843,7 +1035,7 @@ final class AppModel {
                     for item in items { do { try await self.client?.delete(item.id) } catch { failed += 1 } }
                     self.selection = []
                     if case let .detail(open) = self.page.route, items.contains(where: { $0.id == open.id }) { self.back() }
-                    self.libraryChanged()
+                    self.libraryChanged(titles: true)
                     self.show(failed == 0 ? "Deleted" : "The server didn't delete \(failed == items.count ? "that" : "\(failed) of them").")
                 }
             },
@@ -858,9 +1050,15 @@ final class AppModel {
         socket.onConnect = { [weak self] in
             guard let self else { return }
             // What's on the screen is from before it went away.
-            if isOffline { isOffline = false; libraryChanged() }
+            if isOffline { isOffline = false; refreshLibrary() }
             Downloads.shared.connect(client)
-            Task { try? await client.announce(); await Downloads.shared.sendPlaces(to: client) }
+            let wasTogether = playback.sync.isActive
+            Task { [weak self, weak socket] in
+                try? await client.announce()
+                guard let self, let socket, socket === self.socket else { return }
+                if wasTogether { playback.sync.reconnect() }
+                await Downloads.shared.sendPlaces(to: client)
+            }
         }
         socket.onMessage = { [weak self] message in self?.handle(message) }
         self.socket = socket
@@ -872,19 +1070,22 @@ final class AppModel {
     private struct PlaystateRequest: Decodable { var command: String?; var seekPositionTicks: Int64? }
     private struct GeneralCommand: Decodable { var name: String?; var arguments: [String: String]? }
 
-    private func handle(_ message: ServerSocket.Message) {
+    func handle(_ message: ServerSocket.Message) {
         switch message.type {
         case "UserDataChanged":
             PageStore.shared.expire()
+            let changes = (try? JSONDecoder.jellyfin.decode(ChangedData.self, from: message.data))?.userDataList ?? []
+            // Goes by what was known before.
+            let isOnlyPlays = isOnlyPlays(changes)
             var all = userData
-            for data in (try? JSONDecoder.jellyfin.decode(ChangedData.self, from: message.data))?.userDataList ?? [] {
+            for data in changes {
                 if let id = data.itemId { all[id.replacingOccurrences(of: "-", with: "")] = data }
             }
             withAnimation(Motion.arrive) { userData = all }
-            if !playback.showsPlayer { libraryChanged() }
+            if isOnlyPlays { songsPlayed() } else if !playback.showsPlayer { libraryChanged() }
         case "LibraryChanged":
             Task { await loadLibraries() }
-            libraryChanged()
+            libraryChanged(titles: true)
         case "TimerCreated", "TimerCancelled", "SeriesTimerCreated", "SeriesTimerCancelled": libraryChanged()
         case "SyncPlayCommand", "SyncPlayGroupUpdate": playback.sync.handle(message)
         case "Play":
@@ -973,7 +1174,9 @@ final class Devices {
         }
     }
 
-    func disconnect() { choose(nil); available = [] }
+    func disconnect() { choose(nil) }
+    /// Another account has other devices.
+    func forget() { choose(nil); available = [] }
 
     func play(_ item: Item, from position: Double?, shuffled: Bool) {
         guard let client = model?.client else { return }

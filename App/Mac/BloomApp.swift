@@ -26,12 +26,17 @@ struct BloomApp: App {
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { true }
 
-    /// Gives the server the last position before quitting.
+    /// Gives the server the last position before quitting, and puts away what's still being downloaded.
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.playback.isActive else { return .terminateNow }
+        guard let model, model.playback.isActive || Downloads.shared.isLoading else { return .terminateNow }
         Task {
             await withTaskGroup(of: Void.self) { group in
-                group.addTask { await model.playback.finishBeforeQuitting() }
+                group.addTask {
+                    // What there is of a download is kept too.
+                    async let kept: Void = Downloads.shared.close()
+                    if await model.playback.isActive { await model.playback.finishBeforeQuitting() }
+                    await kept
+                }
                 group.addTask { try? await Task.sleep(for: .seconds(2)) }
                 await group.next()
                 group.cancelAll()
@@ -54,7 +59,7 @@ struct BloomCommands: Commands {
         CommandGroup(after: .toolbar) {
             Button("Back") { model.back() }.keyboardShortcut("[").disabled(!model.canGoBack)
             Button("Search") { if model.page.route != .search { model.open(.search) } }.keyboardShortcut("f").disabled(model.client == nil)
-            Button("Refresh") { Task { await model.loadLibraries() }; model.libraryChanged() }.keyboardShortcut("r").disabled(model.client == nil)
+            Button("Refresh") { Task { await model.loadLibraries() }; model.refreshLibrary() }.keyboardShortcut("r").disabled(model.client == nil)
             Divider()
             Button("Home") { model.jump(to: .home) }.keyboardShortcut("1").disabled(model.client == nil)
             ForEach(Array(model.visibleLibraries.prefix(8).enumerated()), id: \.element.id) { index, library in
@@ -63,7 +68,7 @@ struct BloomCommands: Commands {
             Divider()
         }
         CommandMenu("Playback") {
-            Button(playback.isPaused ? "Play" : "Pause") { playback.togglePlay() }.disabled(!playback.isActive)
+            Button(playback.offersPlay ? "Play" : "Pause") { playback.togglePlay() }.disabled(!playback.isActive)
             Button("Stop") { playback.stop() }.keyboardShortcut(".").disabled(!playback.isActive)
             Divider()
             Button("Next") { playback.next() }.keyboardShortcut(.rightArrow).disabled(!playback.hasNext)
@@ -75,9 +80,9 @@ struct BloomCommands: Commands {
             Button("Quieter") { playback.setVolume(playback.volume - 5) }.keyboardShortcut(.downArrow)
             Button(playback.isMuted ? "Unmute" : "Mute") { playback.setMuted(!playback.isMuted) }
             Divider()
-            Button("Faster") { playback.setSpeed(playback.speed + 0.25) }.keyboardShortcut("+").disabled(!playback.isActive)
-            Button("Slower") { playback.setSpeed(playback.speed - 0.25) }.keyboardShortcut("-").disabled(!playback.isActive)
-            Button("Normal speed") { playback.setSpeed(1) }.keyboardShortcut("0").disabled(!playback.isActive)
+            Button("Faster") { playback.setSpeed(playback.speed + 0.25) }.keyboardShortcut("+").disabled(!playback.isActive || playback.sync.isShared)
+            Button("Slower") { playback.setSpeed(playback.speed - 0.25) }.keyboardShortcut("-").disabled(!playback.isActive || playback.sync.isShared)
+            Button("Normal speed") { playback.setSpeed(1) }.keyboardShortcut("0").disabled(!playback.isActive || playback.sync.isShared)
             Divider()
             Button(playback.isInPictureInPicture ? "Leave picture in picture" : "Picture in picture") { playback.togglePictureInPicture() }.keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!playback.isVideo)
             Button("Shuffle") { playback.toggleShuffle() }.disabled(!playback.isActive)
@@ -135,7 +140,7 @@ struct WindowSetup: NSViewRepresentable {
                 center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.isFullScreen = false } },
                 center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.tallTitleBar(true) } },
             ]
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .swipe, .mouseMoved, .leftMouseDragged]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .swipe, .otherMouseDown, .mouseMoved, .leftMouseDragged]) { [weak self] event in
                 MainActor.assumeIsolated { self?.handle(event) == true } ? nil : event
             }
         }
@@ -175,13 +180,15 @@ struct WindowSetup: NSViewRepresentable {
                 if event.window === window, model.playback.showsPlayer { controls.wake() }
                 return false
             }
-            if event.type == .swipe {
-                guard event.deltaX > 0, !model.playback.showsPlayer else { return false }
-                model.back()
+            // A swipe across the trackpad, or the button for it on a mouse.
+            if event.type == .swipe || event.type == .otherMouseDown {
+                guard event.type == .swipe ? event.deltaX > 0 : event.buttonNumber == 3 && event.window === window, !model.playback.showsPlayer else { return false }
+                if !closeTop() { model.back() }
                 return true
             }
             guard event.window === window else { return false }
-            let isTyping = window?.firstResponder is NSText
+            // Text that was selected on a page is only there to be copied.
+            let isTyping = (window?.firstResponder as? NSText)?.isEditable == true
             let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
             if event.keyCode == 53 { return escape() }
             guard !isTyping, modifiers.isSubset(of: .shift) else { return false }
@@ -193,7 +200,26 @@ struct WindowSetup: NSViewRepresentable {
             case " ": if model.playback.isActive { model.playback.togglePlay(); return true }
             default: break
             }
-            return false
+            return scroll(event)
+        }
+
+        private let pageKeys = PageKeys()
+
+        private func scroll(_ event: NSEvent) -> Bool {
+            guard model.enlarged == nil, !event.modifierFlags.contains(.shift), let key = PageKey(event.keyCode), let scroll = model.scrolled?.enclosingScrollView else { return false }
+            // The arrows belong to what's chosen for those who get around with the keyboard.
+            if NSApp.isFullKeyboardAccessEnabled, key == .up || key == .down { return false }
+            return pageKeys.press(key, on: scroll, hidden: Theme.barHeight)
+        }
+
+        /// Closes what lies over the pages.
+        private func closeTop() -> Bool {
+            if model.trailer != nil { model.trailer = nil }
+            else if model.photo != nil { model.photo = nil }
+            else if let enlarged = model.enlarged, !enlarged.isLeaving { model.shrink() }
+            else if model.book != nil { model.book = nil }
+            else { return false }
+            return true
         }
 
         private func escape() -> Bool {
@@ -202,10 +228,9 @@ struct WindowSetup: NSViewRepresentable {
                 if controls.tray != nil { controls.close() } else if model.isFullScreen, !model.preferences.openFullScreen { window?.toggleFullScreen(nil) } else { model.closePlayer() }
                 return true
             }
-            if model.trailer != nil { model.trailer = nil; return true }
-            if model.photo != nil { model.photo = nil; return true }
-            if model.book != nil { model.book = nil; return true }
-            if model.barMenu != nil || model.sizes != nil || model.canGoBack || !model.selection.isEmpty { model.back(); return true }
+            if closeTop() { return true }
+            if model.sizes == nil, model.requests.seasons == nil, model.selection.isEmpty, let part = model.unfolded.last { part.close(); return true }
+            if model.goesBack { model.back(); return true }
             return false
         }
 

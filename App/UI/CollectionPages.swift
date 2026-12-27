@@ -20,7 +20,7 @@ struct CollectionPage: View {
         GridPage(width: metrics.poster, shape: .poster, count: items.count, ids: items.map(\.id)) {
             VStack(alignment: .leading, spacing: 22) {
                 AdaptiveStack(alignment: .firstTextBaseline, spacing: metrics.isCompact ? 4 : 18) {
-                    PageTitle(data.value?.item.title ?? initial.title)
+                    PageTitle(data.value?.item.title ?? initial.title).textSelection(.enabled)
                     if !metrics.isCompact { Spacer() }
                     if let items = data.value?.items, !items.isEmpty {
                         HStack(spacing: 0) {
@@ -32,7 +32,7 @@ struct CollectionPage: View {
                     }
                 }
                 if let overview = data.value?.item.overview, !overview.isEmpty {
-                    Text(overview).font(.ui(metrics.reading * 0.85, 480)).lineSpacing(5).foregroundStyle(Theme.ink).frame(maxWidth: 900, alignment: .leading).padding(.bottom, 12)
+                    Text(overview).font(.ui(metrics.reading * 0.85, 480)).lineSpacing(5).foregroundStyle(Theme.ink).textSelection(.enabled).frame(maxWidth: 900, alignment: .leading).padding(.bottom, 12)
                 }
                 if data.value?.items.isEmpty == true { EmptyMessage(text: "There's nothing in this collection yet.") }
             }
@@ -75,6 +75,7 @@ struct ActionMenu: View {
             IconButton("ellipsis", "More", size: size, box: 48, isOn: isOpen) { withAnimation(.easeOut(duration: 0.22)) { isOpen.toggle(); opened?.wrappedValue = isOpen; submenu = nil } }
             if isOpen, !opensLeft { line.transition(.opacity.combined(with: .offset(x: -14))) }
         }
+        .unfolds(isOpen) { close() }
     }
 
     private var line: some View {
@@ -104,12 +105,15 @@ struct PersonPage: View {
     @Environment(\.metrics) private var metrics
     let initial: Item
     @State private var data: Loaded<Work>
+    /// What the library doesn't have, by the best known first.
+    @State private var others = Loaded<[Item]>()
 
     init(initial: Item) {
         self.initial = initial
         _data = State(initialValue: Loaded(PageRequest.person(initial.id, user: PageStore.shared.user).key))
     }
 
+    private struct Known: Equatable { let number: Int?; let isOn: Bool }
     struct Work: Codable, Equatable, Sendable { var item: Item; var movies: [Item]; var shows: [Item]; var episodes: [Item] }
 
     var body: some View {
@@ -117,16 +121,18 @@ struct PersonPage: View {
         PageScroll {
             VStack(alignment: .leading, spacing: metrics.rowSpacing) {
                 AdaptiveStack(alignment: .top, spacing: metrics.gap * 1.6) {
-                    if let client = model.client, item.imageTags?["Primary"] != nil {
-                        Picture(url: Artwork.poster(item, client: client, width: 900), alignment: .top)
+                    if let client = model.client, item.imageTags?["Primary"] != nil || item.listing?.poster != nil {
+                        let url = Artwork.poster(item, client: client, width: 900)
+                        Picture(url: url, alignment: .top)
                             .frame(width: metrics.poster * 1.15, height: metrics.poster * 1.15 * 1.5).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                            .enlarges(item.title, url, isFromTop: true)
                     }
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 8) {
-                            PageTitle(item.title)
-                            IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
+                            PageTitle(item.title).textSelection(.enabled)
+                            if !item.isListed { IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) } }
                         }
-                        .frame(height: metrics.title * 1.25)
+                        .frame(minHeight: metrics.title * 1.25)
                         let life = Self.life(item)
                         if !life.isEmpty { Text(life).font(.ui(metrics.body * 1.1)).foregroundStyle(Theme.soft) }
                         if let overview = item.overview, !overview.isEmpty {
@@ -137,15 +143,28 @@ struct PersonPage: View {
                 }
                 .padding(.horizontal, metrics.margin)
                 if let work = data.value {
-                    if !work.movies.isEmpty { Row(data: work.movies, cellWidth: metrics.poster, label: { RowTitle("Movies") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
-                    if !work.shows.isEmpty { Row(data: work.shows, cellWidth: metrics.poster, label: { RowTitle("Shows") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
+                    let movies = work.movies.map(model.requests.resolve), shows = work.shows.map(model.requests.resolve)
+                    if !movies.isEmpty { Row(data: movies, cellWidth: metrics.poster, label: { RowTitle("Movies") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
+                    if !shows.isEmpty { Row(data: shows, cellWidth: metrics.poster, label: { RowTitle("Shows") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
                     if !work.episodes.isEmpty { Row(data: work.episodes, cellWidth: metrics.still, label: { RowTitle("Episodes") }) { .watch($0, width: metrics.still, model) } }
+                    let missing = model.requests.current(others.value ?? []).filter(\.isListed)
+                    if !missing.isEmpty { Row(data: missing, cellWidth: metrics.poster, label: { RowTitle("Not in your library") }) { Card(item: $0, shape: .poster, width: metrics.poster) } }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .task(id: Known(number: data.value?.item.providerIds?["Tmdb"].flatMap(Int.init), isOn: model.requests.isOn)) {
+            guard !initial.isListed, let number = data.value?.item.providerIds?["Tmdb"].flatMap(Int.init), let seerr = model.requests.client else { return }
+            await model.requests.loadLibrary()
+            await others.load("work/\(number)", unlessYoungerThan: 86400) {
+                let work = try await seerr.work(of: number)
+                model.requests.learn((work.cast ?? []) + (work.crew ?? []))
+                return Array(Requests.known(for: work).filter { model.requests.resolve($0).isListed }.prefix(60))
+            }
+        }
         .task(id: model.revision) {
             guard let client = model.client else { return }
+            if let listing = initial.listing { return await data.load(.listedPerson(listing.id, model.requests, user: client.userID), from: client) }
             await data.load(.person(initial.id, user: client.userID), from: client)
         }
     }
@@ -173,13 +192,16 @@ struct LongText: View {
     }
 }
 
+/// Everything of one genre or from one studio.
 struct GenrePage: View {
     let genre: Item
     var library: Item?
     var body: some View {
-        let isMusic = genre.type == "MusicGenre"
-        LibraryPage(library: { var item = Item(id: genre.id, name: genre.title, type: genre.type); item.collectionType = "favorites"; return item }(),
-                    fixed: ["genreIds": genre.id, "parentId": library?.id, "recursive": "true", "includeItemTypes": isMusic ? "MusicAlbum" : "Movie,Series"], key: "genre")
+        LibraryPage(library: { var item = Item(id: genre.id, name: genre.title, type: genre.type); item.collectionType = "favorites"; return item }(), fixed: Self.query(genre, in: library), key: "genre")
+    }
+
+    static func query(_ genre: Item, in library: Item?) -> Query {
+        [genre.type == "Studio" ? "studioIds" : "genreIds": genre.id, "parentId": library?.id, "recursive": "true", "includeItemTypes": genre.type == "MusicGenre" ? "MusicAlbum" : "Movie,Series"]
     }
 }
 

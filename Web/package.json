@@ -1,0 +1,29 @@
+{
+  "name": "bloom-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "tsc --noEmit && tsc --noEmit -p tests",
+    "dev": "node dev.mjs",
+    "test": "node build.mjs --tests && node --test \"build/tests/*.test.js\""
+  },
+  "dependencies": {
+    "@mediabunny/ac3": "1.66.8",
+    "@mediabunny/dts": "1.66.8",
+    "@mediabunny/truehd": "1.66.8",
+    "@preact/signals": "^2.0.4",
+    "fflate": "^0.8.2",
+    "hls.js": "^1.6.5",
+    "jassub": "2.5.39",
+    "libarchive.js": "^2.0.2",
+    "pdfjs-dist": "^6.5.438",
+    "preact": "^10.26.9"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.3"
+  }
+}

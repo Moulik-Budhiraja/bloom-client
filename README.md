@@ -1,23 +1,34 @@
 # Bloom
 
-A Jellyfin client for the Mac, iPhone, iPad and Samsung TVs. The Mac and iOS apps are written in Swift and SwiftUI and play files with mpv through the system's own video output. The TV app is a small web app that plays files with the TV's own player. All of them ask the server to convert a file only when they can't play it or you pick a lower quality.
+A Jellyfin client for the Mac, iPhone, iPad, web browsers and Samsung TVs. The Mac and iOS apps are written in Swift and SwiftUI and play files with mpv through the system's own video output. The web version looks like the Mac app and plays files with the browser's own player. The TV app is a small web app that plays files with the TV's own player. All of them ask the server to convert a file only when they can't play it or you pick a lower quality.
 
-It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or later. It works with Jellyfin 10.8 and later, and I tested it against 10.8.10 and 12.4.0.
+It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or later. It works with Jellyfin 10.8 and later, and I tested it against 10.8.10 and 12.4.0. The web version needs Jellyfin 10.9 or later, and I tested that one against 12.1.0. Requests need Seerr, which I tested at 3.4.1.
 
 ## What it does
 
 - Movies, shows, collections, playlists, music, audiobooks, books, comics, photos, live TV and recordings
 - Audio and subtitle tracks, a second subtitle track, timing for both, subtitle search and subtitle files
 - Chapters, pictures along the timeline for every file, skip intro and credits, the next episode, a sleep timer and speeds from 0.25x to 4x
+- Faster skips and scrubbing. Bloom keeps video on both sides of the playhead and uses your recent skips or the motion of your finger or pointer to fetch likely destinations. It keeps less when space or memory runs low and fetches less on mobile data. To show a picture sooner, a skip can land on a nearby key frame, up to a fifth of the step or four seconds away, whichever is less.
 - Picture in picture, AirPlay, SyncPlay, and remote control in both directions
-- Downloads that play without a connection, show their speed, and carry on while the iPhone app is closed
-- Smaller downloads from 480p to 4K, with an estimate of the space each one takes. The device makes them itself, so the server needs no transcoding. HDR stays HDR at 4K and 1440p, and smaller sizes are SDR.
+- Downloads that play without a connection, show their speed, and carry on while the iPhone app is closed. The Lock Screen and the Dynamic Island show how far they are. When the system or a lost connection stops one, it goes on by itself. A film that's playing from the server gets the connection first.
+- Smaller downloads from 480p to 4K, with an estimate of the space each one takes. The device makes them itself with its video hardware while the original comes in, so the server needs no transcoding. HDR stays HDR at 4K and 1440p, and smaller sizes are SDR.
+- Search in your library, or in every film and show there is when you have [Seerr](https://github.com/seerr-team/seerr) beside Jellyfin. Titles you don't have can be requested in the app, by season for shows, and it shows how far along each request is. The app finds Seerr by itself and signs in through Quick Connect.
+- Suggestions based on what you've watched, from your library and from what isn't in it. "More like this" on a title has both, and a plus on the cover marks what you don't have.
 - Recent searches, and a way to take something out of Continue watching or Next up without marking it as watched. Both are kept with your account on the server, so every device shows the same.
+- Settings that follow your Jellyfin account. Choose the cloud beside a setting to change it on just this device. Choose the device icon to go back to the shared value or use yours everywhere. On the TV, switch between “All devices” and “This TV” at the end of the row.
 - Several servers and accounts, Quick Connect, and a passcode for an account
 - More than one address for a server, such as one at home and one from outside. The app measures them when it opens and when the network changes, and uses the quickest one that takes your sign-in.
-- On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x
+- On the iPhone and iPad, a swipe to the right anywhere on a page goes back. Photos, trailers, books and the playing song close when they're pulled down.
+- On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x and swipe down from the middle to close the video
 
-The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. Downloads, SyncPlay and playback speed aren't in it either.
+The web version has everything here except requests, several servers, more than one address, and downloads that play without a connection. Download saves the original file there. It reads MKV and MP4 films by itself and decodes the Dolby and DTS sound that browsers don't know, so most films play from the original file. The server repackages or converts the rest, such as a film whose picture the browser can't decode.
+
+The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. It doesn't offer downloads or a choice of playback speed.
+
+The web version and the TV app don't use Seerr, so they search only your library, and their suggestions are the server's own.
+
+To watch together, open SyncPlay beside Search and start or join a group. Bloom uses the Jellyfin server's clock to keep the players together. Play, pause and seeking affect everyone. To step away, select the arrow or title above the video, swipe down from the middle on a phone or tablet, or press Back on the TV. The others can keep watching. Open SyncPlay again to return to the video or leave the group.
 
 ## Building
 
@@ -29,7 +40,32 @@ The TV app has films, shows, collections, live TV and recordings, but no music, 
 
 `build.sh` signs the debug build with the identity in `SIGN_IDENTITY`, and the app it makes has its own settings and accounts. `test.sh` runs the unit tests, including playback against a small server that runs inside them. `build-ios.sh` does the same for the iPhone and iPad app in the simulator. To put that app on a device, open `Bloom.xcodeproj`, pick your team for the `BloomMobile` target and run the `Bloom iOS` scheme. `release.sh` leaves an unsigned release build of the Mac app in `build`.
 
-Pushing a tag like `v1.2.3` on `main` releases both apps to [apps.moulik.dev](https://apps.moulik.dev). `release.yml` signs them and `apps.json` describes the builds, using `release.sh` for the Mac and `release-ios.sh` for iOS. The tag's message is the release notes. Installed copies on the Mac, iPhone and iPad then offer the new version.
+Pushing a tag like `v1.2.3` on `main` releases both apps. A tag like `v-mac-1.2.3` releases just the Mac app. The tag's message is the release notes.
+
+The [Mac download](https://apps.moulik.dev/bloom-mac/) and its update feed use `MacRelease/apps.json`. The iPhone and iPad build uses the private Bloom listing in the root `apps.json`. Run `apps status` from the corresponding directory to check a release.
+
+## Web
+
+    ./build-web.sh
+    ./build-web.sh test
+    ./deploy-web.sh
+    ./deploy-web.sh back
+
+These need Node. `build-web.sh` puts the pages in `build/web`. To work on them, run `JELLYFIN=http://your-server:8096 npm run dev` in `Web` and open `http://localhost:8100`.
+
+Before the first deploy, set the SSH command, the directory on the web server and the Jellyfin address the container can reach. For example,
+
+    git config --local bloom.webSSH 'ssh deploy@web.example.org'
+    git config --local bloom.webFolder /srv/bloom-web
+    git config --local bloom.webJellyfin http://jellyfin.example.org:8096
+
+You can override these for a single deploy or rollback with `BLOOM_WEB_SSH`, `BLOOM_WEB_FOLDER` and `BLOOM_WEB_JELLYFIN`.
+
+The web version has to be on the same address as the Jellyfin server. `Web/server` has an nginx server for that, which runs beside the reverse proxy in Docker. The proxy sends it `/`, `/bloom/` and the first page of `/web/`, and sends everything else to Jellyfin as before. `Web/server/proxy.conf` is what goes into the proxy for that. While Bloom's server is off, Jellyfin's own pages come up instead. `deploy-web.sh` builds the pages, puts them on that machine and checks that they come up, and `deploy-web.sh back` returns to the version before.
+
+People sign in with their Jellyfin account. Administrators find "Admin dashboard" in the menu under their picture, which opens Jellyfin's own dashboard at `/web/`. Everything else at `/web/` leads to Bloom, so old bookmarks and links still work. `/web/?native` opens Jellyfin's own pages until the tab is closed. Jellyfin's apps, TVs and browsers that are too old for Bloom get Jellyfin's pages too.
+
+I tested it in Chrome, in Safari on the iPhone simulator, and in the WebKit and Firefox builds that Playwright has. In the iPhone's own full screen player, picture subtitles don't show and styled ones lose their styles.
 
 ## Samsung TV
 
@@ -45,15 +81,19 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 
 ## Code
 
-- `App/API` talks to the server.
-- `App/Playback` has the queue, the player and what the server is told about them.
+- `App/API` talks to Jellyfin and Seerr.
+- `App/Playback` has the queue, the player and what the server is told about them. `Reserve` keeps the parts of a film that are needed soon, and `Foresight` decides which those are.
 - `App/UI` has the pages, which the Mac, iPhone and iPad share.
 - `App/Mac` and `App/Mobile` have what only one of them needs: windows, menus and updates on the Mac, and the tab bar and touch controls on iOS.
+- `Activity` draws the downloads on the Lock Screen and in the Dynamic Island.
 - `App/Convert` makes smaller copies of videos while they download.
-- `App/Support` has accounts, settings, recent searches, downloads, the artwork cache and what is fetched ahead of time.
+- `App/Support` has accounts, settings, recent searches, requests, recommendations, downloads, the artwork cache and what is fetched ahead of time.
+- `Web/src` is the web version, and `Web/server` is what serves it. Its folders have the same parts as the apps: `api`, `player`, `pages`, `ui`, and `state` for accounts and settings. `Web/src/viewers` opens books, photos and trailers.
 - `TV/src` is the TV app, and `TV/install` signs it and puts it on a TV.
-- `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, and a way to take single pictures from a file.
+- `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, seeks that replace the one before, and a way to take single pictures from a file.
 
 ## Licences
 
-MPVUI is under the MIT licence. The libmpv build it downloads is under the GPL, which also covers any copy of the app given to other people. Instrument Sans is under the SIL Open Font License.
+MPVUI is under the MIT licence. The Mac app uses a [replaceable build of libmpv](MacRelease/Player/README.md) with GPL features disabled in mpv and FFmpeg. The iOS app still uses MPVUI's GPL build. Instrument Sans is under the SIL Open Font License.
+
+The web version contains hls.js and PDF.js, which are under the Apache License 2.0, Preact, fflate and libarchive.js, which are under the MIT licence, and libass as JASSUB builds it, which is under the LGPL 2.1 or later. Its decoders for Dolby and DTS sound come from Mediabunny, which is under the Mozilla Public License 2.0, and contain FFmpeg's, which are under the LGPL 2.1 or later. The Liberation Sans font that comes with it is under the SIL Open Font License.

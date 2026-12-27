@@ -20,6 +20,7 @@ struct RootView: View {
                     browsing(metrics).id(model.accounts.current?.id)
                 }
                 SizesPanel()
+                SeasonsPanel()
                 NoticeLine()
             }
             .environment(\.metrics, metrics)
@@ -54,6 +55,7 @@ struct RootView: View {
         .onChange(of: isCovered) { _, covered in if covered { Platform.endEditing() } }
         .onChange(of: model.page.id) { if model.page.route != .search { Platform.endEditing() } }
         #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.preferences.refresh() }
         .background(WindowSetup(model: model, controls: controls, showsButtons: showsWindowButtons, showsPlayer: model.playback.showsPlayer))
         #endif
     }
@@ -103,7 +105,7 @@ struct RootView: View {
             #if os(iOS)
             let upright = pageMetrics(metrics), covers = hidesPages && model.playback.showsPlayer
             ZStack {
-                PagesView(model: model, controls: controls, pages: model.pages, front: model.page.id, usesTabs: model.usesTabs, metrics: upright, isCovered: isCovered, isHidden: covers)
+                PagesView(model: model, controls: controls, metrics: upright, isCovered: isCovered, isHidden: covers)
                 if covers {} else if model.showsFooter { PlayingBar().transition(.opacity.combined(with: .offset(y: 30))).zIndex(2) }
                 if covers {} else if model.usesTabs { TabBar().accessibilityElement(children: .contain).accessibilityHidden(isCovered || model.isImmersive).zIndex(3) } else if !isCovered { TopBar().zIndex(3) }
             }
@@ -122,19 +124,26 @@ struct RootView: View {
             if model.showsFooter { PlayingBar().transition(.opacity.combined(with: .offset(y: 30))) }
             TopBar().accessibilityElement(children: .contain).accessibilityHidden(isCovered)
             #endif
-            if let book = model.book { BookReader(item: book).transition(.opacity).zIndex(2) }
+            if let enlarged = model.enlarged { EnlargedView(enlarged).id(enlarged.id).transition(.identity).zIndex(2) }
             #if os(iOS)
             let isSideways = Platform.isPhone && metrics.width > metrics.height
-            TurnedAway(value: model.photo, isSideways: isSideways) { PhotoViewer(show: $0) }.zIndex(2)
-            TurnedAway(value: model.trailer, isSideways: isSideways) { TrailerView(url: $0) }.zIndex(2)
+            // The upright pages under a phone that lies on its side aren't for seeing.
+            let behind = isSideways ? PulledDown.Behind.black : .page
+            // A video lies over all of these.
+            let isFree = !model.playback.showsPlayer
+            if let book = model.book { BookReader(item: book).modifier(PulledDown(isOpen: isFree) { model.book = nil }).transition(.opacity).zIndex(2) }
+            TurnedAway(value: model.photo, isSideways: isSideways) { PhotoViewer(show: $0).modifier(PulledDown(isOpen: isFree && model.photo != nil, behind: behind) { model.photo = nil }) }.zIndex(2)
+            TurnedAway(value: model.trailer, isSideways: isSideways) { TrailerView(url: $0).modifier(PulledDown(isOpen: isFree && model.trailer != nil, behind: behind) { model.trailer = nil }) }.zIndex(2)
             // The small window's picture belongs to the player's own view, which has to stay for as long as the window does.
             let isAside = !model.playback.showsPlayer, isSmall = isAside && model.playback.isInPictureInPicture
             TurnedAway(value: !isAside || isSmall ? true : nil, isSideways: isSideways) { _ in
                 PlayerView(controls: controls)
                     .onChange(of: isAside) { _, isAside in if isAside { withAnimation(Motion.turn) { controls.tray = nil; controls.isVisible = false } } else { controls.wake() } }
             }
+            .accessibilityAction(.escape) { if controls.tray != nil { controls.close() } else { model.closePlayer() } }
             .allowsHitTesting(!isAside).accessibilityHidden(isAside).zIndex(isSmall ? -1 : 3)
             #else
+            if let book = model.book { BookReader(item: book).transition(.opacity).zIndex(2) }
             if let show = model.photo { PhotoViewer(show: show).transition(.opacity).zIndex(2) }
             if let trailer = model.trailer { TrailerView(url: trailer).transition(.opacity).zIndex(2) }
             if model.playback.showsPlayer { PlayerView(controls: controls).transition(.opacity).zIndex(3) }
@@ -151,13 +160,13 @@ struct RootView: View {
         .animation(Motion.turn, value: model.trailer)
     }
 
-    private var isCovered: Bool { model.playback.showsPlayer || model.photo != nil || model.book != nil || model.trailer != nil }
+    private var isCovered: Bool { model.playback.showsPlayer || model.photo != nil || model.book != nil || model.trailer != nil || model.enlarged?.isLeaving == false }
 }
 
 #if os(iOS)
 /// What a phone may lie on its side for. When it's closed that way, it stays until the phone has turned upright under it, and then fades:
 /// the page would be seen sideways otherwise.
-private struct TurnedAway<Value, Content: View>: View {
+private struct TurnedAway<Value: Equatable, Content: View>: View {
     let value: Value?
     let isSideways: Bool
     @ViewBuilder let content: (Value) -> Content
@@ -167,6 +176,8 @@ private struct TurnedAway<Value, Content: View>: View {
 
     var body: some View {
         ZStack { if let shown = value ?? kept { content(shown).allowsHitTesting(value != nil).transition(.opacity) } }
+            // The one that's seen last stays, not the one it was opened with.
+            .onChange(of: value) { _, new in if isSideways, let new { kept = new } }
             .task(id: Place(isOpen: value != nil, isSideways: isSideways)) {
                 if let value { kept = isSideways ? value : nil; return }
                 guard kept != nil else { return }
@@ -188,6 +199,7 @@ struct PageView: View {
             case .search: SearchPage()
             case .favorites: FavoritesPage()
             case .downloads: DownloadsPage()
+            case .requests: RequestsPage()
             case .settings: SettingsPage()
             case let .library(item): LibraryPage(library: item)
             case let .detail(item): DetailPage(initial: item)
@@ -238,7 +250,8 @@ struct TopBar: View {
                 }
                 if !isImmersive {
                     if isSelecting { SelectionLine() } else {
-                        if let menu = model.barMenu { Spacer(minLength: 0); BarMenuLine(menu: menu).transition(.opacity.combined(with: .offset(x: 14))) } else { Places(current: current).transition(.opacity); Spacer(minLength: 0) }
+                        Places(current: current).transition(.opacity)
+                        Spacer(minLength: 0)
                         BarIcons()
                     }
                 } else { Spacer() }
@@ -256,7 +269,7 @@ struct TopBar: View {
     }
 }
 
-/// Home, the libraries and favourites. The bar says which one is current: a line that had to find out for itself kept the old one marked when a menu closed and the page changed at once.
+/// Home, the libraries and favourites. The bar says which one is current: a line that had to find out for itself kept the old one marked when it came back and the page changed at once.
 private struct Places: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
@@ -280,25 +293,6 @@ private struct Places: View {
 
     private func place(_ title: String, _ id: String, _ route: Route) -> some View {
         TextOption(title: title, isOn: current == id, size: metrics.nav, dim: 0.66, padding: 12) { model.jump(to: route) }.artShadow().id(id)
-    }
-}
-
-/// Watching together, playing on something else, search and who's signed in.
-struct BarIcons: View {
-    @Environment(AppModel.self) private var model
-    var showsSearch = true
-
-    var body: some View {
-        HStack(spacing: 4) {
-            if model.user?.policy?.syncPlayAccess != "None" { IconButton("person.2", "SyncPlay", size: 18, isOn: model.barMenu == .together || model.playback.sync.isActive) { model.toggleBarMenu(.together) } }
-            IconButton("tv.badge.wifi", "Play on", size: 18, isOn: model.barMenu == .devices || model.devices.target != nil) { model.toggleBarMenu(.devices) }
-            if showsSearch { IconButton("magnifyingglass", "Search", size: 18, isOn: model.page.route == .search) { model.page.route == .search ? model.back() : model.open(.search) } }
-            Button { model.toggleBarMenu(.account) } label: {
-                Avatar(name: model.accounts.current?.userName ?? "", url: model.user.flatMap { model.client?.userImageURL($0) }, size: 30)
-                    .overlay(alignment: .bottomTrailing) { if Downloads.shared.isBusy { Circle().fill(Theme.ink).frame(width: 9, height: 9) } }
-            }
-            .buttonStyle(PlainPress(scale: 0.93)).padding(.leading, 8).help("Account").accessibilityLabel("Account")
-        }
     }
 }
 
@@ -360,71 +354,6 @@ extension AppModel {
         case let (a, b): return a == b
         }
     }
-}
-
-/// A menu that takes over the bar's own line.
-struct BarMenuLine: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
-    let menu: BarMenu
-    @State private var groups: [SyncGroup] = []
-    @State private var isLoading = true
-
-    var body: some View {
-        HStack(spacing: 0) {
-            switch menu {
-            case .account:
-                if !model.usesTabs { option("Downloads") { model.jump(to: .downloads) } }
-                option("Settings") { model.jump(to: .settings) }
-                ForEach(model.accounts.all.filter { $0.id != model.accounts.current?.id }) { account in option(name(account)) { model.accounts.open(account) } }
-                option("Add account") { model.accounts.showSignIn() }
-                option("Sign out") { if let account = model.accounts.current { model.accounts.signOut(account) } }
-            case .devices:
-                label("Play on")
-                option(Platform.thisDevice, isOn: model.devices.target == nil) { model.devices.choose(nil) }
-                ForEach(model.devices.available) { device in option(device.deviceName ?? device.client ?? "Device", isOn: model.devices.target?.id == device.id) { model.devices.choose(device) } }
-                if !isLoading, model.devices.available.isEmpty { Text("Open Jellyfin on another device to control it here").font(.ui(metrics.nav)).foregroundStyle(Theme.soft).padding(.leading, 11) }
-            case .together:
-                label("SyncPlay")
-                if let name = model.playback.sync.groupName {
-                    HStack(spacing: 8) {
-                        Text(name).font(.ui(metrics.nav, 640)).foregroundStyle(Theme.ink)
-                        Text(model.playback.sync.participants.joined(separator: ", ")).font(.ui(metrics.nav)).foregroundStyle(Theme.soft)
-                    }
-                    .lineLimit(1).padding(.horizontal, 11)
-                    if model.playback.sync.canRejoin { option("Back to the video") { model.playback.sync.rejoin() } }
-                    option("Leave") { model.playback.sync.leave() }
-                } else {
-                    ForEach(groups) { group in option(group.groupName ?? "Group") { join(group) } }
-                    if model.user?.policy?.syncPlayAccess != "JoinGroups" {
-                        option("Start a group") {
-                            let name = "\(model.accounts.current?.userName ?? "My")’s group"
-                            Task { do { try await model.playback.sync.create(name: name); model.show("Started \(name). Anything you play now, everyone sees.") } catch { model.show("The server couldn't start a group.") } }
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.trailing, 10)
-        .task(id: menu) {
-            isLoading = true
-            if menu == .devices { await model.devices.refresh() }
-            if menu == .together { groups = (try? await model.client?.syncGroups()) ?? [] }
-            isLoading = false
-        }
-    }
-
-    private func name(_ account: Account) -> String {
-        let isAmbiguous = model.accounts.all.filter { $0.userName == account.userName }.count > 1
-        return isAmbiguous ? "\(account.userName) on \(account.serverName)" : account.userName
-    }
-
-    private func label(_ text: String) -> some View { Text(text).font(.ui(metrics.nav, 550)).foregroundStyle(Theme.soft).padding(.trailing, 10).fixedSize() }
-    private func option(_ title: String, isOn: Bool = false, _ run: @escaping () -> Void) -> some View {
-        TextOption(title: title, isOn: isOn, size: metrics.nav, dim: 0.82) { model.closeBarMenu(); run() }.artShadow()
-    }
-
-    private func join(_ group: SyncGroup) { Task { do { try await model.playback.sync.join(group) } catch { model.show("That group couldn't be joined.") } } }
 }
 
 // MARK: - Messages
@@ -491,8 +420,8 @@ struct NoticeLine: View {
 
     private func prompt(_ text: String) -> Text { Text(text).foregroundStyle(Theme.ink.opacity(0.36)) }
     private func submit(_ notice: Notice) {
-        let value = text.trimmingCharacters(in: .whitespaces)
-        guard !value.isEmpty else { return }
+        let value = notice.isExact ? text : text.trimmingCharacters(in: .whitespaces)
+        guard notice.isExact || !value.isEmpty else { return }
         model.dismissNotice()
         notice.submit?(value)
     }

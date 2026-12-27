@@ -6,11 +6,27 @@ permissions:
   contents: read
 jobs:
   mac:
-    uses: Moulik-Budhiraja/app-hosting/.github/workflows/release-mac.yml@main
-    secrets: inherit
-    with:
-      build-secrets: UPDATE_FEED UPDATE_KEY
+    runs-on: [self-hosted, macos-ephemeral]
+    environment: production
+    timeout-minutes: 90
+    concurrency:
+      group: release-mac-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: Moulik-Budhiraja/app-hosting/actions/release-mac@main
+        with:
+          directory: MacRelease
+          apps-token: ${{ secrets.MAC_APPS_TOKEN }}
+          sparkle-private-key: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          apple-certificate-base64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          apple-certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          apple-api-key-base64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          apple-key-id: ${{ secrets.APPLE_KEY_ID }}
+          apple-issuer-id: ${{ secrets.APPLE_ISSUER_ID }}
+          build-env: |
+            UPDATE_KEY=${{ secrets.UPDATE_KEY }}
   ios:
+    if: "!startsWith(github.ref_name, 'v-mac-')"
     uses: Moulik-Budhiraja/app-hosting/.github/workflows/release-ios.yml@main
     secrets: inherit
     with:

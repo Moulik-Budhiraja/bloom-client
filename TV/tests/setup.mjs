@@ -15,6 +15,9 @@ class FakeElement {
   set textContent(words) { this.children.forEach((x) => { x.parentNode = null }); this.children = []; this.words = words }
   appendChild(el) { return this.insertBefore(el, null) }
   insertBefore(el, before) { if (el.remove) el.remove(); const at = before ? this.children.indexOf(before) : -1; this.children.splice(at < 0 ? this.children.length : at, 0, el); el.parentNode = this; return el }
+  replaceChild(el, old) { this.insertBefore(el, old); old.remove(); return old }
+  querySelectorAll() { return [] }
+  addEventListener() {}
   remove() { if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); this.parentNode = null }
   getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 100 } }
   getContext() { return new Proxy({}, { get: (x, k) => (k === 'createLinearGradient' ? () => ({ addColorStop() {} }) : () => {}), set: () => true }) }
@@ -50,4 +53,5 @@ export class FakePlane {
   getCurrentStreamInfo() { this.need('READY', 'PLAYING', 'PAUSED'); return this.tracks.filter((x) => x.index === this.sound) }
   setSelectTrack(type, index) { this.need('PLAYING', 'PAUSED'); this.sound = index; this.calls.push(`${type} ${index}`) }
 }
-export const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+/** In small steps, so that everything else has had its turn too after a moment in which a busy computer didn't let the tests run. */
+export const wait = async (ms) => { for (let left = ms; left > 0; left -= 5) await new Promise((resolve) => setTimeout(resolve, Math.min(left, 5))) }

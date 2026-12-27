@@ -3,7 +3,7 @@ import { app } from './app.js'
 import { TICKS } from './api.js'
 import { h } from './ui.js'
 import { canReadFile, isPGS } from './session.js'
-import { FileSubtitles } from './mkv.js'
+import { Away, FileSubtitles } from './mkv.js'
 
 /** Turns the text of a line, with its bits of HTML and ASS, into something to show. */
 export function clean(words) {
@@ -14,31 +14,51 @@ export function clean(words) {
     .replace(/<(?!\/?i>)[^>]*>/gi, '').trim()
 }
 
+const isInFile = (session, stream) => canReadFile(session.source) && !stream.IsExternal
+
+/** Reads what's shown around a moment before the film is played. Only from the film itself: the server would have to go through all of it, for a title that may never be played. */
+export function readAhead(session, time) {
+  const { subtitle } = session
+  if (!subtitle || session.isBurnedIn || !isInFile(session, subtitle)) return null
+  const file = new FileSubtitles(session, subtitle)
+  file.look(time).then((found) => { if (found) file.near(time) }, () => file.close())
+  return file
+}
+
+/**
+ * Gets hold of a track's lines: from the file itself, or else from the server, which can do it for text. Throws `Away` when it's worth asking again.
+ * With `isLong` that's only when nobody answers, because trouble that the server still has after a while won't pass. `turn` has the moment to begin with, and the file while it's being opened.
+ */
+async function find(session, stream, turn, isLong) {
+  if (isInFile(session, stream)) {
+    if (!turn.file || !turn.file.isOpen) turn.file = new FileSubtitles(session, stream)
+    try { if (await turn.file.open(turn.time)) return { file: turn.file } } catch (e) { turn.file = null; if (e instanceof Away && !(isLong && e.status)) throw e /* The server can still help. */ }
+    if (turn.isOver) return null
+  }
+  if (isPGS(stream)) throw new Error('These can’t be read')
+  const answer = await app.client.get(`/Videos/${session.item.Id}/${session.source.Id}/Subtitles/${stream.Index}/0/Stream.js`, null, 600000).catch((e) => { throw e.status && (isLong || e.status < 502) ? e : new Away(e.status) })
+  return { lines: answer.TrackEvents.map((x) => ({ start: x.StartPositionTicks / TICKS, end: x.EndPositionTicks / TICKS, words: clean(x.Text) })).filter((x) => x.words).sort((a, b) => a.start - b.start) }
+}
+
 export class Subtitles {
   constructor(el, canvas) { this.el = el; this.canvas = canvas; this.delay = 0 }
 
-  /** Shows a track, or none. `failed` hears about one that can't be read. */
-  async use(session, stream, failed) {
+  /** Shows a track, or none. `failed` hears about one that can't be read. `early` is what `readAhead` gave, and `time` where the film is. */
+  async use(session, stream, failed, early, time = 0) {
     this.stop()
     if (!stream) return
-    const mine = this.turn = {}, isMine = () => this.turn === mine
-    if (canReadFile(session.source) && !stream.IsExternal) {
-      const file = new FileSubtitles(session, stream)
-      let found = false
-      try { found = await file.open() } catch (e) { /* The server can still help. */ }
-      if (!isMine()) return
-      if (found) { this.file = file; return }
+    const mine = this.turn = { file: early, time, isOver: false }
+    // A line that's gone says nothing about the track, so it's tried again for as long as the film is on.
+    for (let tries = 0; !mine.isOver; tries++) {
+      let found = null
+      try { found = await find(session, stream, mine, tries > 4) } catch (e) { if (!mine.isOver && !(e instanceof Away)) { failed(); return } }
+      if (found && !mine.isOver) { Object.assign(this, found); return }
+      if (!mine.isOver) await new Promise((resolve) => setTimeout(resolve, Math.min(8000, 500 * 2 ** tries)))
     }
-    if (isPGS(stream)) { failed(); return }
-    try {
-      const { client } = app, answer = await client.get(`/Videos/${session.item.Id}/${session.source.Id}/Subtitles/${stream.Index}/0/Stream.js`, null, 600000)
-      if (!isMine()) return
-      this.lines = answer.TrackEvents.map((x) => ({ start: x.StartPositionTicks / TICKS, end: x.EndPositionTicks / TICKS, words: clean(x.Text) })).filter((x) => x.words).sort((a, b) => a.start - b.start)
-    } catch (e) { if (isMine()) failed() }
   }
   stop() {
+    if (this.turn) { this.turn.isOver = true; if (this.turn.file) this.turn.file.close() }
     this.turn = null
-    if (this.file) this.file.close()
     this.file = null
     this.lines = null
     this.write([])

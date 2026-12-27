@@ -31,17 +31,20 @@ struct SettingsPage: View {
             .padding(.horizontal, metrics.margin)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onAppear { preferences.refresh() }
     }
 
     // MARK: Playback
 
-    static let bitrates: [(String, Int)] = [("Original", 0), ("120 Mbps", 120_000_000), ("80 Mbps", 80_000_000), ("60 Mbps", 60_000_000), ("40 Mbps", 40_000_000), ("20 Mbps", 20_000_000), ("10 Mbps", 10_000_000),
-                                            ("6 Mbps", 6_000_000), ("3 Mbps", 3_000_000), ("1.5 Mbps", 1_500_000)]
+    static let bitrates: [(String, Int)] = Setting.videoRates.map { rate in
+        if rate == 0 { return ("Original", 0) }
+        return (rate == 1_500_000 ? "1.5 Mbps" : "\(rate / 1_000_000) Mbps", rate)
+    }
 
     @ViewBuilder private var playback: some View {
         SettingsBlock("Quality") {
-            choice("At home", Self.bitrates.map { ($0.0, $0.1) }, \.homeBitrate)
-            choice("Away from home", Self.bitrates.map { ($0.0, $0.1) }, \.awayBitrate)
+            choice("At home", Self.bitrates, \.homeBitrate)
+            choice("Away from home", Self.bitrates, \.awayBitrate)
             choice("Largest picture", [("Any", 0), ("4K", 2160), ("1080p", 1080), ("720p", 720)], \.maxHeight)
             SettingsLine("Connection") {
                 TextOption(title: testing ? "Testing…" : measured.map { "\(Int($0)) Mbps, test again" } ?? "Test the speed", isOn: measured != nil) { test() }
@@ -59,6 +62,7 @@ struct SettingsPage: View {
             choice("Skip forward", [5, 10, 15, 30, 60].map { ("\($0) s", $0) }, \.skipForward)
             choice("Rewind when resuming", [("Off", 0), ("5 s", 5), ("10 s", 10), ("20 s", 20)], \.resumeRewind)
             toggle("Remember the speed", \.rememberSpeed)
+            toggle("Show time left", \.showsRemainingTime)
             #if os(macOS)
             toggle("Start in full screen", \.openFullScreen)
             #else
@@ -70,7 +74,7 @@ struct SettingsPage: View {
         }
         SettingsBlock("Skipping") {
             ForEach([("Intros", "Intro"), ("Recaps", "Recap"), ("Credits", "Outro"), ("Previews", "Preview"), ("Ads", "Commercial")], id: \.1) { title, kind in
-                SettingsLine(title) {
+                SettingsLine(title, field: .segment(kind)) {
                     ForEach(SegmentAction.allCases, id: \.self) { action in TextOption(title: action.title, isOn: preferences.segmentActions[kind] == action) { preferences.segmentActions[kind] = action } }
                 }
             }
@@ -149,14 +153,14 @@ struct SettingsPage: View {
             UserToggle(title: "Remember what you pick", path: \.rememberSubtitleSelections)
         }
         SettingsBlock("Look") {
-            SettingsLine("Size") { PercentStepper(name: "Size", path: \.subtitleSize, range: Settings.subtitleSizes, by: 10) }
-            SettingsLine("Height") { PercentStepper(name: "Height", path: \.subtitlePosition, range: Settings.subtitleHeights, by: 4, less: "lower", more: "higher") }
+            SettingsLine("Size", field: .field(\.subtitleSize)) { PercentStepper(name: "Size", path: \.subtitleSize, range: Settings.subtitleSizes, by: 10) }
+            SettingsLine("Height", field: .field(\.subtitlePosition)) { PercentStepper(name: "Height", path: \.subtitlePosition, range: Settings.subtitleHeights, by: 4, less: "lower", more: "higher") }
             choice("Font", [("Bloom", ""), ("Helvetica", "Helvetica Neue"), ("Avenir", "Avenir Next"), ("Georgia", "Georgia"), ("Verdana", "Verdana"), ("Courier", "Courier New")], \.subtitleFont)
             choice("Color", [("White", "#FFFFFF"), ("Cream", "#F2E7C9"), ("Yellow", "#FFE34D"), ("Gray", "#C8C8C8")], \.subtitleColor)
             toggle("Bold", \.subtitleBold)
             toggle("Outline", \.subtitleOutline)
-            SettingsLine("Text strength") { PercentStepper(name: "Text strength", path: \.subtitleOpacity, range: 30 ... 100, by: 10, less: "weaker", more: "stronger") }
-            SettingsLine("Background") { PercentStepper(name: "Background", path: \.subtitleBackground, range: 0 ... 100, by: 10, less: "lighter", more: "darker") }
+            SettingsLine("Text strength", field: .field(\.subtitleOpacity)) { PercentStepper(name: "Text strength", path: \.subtitleOpacity, range: 30 ... 100, by: 10, less: "weaker", more: "stronger") }
+            SettingsLine("Background", field: .field(\.subtitleBackground)) { PercentStepper(name: "Background", path: \.subtitleBackground, range: 0 ... 100, by: 10, less: "lighter", more: "darker") }
         }
         SettingsBlock("Advanced") {
             toggle("Restyle designed subtitles", \.subtitleOverrideStyled)
@@ -168,8 +172,8 @@ struct SettingsPage: View {
 
     @ViewBuilder private var look: some View {
         SettingsBlock("Sizes") {
-            SettingsLine("Posters") { PercentStepper(name: "Posters", path: \.cardSize, range: 60 ... 180, by: 10) }
-            SettingsLine("Text") { PercentStepper(name: "Text", path: \.textSize, range: 80 ... 140, by: 5) }
+            SettingsLine("Posters", field: .field(\.cardSize)) { PercentStepper(name: "Posters", path: \.cardSize, range: 60 ... 180, by: 10) }
+            SettingsLine("Text", field: .field(\.textSize)) { PercentStepper(name: "Text", path: \.textSize, range: 80 ... 140, by: 5) }
         }
         SettingsBlock("Posters") {
             toggle("Names underneath", \.showsNames)
@@ -183,7 +187,7 @@ struct SettingsPage: View {
     // MARK: Home
 
     @ViewBuilder private var home: some View {
-        SettingsBlock("Rows") {
+        SettingsBlock("Rows", field: .field(\.homeSections)) {
             let shown = preferences.homeSections
             ForEach(shown + HomeSection.allCases.filter { !shown.contains($0) }) { section in
                 SettingsLine(section.title) {
@@ -203,7 +207,7 @@ struct SettingsPage: View {
         }
         SettingsBlock("Libraries") {
             ForEach(model.allLibraries.isEmpty ? model.libraries : model.allLibraries) { library in
-                SettingsLine(library.title) {
+                SettingsLine(library.title, field: .library(library.id, account: model.accounts.current?.id ?? "")) {
                     let hidden = model.isHidden(library)
                     TextOption(title: "Show", isOn: !hidden) { model.hide(library, false) }
                     TextOption(title: "Hide", isOn: hidden) { model.hide(library, true) }
@@ -216,8 +220,11 @@ struct SettingsPage: View {
     // MARK: Pieces
 
     private func choice<Value: Equatable>(_ title: String, _ options: [(String, Value)], _ path: WritableKeyPath<Settings, Value>) -> some View {
-        SettingsLine(title) {
-            ForEach(Array(options.enumerated()), id: \.offset) { _, option in TextOption(title: option.0, isOn: preferences.settings[keyPath: path] == option.1) { preferences.settings[keyPath: path] = option.1 } }
+        let selected = options.firstIndex { preferences.settings[keyPath: path] == $0.1 }
+        return SettingsLine(title, field: .field(path), selected: selected) {
+            ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                TextOption(title: option.0, isOn: selected == index) { preferences.settings[keyPath: path] = option.1 }.id(index)
+            }
         }
     }
 
@@ -228,10 +235,18 @@ struct SettingsBlock<Content: View>: View {
     @Environment(\.metrics) private var metrics
     let title: String
     let content: Content
-    init(_ title: String, @ViewBuilder content: () -> Content) { self.title = title; self.content = content() }
+    let field: Setting?
+    init(_ title: String, field: Setting? = nil, @ViewBuilder content: () -> Content) { self.title = title; self.field = field; self.content = content() }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            RowTitle(title).padding(.bottom, 4)
+            if let field {
+                HStack(spacing: 8) {
+                    RowTitle(title)
+                    Spacer(minLength: 0)
+                    ScopeMenu(title: title, field: field)
+                }
+                .frame(width: metrics.isCompact ? nil : min(330, metrics.width * 0.23))
+            } else { RowTitle(title).padding(.bottom, 4) }
             content
         }
         .padding(.bottom, 12)
@@ -242,19 +257,77 @@ struct SettingsLine<Content: View>: View {
     @Environment(\.metrics) private var metrics
     let title: String
     let content: Content
-    init(_ title: String, @ViewBuilder content: () -> Content) { self.title = title; self.content = content() }
+    let field: Setting?
+    let selected: Int?
+
+    init(_ title: String, field: Setting? = nil, selected: Int? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.field = field
+        self.selected = selected
+        self.content = content()
+    }
+
+    // Move only the options. A reader outside the row can also move the whole page on iOS.
+    private var choices: some View {
+        FadingLine(selected: selected) { HStack(spacing: 0) { content } }
+    }
+
     var body: some View {
         if metrics.isCompact {
             VStack(alignment: .leading, spacing: 0) {
-                if !title.isEmpty { Text(title).font(.ui(metrics.body, 550)).foregroundStyle(Theme.soft) }
-                FadingLine { HStack(spacing: 0) { content } }.padding(.leading, -11).padding(.trailing, -metrics.margin)
+                if !title.isEmpty { label }
+                choices.padding(.leading, -11).padding(.trailing, -metrics.margin)
             }
             .padding(.bottom, 6)
         } else { HStack(spacing: 14) {
-            Text(title).font(.ui(metrics.menu, 550)).foregroundStyle(Theme.soft).lineLimit(1).minimumScaleFactor(0.8).frame(width: min(330, metrics.width * 0.23), alignment: .leading)
-            FadingLine { HStack(spacing: 0) { content } }
+            label.frame(width: min(330, metrics.width * 0.23), alignment: .leading)
+            choices
         }
         .frame(minHeight: 42) }
+    }
+
+    private var label: some View {
+        HStack(spacing: 4) {
+            Text(title).font(.ui(metrics.isCompact ? metrics.body : metrics.menu, 550)).foregroundStyle(Theme.soft)
+                .fixedSize(horizontal: false, vertical: true)
+            if let field {
+                Spacer(minLength: 0)
+                ScopeMenu(title: title, field: field)
+            }
+        }
+    }
+}
+
+private struct ScopeMenu: View {
+    @Environment(AppModel.self) private var model
+    let title: String
+    let field: Setting
+
+    var body: some View {
+        let prefs = model.preferences, local = prefs.isLocal(field)
+        let device = Platform.thisDevice
+        let scope = local ? device : "All devices"
+        Menu {
+            Picker(title, selection: Binding(get: { local }, set: { prefs.setScope($0 ? .local : .shared, for: field) })) {
+                Text("All devices").tag(false)
+                Text(device).tag(true)
+            }.pickerStyle(.inline)
+            if local {
+                Divider()
+                Button("Use this value everywhere") { prefs.setScope(.publish, for: field) }
+            }
+        } label: {
+            Image(systemName: local ? (Platform.isMac ? "desktopcomputer" : Platform.isPhone ? "iphone" : "ipad") : "cloud")
+                .font(.system(size: 16)).foregroundStyle(local ? Theme.ink : Theme.soft)
+                .frame(width: 40, height: 40).contentShape(Rectangle())
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        #endif
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("\(title), \(scope)")
+        .help("\(title), \(scope)")
     }
 }
 
@@ -313,6 +386,12 @@ private struct AccountSettings: View {
                         IconButton("xmark", "Remove \(url.absoluteString)", size: 13, box: 34) { var changed = account; changed.otherURLs?.removeAll { $0 == url }; model.accounts.update(changed); model.show("Removed \(url.host() ?? "that address")") }.opacity(0.68).padding(.trailing, 8)
                     }
                     TextOption(title: "Add another…") { addAddress(account) }
+                }
+                SettingsLine("Seerr") {
+                    if model.requests.isOn, let url = model.requests.client?.base {
+                        TextOption(title: url.absoluteString, isOn: true) { model.open(.requests) }
+                        TextOption(title: "Disconnect") { model.requests.disconnect(); model.show("Seerr disconnected") }
+                    } else { TextOption(title: "Connect…") { model.connectSeerr() } }
                 }
             }
             SettingsBlock("You") {
@@ -443,7 +522,7 @@ private struct DownloadRow: View {
 
     /// How far it is and how fast it's going. A phone has room for them only one under the other.
     @ViewBuilder private func coming(_ progress: Double, at date: Date) -> some View {
-        let share = "\(Int(progress * 100))% of \(entry.size == nil ? Format.bytes(entry.bytes) : "about " + Format.aboutBytes(entry.bytes))"
+        let share = DownloadWords.share(progress, of: entry.bytes, isAbout: entry.size != nil)
         let speed = Downloads.shared.speed(of: entry, at: date).map { [Format.speed($0.bytes), $0.left.map(Format.left)].compactMap { $0 } } ?? []
         if metrics.isCompact {
             VStack(alignment: .leading, spacing: 1) { line(share); line(speed.isEmpty ? " " : speed.joined(separator: " · ")) }
@@ -452,7 +531,7 @@ private struct DownloadRow: View {
 
     private func status(_ progress: Double?) -> String {
         if let failed = entry.failed { return failed }
-        if progress != nil { return waits ? "Goes on after the video" : "Waiting" }
+        if progress != nil { return waits ? DownloadWords.afterVideo : DownloadWords.waiting }
         return [entry.item.subtitle, entry.size == nil ? "" : entry.conversion?.name ?? "", Format.bytes(entry.bytes)].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }

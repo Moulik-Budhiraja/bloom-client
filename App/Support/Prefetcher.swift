@@ -12,6 +12,12 @@ final class Prefetcher {
     private struct Step { let id: String; var rank: Rank; let order: Int; let work: @MainActor () async -> Void }
     private var steps: [String: Step] = [:]
     private var done: [String: Date] = [:]
+    /// How many cards on the screen show a title. The same one can be in two rows.
+    private(set) var onScreen: [String: Int] = [:]
+    /// Titles in lists that are fetched whole, wherever those are.
+    private var listed = Set<String>()
+    /// Titles whose pages are being fetched, and whether they've come back onto the screen meanwhile.
+    private var underWay: [String: Bool] = [:]
     private var orders = 0
     private var running = 0
     private var startTask: Task<Void, Never>?
@@ -36,6 +42,7 @@ final class Prefetcher {
     func reset() {
         steps = [:]
         done = [:]
+        listed = []
         pointed?.task.cancel()
         pointed = nil
         opened = nil
@@ -89,56 +96,91 @@ final class Prefetcher {
 
     // MARK: Titles
 
-    func shown(_ item: Item) { if Self.hasPage(item) { add("page/" + item.id, .shown) { [weak self] in await self?.preparePage(item, .soon) } } }
-    func hidden(_ item: Item) { if steps["page/" + item.id] != nil { steps["page/" + item.id]?.rank = .further } }
+    func shown(_ item: Item) {
+        guard Self.hasPage(item) else { return }
+        onScreen[item.id, default: 0] += 1
+        if underWay[item.id] != nil { underWay[item.id] = true }
+        addPage(item, .shown)
+    }
+
+    /// One that was only scrolled past isn't worth its page, or going through a long list would fetch every page there is.
+    func hidden(_ item: Item) {
+        guard let count = onScreen[item.id] else { return }
+        onScreen[item.id] = count > 1 ? count - 1 : nil
+        guard count == 1 else { return }
+        if listed.contains(item.id) { steps["page/" + item.id]?.rank = .further } else { steps["page/" + item.id] = nil }
+    }
+
+    private func addPage(_ item: Item, _ rank: Rank) {
+        let id = "page/" + item.id
+        add(id, rank) { [weak self] in
+            guard let self else { return }
+            underWay[item.id] = false
+            let isThere = await preparePage(item, rank == .shown ? .soon : .later), isBack = underWay.removeValue(forKey: item.id) == true
+            guard !isThere else { return }
+            // Whatever is missing is fetched when the title is next seen, which may have been just now.
+            done[id] = nil
+            if isBack, onScreen[item.id] != nil { addPage(item, .shown) }
+        }
+    }
 
     /// Titles that aren't on the screen yet. Their covers come first, because scrolling needs those before anything is opened.
     func further(_ items: [Item], _ shape: Artwork.Shape, width: Int, pages: Bool) {
         guard let client, !isSaving else { return }
         let covers = items.compactMap { Artwork.url($0, shape, client: client, width: width) }
         Task { await ImageLoader.shared.fetch(covers, .later) }
-        if pages { for item in items where Self.hasPage(item) { add("page/" + item.id, .further) { [weak self] in await self?.preparePage(item, .later) } } }
+        if pages { for item in items where Self.hasPage(item) { listed.insert(item.id); addPage(item, .further) } }
     }
 
-    private static func hasPage(_ item: Item) -> Bool { ["Movie", "Series", "Episode", "BoxSet", "Person", "MusicAlbum", "Playlist", "MusicArtist"].contains(item.type ?? "") }
+    /// What only Seerr knows is looked up when someone shows interest in it. There are too many to ask about all that are on the screen.
+    private static func hasPage(_ item: Item) -> Bool { !item.isListed && ["Movie", "Series", "Episode", "BoxSet", "Person", "MusicAlbum", "Playlist", "MusicArtist"].contains(item.type ?? "") }
 
     private func page(_ item: Item, _ user: String) -> DetailData? { PageStore.shared.value(PageRequest.detail(item.id, user: user).key) }
 
-    /// Has a page's contents in memory and its pictures on the disk.
-    private func preparePage(_ item: Item, _ urgency: ImageLoader.Urgency) async {
-        guard let client else { return }
+    /// Has a page's contents in memory and its pictures on the disk. Says whether all of it is there.
+    @discardableResult
+    private func preparePage(_ item: Item, _ urgency: ImageLoader.Urgency) async -> Bool {
+        guard let client else { return false }
         let user = client.userID
+        if item.isListed, item.titleID == nil { return false }
         switch item.type {
-        case "BoxSet": await have(.collection(item.id, user: user), client)
-        case "Person": await have(.person(item.id, user: user), client)
-        case "MusicAlbum", "Playlist": await have(.album(item, user: user), client)
-        case "MusicArtist": await have(.artist(item, user: user), client)
+        case "BoxSet": return await have(.collection(item.id, user: user), client)
+        case "Person": return await have(.person(item.id, user: user), client)
+        case "MusicAlbum", "Playlist": return await have(.album(item, user: user), client)
+        case "MusicArtist": return await have(.artist(item, user: user), client)
         default:
-            let request = PageRequest.detail(item.id, user: user, missing: model?.user?.configuration?.displayMissingEpisodes == true)
-            await have(request, client)
-            guard !isSaving else { return }
+            let isKnown: Bool
+            if item.isListed, let title = item.titleID {
+                guard let requests = model?.requests, requests.isOn else { return false }
+                isKnown = await have(.listed(title, requests, user: user), client)
+            } else { isKnown = await have(.detail(item.id, user: user, missing: model?.user?.configuration?.displayMissingEpisodes == true), client) }
+            guard !isSaving, !Task.isCancelled else { return false }
+            // It may have left the screen meanwhile, and its pictures are far bigger than what's on its page.
+            if urgency == .soon, onScreen[item.id] == nil, !listed.contains(item.id) { return false }
             let full = page(item, user)?.item ?? item
             let art = Artwork.page(full, client: client, showsLogo: model?.preferences.showsLogos ?? true)
-            if urgency == .later { await ImageLoader.shared.fetch(art, urgency) } else {
-                // These are small enough to have decoded, which puts them in the page's first frame.
-                await withTaskGroup(of: Void.self) { group in for url in art { group.addTask { _ = await ImageLoader.shared.image(url, urgency) } } }
+            if urgency == .later { await ImageLoader.shared.fetch(art, urgency); return isKnown }
+            // These are small enough to have decoded, which puts them in the page's first frame.
+            let isWhole = await withTaskGroup(of: Bool.self) { group in
+                for url in art { group.addTask { await ImageLoader.shared.image(url, urgency) != nil } }
+                return await group.reduce(true) { $0 && $1 }
             }
-            // The one that fills the window is ten times as big, so it waits until everything else is in.
-            if urgency > .later, let whole = Artwork.behind(full, client: client) { await ImageLoader.shared.fetch([whole], urgency == .next ? .next : .last) }
+            // The one that fills the window is ten times as big, so only the title that's pointed at gets it now. The others do when they're opened.
+            if urgency == .next, !Task.isCancelled, let whole = Artwork.behind(full, client: client) { await ImageLoader.shared.fetch([whole], .next) }
+            return isKnown && isWhole
         }
     }
 
     /// Fetches a page unless there's a copy already. An old one will do, because pages get a new one when they open.
-    private func have<Value>(_ request: PageRequest<Value>, _ client: JellyfinClient) async {
-        guard !PageStore.shared.has(request.key) else { return }
-        if let saved: Value = await DiskCache.shared.read(request.key) { return PageStore.shared.set(saved, request.key, date: .distantPast) }
-        await fetch(request, client)
-    }
-
-    private func fetch<Value>(_ request: PageRequest<Value>, _ client: JellyfinClient) async {
-        guard let fresh = try? await request.fetch(client), self.client === client else { return }
+    @discardableResult
+    private func have<Value>(_ request: PageRequest<Value>, _ client: JellyfinClient) async -> Bool {
+        guard !PageStore.shared.has(request.key) else { return true }
+        if let saved: Value = await DiskCache.shared.read(request.key) { PageStore.shared.set(saved, request.key, date: .distantPast); return true }
+        // One that was given up halfway has only a part of what's on the page.
+        guard let fresh = try? await request.fetch(client), !Task.isCancelled, self.client === client else { return false }
         PageStore.shared.set(fresh, request.key)
         await DiskCache.shared.write(fresh, request.key)
+        return true
     }
 
     // MARK: The pointer and the open page
@@ -168,6 +210,15 @@ final class Prefetcher {
         })
     }
 
+    /// A title's page is on its way in. On iOS it only asks for the picture that fills the screen once it has stopped moving, which is time to fetch it in.
+    /// That's for a title that has its small pictures already, because those go first.
+    func opening(_ item: Item) {
+        guard let client, !isSaving, !isResting else { return }
+        let full = page(item, client.userID)?.item ?? item
+        guard !Artwork.hasOnlyCover(full, client: client), let small = Artwork.behindAtFirst(full, client: client), let whole = Artwork.behind(full, client: client) else { return }
+        Task { if await ImageLoader.shared.has(small) { await ImageLoader.shared.fetch([whole], .next) } }
+    }
+
     /// The picture that fills the window, ready to be shown.
     private func decode(_ item: Item) async {
         guard let client, !isSaving, ["Movie", "Series", "Episode"].contains(item.type ?? ""), let url = Artwork.behind(page(item, client.userID)?.item ?? item, client: client) else { return }
@@ -176,6 +227,7 @@ final class Prefetcher {
 
     /// What Play would start for a title. For a show that's an episode, which its page knows.
     private func playTarget(_ item: Item) -> Item? {
+        guard !item.isListed else { return nil }
         guard item.type == "Series" else { return item.isVideo ? item : nil }
         return client.flatMap { page(item, $0.userID)?.upNext }
     }
@@ -240,7 +292,7 @@ final class Prefetcher {
         }
     }
 
-    private var isAway = false
+    private(set) var isAway = false
     /// Nothing is kept open for an app that isn't on the screen.
     func away(_ on: Bool) {
         guard isAway != on else { return }
@@ -267,19 +319,46 @@ final class Prefetcher {
             add("library/" + library.id, .places) { [weak self] in
                 guard let self, let model = self.model, let client = self.client, let account = model.accounts.current?.id else { return }
                 let options = model.preferences.libraryOptions(library.id, account: account) ?? LibraryOptions.usual(for: library)
-                let list = LibraryQuery(library: library, options: options)
+                let tab = model.preferences.lastTab[account + "/" + library.id].flatMap(LibraryQuery.MusicTab.init) ?? .albums
+                let list = LibraryQuery(library: library, options: options, tab: tab)
                 if PageStore.shared.value(list.key(client), as: ItemsResult.self) == nil {
                     guard let first = try? await list.fetch(client, 0, PagedItems.size), self.client === client else { return }
                     PageStore.shared.set(first, list.key(client))
+                    await DiskCache.shared.write(first, list.key(client))
                 }
                 guard let first: ItemsResult = PageStore.shared.value(list.key(client)) else { return }
                 self.further(first.items, list.shape ?? first.items.first.map(Artwork.shape) ?? .poster, width: width, pages: false)
             }
         }
         add("search", .places) { [weak self] in
-            guard let self, let client = self.client else { return }
-            await self.have(.suggestions(user: client.userID), client)
-            await self.have(.titles(user: client.userID), client)
+            await self?.model?.requests.prepare()
         }
+    }
+}
+
+/// The titles in one row or grid. They count as being on the screen for as long as it does itself, which a row far down a page
+/// and everything on the page under another don't. It's an object so that nothing is drawn again when that changes.
+@MainActor
+final class SeenTitles {
+    private var titles: [(place: AnyHashable, item: Item)] = []
+    /// Who's told about them, while they can be seen.
+    private weak var prefetcher: Prefetcher?
+
+    func seen(by prefetcher: Prefetcher?) {
+        guard prefetcher !== self.prefetcher else { return }
+        for title in titles { self.prefetcher?.hidden(title.item) }
+        self.prefetcher = prefetcher
+        for title in titles { prefetcher?.shown(title.item) }
+    }
+
+    /// What a place in it holds now, or nothing once that has gone.
+    func set(_ item: Item?, at place: AnyHashable) {
+        if let index = titles.firstIndex(where: { $0.place == place }) {
+            guard titles[index].item.id != item?.id else { return }
+            prefetcher?.hidden(titles.remove(at: index).item)
+        }
+        guard let item else { return }
+        titles.append((place, item))
+        prefetcher?.shown(item)
     }
 }

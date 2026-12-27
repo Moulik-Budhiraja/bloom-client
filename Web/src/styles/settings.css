@@ -1,0 +1,28 @@
+.settings, .settings-part { display: flex; flex-direction: column; gap: 26px; min-width: 0 }
+.settings-top { display: flex; align-items: baseline; gap: 18px; min-width: 0 }
+.settings-top .page-title { flex: none }
+.settings-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding-bottom: 12px }
+.settings-block > .row-title { padding-bottom: 4px }
+.settings-rows { display: flex; flex-direction: column; gap: 4px }
+.setting { display: flex; align-items: center; gap: 14px; min-height: 42px; min-width: 0 }
+.settings-block > .heading, .setting > .label { display: flex; align-items: center; justify-content: space-between; flex: none; width: min(330px, calc(var(--width) * .23)) }
+.settings-block .menu-button { flex: none }
+.settings-block .menu-button .icon-button { opacity: .64; filter: none }
+.settings-block .menu-button .icon-button:is(.on, :hover, :focus-visible, [aria-expanded=true]) { opacity: 1 }
+.setting > .label { padding-block: 7px; font-size: var(--menu); font-weight: 550; line-height: 1.25; color: var(--soft); overflow-wrap: anywhere }
+.setting .menu-button { margin-block: -7px }
+.setting .switch { display: flex }
+.setting .icon-button { width: 42px; height: 42px }
+.setting .icon-button > .icon { width: 20px; height: 20px }
+.setting .stepper .icon { width: 21px; height: 21px }
+.setting .fact { padding: 9px 11px; font-size: var(--menu); font-weight: 600; line-height: 1.25; white-space: nowrap; user-select: text; -webkit-user-select: text; cursor: text }
+.subtitle-preview { position: relative; max-width: 720px; height: 230px; overflow: hidden; border-radius: var(--radius); background: linear-gradient(#5c6673, #292b33) }
+.subtitle-preview p { position: absolute; left: 0; right: 0; width: fit-content; max-width: 100%; margin-inline: auto; text-align: center; white-space: pre-line; text-wrap: balance }
+.compact .settings-top { flex-direction: column; align-items: stretch }
+.compact .settings-top .fading { margin: 0 calc(-1 * var(--margin)) 0 -11px }
+.compact .setting { flex-direction: column; align-items: stretch; gap: 0; min-height: 0; padding-bottom: 6px }
+.compact .settings-block > .heading, .compact .setting > .label { width: auto }
+.compact .setting > .label { padding: 0; font-size: var(--body) }
+.compact .setting .menu-button { margin: 0 }
+.compact .setting > .label:empty { display: none }
+.compact .setting > .fading { margin: 0 calc(-1 * var(--margin)) 0 -11px }
