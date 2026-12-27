@@ -131,7 +131,7 @@ final class AppModel {
     @ObservationIgnored private var networkTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
-    @ObservationIgnored private var hasNewTitles = false
+    @ObservationIgnored private var pendingTitleChange: UUID?
     @ObservationIgnored private var openAccount: String?
     /// The account whose home page was read while the app started.
     @ObservationIgnored private var startedWith: String?
@@ -286,8 +286,7 @@ final class AppModel {
             reloadTask?.cancel()
             refreshPages()
             await loadAccount()
-            // It may have been about new titles.
-            if hasNewTitles, !Task.isCancelled { hasNewTitles = false; await requests.libraryChanged() }
+            await refreshCatalogIfNeeded()
             return
         }
         openAccount = accounts.current?.id
@@ -797,8 +796,15 @@ final class AppModel {
 
     /// Only a known change to titles calls for downloading the recommendation catalog again.
     func libraryChanged(titles: Bool = false) {
-        if titles { hasNewTitles = true }
+        if titles { pendingTitleChange = UUID() }
         refreshLibrary(checkTitles: titles || isOffline)
+    }
+
+    /// A replacement refresh still needs the catalog if this one was cancelled or another title changed.
+    private func refreshCatalogIfNeeded() async {
+        guard let change = pendingTitleChange, !Task.isCancelled else { return }
+        await requests.libraryChanged()
+        if !Task.isCancelled, pendingTitleChange == change { pendingTitleChange = nil }
     }
 
     /// Check the letter index after a gap in updates. A watched change alone can skip it.
@@ -814,7 +820,7 @@ final class AppModel {
             await loadLibraries()
             if user == nil, !isOffline { await loadUser() }
             await loadLists()
-            if hasNewTitles { hasNewTitles = false; await requests.libraryChanged() }
+            await refreshCatalogIfNeeded()
         }
     }
 
