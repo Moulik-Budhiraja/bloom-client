@@ -739,6 +739,7 @@ struct SearchPage: View {
     @State private var kept: [SearchScope: (words: String, results: [Group])] = [:]
     /// Every film and show, so that the first results are there while the server is still searching.
     @State private var titles = Loaded<[Item]>(PageRequest.titles(user: PageStore.shared.user).key)
+    @State private var waitingForTitles: LibrarySearch?
     @State private var searched: Search?
     @State private var failure: String?
     @State private var tries = 0
@@ -747,6 +748,13 @@ struct SearchPage: View {
     /// At another address of the server it starts again, because the old one may never answer.
     private struct Search: Equatable { let words: String; let scope: SearchScope; let isOn: Bool; let tries: Int; let address: URL? }
     private var wanted: Search { Search(words: words, scope: scope, isOn: scope == .library || model.requests.isOn, tries: tries, address: model.client?.base) }
+
+    /// The titles and the server's answers can come in either order for the first search.
+    private final class LibrarySearch {
+        let search: Search
+        var rows: [Group]
+        init(_ search: Search, _ rows: [Group]) { self.search = search; self.rows = rows }
+    }
 
     var body: some View {
         PageScroll {
@@ -772,6 +780,16 @@ struct SearchPage: View {
         .task {
             guard let client = model.client else { return }
             await titles.load(.titles(user: client.userID), from: client)
+        }
+        .onChange(of: titles.value != nil) {
+            guard let titles = titles.value, let found = waitingForTitles, found.search == wanted else { return }
+            waitingForTitles = nil
+            let known = Self.matches(words, in: titles)
+            guard !known.isEmpty else { return }
+            // Even an empty answer from the server takes precedence over the list of titles.
+            let hasAnswers = !found.rows.isEmpty
+            found.rows = known + found.rows
+            withAnimation(Motion.arrive) { results = hasAnswers ? Self.arranged(found.rows, for: words) : Self.early(known, on: results, for: words) }
         }
         .task(id: "\(model.revision) \(isActive)") { if isActive { await model.requests.prepare() } }
         .task(id: isActive && scope == .everything && !model.requests.open.isEmpty) { if isActive, scope == .everything, !model.requests.open.isEmpty { await model.requests.follow() } }
@@ -889,12 +907,15 @@ struct SearchPage: View {
         if search.scope == .everything { return await searchEverything(search) }
         let known = Self.matches(term, in: titles.value ?? [])
         if !known.isEmpty { withAnimation(Motion.arrive) { results = Self.early(known, on: results, for: term) } }
+        let found = LibrarySearch(search, known)
+        if titles.value == nil { waitingForTitles = found }
+        defer { if waitingForTitles === found { waitingForTitles = nil } }
         try? await Task.sleep(for: .milliseconds(180))
         guard !Task.isCancelled else { return }
         let groups = [("Movies", "Movie"), ("Shows", "Series"), ("Episodes", "Episode"), ("Collections", "BoxSet"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"),
                       ("Songs", "Audio"), ("Playlists", "Playlist"), ("Books", "Book,AudioBook"), ("On TV", "LiveTvProgram"), ("Channels", "LiveTvChannel")]
         // What's known stays wherever the server doesn't answer.
-        var found = known, answered = 0, failed = 0
+        var answered = 0, failed = 0
         await withTaskGroup(of: (String, [Item]?)?.self) { group in
             for entry in groups {
                 group.addTask {
@@ -909,11 +930,11 @@ struct SearchPage: View {
             for await answer in group {
                 guard !Task.isCancelled else { break }
                 if let (title, items) = answer {
-                    if let items { found.append((title, items)); answered += 1 } else { failed += 1 }
+                    if let items { found.rows.append((title, items)); answered += 1 } else { failed += 1 }
                     if answered + failed == groups.count + 2 { break }
                     if items == nil || answered > 1 { continue }
                 } else {
-                    withAnimation(Motion.arrive) { results = Self.arranged(found, for: term) }
+                    withAnimation(Motion.arrive) { results = Self.arranged(found.rows, for: term) }
                 }
                 group.addTask { try? await Task.sleep(for: .seconds(1)); return nil }
             }
@@ -921,7 +942,7 @@ struct SearchPage: View {
         }
         guard !Task.isCancelled else { return }
         withAnimation(Motion.arrive) {
-            results = Self.arranged(found, for: term)
+            results = Self.arranged(found.rows, for: term)
             failure = failed == 0 ? nil : answered > 0 ? "Part of the search didn't work." : "Can't reach \(model.accounts.current?.serverName ?? "the server")."; searched = search
         }
     }

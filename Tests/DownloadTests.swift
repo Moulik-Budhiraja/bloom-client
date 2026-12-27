@@ -363,7 +363,7 @@ final class DownloadTests: XCTestCase {
         let body = Data(count: 4_000_000), tries = Mutex(0), isSeen = Flag()
         let server = try FakeServer { request in
             guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":4000000}]}"#) }
-            return tries.withLock { $0 += 1; return $0 == 1 } ? .held(body, after: 1_500_000, until: isSeen) : .status(500)
+            return tries.withLock { $0 += 1; return $0 == 1 } ? .heldFile(body, after: 1_500_000, until: isSeen) : .status(500)
         }
         let downloads = Downloads(folder: folder)
         downloads.waits = [0.5, 60]

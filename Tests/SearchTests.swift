@@ -91,6 +91,77 @@ import XCTest
     private var page: [String] { elements.map(\.text) }
     private func shows(_ texts: String...) async -> Bool { await eventually { Set(texts).isSubset(of: self.page) } }
 
+    func testTitlesThatArriveWhileTypingAreSearchedWithoutAskingAgain() async throws {
+        let titles = FakeServer.Hold(), search = FakeServer.Hold()
+        let server = try FakeServer { request in
+            let kind = Self.kind(request)
+            if kind == "Movie,Series,BoxSet" { return .held(.json(Self.titles), by: titles) }
+            guard let term = request.query["searchTerm"] else { return .json(request.path == "/System/Info/Public" ? Self.info : Self.nothing) }
+            if term == "s" { return .json(kind == "Movie" ? Self.items("Summer") : Self.nothing) }
+            return .held(kind == "Movie" ? .status(500) : .json(kind == "Episode" ? Self.items("one") : Self.nothing), by: search)
+        }
+        try await open(server)
+        defer { titles.release(); search.release(); close() }
+        type("s")
+        let isShown = await shows("Summer")
+        XCTAssertTrue(isShown, "\(page)")
+        type("silent")
+        let asked = await eventually { server.requests.contains { $0.query["searchTerm"] == "silent" } }
+        XCTAssertTrue(asked)
+        titles.release()
+        let early = await eventually {
+            let page = self.page
+            return page.contains("Silent River") && page.contains("Collections") && !page.contains("Summer")
+        }
+        XCTAssertTrue(early, "\(page)")
+        search.release()
+        // The film search failed, but the server did say there was no collection.
+        let final = await eventually {
+            let page = self.page
+            return page.contains("Silent River") && page.contains("Episodes") && !page.contains("Collections")
+        }
+        XCTAssertTrue(final, "\(page)")
+        let count = await settled { server.requests.filter { $0.query["searchTerm"] == "silent" }.count }
+        XCTAssertEqual(count, 13)
+    }
+
+    func testLateTitlesKeepTheAnswersAlreadyOnScreen() async throws {
+        let titles = FakeServer.Hold(), movie = FakeServer.Hold()
+        let server = try FakeServer { request in
+            let kind = Self.kind(request)
+            if kind == "Movie,Series,BoxSet" { return .held(.json(Self.titles), by: titles) }
+            guard request.query["searchTerm"] == "silent" else { return .json(request.path == "/System/Info/Public" ? Self.info : Self.nothing) }
+            if kind == "Movie" { return .held(.json(Self.items("Silent Lake")), by: movie) }
+            return .json(kind == "Episode" ? Self.items("one") : Self.nothing)
+        }
+        try await open(server)
+        defer { titles.release(); movie.release(); close() }
+        type("silent")
+        let episodes = await shows("Episodes", "one")
+        XCTAssertTrue(episodes, "\(page)")
+        XCTAssertFalse(page.contains("Silent River"))
+        let requests = { server.requests.filter { $0.query["searchTerm"] == "silent" }.count }
+        let sent = await eventually { requests() == 13 }
+        XCTAssertTrue(sent)
+        // The server has answered for collections. Only the movie request is outstanding.
+        titles.release()
+        let appears = await shows("Silent River", "Episodes", "one")
+        XCTAssertTrue(appears, "\(page)")
+        XCTAssertFalse(page.contains("Collections"), "\(page)")
+        movie.release()
+        // Accessibility can still list the outgoing card while the new one fades in.
+        func hasFinalRows(_ page: [String]) -> Bool {
+            page.contains("Silent Lake") && page.contains("Episodes") && page.contains("one")
+                && !page.contains("Silent River") && !page.contains("Collections") && !page.contains("Silent Films")
+        }
+        let final = await eventually { hasFinalRows(self.page) }
+        XCTAssertTrue(final, "\(page)")
+        let count = await settled(requests)
+        XCTAssertEqual(count, 13)
+        let stable = page
+        XCTAssertTrue(hasFinalRows(stable), "\(stable)")
+    }
+
     func testOneRequestThatHangsDoesntHoldUpTheOthers() async throws {
         let server = try Self.server { kind, _ in kind == "Movie" || kind == "People" ? .after(60, .json(Self.nothing)) : .json(kind == "Episode" ? Self.items("one") : Self.nothing) }
         try await open(server)

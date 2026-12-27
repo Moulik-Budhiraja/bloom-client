@@ -1678,21 +1678,6 @@ private extension FakeServer.Request {
     var isForAPart: Bool { range?.last?.isNumber == true }
 }
 
-/// Something that's set from one place and read from another.
-final class Flag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    var isSet: Bool { get { lock.withLock { value } } set { lock.withLock { value = newValue } } }
-
-    /// The same for a number.
-    final class Value: @unchecked Sendable {
-        private let lock = NSLock()
-        private var number: Int
-        init(_ number: Int) { self.number = number }
-        var value: Int { get { lock.withLock { number } } set { lock.withLock { number = newValue } } }
-    }
-}
-
 /// Writes a film as MKV, as far as the tests need it.
 enum Matroska {
     private static func element(_ id: UInt32, _ data: Data) -> Data {

@@ -1,6 +1,21 @@
 import Foundation
 import Network
 
+/// Something that's set from one place and read from another.
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { get { lock.withLock { value } } set { lock.withLock { value = newValue } } }
+
+    /// The same for a number.
+    final class Value: @unchecked Sendable {
+        private let lock = NSLock()
+        private var number: Int
+        init(_ number: Int) { self.number = number }
+        var value: Int { get { lock.withLock { number } } set { lock.withLock { number = newValue } } }
+    }
+}
+
 /// A tiny HTTP server that answers like Jellyfin, for tests that need one.
 final class FakeServer: @unchecked Sendable {
     struct Request: Sendable { let method: String; let path: String; let query: [String: String]; let body: Data; var range: String?; var authorization: String?; var cookie: String?
@@ -29,13 +44,11 @@ final class FakeServer: @unchecked Sendable {
         /// A file as Jellyfin sends it for downloading, which breaks off at some point if it's told to.
         case file(Data, breaksAt: Int?)
         /// The same, but it only breaks off once it's told to. After so many bytes just a little more comes at a time.
-        case held(Data, after: Int, until: Flag)
+        case heldFile(Data, after: Int, until: Flag)
         /// A complete response for only the given bytes, even when the whole file was requested.
         case slice(Data, Range<Int>)
         /// The connection closing is the only sign that the file has ended.
         case unmeasured(Data)
-        /// A file in small pieces, one after the other. The server can leave out how long it is, or stop after some of them with the connection still there.
-        case pieces(Data, of: Int, every: Double, saysLength: Bool = true, stopsAfter: Int? = nil)
         /// All of it, whatever part was asked for.
         case whole(Data)
         /// The same, but it goes away after so many bytes.
@@ -52,6 +65,17 @@ final class FakeServer: @unchecked Sendable {
         case part(Data, after: Double = 0, stamp: String? = "Tue, 22 Dec 2026 10:00:00 GMT", tag: String? = nil, only: Int? = nil, pace: Int? = nil)
         /// A partial reply whose description can disagree with its contents.
         case partial(Data, contentRange: String)
+        /// A file in small pieces, one after the other. The server can leave out how long it is, or stop after some of them with the connection still there.
+        case pieces(Data, of: Int, every: Double, saysLength: Bool = true, stopsAfter: Int? = nil)
+        /// Any of these, once the test lets go of it.
+        indirect case held(Reply, by: Hold)
+    }
+    /// Keeps answers back until the test releases them, so that nothing depends on how fast the machine is.
+    final class Hold: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiting: [@Sendable () -> Void]? = []
+        func release() { lock.withLock { let all = waiting; waiting = nil; return all }?.forEach { $0() } }
+        fileprivate func add(_ work: @escaping @Sendable () -> Void) { if lock.withLock({ waiting?.append(work) }) == nil { work() } }
     }
 
     private let listener: NWListener
@@ -95,27 +119,33 @@ final class FakeServer: @unchecked Sendable {
             let query = Dictionary((parts?.queryItems ?? []).map { ($0.name, $0.value ?? "") }) { $1 }
             let request = Request(method: String(words[0]), path: parts?.path ?? "", query: query, body: Data(body), range: header("range"), authorization: header("authorization"), cookie: header("cookie"))
             lock.withLock { self.seen.append(request) }
-            let reply = answer(request)
-            var wait = 0.0
-            switch reply {
-            case let .late(_, seconds), let .after(seconds, _), let .part(_, seconds, _, _, _, _): wait = seconds
-            default: break
+            send(answer(request), to: connection, range: header("range"))
+        }
+    }
+
+    private func send(_ reply: Reply, to connection: NWConnection, range: String?) {
+        if case let .pieces(data, size, wait, saysLength, stop) = reply {
+            let length = saysLength ? "Content-Length: \(data.count)\r\n" : ""
+            connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\n\(length)Connection: close\r\n\r\n".utf8), completion: .idempotent)
+            return self.send(data, from: 0, size, every: wait, stopsAfter: stop, on: connection)
+        }
+        var wait = 0.0
+        switch reply {
+        // However long it takes by itself counts from then on.
+        case let .held(reply, hold): return hold.add { self.send(reply, to: connection, range: range) }
+        case let .after(seconds, reply): return queue.asyncAfter(deadline: .now() + seconds) { self.send(reply, to: connection, range: range) }
+        case let .late(_, seconds), let .part(_, seconds, _, _, _, _): wait = seconds
+        default: break
+        }
+        queue.asyncAfter(deadline: .now() + wait) {
+            let all = self.response(reply, range: range)
+            if case let .part(_, _, _, _, _, pace?) = reply { return self.trickle(all, pace, connection) }
+            if case let .heldFile(file, limit, isOver) = reply {
+                return connection.send(content: all, completion: .contentProcessed { _ in self.drip(connection, file.dropFirst(limit), until: isOver) })
             }
-            if case let .pieces(data, size, wait, saysLength, stop) = reply {
-                let length = saysLength ? "Content-Length: \(data.count)\r\n" : ""
-                connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\n\(length)Connection: close\r\n\r\n".utf8), completion: .idempotent)
-                return self.send(data, from: 0, size, every: wait, stopsAfter: stop, on: connection)
-            }
-            queue.asyncAfter(deadline: .now() + wait) {
-                let all = self.response(reply, range: header("range"))
-                if case let .part(_, _, _, _, _, pace?) = reply { return self.trickle(all, pace, connection) }
-                if case let .held(file, limit, isOver) = reply {
-                    return connection.send(content: all, completion: .contentProcessed { _ in self.drip(connection, file.dropFirst(limit), until: isOver) })
-                }
-                guard case .stuck = reply else { return connection.send(content: all, completion: .contentProcessed { _ in connection.cancel() }) }
-                // How far a download is only gets told when more comes in, so the last of it comes a moment later.
-                connection.send(content: all.dropLast(100), completion: .contentProcessed { _ in self.queue.asyncAfter(deadline: .now() + 0.3) { connection.send(content: all.suffix(100), completion: .contentProcessed { _ in }) } })
-            }
+            guard case .stuck = reply else { return connection.send(content: all, completion: .contentProcessed { _ in connection.cancel() }) }
+            // How far a download is only gets told when more comes in, so the last of it comes a moment later.
+            connection.send(content: all.dropLast(100), completion: .contentProcessed { _ in self.queue.asyncAfter(deadline: .now() + 0.3) { connection.send(content: all.suffix(100), completion: .contentProcessed { _ in }) } })
         }
     }
 
@@ -156,7 +186,6 @@ final class FakeServer: @unchecked Sendable {
         /// Where a part ends, when that was asked for.
         func end(_ data: Data) -> Int { min(data.count, (range?.split(separator: "-", omittingEmptySubsequences: false).last.flatMap { Int($0) }).map { $0 + 1 } ?? data.count) }
         switch reply {
-        case let .pieces(data, _, _, _, _): return response(.file(data, breaksAt: nil), range: range)
         case let .whole(data): return make(200, "application/octet-stream", data)
         case let .cutWhole(data, limit): return make(200, "application/octet-stream", data).dropLast(data.count - limit)
         case let .json(text), let .late(text, _): return make(200, "application/json", Data(text.utf8))
@@ -164,8 +193,7 @@ final class FakeServer: @unchecked Sendable {
         case let .refusal(code, text): return make(code, "application/json", Data(text.utf8))
         case let .partial(data, contentRange): return make(206, "video/mp4", data, "Content-Range: \(contentRange)\r\n")
         case let .status(code): return make(code, "text/html", Data())
-        case .gone: return Data()
-        case let .after(_, reply): return response(reply, range: range)
+        case .gone, .held, .after: return Data()
         case let .page(code, text): return make(code, "text/html", Data(text.utf8))
         case let .cut(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
@@ -184,7 +212,8 @@ final class FakeServer: @unchecked Sendable {
         case let .slice(data, bytes):
             // Byte offsets can have leading zeros.
             return make(206, "application/octet-stream", data[bytes], "Content-Range: bytes 0\(bytes.lowerBound)-\(bytes.upperBound - 1)/\(data.count)\r\n")
-        case let .stuck(data, limit), let .held(data, limit, _): return response(.file(data, breaksAt: limit), range: range)
+        case let .pieces(data, _, _, _, _): return response(.file(data, breaksAt: nil), range: range)
+        case let .stuck(data, limit), let .heldFile(data, limit, _): return response(.file(data, breaksAt: limit), range: range)
         case let .file(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0, last = range.flatMap { Int($0.split(separator: "-").dropFirst().first ?? "") }
             let end = min(data.count, (last ?? data.count - 1) + 1)
@@ -221,4 +250,17 @@ func silence(seconds: Int) -> Data {
 func eventually(within seconds: Double = 30, _ condition: () -> Bool) async -> Bool {
     for _ in 0 ..< Int(seconds * 20) { if condition() { return true }; try? await Task.sleep(for: .milliseconds(50)) }
     return condition()
+}
+
+/// A count once it has stayed the same for half a second. Something that was asked for before may still be on its way, and would pass for new.
+@MainActor
+func settled(_ count: () -> Int) async -> Int {
+    var last = count(), same = 0
+    for _ in 0 ..< 200 where same < 10 {
+        try? await Task.sleep(for: .milliseconds(50))
+        let now = count()
+        same = now == last ? same + 1 : 0
+        last = now
+    }
+    return last
 }
