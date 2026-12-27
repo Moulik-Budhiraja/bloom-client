@@ -213,6 +213,7 @@ final class AwakeTests: XCTestCase {
         let ends = Date().addingTimeInterval(2)
         await stays(.screen, "It waits for more of the film") { Date() > ends }
         XCTAssertTrue(manager.isBuffering)
+        XCTAssertTrue(manager.needsConnection, "Downloads give way to it as before")
         XCTAssertNotNil(manager.error)
         withExtendedLifetime(server) {}
     }

@@ -122,6 +122,12 @@ final class AirPlayEngine {
         if isActive { manager?.report() }
     }
 
+    /// How many seconds are loaded beyond what's shown. None if the receiver doesn't say.
+    var ahead: Double {
+        guard let ranges = player.currentItem?.loadedTimeRanges.map(\.timeRangeValue) else { return 0 }
+        return ranges.first { $0.start.seconds <= position + 1 && $0.end.seconds > position }.map { $0.end.seconds - position } ?? 0
+    }
+
     func play() {
         player.play()
         // The player only says so a moment later, and until then this would count as paused.

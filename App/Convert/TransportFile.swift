@@ -13,29 +13,40 @@ enum TransportFile {
     private struct Start { let place: Int, isKey: Bool, isVideo: Bool, time: Double }
 
     /// Cuts off the end that can't be used, and gives the place in the original to go on from. Without one, it has to start over.
-    static func cut(_ url: URL) throws -> Double? {
+    /// - Parameter limit: Up to where all the pictures are there, in seconds of the original.
+    static func cut(_ url: URL, before limit: Double = .infinity) throws -> Double? {
         let data = try Data(contentsOf: url, options: .alwaysMapped)
+        // Cut again although nothing was added, it would lose a few seconds each time.
+        if let last = mark(of: url), last.size == data.count { return last.time }
         let tracks = tracks(in: data), count = data.count / size
         guard tracks.video != nil else { return nil }
-        var starts: [Start] = [], heard: Double? = tracks.audio == nil ? .infinity : nil, key: Start?
+        var starts: [Start] = [], heard: Double?, seen: Double?, key: Start?
         for place in stride(from: count - 1, through: 0, by: -1) {
             guard let part = Packet(data, place) else { return nil }
             guard part.track == tracks.video || part.track == tracks.audio, let time = part.time else { continue }
             let start = Start(place: place, isKey: part.isKey, isVideo: part.track == tracks.video, time: time)
             starts.append(start)
-            // Sound is complete up to where its last block starts.
-            if !start.isVideo, heard == nil { heard = time }
-            if key == nil, start.isVideo, start.isKey, let heard, time <= heard { key = start }
+            // Sound is complete up to where its last block starts. Some pictures before the last can be missing where a film broke off.
+            if start.isVideo { seen = seen ?? time } else { heard = heard ?? time }
+            // The sound can end before the pictures. Going on with none of it left, mpv would write nothing at all.
+            if key == nil, start.isVideo, start.isKey, let seen, let sound = tracks.audio == nil ? seen : heard, time <= min(sound - 1, seen - 1, limit + offset) { key = start }
             if let key, tracks.audio == nil || (!start.isVideo && place < key.place && time <= key.time - 1.5 * block) { break }
         }
+        // Too little was added since to go on from any of it. Where it was cut last is still good.
+        if let last = mark(of: url), last.size < data.count, key.map({ $0.time - offset < last.time }) ?? true {
+            let file = try FileHandle(forUpdating: url)
+            defer { try? file.close() }
+            try file.truncate(atOffset: UInt64(last.size))
+            return last.time
+        }
         guard let key, key.time - offset > 1 else { return nil }
-        let limit = key.time - 1.5 * block
-        let from = starts.filter { !$0.isVideo && $0.time > limit }.map(\.place).min().map { min($0, key.place) } ?? key.place
+        let end = key.time - 1.5 * block
+        let from = starts.filter { !$0.isVideo && $0.time > end }.map(\.place).min().map { min($0, key.place) } ?? key.place
         var kept = Data(), keepsSound = true
         for place in from ..< count {
             guard let part = Packet(data, place) else { return nil }
             if part.track == tracks.audio {
-                if let time = part.time { keepsSound = time <= limit }
+                if let time = part.time { keepsSound = time <= end }
                 if !keepsSound { continue }
             } else if place >= key.place { continue }
             kept.append(data[place * size ..< (place + 1) * size])
@@ -46,7 +57,20 @@ enum TransportFile {
         try file.truncate(atOffset: UInt64(from * size))
         try file.seekToEnd()
         try file.write(contentsOf: kept)
+        let text = "\(from * size + kept.count) \(key.time - offset)"
+        setxattr(url.path, name, text, text.utf8.count, 0, 0)
         return key.time - offset
+    }
+
+    private static let name = "dev.moulik.Bloom.cut"
+    /// How long the file was after it was cut last, and where it goes on from there.
+    private static func mark(of url: URL) -> (size: Int, time: Double)? {
+        var bytes = [UInt8](repeating: 0, count: 64)
+        let count = getxattr(url.path, name, &bytes, bytes.count, 0, 0)
+        guard count > 0 else { return nil }
+        let parts = String(decoding: bytes[..<count], as: UTF8.self).split(separator: " ")
+        guard parts.count == 2, let size = Int(parts[0]), let time = Double(parts[1]) else { return nil }
+        return (size, time)
     }
 
     /// How far the pictures and the sound go.
@@ -54,12 +78,22 @@ enum TransportFile {
         guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return (nil, nil) }
         let tracks = tracks(in: data)
         var video: Double?, audio: Double?
-        for place in stride(from: data.count / size - 1, through: 0, by: -1) where video == nil || audio == nil && tracks.audio != nil {
+        for place in stride(from: data.count / size - 1, through: 0, by: -1) {
+            guard video == nil || audio == nil && tracks.audio != nil else { break }
             guard let part = Packet(data, place), let time = part.time else { continue }
             if part.track == tracks.video, video == nil { video = time - offset }
             if part.track == tracks.audio, audio == nil { audio = time - offset }
         }
         return (video, audio)
+    }
+
+    /// Whether two copies of a film end in the same place. All of the pictures can be there before the last of the sound.
+    static func endAlike(_ one: (video: Double?, audio: Double?), _ other: (video: Double?, audio: Double?)) -> Bool {
+        func isSame(_ first: Double?, _ second: Double?) -> Bool {
+            if let first, let second { return abs(first - second) < block / 2 }
+            return first == nil && second == nil
+        }
+        return isSame(one.video, other.video) && isSame(one.audio, other.audio)
     }
 
     static func tracks(of url: URL) -> Tracks { (try? Data(contentsOf: url, options: .alwaysMapped)).map(tracks) ?? Tracks() }

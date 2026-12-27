@@ -162,6 +162,25 @@ final class PlaybackManager {
         _ = beats
         return player?.currentBufferStatus.bufferedEnd?.seconds ?? 0
     }
+    /// The film has little in store, so nothing else should take the connection from it.
+    @ObservationIgnored private(set) var needsConnection = false
+    /// Told about it again and again, on the screen or not.
+    @ObservationIgnored var askForConnection: ((Bool) -> Void)?
+    @ObservationIgnored private var isStreaming = false
+    @ObservationIgnored private var channel = ChannelStore()
+    @ObservationIgnored private var receiver = ReceiverStore()
+    /// The same for a film that the server converts.
+    @ObservationIgnored private var converted = ReceiverStore()
+    /// Where the receiver was when it was last looked at. Nothing while there's none.
+    @ObservationIgnored private var lastThere: Double?
+    /// For how many seconds something has been on its way.
+    @ObservationIgnored private var opening = 0.0
+    /// When somebody last went to another place.
+    @ObservationIgnored private var wentAt = -Double.infinity
+    /// What the rules for them said last, whatever else asked for the connection.
+    @ObservationIgnored private var isShort = false
+    /// The error isn't about what's on, which may go on.
+    @ObservationIgnored private var isElsewhere = false
     private var beats = 0
     @ObservationIgnored private var beatTask: Task<Void, Never>?
     @ObservationIgnored private var lastBeat = 0.0
@@ -195,6 +214,8 @@ final class PlaybackManager {
     var nextEntry: QueueEntry? { index + 1 < queue.count ? queue[index + 1] : nil }
     var isInPictureInPicture: Bool { player?.pictureInPicture.isActive ?? false }
     var isEnteringPictureInPicture: Bool { player?.pictureInPicture.isTransitioning ?? false }
+    /// A video goes on while the app isn't on the screen.
+    var playsOutside: Bool { isVideo && !isPaused && !isRecovering && !asksStillWatching && (error == nil || goesOn) && (airPlay.isActive || isInPictureInPicture || isEnteringPictureInPicture) }
 
     /// The intro, recap or credits under the playhead that should offer a skip button.
     private(set) var currentSegment: Segment?
@@ -336,10 +357,12 @@ final class PlaybackManager {
 
     private func beginPreparing(_ item: Item) {
         isPreparing = true
+        opening = 0
         showsPlayer = true
         if isInPictureInPicture { player?.pictureInPicture.stop() }
         if openedID != nil, openedID != item.id { lastPosition = position; player?.pause() }
         if entry?.item.id != item.id, item.isVideo || item.isChannel { self.item = item }
+        checkConnection()
     }
 
     private func begin(_ items: [Item], at start: Int, position: Double?, source: String? = nil, audio: Int? = nil, subtitle: Int? = nil,
@@ -359,6 +382,7 @@ final class PlaybackManager {
         }
         if sync.isActive {
             await sync.setQueue(entries.map(\.item.id), at: first, position: position ?? entries[first].item.resumePosition)
+            checkConnection()
             return
         }
         queue = entries
@@ -393,6 +417,7 @@ final class PlaybackManager {
         index = newIndex
         let target = queue[newIndex].item
         isPreparing = true
+        opening = 0
         error = nil
         asksStillWatching = false
         tracksApplied = false
@@ -421,6 +446,7 @@ final class PlaybackManager {
             if isInPictureInPicture { player?.pictureInPicture.stop() }
         } else if !isInPictureInPicture { showsPlayer = true }
         updateAwake()
+        checkConnection()
 
         do {
             // What was looked up ahead of time still holds, as long as nothing in particular is asked for.
@@ -481,6 +507,8 @@ final class PlaybackManager {
             source = chosen
             self.isOffline = isOffline
             isConverted = download?.size != nil
+            isStreaming = !url.isFileURL
+            (channel, receiver, converted) = (.init(), .init(), .init())
             self.method = method
             playSession = info.playSessionId
             chooseTracks(in: chosen, audio: audio, subtitle: subtitle)
@@ -999,11 +1027,13 @@ final class PlaybackManager {
     }
 
     private func fail(_ text: String) {
+        isElsewhere = !isRecovering && !showsStaleFrame
         isPreparing = false
         error = text
         if showsStaleFrame { player?.stop() }
         if !showsPlayer { message = text }
         updateAwake()
+        checkConnection()
     }
 
     // MARK: Controls
@@ -1042,7 +1072,11 @@ final class PlaybackManager {
         seeks += 1
         // Going back to before a segment should offer or skip it again.
         for segment in segments where segment.start > target { skipped.remove(segment.id ?? "") }
-        if airPlay.isActive { airPlay.seek(to: target) } else { player?.seek(to: .seconds(target), precision: exact ? .exact : .keyframes) }
+        if airPlay.isActive { receiver.stopped(); return airPlay.seek(to: target) }
+        player?.seek(to: .seconds(target), precision: exact ? .exact : .keyframes)
+        wentAt = ProcessInfo.processInfo.systemUptime
+        // Nobody who waits for a picture should have to wait until this is looked at again.
+        if !isLive, !needsConnection { checkConnection() }
     }
 
     func skip(_ seconds: Double) { seek(to: position + seconds) }
@@ -1173,6 +1207,9 @@ final class PlaybackManager {
         captionTask?.cancel()
         tickTask?.cancel()
         beatTask?.cancel()
+        isStreaming = false
+        needsConnection = false
+        askForConnection?(false)
         currentSegment = nil
         showsUpNext = false
         hasStarted = false
@@ -1327,7 +1364,145 @@ final class PlaybackManager {
         }
     }
 
+    /// - Parameters:
+    ///   - now: Whether it has been needed until now. It's given back only once there's plenty, or it would go back and forth.
+    ///   - ahead: How many seconds are in store.
+    ///   - left: How many are left of the film.
+    ///   - room: How many there's room for.
+    nonisolated static func needsConnection(_ now: Bool, ahead: Double, left: Double, room: Double) -> Bool {
+        ahead < min(now ? 30 : 12, left - 5, room * (now ? 0.6 : 0.3))
+    }
+
+    /// The same for a channel, which never has more in store than what has been broadcast. That can be one second all the time, so it's measured by what this one usually has.
+    struct ChannelStore {
+        private var most = 0.0
+        /// For how many seconds it still has the connection to itself. The first few show what it usually has.
+        private var alone = 5.0
+        /// The same for the next time it runs dry.
+        private var next = 60.0
+        private var hasPlayed = false
+
+        /// Asked every half a second.
+        /// - Parameter isBlamed: Whether any downloads were going on that can have been in its way.
+        mutating func needsConnection(_ now: Bool, ahead: Double, isBuffering: Bool, isBlamed: Bool = true) -> Bool {
+            guard !isBuffering else {
+                // With so little in store it's too late when it shows. So the downloads leave it alone after that, for longer each time.
+                if hasPlayed, !now, isBlamed { alone = next; next = min(next * 2, 1800) }
+                return true
+            }
+            hasPlayed = true
+            alone = max(0, alone - 0.5)
+            // One that has less from now on gets by with that as well after a minute. A receiver can also stop saying how much it has.
+            most = max(ahead, most < 0.2 ? 0 : most * 0.99)
+            return alone > 0 || max(0, ahead) < min(now ? 8 : 4, most * (now ? 0.6 : 0.25))
+        }
+
+        /// It was paused, and it's nobody's fault that it has to be loaded again.
+        mutating func stopped() { hasPlayed = false }
+    }
+
+    /// The same for a film on a receiver. Some never have much in store, and some don't even say how much, so nobody can wait until it's plenty.
+    struct ReceiverStore {
+        /// For how many seconds it still has the connection to itself, and the same for the next time.
+        private var alone = 60.0, next = 60.0
+        /// The most it had in that time. Once that's over, it's taken for all that it ever has, and the downloads go on whatever it has by then.
+        private var most = 0.0, room = Double.infinity
+        /// For how many seconds it has played without a stop.
+        private var played = 0.0
+
+        /// Asked every half a second.
+        /// - Parameters:
+        ///   - least: With fewer seconds than that in store nothing may be in its way, however long that takes.
+        ///   - isBlamed: Whether any downloads were going on that can have been in its way.
+        mutating func needsConnection(_ now: Bool, ahead: Double, left: Double, room: Double, least: Double = 0, isBuffering: Bool, isBlamed: Bool = true) -> Bool {
+            guard !isBuffering else {
+                // The downloads were in its way, so they leave it alone for longer from now on.
+                if !now, played > 5, isBlamed { next = min(next * 2, 1800) }
+                (alone, most, self.room, played) = (next, 0, .infinity, 0)
+                return true
+            }
+            played += 0.5
+            if now { most = max(most, ahead); if ahead >= least { alone = max(0, alone - 0.5) } }
+            if alone == 0 { self.room = most }
+            let needs = alone > 0 && PlaybackManager.needsConnection(now, ahead: ahead, left: left, room: min(room, self.room))
+            if !needs { (alone, most) = (next, 0) }
+            return needs
+        }
+
+        /// It was paused or moved, and it's nobody's fault that it has to be loaded again.
+        mutating func stopped() { played = 0 }
+    }
+
+    /// Whether a film has too little in store.
+    /// - Parameter converted: The rule for one that the server converts. It may do that hardly faster than it's watched, and then more never comes, however fast the connection is.
+    nonisolated static func needsConnection(_ now: Bool, method: PlayMethod, converted: inout ReceiverStore, ahead: Double, left: Double, room: Double, isBuffering: Bool, isBlamed: Bool = true) -> Bool {
+        if method != .direct { return converted.needsConnection(now, ahead: ahead, left: left, room: room, least: 15, isBuffering: isBuffering, isBlamed: isBlamed) }
+        return isBuffering || needsConnection(now, ahead: ahead, left: left, room: room)
+    }
+
+    /// How many seconds are in store.
+    private var stored: Double { airPlay.isActive ? airPlay.ahead : bufferedEnd - position }
+    /// How many there's room for. Nobody knows that of what the server makes of it, but it's less than the original.
+    private var mostStored: Double { method == .direct ? source?.bitrate.map { Double(Self.cacheBytes) * 8 / Double(max(1, $0)) } ?? 60 : 60 }
+
+    /// Whether what was opened last can still play. An album that can't be opened doesn't end the video in the small window, or on a receiver.
+    private var goesOn: Bool {
+        guard error == nil || isElsewhere else { return false }
+        if airPlay.isActive { return error == nil || airPlay.player.currentItem != nil }
+        switch player?.state {
+        case .playing, .buffering, .seeking: return true
+        case .loading, .ready, .paused: return error == nil
+        default: return false
+        }
+    }
+
+    /// A video that's open and comes from the server. A receiver fetches even a downloaded one from there.
+    private var isOnLine: Bool { !isPreparing && isVideo && (isStreaming || airPlay.isActive) && !asksStillWatching && goesOn }
+
+    /// Somebody went somewhere and waits for the picture. That's in a hurry even when the film is paused.
+    private var isLooking: Bool { isOnLine && !isLive && !airPlay.isActive && (player?.state == .seeking || ProcessInfo.processInfo.systemUptime - wentAt < 2) }
+
+    /// A video that comes from the server is being opened. A group may never answer whoever asked it for one, so that doesn't count for good.
+    private var isOnItsWay: Bool {
+        guard isPreparing, error == nil, opening < 180 else { return false }
+        if isVideo, isStreaming || airPlay.isActive { return true }
+        // Nothing else was on, so nobody would look again if a group stayed silent.
+        guard !sync.isActive, let item, item.isVideo || item.isChannel else { return false }
+        return Downloads.shared.file(for: item.id) == nil
+    }
+
+    private func checkConnection() {
+        // What it's sent to next can be another one, and nothing was in its way until then.
+        if !airPlay.isActive { receiver = .init() }
+        // Either has to load a channel anew, and what the one before had in store says nothing about the other.
+        if airPlay.isActive != (lastThere != nil) { channel = .init() }
+        let place = airPlay.isActive ? airPlay.position : nil
+        // It can be moved with a remote control of its own.
+        if let place, let lastThere, abs(place - lastThere) > 3 { receiver.stopped() }
+        lastThere = place
+        // One that's paused or over has time.
+        if isOnLine, !isPaused { isShort = measure() } else { isShort = false; channel.stopped(); receiver.stopped(); converted.stopped() }
+        needsConnection = isShort || isLooking || isOnItsWay
+        askForConnection?(needsConnection)
+    }
+
+    /// Whether what's on has too little in store.
+    private func measure() -> Bool {
+        let left = duration - position, isBlamed = Downloads.shared.takesConnection
+        if isLive {
+            // Somebody went somewhere in it.
+            if !airPlay.isActive, player?.state == .seeking { channel.stopped() }
+            return channel.needsConnection(isShort, ahead: stored, isBuffering: isBuffering, isBlamed: isBlamed)
+        }
+        if airPlay.isActive { return receiver.needsConnection(isShort, ahead: stored, left: left, room: mostStored, isBuffering: isBuffering, isBlamed: isBlamed) }
+        if isLooking { converted.stopped() }
+        // A place with a very sharp picture fills the memory with fewer seconds than the rest of the film.
+        if !isBuffering, player?.currentBufferStatus.bytesAhead ?? 0 >= Self.cacheBytes / 10 * 9 { return false }
+        return Self.needsConnection(isShort, method: method, converted: &converted, ahead: stored, left: left, room: mostStored, isBuffering: isBuffering, isBlamed: isBlamed)
+    }
+
     private func startTicking() {
+        checkConnection()
         beatTask?.cancel()
         beatTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -1357,6 +1532,8 @@ final class PlaybackManager {
             self.openedAt = nil
             recover(from: "The server didn't send anything to play.")
         }
+        opening = isPreparing ? opening + 0.5 : 0
+        checkConnection()
         guard isActive, !isPreparing else { return }
         let time = position
         if isLive, Date().timeIntervalSince(clock) >= 15 {

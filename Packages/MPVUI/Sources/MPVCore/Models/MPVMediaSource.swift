@@ -70,12 +70,24 @@ extension Data {
     }
 }
 
+/// Thrown by a reader when nothing comes at one offset, although earlier ones may still work.
+/// The player learns that this open has failed, and mpv can go on without an index it couldn't get.
+/// The reader should refuse everything after that offset as well, or mpv could leave out a part in the middle.
+public struct MPVStreamGap: Error {
+
+    public init() {}
+}
+
 /// One open reader for a finite media resource. mpv serializes offset reads for this instance.
 /// Callbacks execute on native threads and must not synchronously call the owning session.
 public protocol MPVSeekableStream: AnyObject, Sendable {
 
     /// The resource length in bytes, fixed for this open reader.
+    /// A reader that isn't seekable can return `Int64.max` when it doesn't know the length.
     var byteCount: Int64 { get }
+
+    /// Whether offsets can jump. Without this, every read continues where the last one ended, and a read of zero bytes is the end.
+    var isSeekable: Bool { get }
 
     /// Reads at an absolute byte offset. The nonempty buffer fits within the remaining resource.
     /// Return a positive byte count up to its capacity. Short reads are supported. Throw to fail this open and report the error to the
@@ -87,6 +99,9 @@ public protocol MPVSeekableStream: AnyObject, Sendable {
 }
 
 public extension MPVSeekableStream {
+
+    /// Most resources can be read from any place.
+    var isSeekable: Bool { true }
 
     /// Readers whose operations finish promptly can use the default implementation.
     func cancel() {}
