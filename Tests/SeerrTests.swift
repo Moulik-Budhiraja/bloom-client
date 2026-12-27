@@ -344,6 +344,9 @@ import XCTest
 
     func testAFilmIsAskedForAndFollowedUntilItArrives() async throws {
         let house = House(), (model, server) = try await connected(house), requests = model.requests
+        // Let the first refresh see an empty list before the server starts listing the film.
+        await requests.refresh()
+        XCTAssertTrue(requests.open.isEmpty)
         let film = try XCTUnwrap(Item(title(1, "One"))), id = TitleID(isShow: false, id: 1)
         XCTAssertEqual(requests.standing(film), .missing)
         let media = #""media":{"id":3,"tmdbId":1,"mediaType":"movie","status":3"#
@@ -354,8 +357,9 @@ import XCTest
         XCTAssertEqual(requests.standing(film), .requested)
         let isListed = await eventually { requests.open.count == 1 }
         XCTAssertTrue(isListed)
-        XCTAssertEqual(server.requests(to: "/api/v1/request").first { $0.method == "POST" }?.json["mediaId"] as? Int, 1)
-        XCTAssertNil(server.requests(to: "/api/v1/request").first { $0.method == "POST" }?.json["seasons"])
+        let post = try XCTUnwrap(server.requests(to: "/api/v1/request").first { $0.method == "POST" })
+        XCTAssertEqual(post.json["mediaId"] as? Int, 1)
+        XCTAssertNil(post.json["seasons"])
 
         house.set("requests/unavailable", #"{"results":[{"id":5,"status":2,"type":"movie",\#(media),"downloadStatus":[{"size":1000,"sizeLeft":600},{"size":1000,"sizeLeft":400}]}}]}"#)
         await requests.refresh(now: true)
