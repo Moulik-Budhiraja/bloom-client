@@ -321,6 +321,28 @@ final class ServerTests: XCTestCase {
         XCTAssertFalse(found.isCompared)
     }
 
+    func testAQuickerReplyCountsWhileTheLastOneIsStillOnTheWay() async throws {
+        let hold = FakeServer.Hold(), info = #"{"Id":"a","Version":"12.1.0"}"#
+        defer { hold.release() }
+        let silent = try FakeServer { _ in .held(.json(info), by: hold) }
+        let other = try server(first: 0, 0, then: 0.08)
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        let quick = try FakeServer { _ in
+            // Slow to connect, quick on the second request, then slower again.
+            switch asked.withLock({ $0 += 1; return $0 }) {
+            case 1: return .late(info, seconds: 0.2)
+            case 2: return .json(info)
+            case 3: return .late(info, seconds: 0.2)
+            default: return .held(.json(info), by: hold)
+            }
+        }
+        let found = try await Discovery.quickest([silent.url, other.url, quick.url], shortest: 1, accepts: isA)
+        XCTAssertEqual(other.requests.count, 4)
+        XCTAssertEqual(quick.requests.count, 4)
+        XCTAssertEqual(found.url, quick.url)
+        XCTAssertFalse(found.isCompared)
+    }
+
     /// Takes so many seconds for each of its first answers, and so many for the ones after them.
     private func server(first count: Int, _ seconds: Double, then later: Double, id: String = "a") throws -> FakeServer {
         let asked = OSAllocatedUnfairLock(initialState: 0)

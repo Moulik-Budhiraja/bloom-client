@@ -163,9 +163,12 @@ enum Discovery {
                     let isKnown = await knows(url)
                     if isKnown == false { strangers.withLock { _ = $0.insert(index) } }
                     guard isKnown == true else { return nil }
-                    tell.yield(.known((index, info, seconds)))
                 }
-                if seconds < best?.seconds ?? .infinity { best = (index, info, seconds) }
+                if seconds < best?.seconds ?? .infinity {
+                    let answer = (index, info, seconds)
+                    best = answer
+                    tell.yield(.known(answer))
+                }
             }
             return best
         }
@@ -173,21 +176,22 @@ enum Discovery {
             defer { group.cancelAll() }
             func tellLater(_ event: Event, after seconds: Double) { group.addTask { try? await Task.sleep(for: .seconds(seconds)); tell.yield(event) } }
             for (index, url) in urls.enumerated() { group.addTask { tell.yield(.done(await measure(index, url))) } }
-            var known: [Measurement] = [], found: [Measurement] = [], waiting = urls.count, isHeard = false
+            var known: [Int: Measurement] = [:], found: [Measurement] = [], waiting = urls.count, isHeard = false
             for await event in events {
                 switch event {
                 case .heard: isHeard = true
                 case .known(let answer):
-                    known.append(answer)
-                    guard known.count == 1, !isHeard else { continue }
+                    let first = known.isEmpty
+                    known[answer.index] = answer
+                    guard first, !isHeard else { continue }
                     // Half as long again as this one took is enough for one that's there, on a slow line too.
                     let took = began.duration(to: .now) / .seconds(1)
                     tellLater(.askAgain, after: 0.25 - took)
                     tellLater(.silence, after: max(shortest - took, 0.25, min(1.5, took / 2)))
                 case .askAgain:
                     if !isHeard { group.addTask { if let info = try? await JellyfinClient.publicInfo(at: urls[0]), accepts(info) { tell.yield(.heard) } } }
-                // The first time an answer takes also has the connecting in it, so it only counts for one that isn't done.
-                case .silence: if !isHeard { return known.map { answer in found.first { $0.index == answer.index } ?? answer } }
+                // A quicker reply can arrive after the connection is made but before all four requests finish.
+                case .silence: if !isHeard { return Array(known.values) }
                 case .done(let answer):
                     waiting -= 1
                     if let answer {
