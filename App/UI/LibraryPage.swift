@@ -13,15 +13,22 @@ final class PagedItems {
     @ObservationIgnored private var fetch: ((Int, Int) async throws -> ItemsResult)?
     @ObservationIgnored private var again: (([String]) async throws -> [Item])?
     @ObservationIgnored private var loading = Set<Int>()
-    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var generation = 0 { didSet { asked.forEach { $0.task.cancel() }; asked = []; goal = nil } }
     /// The list that's shown, which is the one before for as long as a new one is on its way.
     @ObservationIgnored private(set) var key: String?
     /// Pages from before the list was last fetched. They stay, and are fetched again when they come into view.
     @ObservationIgnored private var old = Set<Int>()
-    /// The places in view.
+    /// The pages on their way because someone went there, the latest last.
+    @ObservationIgnored private var asked: [(page: Int, task: Task<Void, Never>)] = []
+    /// The page of the letter someone went to last.
+    @ObservationIgnored private var goal: Int?
+    /// The places in view, a page's worth in the direction of the scrolling, and the wait for the places to stay there.
     @ObservationIgnored private var seen = 0 ..< 0
+    @ObservationIgnored private var ahead = 0
+    @ObservationIgnored private var settling: Task<Void, Never>?
     private var size: Int { Self.size }
     static let size = 100
+    private static let wholeListLimit = 2000
 
     /// Shows a list. What's on screen stays until what takes its place is in, unless there's a copy of the list that's wanted.
     /// When it's the one that's shown already, the pages in view are fetched along with the first, and all of them take their places in one go.
@@ -46,7 +53,11 @@ final class PagedItems {
         }
         generation += 1
         loading = isShown ? [0] : []
-        if isShown { old = Set(items.keys.map { $0 / size }) }
+        if isShown {
+            old = Set(items.keys.map { $0 / size })
+            // What's missing in view doesn't wait for the first page.
+            ask()
+        }
         let current = generation
         do {
             let first = try await fetch(0, size), total = max(first.totalRecordCount ?? 0, first.items.count)
@@ -105,11 +116,13 @@ final class PagedItems {
     /// known now, so that none is there twice or a place off until its own page is in.
     private func put(_ found: [Int: [Item]], _ total: Int) {
         let new = found.flatMap { page, list in list.enumerated().map { (place: page * size + $0, item: $1) } }
+        // What a longer list has more than before can belong to the page that was the last, when that one wasn't full.
+        if let count, total > count, count % size > 0 { old.insert(count / size) }
         old.subtract(new.map { $0.place / size })
         guard total != count || new.contains(where: { $0.item.id != items[$0.place]?.id }) else { return take(new) }
-        let ids = Set(new.map(\.item.id)), before = Dictionary(items.map { ($1.id, $0) }, uniquingKeysWith: max)
-        // What's up to date stays where it is.
-        var all = items.filter { !old.contains($0 / size) && !ids.contains($1.id) }, shift = 0, moved = old
+        let ids = Set(new.map(\.item.id)), here = Set(new.map { $0.place / size }), before = Dictionary(items.map { ($1.id, $0) }, uniquingKeysWith: max)
+        // What's up to date stays where it is, also when the server has a title on two pages. Without it there'd be an empty place.
+        var all = items.filter { !old.contains($0 / size) && !(here.contains($0 / size) && ids.contains($1.id)) }, shift = 0, moved = old
         for (place, item) in new { all[place] = item }
         for page in Set(items.keys.map { $0 / size }).union(found.keys).sorted() {
             var start = page * size
@@ -144,86 +157,132 @@ final class PagedItems {
         withAnimation(Motion.arrive) { for (place, item) in changed { items[place] = item } }
     }
 
-    /// These places are in view now.
-    func look(at places: Range<Int>) {
-        let before = pages(seen)
-        seen = places
-        if pages(places) != before { ask() }
-    }
-
-    /// Asks for what's in view and either missing or from before the list was last fetched.
-    private func ask() {
-        for place in seen where items[place] == nil { need(place) }
-        // While the first page is on its way, those in view come right after it anyway.
-        guard !loading.contains(0) else { return }
-        for page in pages(seen) where old.contains(page) && !loading.contains(page) {
-            let current = generation
-            Task {
-                // A page that's only passed on the way to another one can wait.
-                try? await Task.sleep(for: .milliseconds(100))
-                if current == generation, pages(seen).contains(page) { await renew(page) }
-            }
-        }
-    }
-
-    /// Fetches a page again that's from before.
-    private func renew(_ page: Int) async {
-        guard old.contains(page), loading.insert(page).inserted else { return }
-        let current = generation, places = page * size ..< (page + 1) * size
-        let found = if let again { try? await ItemsResult(items: again(places.compactMap { items[$0]?.id })) } else { try? await fetch?(places.lowerBound, size) }
-        guard current == generation else { return }
-        loading.remove(page)
-        guard let found, !found.items.isEmpty, let count else { return }
-        if again == nil {
-            // Genres come all at once, whatever is asked for.
-            put([found.items.count == found.totalRecordCount ? 0 : page: found.items], found.totalRecordCount ?? count)
-        } else {
-            old.remove(page)
-            take(found.items.compactMap { item in places.first { items[$0]?.id == item.id }.map { ($0, item) } })
-        }
-        if failed == self.key { failure = nil }
-        ask()
-    }
-
-    private func pages(_ places: Range<Int>) -> Range<Int> {
-        let last = min(places.upperBound, count ?? 0)
-        return places.lowerBound < last ? places.lowerBound / size ..< (last - 1) / size + 1 : 0 ..< 0
-    }
-
     /// Brings in the rest of a list of a usual length a page at a time, so that scrolling through it never catches up.
     func needRest() async {
-        guard let count, count <= 2000 else { return }
+        guard let count, count > size, count <= Self.wholeListLimit else { return }
         let current = generation
         // Songs and photos go on to the next one, so all of them have to be right.
         let isQueue = items.values.contains { $0.isAudio || $0.isPhoto }
-        for start in stride(from: size, to: count, by: size) {
+        // What someone looks at goes before the next one.
+        func turn() async { while !(loading.isEmpty && asked.isEmpty), current == generation, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(30)) } }
+        await turn()
+        for page in pages(size ..< count) where isMissing(page) || isQueue && old.contains(page) {
             guard current == generation, !Task.isCancelled else { return }
-            if isQueue { await renew(start / size) }
-            // The first ones may have moved here from the page before.
-            if let hole = (start ..< min(start + size, count)).first(where: { items[$0] == nil }) { need(hole) }
-            while loading.contains(start / size), current == generation, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(30)) }
+            loading.insert(page)
+            await load(page)
+            guard current == generation else { return }
+            loading.remove(page)
+            // It didn't come when this was called off, and it can be in view.
+            if Task.isCancelled { return ask() }
+            await turn()
         }
     }
 
+    /// These places are in view now. A page that's only passed on the way to another isn't asked for, so each has to stay for a moment first,
+    /// and until the scrolling there is over while the page of a letter is on its way.
+    func look(at places: Range<Int>) {
+        let before = pages(seen), now = pages(places)
+        if places.lowerBound != seen.lowerBound { ahead = places.lowerBound > seen.lowerBound ? size : -size }
+        seen = places
+        if now == before { return ask() }
+        settling?.cancel()
+        let isPassing = asked.contains { $0.page == goal && !now.contains($0.page) }
+        settling = Task {
+            try? await Task.sleep(for: .milliseconds(isPassing ? 400 : 40))
+            guard !Task.isCancelled else { return }
+            settling = nil
+            ask()
+        }
+    }
+
+    /// Asks for what's in view and either missing or from before the list was last fetched. Once that's in, the page after it is asked for
+    /// if it's missing, so that scrolling on doesn't catch up.
+    private func ask() {
+        guard settling == nil else { return }
+        // While the first page is on its way, those from before come right after it anyway.
+        let visible = pages(seen)
+        let isStarting = loading.contains(0), due = visible.filter { old.contains($0) ? !isStarting : isMissing($0) }
+        due.forEach(request)
+        guard due.isEmpty, !isStarting else { return }
+        pages(seen.lowerBound + min(0, ahead) ..< seen.upperBound + max(0, ahead)).filter(isMissing).forEach(request)
+
+        // At a page edge, a small turn back can bring missing titles to the middle of the screen.
+        // Wait for the visible page and the one ahead before looking half a screen behind.
+        guard asked.isEmpty, loading.isEmpty, ahead != 0, visible.count == 1,
+              let count, count > Self.wholeListLimit else { return }
+        let margin = (seen.count + 1) / 2
+        let behind = ahead > 0 ? seen.lowerBound - margin : seen.upperBound - 1 + margin
+        // A short last page can still lie between the edge of the screen and that point.
+        let page = min(max(behind, 0), count - 1) / size
+        if !visible.contains(page), isMissing(page) { request(page) }
+    }
+
+    private func pages(_ places: Range<Int>) -> Range<Int> {
+        let last = min(places.upperBound, count ?? 0), first = max(0, places.lowerBound)
+        return first < last ? first / size ..< (last - 1) / size + 1 : 0 ..< 0
+    }
+
+    /// Titles come a page at a time, so the first of them says whether they're there. Only in a page from before can others be missing, when some have moved.
+    /// When the server has fewer than it says, asking again wouldn't bring them.
+    private func isMissing(_ page: Int) -> Bool {
+        guard let count, page * size < count else { return false }
+        return items[page * size] == nil || old.contains(page) && (page * size ..< min((page + 1) * size, count)).contains { items[$0] == nil }
+    }
+
+    /// Someone goes to this place, so its page is asked for before they get there.
     func need(_ index: Int) {
-        let page = index / size
-        guard items[index] == nil, let count, index < count, !loading.contains(page), let fetch else { return }
-        loading.insert(page)
-        let current = generation
-        Task {
-            let result = try? await fetch(page * size, size)
-            guard current == generation else { return }
-            loading.remove(page)
-            guard let found = result?.items, !found.isEmpty else { return }
+        goal = index / size
+        if isMissing(index / size) { request(index / size) }
+    }
+
+    /// Only a few pages are on their way at a time, or the one someone stops at would share the line with all those before it.
+    /// One more takes the place of the oldest that nobody looks at or goes to.
+    private func request(_ page: Int) {
+        guard !loading.contains(page), !asked.contains(where: { $0.page == page }) else { return }
+        if asked.count >= 3 {
+            guard let old = asked.firstIndex(where: { !pages(seen).contains($0.page) && $0.page != goal }) else { return }
+            asked.remove(at: old).task.cancel()
+        }
+        asked.append((page, Task { await load(page) }))
+    }
+
+    /// Fetches a page that's missing or from before.
+    private func load(_ page: Int) async {
+        let current = generation, places = page * size ..< (page + 1) * size, isNew = isMissing(page)
+        let found = if let again, !isNew { try? await ItemsResult(items: again(places.compactMap { items[$0]?.id })) } else { try? await fetch?(places.lowerBound, size) }
+        guard current == generation, !Task.isCancelled else { return }
+        asked.removeAll { $0.page == page }
+        guard let found, !found.items.isEmpty, let count else { return }
+        if found.items.count == found.totalRecordCount {
+            // Genres come all at once, whatever is asked for.
+            put([0: found.items], found.items.count)
+        } else if isNew {
             old.remove(page)
             // In one go, or everything that shows the list is worked out again for each of them.
             var all = items
-            for (offset, item) in found.enumerated() { all[page * size + offset] = item }
+            // The list can have become shorter since this was asked for.
+            for (place, item) in zip(places, found.items) where place < count { all[place] = item }
             withAnimation(Motion.arrive) { items = all }
+        } else if again == nil { put([page: found.items], found.totalRecordCount ?? count) } else {
+            old.remove(page)
+            take(found.items.compactMap { item in places.first { items[$0]?.id == item.id }.map { ($0, item) } })
         }
+        if !isNew, failed == key { failure = nil }
+        ask()
     }
 
     var loaded: [Item] { items.keys.sorted().compactMap { items[$0] } }
+
+    /// The titles around this place as far as they're in without a gap, and which of them is the one there. Songs and photos go on to the next one,
+    /// and what comes after a gap isn't the next one.
+    func run(around place: Int) -> (items: [Item], index: Int) {
+        let items = items
+        guard items[place] != nil else { return ([], 0) }
+        var start = place, end = place + 1
+        while items[start - 1] != nil { start -= 1 }
+        while items[end] != nil { end += 1 }
+        return ((start ..< end).compactMap { items[$0] }, place - start)
+    }
 }
 
 /// What a library's page asks for.
@@ -457,7 +516,7 @@ struct LibraryPage: View {
     private var songs: some View {
         LazyVStack(spacing: 0) {
             ForEach(0 ..< (list.count ?? 0), id: \.self) { index in
-                SongRow(item: list.items[index], number: nil, showsArt: true) { playSong(index) }.onAppear { list.need(index) }
+                SongRow(item: list.items[index], number: nil, showsArt: true) { playSong(index) }
             }
         }
         .scrollTargetLayout()
@@ -467,20 +526,16 @@ struct LibraryPage: View {
         let shape = shape, items = list.items
         // Empty places until it's known how many there are.
         return GridPage(width: metrics.card(shape), shape: shape, count: list.count ?? (failure == nil ? 24 : 0), goTo: place, looked: { list.look(at: $0) }) { top } cell: { index in
-            guard let item = items[index] else {
-                Task { list.need(index) }
-                return nil
-            }
-            return Card(item: item, shape: shape, plays: item.type == "MusicVideo" || item.type == "Video", context: { item.isPhoto || item.isAudio ? list.loaded : [] })
+            guard let item = items[index] else { return nil }
+            return Card(item: item, shape: shape, plays: item.type == "MusicVideo" || item.type == "Video", context: { item.isPhoto || item.isAudio ? list.run(around: index).items : [] })
         }
     }
 
     private var shape: Artwork.Shape { query.shape ?? list.items[0].map(Artwork.shape) ?? .poster }
 
     private func playSong(_ index: Int) {
-        let songs = list.loaded
-        guard let item = list.items[index], let place = songs.firstIndex(where: { $0.id == item.id }) else { return }
-        model.play(songs, at: place)
+        let songs = list.run(around: index)
+        if !songs.items.isEmpty { model.play(songs.items, at: songs.index) }
     }
 
     // MARK: Loading
