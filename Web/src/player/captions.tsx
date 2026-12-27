@@ -11,7 +11,7 @@ import { controls } from './controls'
 import { at, fromBlock, fromFile, fromServer, fromStyled, type Cue, type TrackEvents } from './cues'
 import { EmbeddedSubtitles, isMatroska } from './mkv'
 import { engine, playback, trackKey } from './playback'
-import { isPictureSubtitle, isStyledSubtitle, isTextSubtitle } from './profile'
+import { isDvdSubtitle, isPictureSubtitle, isStyledSubtitle, isTextSubtitle } from './profile'
 import type { Rect, Renderer, RendererOptions } from './renderer'
 import { subtitleStyle } from './subtitle-style'
 
@@ -213,7 +213,7 @@ function StyledCaptions({ track, onFailure }: { track: Track; onFailure: () => v
 }
 
 function PictureCaptions({ track }: { track: Track }) {
-  const embedded = useEmbedded(track), fail = () => { if (track.isOwn) show("Those subtitles couldn't be read."); else playback.burnSubtitle() }, isTooSlow = embedded === null && track.isSlow
+  const embedded = useEmbedded(track), fail = () => { if (track.isOwn) show("Those subtitles couldn't be read."); else playback.burnSubtitle() }, isTooSlow = embedded === null && (track.isSlow || isDvdSubtitle(track.codec))
   useEffect(() => { if (isTooSlow) fail() }, [isTooSlow])
   return embedded === undefined || isTooSlow ? null : <DrawnCaptions track={track} kind="pgs" embedded={embedded ?? undefined} onFailure={fail} />
 }
@@ -222,7 +222,7 @@ function Captions({ track, isSecond }: { track: Track; isSecond?: boolean }) {
   const [asText, setAsText] = useState(false)
   // Two styled tracks would lie over each other.
   if (!asText && !isSecond && isStyledSubtitle(track.codec) && !settings.value.subtitleOverrideStyled) return <StyledCaptions track={track} onFailure={() => setAsText(true)} />
-  return isPictureSubtitle(track.codec) ? <PictureCaptions track={track} /> : <TextCaptions track={track} isSecond={isSecond} />
+  return isPictureSubtitle(track.codec) || isDvdSubtitle(track.codec) ? <PictureCaptions track={track} /> : <TextCaptions track={track} isSecond={isSecond} />
 }
 
 /** Whether a track can go above another. */

@@ -4,12 +4,14 @@ import { date } from '../api/item'
 import type { Message } from '../api/socket'
 import { TICKS, type Item, type SyncGroup } from '../api/types'
 import { client } from '../state/accounts'
-import { playback } from './playback'
+import { GroupClock, type Timestamps } from './group-clock'
+import { engine, playback } from './playback'
 
-interface Command { PlaylistItemId?: string; When?: string; PositionTicks?: number; Command: string; EmittedAt?: string }
+interface Command { GroupId?: string; PlaylistItemId?: string; When?: string; PositionTicks?: number; Command: string; EmittedAt?: string }
 interface QueueInfo { Reason?: string; LastUpdate?: string; Playlist: { ItemId: string; PlaylistItemId: string }[]; PlayingItemIndex: number; StartPositionTicks?: number; IsPlaying?: boolean; ShuffleMode?: string; RepeatMode?: string }
 
 let groupId: string | null = null
+let leftGroupId: string | null = null
 const groupName = signal<string | null>(null), participants = signal<string[]>([]), groups = signal<SyncGroup[]>([])
 const isWaiting = signal(false)
 /** Closed the video but stayed in the group, which carries on without this device. */
@@ -21,28 +23,47 @@ const isShared = computed(() => isActive.value && !isAway.value && lastQueue.val
 /** There's something on that this device can come back to. */
 const canRejoin = computed(() => isAway.value && lastQueue.value !== null)
 
-let playlist: string[] = [], offset = 0, lastCommand: Command | null = null, lastQueueUpdate = 0, waitsForReady = false
-/** What the group is on hasn't been opened here yet. It stays so when a newer list comes in before that. */
-let hasToLoad = false
+let playlist: string[] = [], lastCommand: Command | null = null, lastQueueUpdate = 0, entrySince = 0
+/** A queue edit can replace the list being fetched without replacing the opening or its commands. */
+let opening: { start: number; turn: number; loadingFile: boolean; resuming: boolean } | null = null
+/** Don't open a queue update while the server is still letting this player back in. */
+let rejoining: symbol | null = null
 /** The connection was cut and there's a new one, but the server hasn't let this device back in yet. */
-let isReturning = false
+let returning: symbol | null = null
+let awaitingSnapshot = false
 /** Goes up with each new list that the group gets. */
 let newLists = 0
 /** Goes up each time the server lets this device into a group, and with each list that this device gives one. */
 let joins = 0, offers = 0
 /** Goes up with each command, so that one that's overtaken stops. */
-let turn = 0, clock = 0, watcher = 0
+let turn = 0
+let clock = new GroupClock(), stopClock = () => {}, stopWatching = () => {}
+let scheduled = 0, pending: Command | null = null
+/** Media seconds at a known instant on the group clock. */
+let playing: { position: number; when: number } | null = null
+let ready: (() => void) | null = null, stalled = 0, buffering: Promise<unknown> | null = null
+let correction = 0, lastJump = -Infinity
+const isStarting = signal(false)
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-const currentEntry = () => playlist[playback.index.value]
+function currentEntry() {
+  const info = lastQueue.value
+  return info?.Playlist[info.PlayingItemIndex]?.PlaylistItemId
+}
 const send = (action: string, body?: unknown) => client.value?.syncPlay(action, body).catch(() => {}) ?? Promise.resolve()
-const serverTime = () => Date.now() + offset
+const serverTime = () => clock.now()
 
 // MARK: Joining and leaving
 
 const create = (name: string) => client.value!.syncPlay('New', { GroupName: name })
-const join = (group: Pick<SyncGroup, 'GroupId'>) => client.value!.syncPlay('Join', { GroupId: group.GroupId })
-function leave() { send('Leave'); reset() }
+function join(group: Pick<SyncGroup, 'GroupId'>) {
+  if (leftGroupId === group.GroupId) leftGroupId = null
+  return client.value!.syncPlay('Join', { GroupId: group.GroupId })
+}
+function leave() {
+  send('Leave')
+  reset(true)
+}
 async function lookUp() { groups.value = await client.value?.syncGroups().catch(() => null) ?? groups.value }
 
 const say = (text: string) => { playback.message.value = text }
@@ -53,35 +74,34 @@ async function reconnect(announced?: Promise<unknown>) {
   if (!isActive.value || !id) return
   // They'd all have to wait for someone who isn't watching anymore.
   if (isAway.value) { leave(); return say("You're not watching together anymore.") }
-  isReturning = true
+  const attempt = returning = Symbol()
   await announced
-  if (!isReturning || groupId !== id) return
-  try { await join({ GroupId: id }) } catch { if (groupId === id) { reset(); say("You're not watching together anymore.") } }
+  if (returning !== attempt || groupId !== id) return
+  try { await join({ GroupId: id }) } catch { if (returning === attempt && groupId === id) { reset(); say("You're not watching together anymore.") } }
 }
 
 /** The group's video was closed here. Without this the server would hold everyone else up waiting for this device. */
 function stepAway() {
   if (!isShared.value) return
   isAway.value = true
-  waitsForReady = false
-  hasToLoad = false
-  turn++
+  returning = null
+  rejoining = null
+  opening = null
+  cancelCommand()
   send('SetIgnoreWait', { IgnoreWait: true })
 }
 
 /** Goes back to what the group is watching, at the point they're at. */
 async function rejoin() {
-  const info = lastQueue.value, command = lastCommand
+  const info = lastQueue.value
   if (!canRejoin.value || !info) return
   isAway.value = false
-  hasToLoad = true
-  playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
+  const attempt = rejoining = Symbol()
+  beginOpening((info.StartPositionTicks ?? 0) / TICKS)
   await send('SetIgnoreWait', { IgnoreWait: false })
-  const isCurrent = command?.PlaylistItemId === info.Playlist[info.PlayingItemIndex]?.PlaylistItemId
-  if (!await load(info, command && isCurrent ? placeOf(command) : (info.StartPositionTicks ?? 0) / TICKS) || command?.Command !== 'Unpause') return
-  for (let i = 0; i < 200 && playback.isBuffering.value; i++) await wait(100)
-  // A newer command has already put it right.
-  if (command === lastCommand) { playback.applySeek(placeOf(command)); playback.applyPlay() }
+  if (rejoining !== attempt) return
+  rejoining = null
+  if (lastQueue.value && opening) await load(lastQueue.value)
 }
 
 /** Where the group is now, going by the last thing the server said. */
@@ -90,37 +110,51 @@ function placeOf(command: Command) {
   return command.Command === 'Unpause' && when ? start + Math.max(0, serverTime() - when.getTime()) / 1000 : start
 }
 
-function reset() {
+function reset(leaving = false) {
+  // Losing membership after Back also ends the option to return in place.
+  if ((leaving || isAway.value) && groupId) leftGroupId = groupId
+  opening = null
+  rejoining = null
+  awaitingSnapshot = false
   groupId = null; groupName.value = null; participants.value = []; isWaiting.value = false; isAway.value = false; lastQueue.value = null
-  playlist = []; lastCommand = null; lastQueueUpdate = 0; waitsForReady = false; hasToLoad = false; isReturning = false
-  turn++
-  clearTimeout(clock)
-  clearInterval(watcher)
+  playlist = []; lastCommand = null; lastQueueUpdate = entrySince = 0; returning = null
+  cancelCommand()
+  stopClock()
+  stopWatching()
 }
 
 // MARK: Messages from the server
 
 function handle({ type, data }: Message) {
   if (type === 'SyncPlayCommand') return obey(data)
+  if (groupId && data?.GroupId && data.GroupId !== groupId && ['PlayQueue', 'StateUpdate', 'UserJoined', 'UserLeft', 'GroupLeft'].includes(data.Type)) return
   const about = data?.Data
   switch (data?.Type) {
-    case 'GroupJoined':
-      isReturning = false
+    case 'GroupJoined': {
+      const id = about?.GroupId ?? data.GroupId ?? null
+      // An earlier Join can still be acknowledged after Leave.
+      if (id && id === leftGroupId) return
+      if (groupId && groupId !== id) reset()
+      if (!isActive.value) clock = new GroupClock()
+      returning = null
+      awaitingSnapshot = true
+      if (isAway.value) send('SetIgnoreWait', { IgnoreWait: true })
       joins++
-      groupId = about?.GroupId ?? null
+      groupId = id
       groupName.value = about?.GroupName ?? 'Group'
       participants.value = about?.Participants ?? []
       startClock()
       watchBuffering()
       // Whoever starts a group brings along what they're already watching.
-      if (playback.isVideo.value && participants.value.length <= 1 && !lastQueue.value) setQueue(playback.queue.value.map((one) => one.item.Id), playback.index.value, playback.now()).catch((problem) => { say((problem as Error).message) })
+      if (!isAway.value && playback.isVideo.value && participants.value.length <= 1 && !lastQueue.value) setQueue(playback.queue.value.map((one) => one.item.Id), playback.index.value, playback.now()).catch((problem) => { say((problem as Error).message) })
       break
+    }
     case 'UserJoined': if (about && !participants.value.includes(about)) { participants.value = [...participants.value, about]; say(`${about} joined`) } break
     case 'UserLeft': if (about) { participants.value = participants.value.filter((one) => one !== about); say(`${about} left`) } break
     case 'GroupDoesNotExist': if (isActive.value) say('The group has ended.'); reset(); break
     case 'GroupLeft': reset(); break
     // Anything that's asked between the new connection and coming back in gets this answer.
-    case 'NotInGroup': if (!isReturning) reset(); break
+    case 'NotInGroup': if (!returning) reset(); break
     case 'LibraryAccessDenied': say("You don't have access to what this group is watching."); reset(); break
     case 'StateUpdate': isWaiting.value = about?.State === 'Waiting'; break
     case 'PlayQueue': if (about) follow(about); break
@@ -130,44 +164,61 @@ function handle({ type, data }: Message) {
 
 async function follow(info: QueueInfo) {
   if (!isActive.value) return
-  // Updates can arrive out of order.
+  // Even an out-of-date reply to Join counts as its snapshot.
+  const snapshot = awaitingSnapshot
+  awaitingSnapshot = false
   const stamp = date(info.LastUpdate)?.getTime()
   if (stamp) { if (stamp < lastQueueUpdate) return; lastQueueUpdate = stamp }
-  const previous = currentEntry(), isNew = (info.Reason ?? 'NewPlaylist') === 'NewPlaylist'
+  const before = lastQueue.value
+  const previous = before?.Playlist[before.PlayingItemIndex], isNew = (info.Reason ?? 'NewPlaylist') === 'NewPlaylist'
   if (isNew) newLists++
   lastQueue.value = info.Playlist.length ? info : null
-  playlist = info.Playlist.map((one) => one.PlaylistItemId)
-  if (!info.Playlist[info.PlayingItemIndex]) return
-  if (isAway.value && !isNew) return
-  if (isNew || ['SetCurrentItem', 'NextItem', 'PreviousItem'].includes(info.Reason!) || previous !== playlist[info.PlayingItemIndex]) hasToLoad = true
+  if (!info.Playlist[info.PlayingItemIndex]) {
+    playlist = []
+    opening = null
+    cancelCommand()
+    lastCommand = null
+    return
+  }
+  const current = info.Playlist[info.PlayingItemIndex]
+  const changesItem = isNew || ['SetCurrentItem', 'NextItem', 'PreviousItem'].includes(info.Reason!)
+    || previous?.PlaylistItemId !== current.PlaylistItemId || previous?.ItemId !== current.ItemId
+  if (changesItem) {
+    lastCommand = null
+    entrySince = stamp ?? 0
+  }
   // Someone picked something new, so everyone's in again.
   if (isAway.value) {
-    isAway.value = false
-    await send('SetIgnoreWait', { IgnoreWait: false })
-    if (!isLatest(info)) return
+    // A late Join sends the existing playlist too. Closing still takes precedence.
+    if (isNew && !snapshot) await rejoin()
+    return
   }
-  playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
-  const start = (info.StartPositionTicks ?? 0) / TICKS
-  if (hasToLoad) { if (await load(info, start)) await sendReady(start) } else {
-    const items = await itemsOf(info)
-    if (isLatest(info)) playback.updateQueue(items, info.PlayingItemIndex)
-  }
+  if (changesItem) beginOpening((info.StartPositionTicks ?? 0) / TICKS)
+  if (!rejoining) await load(info)
 }
-/** Finding out about the items takes a moment. By then a newer list may be here, or the video was closed. */
-const isLatest = (info: QueueInfo) => lastQueue.value === info && !isAway.value
 
-let loads = 0
-/** Opens what the group is on. Says whether that's still what it's on afterwards. */
-async function load(info: QueueInfo, start: number) {
-  const mine = ++loads
-  waitsForReady = true
-  // Nobody needs to hear anymore that what was on before is ready.
-  turn++
+function beginOpening(start: number) {
+  cancelCommand()
+  opening = { start, turn, loadingFile: false, resuming: !!rejoining }
+}
+
+async function load(info: QueueInfo) {
+  playback.applyOrder(info.RepeatMode, info.ShuffleMode === 'Shuffle')
+  const expected = opening
   const items = await itemsOf(info)
-  if (!isLatest(info)) return false
-  hasToLoad = false
+  // A closed video can be reopened with the very same list while the first lookup is still running.
+  if (lastQueue.value !== info || isAway.value || (opening && opening !== expected)) return
+  playlist = info.Playlist.map((one) => one.PlaylistItemId)
+  const mine = opening
+  if (!mine || mine.loadingFile) return playback.updateQueue(items, info.PlayingItemIndex)
+  mine.loadingFile = true
+  const start = mine.resuming && lastCommand && lastCommand.PlaylistItemId === currentEntry() ? placeOf(lastCommand) : mine.start
   await playback.replaceQueue(items, info.PlayingItemIndex, start, true)
-  return mine === loads && isActive.value && !isAway.value
+  if (opening !== mine) return
+  opening = null
+  if (mine.turn === turn) return sendReady(start)
+  // A seek may have arrived while the new file was opening.
+  if (pending) schedule()
 }
 
 async function itemsOf(info: QueueInfo): Promise<Item[]> {
@@ -177,37 +228,94 @@ async function itemsOf(info: QueueInfo): Promise<Item[]> {
   return ids.map((id) => known.get(id) ?? { Id: id })
 }
 
-async function obey(command: Command) {
-  if (!isActive.value || !command || (lastCommand && JSON.stringify(command) === JSON.stringify(lastCommand))) return
+function cancelCommand() {
+  turn++
+  clearTimeout(scheduled)
+  scheduled = 0
+  pending = null
+  playing = null
+  ready = null
+  buffering = null
+  isStarting.value = false
+  stalled = 0
+  adjust(0)
+}
+
+function obey(command: Command) {
+  if (!isActive.value || !command || (command.GroupId && command.GroupId !== groupId) || !['Unpause', 'Pause', 'Seek', 'Stop'].includes(command.Command)) return
+  const entry = currentEntry()
+  const emitted = date(command.EmittedAt)?.getTime(), previous = date(lastCommand?.EmittedAt)?.getTime()
+  if (emitted != null && (emitted < entrySince || (previous != null && emitted < previous))) return
+  if (command.Command !== 'Stop') {
+    if (!entry || (command.PlaylistItemId != null && command.PlaylistItemId !== entry)) return
+    if (!command.PlaylistItemId) command = { ...command, PlaylistItemId: entry }
+  }
+  if (lastCommand && command.Command === lastCommand.Command && command.PlaylistItemId === lastCommand.PlaylistItemId
+    && command.PositionTicks === lastCommand.PositionTicks && command.When === lastCommand.When && command.EmittedAt === lastCommand.EmittedAt) return
   lastCommand = command
+  clock.observe(emitted)
   if (isAway.value) return
-  if (command.PlaylistItemId && command.Command !== 'Stop' && command.PlaylistItemId !== currentEntry()) return
-  const mine = ++turn, delay = (date(command.When)?.getTime() ?? serverTime()) - serverTime(), target = (command.PositionTicks ?? 0) / TICKS
-  if (delay > 0) await wait(delay)
-  if (mine !== turn) return
-  waitsForReady = false
+  cancelCommand()
+  pending = command
+  schedule()
+}
+
+/** A timer may wake up late, or a better clock reading may move the deadline. */
+function schedule() {
+  const command = pending
+  if (!command) return
+  clearTimeout(scheduled)
+  scheduled = 0
+  if (command.Command !== 'Stop' && (opening || playback.isPreparing.value)) return
+  const when = date(command.When)?.getTime(), delay = when ? when - serverTime() : 0
+  if (delay > 1) {
+    isStarting.value = command.Command === 'Unpause'
+    scheduled = window.setTimeout(schedule, Math.min(delay, 1000))
+    return
+  }
+  pending = null
+  isStarting.value = false
+  const target = placeOf(command)
   switch (command.Command) {
-    case 'Unpause': {
-      // Arriving late means the others are already ahead.
-      const expected = target + Math.max(0, -delay) / 1000
-      if (Math.abs(playback.now() - expected) > 0.4) playback.applySeek(expected)
+    case 'Unpause':
+      if (Math.abs(playback.now() - target) > 0.12 && !playback.isLive.value) playback.applySeek(target)
+      if (when) playing = { position: (command.PositionTicks ?? 0) / TICKS, when }
+      lastJump = -Infinity
       playback.applyPlay()
       break
-    }
     case 'Pause':
       playback.applyPause()
-      if (Math.abs(playback.now() - target) > 0.1) playback.applySeek(target)
+      if (Math.abs(playback.now() - target) > 0.025 && !playback.isLive.value) playback.applySeek(target)
       break
     case 'Seek':
       playback.applyPause()
-      playback.applySeek(target)
-      waitsForReady = true
-      await sendReady(target)
+      if (Math.abs(playback.now() - target) > 0.001) playback.applySeek(target)
+      sendReady(target)
       break
-    // It's also what someone hears who joins a group with nothing on. What they have on themselves is their own.
+    // An empty group can send Stop while this device is playing its own music.
     case 'Stop': if (isShared.value) playback.stop(); break
-    default:
   }
+}
+
+/** A small speed change lets a late decoder catch up without dropping a scene. */
+function adjust(rate: number) {
+  if (correction === rate) return
+  correction = rate
+  playback.rush(rate || null)
+}
+function align() {
+  if (!playing || !isShared.value || playback.isLive.value || engine.isPaused || engine.isEnded || engine.element.seeking || playback.isBuffering.value || playback.isBlocked.value) return adjust(0)
+  const target = playing.position + (serverTime() - playing.when) / 1000
+  const error = target - playback.now(), amount = Math.abs(error)
+  if (amount > 0.18 && performance.now() - lastJump > 3000 && (!playback.duration.value || target < playback.duration.value)) {
+    lastJump = performance.now()
+    adjust(0)
+    playback.applySeek(target)
+    return
+  }
+  // Leave a little room for the player's frame clock and rounded browser timestamps.
+  if (amount < (correction ? 0.015 : 0.035)) return adjust(0)
+  adjust(1 + Math.sign(error) * (amount > 0.08 ? 0.05 : 0.025))
 }
 
 // MARK: Requests
@@ -238,70 +346,117 @@ async function setQueue(ids: string[], at: number, position: number): Promise<bo
   if (isActive.value) throw new Error("The group can't play this. Someone in it may not have access.")
   return false
 }
-/** Asks the group for what a button does. When the server can't be reached, it's better done here alone than not at all. */
-const request = (action: string, body: unknown, alone: () => void) => { client.value?.syncPlay(action, body).catch(alone) }
+/** The buttons react on this device while the server chooses the common start time. */
+function requestPlay() {
+  const mine = turn
+  isStarting.value = true
+  client.value?.syncPlay('Unpause').catch(() => {
+    if (mine === turn && isStarting.value) { isStarting.value = false; playback.applyPlay() }
+  })
+}
+function requestPause() {
+  if (pending?.Command === 'Unpause') cancelCommand()
+  isStarting.value = false
+  playback.applyPause()
+  send('Pause')
+}
+function requestSeek(time: number) {
+  // Start decoding the new frame immediately. Following the old clock in the
+  // meantime would take us straight back to the previous scene.
+  const resume = !engine.isPaused || isStarting.value
+  cancelCommand()
+  const mine = turn
+  playback.applyPause()
+  playback.applySeek(time)
+  client.value?.syncPlay('Seek', { PositionTicks: Math.round(time * TICKS) }).catch(() => {
+    if (mine === turn && resume) playback.applyPlay()
+  })
+}
+
 const stateOf = (isPlaying: boolean) => ({ When: new Date(serverTime()).toISOString(), PositionTicks: Math.round(playback.now() * TICKS), IsPlaying: isPlaying, PlaylistItemId: currentEntry() })
 
-/**
- * Tells the group that this device has the video loaded. The server starts everyone once all are ready.
- * It has to wait until the video is really at `target`: the server answers a "ready" from anywhere else with another seek, and the two would go back and forth many times a second.
- */
-async function sendReady(target: number) {
-  const mine = turn
-  for (let i = 0; i < 300; i++) {
-    if (!isActive.value || mine !== turn) return
-    if (!playback.isBuffering.value && (Math.abs(playback.now() - target) < 0.3 || i > 100)) break
-    await wait(100)
+/** Wait for the actual frame. Reporting the old position makes Jellyfin seek again. */
+function sendReady(target: number) {
+  const start = performance.now()
+  ready = () => {
+    const elapsed = performance.now() - start
+    if (elapsed < 30_000 && (playback.isBuffering.value || engine.element.seeking || (elapsed < 10_000 && Math.abs(playback.now() - target) >= 0.3))) return
+    ready = null
+    if (currentEntry()) send('Ready', stateOf(false))
   }
-  if (mine !== turn) return
-  waitsForReady = false
-  if (currentEntry()) await send('Ready', stateOf(false))
+  ready()
 }
 
 function watchBuffering() {
-  clearInterval(watcher)
-  let hasReported = false, since = 0
-  watcher = window.setInterval(() => {
-    if (!playback.isVideo.value || waitsForReady || isAway.value || !currentEntry()) { since = 0; return }
-    if (playback.isBuffering.value) {
-      since ||= Date.now()
-      if (!hasReported && Date.now() - since > 1500) { hasReported = true; send('Buffering', stateOf(true)) }
+  stopWatching()
+  const check = () => {
+    if (pending && !scheduled) return schedule()
+    if (ready) return ready()
+    if (!playing || !isShared.value || !currentEntry()) return
+    if (playback.isBuffering.value || engine.element.seeking) {
+      stalled ||= performance.now()
+      if (!buffering && performance.now() - stalled > 500) buffering = send('Buffering', stateOf(!engine.isPaused))
     } else {
-      since = 0
-      if (hasReported) { hasReported = false; send('Ready', stateOf(true)) }
+      stalled = 0
+      if (buffering) {
+        const mine = turn
+        playing = null
+        buffering.then(() => {
+          if (mine !== turn) return
+          // Jellyfin may start everyone else from this report without sending
+          // the recovering player a new command. Its old timeline is obsolete.
+          const report = stateOf(!engine.isPaused)
+          if (report.IsPlaying) playing = { position: report.PositionTicks / TICKS, when: Date.parse(report.When) }
+          send('Ready', report)
+        })
+        buffering = null
+      }
     }
-  }, 250)
+  }
+  const stop = playback.isBuffering.subscribe(check)
+  const watcher = window.setInterval(() => { check(); align() }, 200)
+  stopWatching = () => { stop(); clearInterval(watcher) }
 }
 
-/** Measures how far this device's clock is from the server's. */
 function startClock() {
-  clearTimeout(clock)
-  let samples: { delay: number; offset: number }[] = [], count = 0
+  stopClock()
+  const controller = new AbortController()
+  let timer = 0, count = 0
   const measure = async () => {
-    const sentAt = Date.now(), answer = await client.value?.get<{ RequestReceptionTime: string; ResponseTransmissionTime: string }>('/GetUtcTime').catch(() => null), back = Date.now()
-    if (!isActive.value) return
-    const received = date(answer?.RequestReceptionTime)?.getTime(), replied = date(answer?.ResponseTransmissionTime)?.getTime()
-    if (received && replied) {
-      samples = [...samples, { delay: back - sentAt - (replied - received), offset: (received - sentAt + replied - back) / 2 }].slice(-8)
-      const best = samples.reduce((a, b) => (b.delay < a.delay ? b : a))
-      offset = best.offset
-      send('Ping', { Ping: Math.max(0, Math.round(best.delay / 2)) })
+    const sent = performance.now()
+    const answer = await client.value?.get<Timestamps>('/GetUtcTime', {}, controller.signal).catch(() => null)
+    if (controller.signal.aborted) return
+    const ping = answer && clock.measure(sent, performance.now(), answer)
+    if (ping != null) {
+      send('Ping', { Ping: ping })
+      if (pending) schedule()
     }
-    clock = window.setTimeout(measure, ++count < 4 ? 1000 : 30_000)
+    timer = window.setTimeout(measure, ++count < 4 ? 150 : 15_000)
+  }
+  const wake = () => { if (!document.hidden) startClock() }
+  document.addEventListener('visibilitychange', wake)
+  addEventListener('pageshow', wake)
+  stopClock = () => {
+    clearTimeout(timer)
+    controller.abort()
+    document.removeEventListener('visibilitychange', wake)
+    removeEventListener('pageshow', wake)
   }
   measure()
 }
 
 export const sync = {
   groupName, participants, groups, isWaiting, isActive, isShared, isAway, canRejoin,
-  create, join, leave, lookUp, reconnect, stepAway, rejoin, reset, handle, setQueue,
-  requestPlay: () => request('Unpause', undefined, playback.applyPlay), requestPause: () => request('Pause', undefined, playback.applyPause),
-  requestSeek: (time: number) => request('Seek', { PositionTicks: Math.round(time * TICKS) }, () => playback.applySeek(time)),
+  create, join, leave, lookUp, reconnect, stepAway, rejoin, handle, setQueue,
+  reset() { reset(); leftGroupId = null },
+  requestPlay, requestPause, requestSeek, isStarting,
   requestItem: (at: number) => { const entry = playlist[at]; if (entry) send('SetPlaylistItem', { PlaylistItemId: entry }) },
   // Changes to the list go to everyone, and come back from the server like anyone else's.
   requestMore: (ids: string[], isNext: boolean) => { send('Queue', { ItemIds: ids, Mode: isNext ? 'QueueNext' : 'Queue' }) },
   requestRemoval: (places: number[]) => { const ids = places.flatMap((at) => playlist[at] ?? []); if (ids.length) send('RemoveFromPlaylist', { PlaylistItemIds: ids, ClearPlaylist: false, ClearPlayingItem: false }) },
   requestMove: (from: number, to: number) => { const entry = playlist[from]; if (entry) send('MovePlaylistItem', { PlaylistItemId: entry, NewIndex: to }) },
   requestRepeat: (mode: string) => { send('SetRepeatMode', { Mode: mode }) }, requestShuffle: (isOn: boolean) => { send('SetShuffleMode', { Mode: isOn ? 'Shuffle' : 'Sorted' }) },
-  requestNext: () => { if (currentEntry()) send('NextItem', { PlaylistItemId: currentEntry() }) }, requestPrevious: () => { if (currentEntry()) send('PreviousItem', { PlaylistItemId: currentEntry() }) },
+  // An old file can still end while we're fetching the next one. The buttons always address the current group entry.
+  requestNext: (automatic = false) => { if ((!automatic || !opening) && currentEntry()) send('NextItem', { PlaylistItemId: currentEntry() }) },
+  requestPrevious: () => { if (currentEntry()) send('PreviousItem', { PlaylistItemId: currentEntry() }) },
 }

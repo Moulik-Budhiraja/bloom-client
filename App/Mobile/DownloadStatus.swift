@@ -15,6 +15,8 @@ struct DownloadStatus: ActivityAttributes {
         var share: Double?
         /// When it began and will end at its present pace, so that the bar and the time go on by themselves while the app is asleep.
         var began: Date?, ends: Date?
+        /// While neither is known: for how many seconds the bar had moved, and how many it would have taken in all. It goes on from there.
+        var gone: Double?, span: Double?
         var phase: Phase
         /// What it means that the system takes this for old: that it should have been over by then, or only that nobody corrected the numbers since.
         /// The system draws both ahead of time, so the clock can't tell.

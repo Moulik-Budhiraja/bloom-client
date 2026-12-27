@@ -342,8 +342,8 @@ final class Requests {
 
     private func settle(_ client: SeerrClient, _ url: URL, _ about: SeerrAbout, _ user: SeerrUser) {
         let isNew = self.user?.id != user.id || connection != .on
-        // What was asked at the address from before may never answer, and nobody should wait for it.
-        refreshing?.cancel()
+        // What was asked at the address from before may never answer, and nobody should wait for it. All of it is asked again here.
+        if let refreshing { refreshing.cancel(); refreshed = .distantPast; hasAll = false }
         refreshing = nil
         self.client = client
         self.about = about
@@ -573,6 +573,8 @@ final class Requests {
         refreshing = task
         await task.value
         if refreshing == task { refreshing = nil }
+        // Seerr was found anew in the meantime, and that broke this off somewhere.
+        if task.isCancelled, !Task.isCancelled { await refresh(all: all) }
     }
 
     private func load(_ client: SeerrClient, all isAll: Bool) async {
@@ -893,6 +895,8 @@ final class Requests {
         // What was collected before can do for now, such as after connecting again.
         if rows.isEmpty { recommend() }
         await refresh(all: true)
+        // Seerr was found again meanwhile, or someone else signed in. That has it start over.
+        guard self.client === client else { return }
         if knowsLibrary { await recommender.gather(client) } else if Task.isCancelled { return }
         guard self.client === client else { return }
         if rows.isEmpty {

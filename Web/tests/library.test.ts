@@ -2,7 +2,7 @@ import { serve } from './setup'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Client } from '../src/api/client'
-import { fetchLibrary, isByFolder, libraryQuery, listKey, shuffleAgain, usualOptions, type LibraryQuery } from '../src/state/library'
+import { fetchLetters, fetchLibrary, isByFolder, lettersIn, libraryQuery, listKey, shuffleAgain, usualOptions, type LibraryQuery } from '../src/state/library'
 import { PagedItems } from '../src/state/paged'
 
 const client = new Client('t', 'u', 'd')
@@ -57,4 +57,21 @@ test('a genre is one list from A to Z, and only folders come before the rest', (
   assert.equal(libraryQuery({ library: { Id: 'x', Type: 'CollectionFolder' }, options, tab: 'Albums' }, 0, 100).sortBy, 'IsFolder,SortName')
   const kinds = { movies: false, tvshows: false, music: false, books: true, homevideos: true, mixed: true }
   for (const [kind, isIt] of Object.entries(kinds)) assert.equal(isByFolder({ library: { Id: 'x', Type: 'CollectionFolder', CollectionType: kind === 'mixed' ? undefined : kind }, tab: 'Albums' }), isIt, kind)
+})
+test('the letters of a list that is all here are the ones the server would count', async () => {
+  const names = ['1917', '9', 'Aliens', 'arrival', 'Dune', 'Éden', 'zodiac'].map((SortName, i) => ({ Id: String(i), SortName })), asked: LibraryQuery = { library: movies, options: usualOptions(movies), tab: 'Albums' }
+  let open = 0, most = 0
+  const sent = serve(async ({ query }) => {
+    most = Math.max(most, ++open)
+    await new Promise((resolve) => setTimeout(resolve, 1))
+    open--
+    return { Items: [], TotalRecordCount: names.filter((one) => one.SortName.toLowerCase() < query.get('nameLessThan')!.toLowerCase()).length }
+  })
+  const here = lettersIn(names)
+  assert.deepEqual(here?.map((one) => `${one.letter}${one.index}`), ['#0', 'A2', 'D4', 'Z5'])
+  assert.equal(sent.length, 0)
+  assert.deepEqual(await fetchLetters(asked, client, names.length), here)
+  assert.deepEqual([sent.length, most], [26, 2])
+  // Nothing can be told without the names that the list goes by.
+  assert.equal(lettersIn([...names, { Id: 'x' }]), null)
 })

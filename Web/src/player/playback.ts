@@ -1,14 +1,16 @@
 // Plays a queue of videos or music, and keeps the server informed.
 import { batch, computed, effect, signal } from '@preact/signals'
 import { ServerError, type Client } from '../api/client'
-import { audioOf, date, isAudio, isChannel, isVideo, resumePosition, runtime, subtitlesOf, videoOf } from '../api/item'
+import { audioOf, date, isAudio, isChannel, isMissing, isProgram, isVideo, resumePosition, runtime, subtitlesOf, videoOf } from '../api/item'
 import { TICKS, type Chapter, type Item, type Lyrics, type MediaSource, type MediaStream, type PlaybackInfo, type Segment, type UserConfiguration } from '../api/types'
 import { client } from '../state/accounts'
 import { change, settings } from '../state/preferences'
 import { isIOS } from '../state/device'
 import { Engine } from './engine'
+import { Film } from './film'
+import { Readiness, type Way } from './ready'
 import { STUCK } from './pulse'
-import { abilities, canDraw, deviceProfile } from './profile'
+import { abilities, askAgain, canDraw, deviceProfile, isOpened, isRead as isReadHere } from './profile'
 import { build, shuffled as shuffle } from './queue'
 import { sync } from './syncplay'
 
@@ -150,7 +152,7 @@ async function play(chosen: Item, { from, source: version, shuffled = false }: P
   const mine = ++generation
   if (isVideo(chosen) || isChannel(chosen) || ['Series', 'Season'].includes(chosen.Type ?? '')) prepare(chosen)
   try {
-    const { items, start } = await build(owner, chosen, shuffled)
+    const { items, start } = (!shuffled && await readiness.known(owner, chosen)?.queue) || await build(owner, chosen, shuffled)
     if (mine !== generation) return
     if (!items.length) return failBefore("There's nothing to play here.")
     await begin(items, start, { position: from, source: version }, shuffled)
@@ -194,7 +196,7 @@ async function begin(items: Item[], at: number, options: LoadOptions, shuffled: 
   original = inOrder ? inOrder.flatMap((one) => entries.find((other) => other.item.Id === one.Id) ?? []) : entries
   isShuffled.value = shuffled
   if (settings.value.cinemaMode && film.Type === 'Movie' && (options.position ?? resumePosition(film)) === 0) {
-    const intros = await client.value!.intros(film.Id).catch(() => [])
+    const owner = client.value!, intros = await (readiness.known(owner, film)?.intros ?? owner.intros(film.Id).catch(() => []))
     if (mine !== generation) return
     entries.splice(at, 0, ...intros.map((one) => entryOf(one, true)))
   }
@@ -239,26 +241,31 @@ async function load(at: number, options: LoadOptions = {}) {
     if (isSong) { showsPlayer.value = false; if (isSmall.value) leaveSmall() } else if (!isSmall.value) showsPlayer.value = true
   })
 
+  // What was looked up ahead of time is for how it's played usually, and for once.
+  const ready = version == null && audio == null && subtitle == null && !keepsFallback ? readiness.take(owner, target) : undefined
+  readiness.close()
   // A channel that's already open for this is used again. One that opens for nothing has to be closed, or its tuner stays taken.
   const kept = changes ? null : held?.stream ?? null
   let taken: string | null = null
+  // Some files can only be sent by the server, though it was told that they play as they are.
+  let tries = fallback
+  const isShut = (found: MediaSource, audio: number | null) => !!found.SupportsDirectPlay && tries < 1 && isVideo(target) && !isRead(found, audio) && !isOpened(found, audio, abilities())
   const ask = async (options: Omit<Asking, 'stream'>) => {
-    const info = await askFor(owner, target, { ...options, stream: taken ?? kept })
+    const info = await askFor(owner, target, { ...options, stream: taken ?? kept }, tries)
     const stream = info.MediaSources?.find((one) => one.RequiresClosing && one.LiveStreamId)?.LiveStreamId
     if (stream && stream !== kept) taken = stream
     return info
   }
   try {
     // Lists carry parts of items, so the whole one is fetched while asking how to play it.
-    const asked = owner.item(target.Id).catch(() => null)
-    const rewind = settings.value.resumeRewind
-    let from = isChannel(target) ? 0 : wanted ?? Math.max(0, resumePosition(target) - rewind)
+    const asked = ready?.full.then((full) => full ?? owner.item(target.Id)).catch(() => null) ?? owner.item(target.Id).catch(() => null)
+    let from = wanted ?? placeOf(target)
     const chosen = version ?? (changes ? undefined : source.value?.Id)
-    let info = await ask({ version: chosen, from, audio, subtitle })
+    let info = (!chosen && await ready?.info) || await ask({ version: chosen, from, audio })
     if (info.ErrorCode === 'NoCompatibleStream' && isChannel(target)) {
       // A server that has just started answers this until it has read its tuner's channels.
       await wait(1000)
-      info = await ask({ from, audio, subtitle })
+      info = await ask({ from, audio })
     }
     const full = await asked
     if (mine !== generation) return
@@ -266,25 +273,19 @@ async function load(at: number, options: LoadOptions = {}) {
     let found = info.MediaSources?.find((one) => one.Id === chosen) ?? info.MediaSources?.[0]
     if (!found) throw new Error('This item has no playable file.')
 
-    if (full && wanted == null && !isChannel(target) && hasMoved(target, full)) from = Math.max(0, resumePosition(full) - rewind)
-    // Something that's nearly over starts again.
-    if (wanted == null && runtime(full ?? target) && from > runtime(full ?? target) - 15) from = 0
-
-    // Asked how to play a file, the server names the first sound the browser can play, whatever its language. The item itself has the right one.
-    const itself = full?.MediaSources?.find((one) => one.Id === found!.Id) ?? found
-    const tracks = chooseTracks(found, itself, audio, subtitle)
-    const drawn = subtitlesOf(found).find((one) => one.Index === tracks.subtitle), mustBurn = !!drawn && !isDrawn(found, drawn)
-    // A subtitle that's only on because the file says so isn't worth making the server draw it into every picture.
-    if (mustBurn && subtitle == null && !picked?.subtitle && !settings.value.burnInSubtitles && !isWanted(drawn, full)) tracks.subtitle = null
-    const burns = mustBurn && tracks.subtitle != null
+    if (wanted == null) from = placeOf(target, full)
+    const { tracks, burns } = tracksOf(found, full, audio, subtitle)
     // Songs don't say which sound is theirs, as there's only one.
-    if ((audio == null && tracks.audio != null && tracks.audio !== (found.DefaultAudioStreamIndex ?? audioOf(found)[0]?.Index)) || burns) {
-      info = await ask({ version: found.Id, from, audio: tracks.audio ?? undefined, subtitle: burns ? tracks.subtitle! : undefined })
+    let isOther = (audio == null && tracks.audio != null && tracks.audio !== (found.DefaultAudioStreamIndex ?? audioOf(found)[0]?.Index) && !isRead(found, tracks.audio)) || burns
+    for (let asks = 0; asks < 2; asks++) {
+      if (isShut(found, tracks.audio)) tries = 1; else if (!isOther) break
+      isOther = false
+      info = await ask({ version: found.Id, from, audio: tracks.audio ?? undefined, burns: burns ? tracks.subtitle! : undefined })
       if (mine !== generation) return
       if (info.ErrorCode) throw new Error(describe(info.ErrorCode))
       found = info.MediaSources?.find((one) => one.Id === found!.Id) ?? info.MediaSources?.[0] ?? found
     }
-    const { url, how } = streamOf(owner, target, found, info.PlaySessionId)
+    const { url, how } = streamOf(owner, target, found, info.PlaySessionId, tries)
 
     batch(() => {
       if (full) item.value = full
@@ -312,7 +313,8 @@ async function load(at: number, options: LoadOptions = {}) {
     position.value = from
     goesOnAt = isGrowing.value && from > 0 ? from : null
     applySound()
-    await engine.open({ url, isStream: how !== 'DirectPlay', start: from, isPaused: opensPaused, isLive: isLive.value }, isSong)
+    const way = isRead(found, tracks.audio, tries) ? filmOf(url, found, tracks.audio, from) : null, film = way ? ready?.film(way) ?? new Film(way) : undefined
+    await engine.open({ url: film ? relayOf(owner, target, found, info.PlaySessionId, tracks.audio) : url, isStream: how !== 'DirectPlay', start: from, isPaused: opensPaused, isLive: isLive.value, film }, isSong)
     if (mine !== generation) return
     if (isHeld.value) { opensPaused = true; engine.pause() }
     applyRate()
@@ -325,7 +327,24 @@ async function load(at: number, options: LoadOptions = {}) {
     if (!isSong || isHeld.value || sync.isShared.value || !(problem instanceof ServerError) || problem.kind !== 'unreachable') return
     const since = awaySince ?? Date.now()
     retry = window.setTimeout(() => { if (mine === generation && Date.now() - since < 300_000) load(index.value, { ...options, keepsFallback: true, awaySince: since }) }, patience.seconds * 1000)
-  } finally { if (taken) release({ owner, session: null, stream: taken, encodes: false }) }
+  } finally { ready?.drop(); if (taken) release({ owner, session: null, stream: taken, encodes: false }) }
+}
+/** Where it goes on, which the server may know better than the list that it was chosen from. */
+function placeOf(target: Item, full?: Item | null): number {
+  if (isChannel(target)) return 0
+  const from = Math.max(0, resumePosition(full && hasMoved(target, full) ? full : target) - settings.value.resumeRewind), length = runtime(full ?? target)
+  // Something that's nearly over starts again.
+  return full !== undefined && length && from > length - 15 ? 0 : from
+}
+/** Which sound and subtitles it has, and whether the server has to draw those into the picture. */
+function tracksOf(found: MediaSource, full: Item | null, audio?: number, subtitle?: number) {
+  // Asked how to play a file, the server names the first sound the browser can play, whatever its language. The item itself has the right one.
+  const itself = full?.MediaSources?.find((one) => one.Id === found.Id) ?? found
+  const tracks = chooseTracks(found, itself, audio, subtitle)
+  const drawn = subtitlesOf(found).find((one) => one.Index === tracks.subtitle), mustBurn = !!drawn && !isDrawn(found, drawn)
+  // A subtitle that's only on because the file says so isn't worth making the server draw it into every picture.
+  if (mustBurn && subtitle == null && !picked?.subtitle && !settings.value.burnInSubtitles && !isWanted(drawn, full)) tracks.subtitle = null
+  return { tracks, burns: mustBurn && tracks.subtitle != null }
 }
 /** Whether the subtitles are part of the picture. */
 let burnt = false
@@ -336,34 +355,73 @@ function isWanted(stream: MediaStream, full: Item | null) {
 }
 /** Those that turned out to be more than this browser can draw. */
 const undrawable = new Set<string>()
-const isDrawn = (from: MediaSource, stream: MediaStream) => canDraw(stream.Codec) && !settings.value.burnInSubtitles && !undrawable.has(trackKey(from, stream))
+const isDrawn = (from: MediaSource, stream: MediaStream) => canDraw(stream, from) && !settings.value.burnInSubtitles && !undrawable.has(trackKey(from, stream))
 /** Files beside the film are known by their names. Their numbers change whenever another one is added. */
 export const trackKey = (from: MediaSource, stream: MediaStream) => `${from.Id}/${stream.IsExternal && stream.Path ? stream.Path : stream.Index}`
 
-interface Asking { version?: string; from: number; audio?: number; subtitle?: number; stream: string | null }
-function askFor(owner: Client, target: Item, { version, from, audio, subtitle, stream: open }: Asking): Promise<PlaybackInfo> {
-  const { musicBitrate, homeBitrate, awayBitrate, audioChannels, burnInSubtitles } = settings.value
-  const limit = bitrateLimit.value ?? (isAudio(target) ? musicBitrate : isAtHome ? homeBitrate : awayBitrate)
-  // Pictures that can't be drawn here are the only subtitles the server has to know about.
-  const stream = subtitle != null && subtitle >= 0 ? subtitle : -1
-  return owner.playbackInfo(target.Id, {
-    UserId: owner.userId, MaxStreamingBitrate: limit || 1_000_000_000, StartTimeTicks: Math.round(from * TICKS), AudioStreamIndex: audio, SubtitleStreamIndex: stream, MediaSourceId: version,
-    MaxAudioChannels: audioChannels || undefined, DeviceProfile: deviceProfile(abilities(), limit, settings.value),
-    EnableDirectPlay: fallback < 1 && !(burnInSubtitles && stream >= 0), EnableDirectStream: fallback < 2, EnableTranscoding: true, AllowVideoStreamCopy: fallback < 2, AllowAudioStreamCopy: fallback < 2, AutoOpenLiveStream: true, LiveStreamId: open ?? undefined,
-    AlwaysBurnInSubtitleWhenTranscoding: burnInSubtitles || undefined,
+interface Asking { version?: string; from: number; audio?: number; /** Which subtitles the server has to draw into the picture. It only hears about those. */ burns?: number; stream: string | null; /** Nobody is playing it yet. Then the server may not start anything for it, such as one of its tuners, because nothing would ever stop it. */ isEarly?: boolean }
+const limitFor = (target: Item) => { const { musicBitrate, homeBitrate, awayBitrate } = settings.value; return bitrateLimit.value ?? (isAudio(target) ? musicBitrate : isAtHome ? homeBitrate : awayBitrate) }
+async function askFor(owner: Client, target: Item, { version, from, audio, burns, stream: open, isEarly }: Asking, tries = fallback): Promise<PlaybackInfo> {
+  const { audioChannels } = settings.value, limit = limitFor(target), isBurning = burns != null
+  const ask = (MediaSourceId?: string) => owner.playbackInfo(target.Id, {
+    UserId: owner.userId, MaxStreamingBitrate: limit || 1_000_000_000, StartTimeTicks: Math.round(from * TICKS), AudioStreamIndex: audio, SubtitleStreamIndex: burns ?? -1, MediaSourceId,
+    MaxAudioChannels: audioChannels || undefined, DeviceProfile: deviceProfile(abilities(), limit, settings.value, isBurning),
+    EnableDirectPlay: tries < 1 && !isBurning, EnableDirectStream: tries < 2, EnableTranscoding: true, AllowVideoStreamCopy: tries < 2, AllowAudioStreamCopy: tries < 2, AutoOpenLiveStream: !isEarly, LiveStreamId: open ?? undefined,
+    AlwaysBurnInSubtitleWhenTranscoding: isBurning || undefined,
   })
+  const info = await ask(version), found = info.MediaSources?.[0]
+  // The server only listens to which subtitles are wanted when it's told which file they're in. Until then it draws in those that the file has on.
+  return !version && !isBurning && found?.Id && !found.RequiresClosing && /[?&]SubtitleMethod=Encode/i.test(found.TranscodingUrl ?? '') ? ask(found.Id) : info
 }
 
-function streamOf(owner: Client, target: Item, found: MediaSource, id?: string): { url: string; how: Method } {
-  if (found.SupportsDirectPlay && fallback < 1) {
+function streamOf(owner: Client, target: Item, found: MediaSource, id?: string, tries = fallback): { url: string; how: Method } {
+  if (found.SupportsDirectPlay && tries < 1) {
     const ending = found.Container?.split(',')[0]
     return { url: owner.mediaUrl(`/${isAudio(target) ? 'Audio' : 'Videos'}/${target.Id}/stream${ending ? `.${ending}` : ''}`, { static: true, mediaSourceId: found.Id, tag: found.ETag, playSessionId: id, liveStreamId: found.LiveStreamId, deviceId: owner.deviceId }), how: 'DirectPlay' }
   }
   if (!found.TranscodingUrl) throw new Error("The server can't stream this file.")
   let url = found.TranscodingUrl
   // For live channels the server forgets that a copy of the video was no use.
-  if (fallback > 1 && !/AllowVideoStreamCopy/i.test(url)) url += '&AllowVideoStreamCopy=false'
-  return { url, how: copiesVideo(url) && fallback < 2 ? 'DirectStream' : 'Transcode' }
+  if (tries > 1 && !/AllowVideoStreamCopy/i.test(url)) url += '&AllowVideoStreamCopy=false'
+  return { url, how: copiesVideo(url) && tries < 2 ? 'DirectStream' : 'Transcode' }
+}
+
+/** Whether it's a file that Bloom takes apart itself. */
+const isRead = (found: MediaSource, audio: number | null, tries = fallback) => !!found.SupportsDirectPlay && tries < 1 && isReadHere(found, audio, abilities())
+function filmOf(url: string, found: MediaSource, audio: number | null, start: number): Way {
+  // The file only knows its tracks by their order, and subtitles beside it aren't in there.
+  const sound = audio == null ? null : audio - (found.MediaStreams ?? []).filter((one) => one.IsExternal && (one.Index ?? 0) < audio).length
+  return { url, sound, start, most: settings.value.audioChannels || 8, layout: audioOf(found).find((one) => one.Index === audio)?.ChannelLayout }
+}
+/** The same film as the server would send it, for a television that Safari plays it on. */
+function relayOf(owner: Client, target: Item, found: MediaSource, id: string | undefined, audio: number | null) {
+  return owner.mediaUrl(`/Videos/${target.Id}/master.m3u8`, { deviceId: owner.deviceId, mediaSourceId: found.Id, videoCodec: 'hevc,h264', audioCodec: 'aac,ac3,eac3', audioStreamIndex: audio ?? undefined, playSessionId: id, segmentContainer: 'mp4', minSegments: 1, tag: found.ETag, transcodeReasons: 'ContainerNotSupported' })
+}
+
+// MARK: Ahead of time
+
+const readiness = new Readiness({
+  key: () => { const { cinemaMode, audioChannels, burnInSubtitles, hdr, maxHeight, resumeRewind } = settings.peek(); return JSON.stringify([limitFor({ Id: '' }), cinemaMode, audioChannels, burnInSubtitles, hdr, maxHeight, resumeRewind]) },
+  ask: (owner, target) => {
+    const from = placeOf(target)
+    return {
+      owner, queue: build(owner, target).catch(() => null), intros: settings.peek().cinemaMode && target.Type === 'Movie' && resumePosition(target) === 0 ? owner.intros(target.Id).catch(() => []) : null, full: owner.item(target.Id).catch(() => null),
+      info: askFor(owner, target, { from, stream: null, isEarly: true }, 0).then((info) => (info.ErrorCode || !info.MediaSources?.length || info.MediaSources[0].RequiresOpening ? null : info), () => null),
+    }
+  },
+  way: (owner, target, full, info) => {
+    const found = info.MediaSources![0], { tracks, burns } = tracksOf(found, full)
+    return isRead(found, tracks.audio, 0) && !burns ? filmOf(streamOf(owner, target, found, info.PlaySessionId, 0).url, found, tracks.audio, placeOf(target, full)) : null
+  },
+  // Someone who's out may pay for what's read.
+  open: (way) => new Film(way, isAtHome ? { seconds: 12, bytes: 30_000_000 } : { seconds: 6, bytes: 10_000_000 }),
+})
+/** Gets something ready that will probably be played next. With `opens` its first seconds are read as well. Nothing is said to the server about it.
+ *  `afterThis` is for what comes after what's playing now. */
+function getReady(target: Item, opens: boolean, afterThis = false): Promise<void> | undefined {
+  const owner = client.peek()
+  if (!owner || (!afterThis && (isActive.peek() || isPreparing.peek())) || sync.isActive.peek() || !isVideo(target) || isChannel(target) || isProgram(target) || isMissing(target)) return
+  return readiness.prepare(owner, target, opens)
 }
 
 /** Whether the picture stays as it is, and only what's around it or the sound is made anew. The server writes its reasons into the address. */
@@ -511,7 +569,8 @@ function rush(rate: number | null) { engine.element.playbackRate = rate ?? pace.
 
 // MARK: Controls
 
-function toggle() { if (isPaused.value || asksStillWatching.value) resume(); else pause() }
+const offersPlay = computed(() => isPaused.value && !sync.isStarting.value)
+function toggle() { if (offersPlay.value || asksStillWatching.value) resume(); else pause() }
 function pause() { if (sync.isShared.value) sync.requestPause(); else hold() }
 function hold() {
   clearTimeout(retry)
@@ -660,6 +719,7 @@ function stop() {
   openedId = null
   session = null
   original = []
+  picked = null
   clearTimeout(sleepClock)
   batch(() => {
     queue.value = []; index.value = 0; item.value = null; source.value = null; segments.value = []; lyrics.value = null; currentSegment.value = null; showsUpNext.value = false
@@ -674,6 +734,7 @@ function stop() {
 function leave() {
   // What was still being looked up for the last person isn't for the next one.
   if (isActive.value || showsPlayer.value) stop(); else generation++
+  readiness.forget()
   sync.reset()
   locate()
   return told
@@ -810,6 +871,7 @@ function recover(reason: string, isGone = false) {
   if (isRecovering || !isActive.value || openedId !== item.value?.Id) return
   isRecovering = true
   console.warn('Bloom: playback failed', reason, fallback)
+  askAgain()
   const place = Math.max(lastPosition, now())
   // A server that was away for a while has nothing wrong with what it sent before. If it's still away, that's what the message says, and trying again goes on as it was.
   if (isGone && (lostAt == null || place > lostAt + 5)) { lostAt = place; return void reopen(place) }
@@ -841,7 +903,7 @@ function finished() {
   if (repeat.value === 'RepeatOne' && !sync.isShared.value) { load(index.value, { position: 0 }); return }
   lastPosition = duration.value
   if (sleepTimer.value === 'end') { setSleepTimer(null); return closeAfterEnd() }
-  if (sync.isShared.value) return sync.requestNext()
+  if (sync.isShared.value) return sync.requestNext(true)
   const isLast = !next.value
   if (isLast && repeat.value !== 'RepeatAll') return closeAfterEnd()
   if (current.item.Type === 'Episode') {
@@ -866,7 +928,9 @@ function tick() {
   if (!isActive.value) return
   if (isPreparing.value && !error.value && openedAt && openedId === item.value?.Id) {
     const waited = Date.now() - openedAt
-    if (waited > STUCK && method.value === 'DirectStream' && !wasReopened) { wasReopened = true; openedAt = 0; return void reopen(lastPosition) }
+    const isStuck = engine.isSilent || (waited > STUCK && method.value === 'DirectStream')
+    if (isStuck && !wasReopened) { wasReopened = true; openedAt = 0; return void reopen(lastPosition) }
+    if (engine.isSilent) { openedAt = 0; return recover('Nothing came of the file.') }
     // A server that can't convert something may only ever answer with errors, which the player keeps trying to get past.
     if (waited > 75_000) { openedAt = 0; recover("The server didn't send anything to play.") }
   }
@@ -876,7 +940,9 @@ function tick() {
     if (openedId === item.value?.Id && engine.isOpen) { position.value = time; loadedTo.value = engine.loadedTo; measured.value = engine.length }
     if (!hasStarted.value && !isPreparing.value && (isMusic.value ? time > 0 : hasPicture.value)) hasStarted.value = true
     currentSegment.value = segments.value.find((one) => time >= start(one) && time < end(one) - 1 && settings.value.segmentActions[one.Type ?? ''] === 'ask') ?? null
-    showsUpNext.value = isUpNext(time)
+    const isNear = isUpNext(time)
+    if (isNear && !showsUpNext.value) getReady(next.value!.item, !isSmall.value, true)
+    showsUpNext.value = isNear
     if (isLive.value && Date.now() - minute.value > 15_000) { minute.value = Date.now(); if ((date(program.value?.EndDate)?.getTime() ?? Infinity) < Date.now()) refreshProgram() }
   })
   if (isPreparing.value) return
@@ -914,6 +980,8 @@ async function refreshProgram() {
 
 // MARK: Telling the server
 
+/** What was known about these isn't so anymore. Without any it's about all of them. */
+const forget = (ids?: string[]) => readiness.forget(ids && (({ item }) => ids.includes(item.Id)))
 const isStale = () => Date.now() - lastReport > 300_000
 
 function makeReport(isWhole: boolean) {
@@ -972,6 +1040,7 @@ function reportStop() {
   }
   hasReported = false
   held = null
+  forget([made.ItemId])
   lastStopped = { id: made.ItemId, at: Date.now() }
   told = opener.post('/Sessions/Playing/Stopped', {}, made).catch(() => {}).then(() => {
     // A channel counts its viewers, and this report already took one off. Closing it as well would take it away from someone else.
@@ -1035,7 +1104,7 @@ if (typeof document !== 'undefined') {
 }
 
 export const playback = {
-  queue, index, entry, item, source, method, error, isPreparing, isHalted, hasStarted, hasPicture, isPaused, isWaiting, position, loadedTo, duration, segments, lyrics, chapters,
+  queue, index, entry, item, source, method, error, isPreparing, isHalted, hasStarted, hasPicture, isPaused, offersPlay, isWaiting, position, loadedTo, duration, segments, lyrics, chapters,
   audioIndex, subtitleIndex, secondSubtitleIndex, audioDelay, subtitleDelay, speed, canChangeSpeed, pace, repeat, isShuffled, bitrateLimit, fit, sleepTimer, asksStillWatching, dismissedUpNext, currentSegment, showsUpNext, showsPlayer, isSmall, isFullScreen, isBlocked, message,
   isActive, isAudio: isMusic, isVideo: isFilm, isLive, program, programProgress, next: goNext, nextEntry: next, hasNext, hasPrevious,
   /** Between choosing something and seeing it, and whenever it runs dry. */
@@ -1044,6 +1113,7 @@ export const playback = {
   unlock: () => engine.unlock(),
   isGrowing, now, play, playList, playNext, addToQueue, remove, move, jump, clearUpcoming, updateQueue, applyOrder, replaceQueue, load, reload, stop, leave, renew, locate, pause, resume, toggle, applyPause: () => engine.pause(), applyPlay, applySeek, seek, skip, step, previous, goPrevious, nextChapter, previousChapter,
   skipSegment, setSpeed, rush, setVolume, setMuted, setRepeat, cycleRepeat, toggleShuffle, setBitrate, setSleepTimer, keepWatching, selectAudio, selectSubtitle, burnSubtitle, setAudioDelay, refreshStreams, applySound,
+  isAtHome: () => isAtHome, getReady, forget, closeReady: () => readiness.close(), readyFor: (target: Item) => readiness.state(client.peek()!, target),
   setSubtitleDelay: (seconds: number) => { subtitleDelay.value = Math.round(seconds * 10) / 10 },
   isBurnt: () => burnt,
   goFullScreen, toggleFullScreen, canFillScreen, canBeSmall, toggleSmall,

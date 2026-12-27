@@ -282,7 +282,8 @@ function server({ version = '12.1.0', resume = [], next = [], refuses = false, m
       kept.memory = JSON.parse(JSON.parse(body).CustomPrefs.bloom)
       return reply()
     }
-    if (method !== 'GET') {
+    // Getting something ready to play changes nothing.
+    if (method !== 'GET' && !path.includes('/PlaybackInfo')) {
       if (kept.refuses) return { ok: false, status: 500, text: async () => '' }
       kept.sent.push([method, path, body && JSON.parse(body)])
       const id = path.split('?')[0].split('/').find((x) => kept.resume.some((y) => y.Id === x))
@@ -395,9 +396,42 @@ test('recent searches go on top of what another device left, newest first and on
   assert.equal(kept.memory.hidden.length, 1)
 })
 
+test('suggestions are asked for without everything the server knows, and stay whatever it does', async () => {
+  for (const version of ['10.8.13', '10.10.7', '12.4.0']) {
+    const asked = []
+    server({ version, more: { '/Items?': (path) => { asked.push(path); return { Items: movies(3) } } } })
+    assert.equal((await app.client.suggestions()).length, 3)
+    assert.equal(asked.length, 1)
+    // The choice is the one the server's own address for suggestions makes.
+    const query = Object.fromEntries(new URLSearchParams(asked[0].split('?')[1])), { userId, includeItemTypes, recursive, sortBy, limit, excludeLocationTypes, collapseBoxSetItems } = query
+    assert.deepEqual({ userId, includeItemTypes, recursive, sortBy, limit, excludeLocationTypes, collapseBoxSetItems }, { userId: account.user, includeItemTypes: 'Movie,Series', recursive: 'true', sortBy: 'Random', limit: '24', excludeLocationTypes: 'Virtual', collapseBoxSetItems: 'false' })
+    assert.equal(query.fields, 'PrimaryImageAspectRatio')
+  }
+  let many = 0
+  server({ more: { '/Items?': () => { if (!many) throw new Error('gone'); return { Items: movies(many) } } } })
+  const opened = () => { const page = new SearchPage(); page.input.el.focus = () => {}; page.input.el.blur = () => {}; start(page); return page }
+  // Nothing comes the first time, and then they're there as soon as the server is.
+  assert.deepEqual(shownIn(opened(), 'Suggested'), [])
+  await wait(80)
+  assert.deepEqual(shownIn(app.pages[0], 'Suggested'), [])
+  many = 2
+  const page = opened()
+  await wait(80)
+  assert.deepEqual(shownIn(page, 'Suggested'), ['m0', 'm1'])
+  // An hour later the server doesn't answer, and what was there still is.
+  many = 0
+  changed()
+  const later = opened()
+  assert.deepEqual(shownIn(later, 'Suggested'), ['m0', 'm1'])
+  await wait(120)
+  assert.deepEqual(shownIn(later, 'Suggested'), ['m0', 'm1'])
+  start(new Page())
+  useAccount(null)
+})
+
 test('search opens on what was looked for before, and only brings the keyboard when there\u2019s nothing', async () => {
   let many = 3
-  const kept = server({ more: { '/Items/Suggestions': () => ({ Items: movies(many) }), '/Items?': (path) => ({ Items: /ids=/.test(path) ? [film('a', 'Dune')] : [] }) } })
+  const kept = server({ more: { '/Items?': (path) => ({ Items: /ids=/.test(path) ? [film('a', 'Dune')] : /sortBy=Random/.test(path) ? movies(many) : [] }) } })
   let typed = 0
   const opened = () => { const page = new SearchPage(); page.input.el.focus = () => { typed++ }; page.input.el.blur = () => {}; start(page); return page }
   opened()

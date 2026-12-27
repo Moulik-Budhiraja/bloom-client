@@ -11,30 +11,45 @@ concurrency:
 jobs:
   check:
     runs-on: [self-hosted, macos-ephemeral]
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Install xcodegen
         run: command -v xcodegen >/dev/null || brew install xcodegen
-      - name: Test
+      - name: Mac tests
         run: |
           set -o pipefail
-          ./test.sh | tee test.log | grep -E "error:|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)"
+          ./test.sh | tee test.log | grep --line-buffered -E "error:|Test Suite .* started|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)"
           grep -q "TEST SUCCEEDED" test.log
       - name: iPhone and iPad tests
         run: |
           set -o pipefail
-          ./build-ios.sh test | tee ios.log | grep -E "error:|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)"
+          ./build-ios.sh test | tee ios.log | grep --line-buffered -E "error:|Test Suite .* started|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)"
           grep -q "TEST SUCCEEDED" ios.log
-      - name: Web tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check the web, TV and public Mac builds in parallel
+        shell: bash
         run: |
-          command -v node >/dev/null || brew install node
-          ./build-web.sh test
-          ./build-web.sh
-      - name: TV tests
-        run: |
-          command -v node >/dev/null || brew install node
-          ./build-tv.sh test
-          ./build-tv.sh
-      - name: Release build
-        run: ./release.sh
+          # The Apple scripts regenerate the same Xcode project. Only run one at a time.
+          UPDATE_FEED='https://example.invalid/private?key=test' ./MacRelease/build.sh &
+          mac=$!
+          (./build-web.sh test && ./build-web.sh) &
+          web=$!
+          (./build-tv.sh test && ./build-tv.sh) &
+          tv=$!
+
+          failed=0
+          check_result() {
+            if wait "$1"; then
+              echo "$2 passed"
+            else
+              echo "::error::$2 failed"
+              failed=1
+            fi
+          }
+          check_result "$web" Web
+          check_result "$tv" TV
+          check_result "$mac" "Public Mac build"
+          exit "$failed"

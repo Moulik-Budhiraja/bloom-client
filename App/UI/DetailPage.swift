@@ -64,8 +64,11 @@ struct Backdrop: View {
     #if os(iOS)
     @Environment(\.isSettledPage) private var isSettled
     let art: ArtModel
+    /// The whole picture waits for this. It would slow down the page while it moves in, and take from a film or another title that's over it.
+    private var isAtRest: Bool { isSettled && isActive }
     #else
     private var amount: Double { isCovered ? 1 : frost.amount }
+    private let isAtRest = true
     #endif
     @State private var isBright = false
     /// Art the server named but couldn't give, so the page is as dark as one that has none.
@@ -93,15 +96,19 @@ struct Backdrop: View {
     }
 
     /// The art and how much of it shows. A new size puts other parts of it behind the arrow.
-    private struct Seen: Equatable { let url: URL; let frame: CGSize; let isFullScreen: Bool }
+    private struct Seen: Equatable { let url: URL; let frame: CGSize; let isFullScreen, isAtRest: Bool }
 
     var body: some View {
-        if let client = model.client, let url = Artwork.behind(item, client: client), url != missing {
-            picture(url, client)
+        // On the Mac the page goes by the small one, so it stays when the whole one can't be had, and by the whole one when only the small one can't. On iOS `art` sees to that.
+        if let client = model.client, let whole = Artwork.behind(item, client: client), case let url = Platform.isMac && missing == nil ? Artwork.behindAtFirst(item, client: client) ?? whole : whole, url != missing {
+            picture(whole, client)
             .clipped()
-            .task(id: Seen(url: url, frame: frame, isFullScreen: model.isFullScreen)) {
-                // A small one says just as well how bright it is, and is here sooner.
-                guard let image = await ImageLoader.shared.image(Platform.isMac ? url : Artwork.behindAtFirst(item, client: client) ?? url) else { if !Task.isCancelled { missing = url }; return }
+            .task(id: Seen(url: url, frame: frame, isFullScreen: model.isFullScreen, isAtRest: isAtRest)) {
+                // A small one says just as well how bright it is, and is here sooner. The whole one says it when there's no small one, and on iOS `art` says when neither comes.
+                var image: CGImage?
+                if !Platform.isMac, let small = Artwork.behindAtFirst(item, client: client) { image = await ImageLoader.shared.image(small) }
+                if image == nil, isAtRest, !Task.isCancelled { image = await ImageLoader.shared.image(url) }
+                guard let image else { if Platform.isMac, !Task.isCancelled { missing = url }; return }
                 Stopwatch.note("backdrop")
                 let parts = spots.map { Self.part(at: $0, filling: frame, with: CGSize(width: image.width, height: image.height)) }
                 // On the Mac the arrow turns black. On iOS a soft shade goes under everything, which can come sooner.
@@ -131,7 +138,7 @@ struct Backdrop: View {
     /// On an upright screen the art keeps to the top, where more of it fits, and carries on below as frost.
     private func picture(_ url: URL, _ client: JellyfinClient) -> some View {
         let _ = art.show(url, first: Artwork.behindAtFirst(item, client: client), hash: Artwork.hash(item, .wide),
-                         drawing: ArtDrawing(screen: CGSize(width: metrics.width, height: metrics.height), art: frame, isTall: metrics.isTall), isCovered: isCovered, isSettled: isSettled) { missing = $0 }
+                         drawing: ArtDrawing(screen: CGSize(width: metrics.width, height: metrics.height), art: frame, isTall: metrics.isTall), isCovered: isCovered, isSettled: isAtRest) { missing = $0 }
         return ArtView(model: art, frost: frost, isCovered: isCovered)
     }
     #endif

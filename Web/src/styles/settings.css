@@ -5,7 +5,12 @@
 .settings-block > .row-title { padding-bottom: 4px }
 .settings-rows { display: flex; flex-direction: column; gap: 4px }
 .setting { display: flex; align-items: center; gap: 14px; min-height: 42px; min-width: 0 }
-.setting > .label { flex: none; width: min(330px, calc(var(--width) * .23)); padding-block: 9px; font-size: var(--menu); font-weight: 550; line-height: 1.25; color: var(--soft); overflow-wrap: anywhere }
+.settings-block > .heading, .setting > .label { display: flex; align-items: center; justify-content: space-between; flex: none; width: min(330px, calc(var(--width) * .23)) }
+.settings-block .menu-button { flex: none }
+.settings-block .menu-button .icon-button { opacity: .64; filter: none }
+.settings-block .menu-button .icon-button:is(.on, :hover, :focus-visible, [aria-expanded=true]) { opacity: 1 }
+.setting > .label { padding-block: 7px; font-size: var(--menu); font-weight: 550; line-height: 1.25; color: var(--soft); overflow-wrap: anywhere }
+.setting .menu-button { margin-block: -7px }
 .setting .switch { display: flex }
 .setting .icon-button { width: 42px; height: 42px }
 .setting .icon-button > .icon { width: 20px; height: 20px }
@@ -16,6 +21,8 @@
 .compact .settings-top { flex-direction: column; align-items: stretch }
 .compact .settings-top .fading { margin: 0 calc(-1 * var(--margin)) 0 -11px }
 .compact .setting { flex-direction: column; align-items: stretch; gap: 0; min-height: 0; padding-bottom: 6px }
-.compact .setting > .label { width: auto; padding: 0; font-size: var(--body) }
+.compact .settings-block > .heading, .compact .setting > .label { width: auto }
+.compact .setting > .label { padding: 0; font-size: var(--body) }
+.compact .setting .menu-button { margin: 0 }
 .compact .setting > .label:empty { display: none }
 .compact .setting > .fading { margin: 0 calc(-1 * var(--margin)) 0 -11px }

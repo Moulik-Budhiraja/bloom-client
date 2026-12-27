@@ -23,7 +23,7 @@ struct SongRow: View {
                     .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                 } else if let number {
                     ZStack {
-                        if hovering { Image(systemName: isCurrent && !model.playback.isPaused ? "pause.fill" : "play.fill").font(.system(size: 14)) }
+                        if hovering { Image(systemName: isCurrent && !model.playback.offersPlay ? "pause.fill" : "play.fill").font(.system(size: 14)) }
                         else if isCurrent { Image(systemName: "speaker.wave.2.fill").font(.system(size: 14)) }
                         else { Text("\(number)").monospacedDigit().foregroundStyle(Theme.soft) }
                     }
@@ -188,6 +188,33 @@ struct AlbumPage: View {
     }
 }
 
+/// Loads a page that goes by what's been played again: at once while it's in front, and otherwise when someone is back at it.
+private struct AfterPlays: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(\.isActivePage) private var isActive
+    let isNeeded: Bool
+    let load: () async -> Void
+    /// How far the plays had come when it was last loaded.
+    @State private var seen: Int?
+
+    func body(content: Content) -> some View {
+        content
+            .task(id: isActive && isNeeded ? model.plays : nil) {
+                let plays = model.plays
+                guard let last = seen else { return seen = plays }
+                guard isActive, isNeeded, last != plays else { return }
+                await load()
+                if !Task.isCancelled { seen = plays }
+            }
+            // It loads for that already.
+            .onChange(of: isNeeded) { seen = model.plays }
+    }
+}
+
+extension View {
+    func afterPlays(_ isNeeded: Bool = true, load: @escaping () async -> Void) -> some View { modifier(AfterPlays(isNeeded: isNeeded, load: load)) }
+}
+
 struct ArtistPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
@@ -240,6 +267,7 @@ struct ArtistPage: View {
             guard let client = model.client else { return }
             await data.load(.artist(initial, user: client.userID), from: client)
         }
+        .afterPlays { if let client = model.client { await data.load(.artist(initial, user: client.userID), from: client) } }
     }
 }
 
@@ -287,7 +315,7 @@ struct PlayingBar: View {
                 let back = model.preferences.skipBack, forward = model.preferences.skipForward
                 if playback.isAudiobook { IconButton(PlayerView.symbol("gobackward", back), "Back \(back) seconds", size: 20) { playback.skip(-Double(back)) } }
                 else if !metrics.isCompact { IconButton("backward.fill", "Previous", size: 17) { playback.previous() } }
-                IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 23, box: 46) { playback.togglePlay() }
+                IconButton(playback.offersPlay ? "play.fill" : "pause.fill", playback.offersPlay ? "Play" : "Pause", size: 23, box: 46) { playback.togglePlay() }
                 if playback.isAudiobook { IconButton(PlayerView.symbol("goforward", forward), "Forward \(forward) seconds", size: 20) { playback.skip(Double(forward)) } }
                 else { IconButton("forward.fill", "Next", size: 17) { playback.next() } }
             }
@@ -511,14 +539,14 @@ struct NowPlayingPage: View {
                     let back = model.preferences.skipBack, forward = model.preferences.skipForward
                     Spacer()
                     IconButton(PlayerView.symbol("gobackward", back), "Back \(back) seconds", size: 27, box: 54) { playback.skip(-Double(back)) }
-                    IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
+                    IconButton(playback.offersPlay ? "play.fill" : "pause.fill", playback.offersPlay ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
                     IconButton(PlayerView.symbol("goforward", forward), "Forward \(forward) seconds", size: 27, box: 54) { playback.skip(Double(forward)) }
                     Spacer()
                 } else {
                     IconButton("shuffle", "Shuffle", size: 18, isOn: playback.isShuffled) { playback.toggleShuffle() }.opacity(playback.isShuffled ? 1 : 0.55)
                     Spacer()
                     IconButton("backward.fill", "Previous", size: 24, box: 54) { playback.previous() }
-                    IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
+                    IconButton(playback.offersPlay ? "play.fill" : "pause.fill", playback.offersPlay ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
                     IconButton("forward.fill", "Next", size: 24, box: 54) { playback.next() }
                     Spacer()
                     IconButton(playback.repeatMode == .one ? "repeat.1" : "repeat", "Repeat", size: 18, isOn: playback.repeatMode != .none) { playback.cycleRepeat() }.opacity(playback.repeatMode == .none ? 0.55 : 1)
@@ -553,7 +581,7 @@ struct NowPlayingPage: View {
             else if tab == .chapters { ChapterList() }
             else if tab == .options {
                 VStack(alignment: .leading, spacing: 26) {
-                    options("Speed") { SpeedOptions(playback: playback) }
+                    if !playback.sync.isShared { options("Speed") { SpeedOptions(playback: playback) } }
                     options("Sleep timer") { SleepOptions(playback: playback) }
                 }
                 .padding(.top, 14)
@@ -617,6 +645,9 @@ struct QueueList: View {
                     .padding(.vertical, 5).contentShape(Rectangle())
                     .onTapGesture { playback.jump(to: entry) }
                     .contextMenu { if !isCurrent { Button("Remove from queue") { playback.remove(entry) } } }
+                    #if os(iOS)
+                    .swipeActions(edge: .trailing) { if !isCurrent { Button("Remove", role: .destructive) { playback.remove(entry) }.tint(Theme.recording) } }
+                    #endif
                     .listRowBackground(Color.clear).listRowSeparator(.hidden).listRowInsets(.init(top: 0, leading: 0, bottom: 0, trailing: 10))
                     .id(entry.id)
                 }

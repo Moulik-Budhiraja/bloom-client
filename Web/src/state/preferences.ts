@@ -1,5 +1,7 @@
 import { computed, signal } from '@preact/signals'
-import type { Query } from '../api/client'
+import type { Client, Query } from '../api/client'
+import { SUBTITLE_FONTS } from '../player/subtitle-style'
+import { client } from './accounts'
 import { canHover } from './device'
 import { read, write } from './storage'
 
@@ -77,23 +79,203 @@ export type Settings = typeof usual
 /** Anything a saved copy doesn't have is as usual, so new settings don't reset old ones. */
 function merged(saved: Partial<Settings> | null): Settings {
   const all: any = { ...usual }
-  for (const [name, value] of Object.entries(saved ?? {})) if (name in usual && typeof value === typeof (usual as any)[name]) all[name] = value
+  for (const [name, value] of Object.entries(saved ?? {})) if (Object.hasOwn(usual, name) && typeof value === typeof (usual as any)[name]) all[name] = value
+  if (!Array.isArray(all.hiddenLibraries) || all.hiddenLibraries.some((id: unknown) => typeof id !== 'string')) all.hiddenLibraries = []
   all.segmentActions = { ...usual.segmentActions, ...saved?.segmentActions }
   return all
 }
 
 export const settings = signal<Settings>(merged(read('settings')))
 
-export function change(edit: Partial<Settings>) {
-  settings.value = { ...settings.value, ...edit }
-  write('settings', settings.value)
+// MARK: Settings kept with the account
+
+interface Entry { value: string; updated: number }
+type Shared = Record<string, Entry>
+interface Saved { shared: Shared; local: Record<string, string> }
+const localSettings = signal<Record<string, string>>({})
+export const isLocal = (key: string) => Object.hasOwn(localSettings.value, key)
+
+interface Connection { client: Client; sending?: Promise<void>; edited?: boolean }
+let active: Connection | null = null
+const owner = () => active?.client.userId
+const storageKey = () => `settings/${owner()}`
+function saved(): Saved {
+  const cache = read<Saved>(storageKey())
+  return { shared: cache?.shared ?? {}, local: cache?.local ?? {} }
 }
-/** Another tab of Bloom changed something. How loud it is stays each tab's own, or the music in this one would go quiet because a video was muted there. */
-export function followOtherTabs() {
-  addEventListener('storage', (event) => { if (event.key === 'bloom.settings') { const { volume, muted } = settings.value; settings.value = { ...merged(read('settings')), volume, muted } } })
+const deviceKeys = ['volume', 'muted', 'speed', 'lastLibrary']
+const deviceValues = (edit: Partial<Settings>) => Object.fromEntries(Object.entries(edit).filter(([key]) => deviceKeys.includes(key)))
+const library = 'hiddenLibraries.', segment = 'segmentActions.'
+
+/** A change to a single library or kind of segment shouldn't affect any of the others. */
+function valuesOf(edit: Partial<Settings>, before?: Settings) {
+  const values: Record<string, string> = {}
+  for (const [key, value] of Object.entries(edit)) {
+    if (deviceKeys.includes(key)) continue
+    if (key === 'hiddenLibraries') {
+      const hidden = new Set(edit.hiddenLibraries), was = new Set(before?.hiddenLibraries)
+      for (const id of new Set([...was, ...hidden])) {
+        if (id.startsWith(owner() + '/') && hidden.has(id) !== was.has(id)) values[library + id.slice(id.indexOf('/') + 1)] = JSON.stringify(hidden.has(id))
+      }
+    } else if (key === 'segmentActions') {
+      for (const [kind, action] of Object.entries(edit.segmentActions!)) if (action !== before?.segmentActions[kind]) values[segment + kind] = JSON.stringify(action)
+    } else if (!before || JSON.stringify(value) !== JSON.stringify(before[key as keyof Settings])) values[key] = JSON.stringify(value)
+  }
+  return values
 }
 
+export const VIDEO_MBPS = [120, 80, 60, 40, 20, 10, 6, 5, 3, 1.5]
+const rates = [0, ...VIDEO_MBPS.map((mbps) => mbps * 1e6)]
+const choices: Partial<Record<keyof Settings, number[]>> = {
+  homeBitrate: rates, awayBitrate: rates, musicBitrate: [0, 320000, 192000, 128000], maxHeight: [0, 2160, 1080, 720], nextUpDays: [30, 90, 365, 36500],
+  backdropMusicVolume: [20, 40, 75], controlsSeconds: [2, 3, 4, 6, 10], holdSpeed: [0, 1.5, 2, 3], stillWatchingAfter: [0, 2, 3, 5], audioChannels: [0, 2, 6],
+  skipBack: [5, 10, 15, 30], skipForward: [5, 10, 15, 30, 60], resumeRewind: [0, 5, 10, 20],
+}
 export const SUBTITLE_SIZES = [30, 300] as const, SUBTITLE_HEIGHTS = [0, 60] as const
+const ranges: Partial<Record<keyof Settings, readonly [number, number]>> = {
+  cardSize: [60, 180], textSize: [80, 140], subtitleSize: SUBTITLE_SIZES, subtitlePosition: SUBTITLE_HEIGHTS, subtitleOpacity: [30, 100], subtitleBackground: [0, 100],
+}
+/** Ignore anything this version can't use. Leave it on the server for the devices that can. */
+function valid(key: string, value: unknown) {
+  if (key.startsWith(library)) return key.length > library.length && !key.includes('/') && typeof value === 'boolean'
+  if (key.startsWith(segment)) return Object.hasOwn(usual.segmentActions, key.slice(segment.length)) && SEGMENT_ACTIONS.some(([action]) => value === action)
+  if (deviceKeys.includes(key) || !Object.hasOwn(usual, key)) return false
+  if (key === 'homeSections') return Array.isArray(value) && new Set(value).size === value.length && value.every((section) => typeof section === 'string' && Object.hasOwn(HOME_SECTIONS, section))
+  if (key === 'hdr') return value === 'automatic' || value === 'off'
+  if (key === 'normalization') return value === 'off' || value === 'track' || value === 'album'
+  if (key === 'subtitleFont') return typeof value === 'string' && Object.hasOwn(SUBTITLE_FONTS, value)
+  if (key === 'subtitleColor') return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
+  const options = choices[key as keyof Settings]
+  if (options) return typeof value === 'number' && options.includes(value)
+  const range = ranges[key as keyof Settings]
+  if (range) return typeof value === 'number' && value >= range[0] && value <= range[1]
+  return typeof value === 'boolean' && typeof usual[key as keyof Settings] === 'boolean'
+}
+function decode(key: string, text: string) {
+  try { const value = JSON.parse(text); if (valid(key, value)) return value } catch { /* Just this setting is unreadable. */ }
+}
+
+/** Local values cover the shared ones without changing them. */
+function apply({ shared, local }: Saved) {
+  const { volume, muted, speed, lastLibrary } = settings.peek()
+  const next: Settings = { ...usual, volume, muted, speed, lastLibrary, segmentActions: { ...usual.segmentActions }, hiddenLibraries: [] }
+  for (const key of new Set([...Object.keys(shared), ...Object.keys(local)])) {
+    const value = decode(key, local[key] ?? shared[key]?.value)
+    if (value === undefined) continue
+    if (key.startsWith(segment)) next.segmentActions[key.slice(segment.length)] = value
+    else if (key.startsWith(library)) { if (value) next.hiddenLibraries.push(owner() + '/' + key.slice(library.length)) }
+    else Object.assign(next, { [key]: value })
+  }
+  next.hiddenLibraries.sort()
+  if (JSON.stringify(next) !== JSON.stringify(settings.peek())) settings.value = next
+  if (JSON.stringify(local) !== JSON.stringify(localSettings.peek())) localSettings.value = local
+}
+
+function keep(next: Saved) {
+  write(storageKey(), next)
+  apply(next)
+}
+
+function use(from: Client | null) {
+  active = from && { client: from }
+  if (!active) return apply({ shared: {}, local: {} })
+  const cache = saved(), old = read<Settings>('settings')
+  if (!old || Object.keys(old).every((key) => deviceKeys.includes(key))) return apply(cache)
+  // Let the first account inherit the old choices. Keep other people's libraries for their own first visit.
+  const legacy = merged(old)
+  for (const [key, value] of Object.entries(valuesOf(legacy, usual))) {
+    if (!cache.shared[key] && decode(key, value) !== undefined) cache.shared[key] = { value, updated: 0 }
+  }
+  keep(cache)
+  const others = legacy.hiddenLibraries.filter((id) => !id.startsWith(owner() + '/'))
+  write('settings', { ...deviceValues(legacy), hiddenLibraries: others.length ? others : undefined })
+}
+
+const stamp = (shared: Shared, key: string, value: string) => ({ value, updated: Math.max(Date.now(), (shared[key]?.updated ?? 0) + 1) })
+
+export function change(edit: Partial<Settings>) {
+  if (!active) { settings.value = { ...settings.value, ...edit }; write('settings', settings.value); return }
+  const device = deviceValues(edit)
+  if (Object.keys(device).length) {
+    settings.value = { ...settings.value, ...device }
+    write('settings', { ...read<Partial<Settings>>('settings'), ...device })
+  }
+  const values = valuesOf(edit, settings.peek())
+  if (!Object.keys(values).length) return
+  const cache = saved()
+  for (const [key, value] of Object.entries(values)) {
+    if (Object.hasOwn(cache.local, key)) cache.local[key] = value
+    else { cache.shared[key] = stamp(cache.shared, key, value); active.edited = true }
+  }
+  keep(cache)
+  if (active.edited) refreshSettings()
+}
+
+export function setScope(key: string, scope: 'local' | 'shared' | 'publish') {
+  if (!active) return
+  const cache = saved()
+  if (scope === 'local') {
+    if (Object.hasOwn(cache.local, key)) return
+    // A library that's visible has no entry in hiddenLibraries.
+    const value = valuesOf(settings.peek())[key] ?? 'false'
+    if (decode(key, value) === undefined) return
+    cache.local[key] = value
+  } else {
+    if (!Object.hasOwn(cache.local, key)) return
+    if (scope === 'publish') { cache.shared[key] = stamp(cache.shared, key, cache.local[key]); active.edited = true }
+    delete cache.local[key]
+  }
+  keep(cache)
+  if (scope !== 'local') refreshSettings()
+}
+
+/** The copy on disk includes edits made offline. Only send a value if it's newer than the one there. */
+export function refreshSettings(): Promise<void> {
+  const from = client.peek()
+  if (from !== (active?.client ?? null)) use(from)
+  if (!active) return Promise.resolve()
+  return active.sending ??= exchange(active)
+}
+
+async function exchange(connection: Connection) {
+  try {
+    do {
+      const found = await connection.client.preferences('bloomsettings')
+      if (active !== connection) return
+      const remote: Shared = JSON.parse(found.CustomPrefs?.bloom ?? '{}')
+      if (!remote || typeof remote !== 'object' || Array.isArray(remote)) return
+      // Another tab may have changed some settings while the request was away.
+      const cache = saved()
+      let send = false, received = false
+      for (const key of new Set([...Object.keys(remote), ...Object.keys(cache.shared)])) {
+        const other = remote[key], mine = cache.shared[key]
+        if (mine && other && mine.updated === other.updated && mine.value === other.value) continue
+        if (mine && (!other || !Number.isSafeInteger(other.updated) || mine.updated > other.updated)) {
+          if (decode(key, mine.value) !== undefined) { remote[key] = mine; send = true }
+        } else if (typeof other?.value === 'string' && Number.isSafeInteger(other.updated) && other.updated >= 0 && decode(key, other.value) !== undefined) {
+          cache.shared[key] = other
+          received = true
+        }
+      }
+      connection.edited = false
+      if (received) keep(cache)
+      if (send) await connection.client.savePreferences({ Client: 'Bloom', CustomPrefs: { bloom: JSON.stringify(remote) } }, 'bloomsettings')
+    } while (active === connection && connection.edited)
+  } catch { /* Retry on return, reconnect or the next edit. */ }
+  finally { connection.sending = undefined }
+}
+
+/** Another tab of Bloom changed something. How loud it is stays each tab's own. */
+export function followOtherTabs() {
+  addEventListener('storage', (event) => {
+    if (active && event.key === 'bloom.' + storageKey()) apply(saved())
+    if (event.key === 'bloom.settings') {
+      const { volume, muted } = settings.peek(), next = merged(read('settings'))
+      settings.value = active ? { ...settings.peek(), speed: next.speed, lastLibrary: next.lastLibrary } : { ...next, volume, muted }
+    }
+  })
+}
+
 export const resizeSubtitles = (by: number) => change({ subtitleSize: Math.min(SUBTITLE_SIZES[1], Math.max(SUBTITLE_SIZES[0], settings.value.subtitleSize + by)) })
 /** One setting as a signal of its own, for what should only follow that one. */
 export const pick = <K extends keyof Settings>(name: K) => computed(() => settings.value[name])

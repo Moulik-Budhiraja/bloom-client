@@ -1,3 +1,5 @@
+import os
+import SwiftUI
 import XCTest
 @testable import Bloom
 
@@ -237,20 +239,101 @@ final class ServerTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 5)
     }
 
-    func testTheQuickestAddressIsUsed() async throws {
-        let slow = try FakeServer { _ in Thread.sleep(forTimeInterval: 0.06); return .json(#"{"Id":"a","Version":"12.1.0"}"#) }
-        let quick = try publicServer("a"), same = try publicServer("a"), other = try publicServer("b"), silent = URL(string: "http://192.0.2.1:8096")!
+    func testSimilarResponseTimesKeepTheCurrentAddress() {
+        let current = PublicInfo(id: "a", serverName: "Current")
+        let other = PublicInfo(id: "a", serverName: "Other")
+        func choice(_ seconds: Double, against faster: Double) -> PublicInfo? {
+            Discovery.preferred([(1, other, faster), (0, current, seconds)])?.info
+        }
+        XCTAssertEqual(choice(0.001, against: 0.001), current)
+        XCTAssertEqual(choice(0.0059, against: 0.001), current)
+        XCTAssertEqual(choice(0.006, against: 0.001), other)
+        XCTAssertEqual(choice(0.0299, against: 0.020), current)
+        XCTAssertEqual(choice(0.030, against: 0.020), other)
+        XCTAssertEqual(Discovery.preferred([(0, current, 0.150), (2, other, 0.001)])?.index, 2)
+        XCTAssertEqual(Discovery.preferred([(1, other, 0.150), (0, current, 0.001)])?.index, 0)
+        XCTAssertEqual(Discovery.preferred([(1, other, 0.025)])?.info, other)
+        // If the current address is silent, the other addresses still go by their order when close.
+        XCTAssertEqual(Discovery.preferred([(2, other, 0.020), (1, current, 0.029)])?.index, 1)
+        XCTAssertEqual(Discovery.preferred([(2, other, 0.020), (1, current, 0.030)])?.index, 2)
+        XCTAssertNil(Discovery.preferred([]))
+    }
+
+    func testTheQuickestAddressHasToKnowTheAccount() async throws {
+        let copy = try publicServer("a"), own = try publicServer("a"), other = try publicServer("b")
+        let silent = URL(string: "http://192.0.2.1:8096")!
         let isA: @Sendable (PublicInfo) -> Bool = { $0.id == "a" }
-        let moved = try await Discovery.quickest([slow.url, other.url, quick.url], accepts: isA)
-        XCTAssertEqual(moved.url, quick.url)
-        let kept = try await Discovery.quickest([quick.url, slow.url], accepts: isA)
-        XCTAssertEqual(kept.url, quick.url)
-        let alike = try await Discovery.quickest([same.url, quick.url], accepts: isA)
-        XCTAssertEqual(alike.url, same.url, "It doesn't go back and forth between two that are alike")
-        let start = Date(), away = try await Discovery.quickest([silent, slow.url], patience: 0.3, accepts: isA)
-        XCTAssertEqual(away.url, slow.url)
+        let knows: @Sendable (URL) async -> Bool? = { $0 == own.url }
+        let moved = try await Discovery.quickest([copy.url, other.url, own.url], accepts: isA, knows: knows)
+        XCTAssertEqual(moved.url, own.url)
+        XCTAssertEqual(moved.strangers, [copy.url])
+        let kept = try await Discovery.quickest([own.url, copy.url], accepts: isA, knows: knows)
+        XCTAssertEqual(kept.url, own.url)
+        let start = Date(), away = try await Discovery.quickest([silent, own.url], patience: 0.3, accepts: isA)
+        XCTAssertEqual(away.url, own.url)
         XCTAssertLessThan(Date().timeIntervalSince(start), 5)
         do { _ = try await Discovery.quickest([other.url, other.url], accepts: isA); XCTFail("Another server was accepted") } catch {}
+    }
+
+    private let isA: @Sendable (PublicInfo) -> Bool = { $0.id == "a" }
+
+    func testAnAddressInUseThatSaysNothingIsLeftSoon() async throws {
+        let silent = URL(string: "http://192.0.2.1:8096")!, away = try publicServer("a"), other = try publicServer("a"), start = Date()
+        let found = try await Discovery.quickest([silent, away.url], accepts: isA)
+        XCTAssertEqual(found.url, away.url)
+        XCTAssertFalse(found.isCompared)
+        XCTAssertEqual(found.strangers, [], "Silence says nothing about whose server it is")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.4, "It doesn't wait as long as for a comparison")
+        // Another one that's silent as well doesn't hold it up either.
+        let again = Date(), three = try await Discovery.quickest([silent, URL(string: "http://192.0.2.2:8096")!, other.url], accepts: isA)
+        XCTAssertEqual(three.url, other.url)
+        XCTAssertLessThan(Date().timeIntervalSince(again), 1.4)
+    }
+
+    func testAnAddressIsOnlyLeftForOneThatTakesTheSignIn() async throws {
+        // The one that doesn't is quicker.
+        let silent = URL(string: "http://192.0.2.1:8096")!, copy = try publicServer("a"), own = try FakeServer { _ in .late(#"{"Id":"a","Version":"12.1.0"}"#, seconds: 0.1) }, stranger = copy.url
+        let found = try await Discovery.quickest([silent, stranger, own.url], accepts: isA, knows: { $0 != stranger })
+        XCTAssertEqual(found.url, own.url)
+    }
+
+    func testOneLostAnswerDoesNotLoseTheAddressInUse() async throws {
+        // Longer than it may say nothing, so only the second question can save it.
+        let home = try server(first: 1, 3, then: 0), away = try server(first: 0, 0, then: 0.03)
+        let found = try await Discovery.quickest([home.url, away.url], patience: 4, shortest: 2, accepts: isA)
+        XCTAssertEqual(found.url, home.url)
+        XCTAssertTrue(found.isCompared)
+    }
+
+    func testASlowLineGetsMoreTimeToAnswer() async throws {
+        // The one in use takes a little longer to answer, both times it's asked.
+        let home = try server(first: 2, 2.4, then: 0), away = try server(first: 1, 2, then: 0.03)
+        let found = try await Discovery.quickest([home.url, away.url], accepts: isA)
+        XCTAssertEqual(found.url, home.url)
+        XCTAssertTrue(found.isCompared)
+    }
+
+    func testTheQuickestIsTakenWhenTheAddressInUseIsSilent() async throws {
+        // One takes long to connect and is quick after that.
+        let silent = URL(string: "http://192.0.2.1:8096")!, quick = try server(first: 1, 0.3, then: 0), slow = try server(first: 0, 0, then: 0.15)
+        let found = try await Discovery.quickest([silent, slow.url, quick.url], shortest: 1.5, accepts: isA)
+        XCTAssertEqual(found.url, quick.url)
+        XCTAssertFalse(found.isCompared)
+    }
+
+    /// Takes so many seconds for each of its first answers, and so many for the ones after them.
+    private func server(first count: Int, _ seconds: Double, then later: Double, id: String = "a") throws -> FakeServer {
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        return try FakeServer { _ in .late(#"{"Id":"\#(id)","Version":"12.1.0"}"#, seconds: asked.withLock { $0 += 1; return $0 } <= count ? seconds : later) }
+    }
+
+    func testAnAddressInUseThatAnswersIsAskedNoMoreThanBefore() async throws {
+        // Whichever of them answers first, and in a look that goes on for longer than one that's silent has to wait for its second question.
+        for (used, other) in [(try server(first: 1, 0, then: 0.15), try server(first: 1, 0.1, then: 0.15)), (try server(first: 1, 0.05, then: 0.15), try server(first: 1, 0, then: 0.15))] {
+            _ = try await Discovery.quickest([used.url, other.url], accepts: isA)
+            XCTAssertEqual(used.requests.count, 4)
+            XCTAssertEqual(other.requests.count, 4)
+        }
     }
 
     @MainActor func testAnAccountMovesToTheAddressThatWorks() async throws {
@@ -291,6 +374,42 @@ final class ServerTests: XCTestCase {
         return defaults
     }
 
+    /// Its downloads go on while the phone is locked, but nobody gets to see it without the passcode.
+    @MainActor func testAnAccountBehindAPasscodeStaysClosed() async throws {
+        let own = try server("Own", takes: "mine"), gone = URL(string: "http://192.0.2.1:8096")!, defaults = try account(gone, [own.url], in: "tests.locked")
+        Accounts(defaults: defaults).setPasscode("1234")
+        let accounts = Accounts(defaults: defaults), locked = try XCTUnwrap(accounts.locked)
+        XCTAssertNil(accounts.current)
+        let strangers = await accounts.refresh()
+        XCTAssertEqual(strangers, [])
+        XCTAssertEqual(accounts.locked?.serverURL, own.url, "it's found wherever the phone is now")
+        let client = try XCTUnwrap(accounts.client(for: locked.id))
+        XCTAssertEqual(client.base, own.url)
+        let isSignedIn = await client.isSignedIn()
+        XCTAssertEqual(isSignedIn, true)
+        XCTAssertNil(accounts.current)
+        XCTAssertNil(accounts.client)
+        XCTAssertNil(accounts.client(for: "someone"))
+        XCTAssertFalse(accounts.unlock("4321"))
+        XCTAssertTrue(accounts.unlock("1234"))
+        XCTAssertEqual(accounts.current?.serverURL, own.url)
+        accounts.signOut(try XCTUnwrap(accounts.current))
+    }
+
+    /// Someone else's downloads go on with their own sign-in, which has to know where the server is now.
+    @MainActor func testEveryoneOnTheServerMovesAlong() async throws {
+        let own = try server("Own", takes: "mine"), gone = URL(string: "http://192.0.2.1:8096")!, defaults = try account(gone, [own.url], in: "tests.others"), accounts = Accounts(defaults: defaults)
+        let first = try XCTUnwrap(accounts.current), info = try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"\#(serverID)","Version":"12.1.0"}"#.utf8))
+        accounts.add(try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"mine","User":{"Id":"v","Name":"Other"}}"#.utf8)), info: info, url: gone, others: [own.url])
+        XCTAssertEqual(accounts.client(for: first.id)?.base, gone)
+        await accounts.refresh()
+        XCTAssertEqual(accounts.current?.serverURL, own.url)
+        XCTAssertNotEqual(accounts.current?.id, first.id)
+        XCTAssertEqual(accounts.client(for: first.id)?.base, own.url)
+        XCTAssertEqual(accounts.all.first { $0.id == first.id }?.otherURLs, [gone])
+        for account in accounts.all { accounts.signOut(account) }
+    }
+
     @MainActor func testACopyOfTheServerIsNotMistakenForIt() async throws {
         // The copy has the same ID and is quicker, but knows nothing of the sign-in.
         let copy = try server("Copy", takes: "other"), own = try server("Own", takes: "mine")
@@ -313,6 +432,275 @@ final class ServerTests: XCTestCase {
         await model.loadLibraries()
         XCTAssertEqual(model.libraries.map(\.id), ["films"])
         model.accounts.signOut(try XCTUnwrap(model.accounts.current))
+    }
+
+    /// Its server at home, which says nothing until it's awake, and the way round through the internet.
+    @MainActor private func modelAway(from isAwake: OSAllocatedUnfairLock<Bool>, taking seconds: Double = 0.03, in name: String) throws -> (AppModel, home: FakeServer, away: FakeServer) {
+        let id = serverID, info = #"{"Id":"\#(id)","Version":"12.1.0","ServerName":"Home"}"#, me = #"{"Id":"u","Name":"Test"}"#
+        let home = try FakeServer { request in isAwake.withLock { $0 } ? .json(request.path == "/Users/Me" ? me : info) : .late(info, seconds: 60) }
+        let away = try FakeServer { request in .late(request.path == "/Users/Me" ? me : info, seconds: seconds) }
+        let model = AppModel(defaults: try account(home.url, [away.url], in: name))
+        model.secondLook = 1.5
+        // A change of this Mac's own network would have it look once more.
+        model.network.cancel()
+        return (model, home, away)
+    }
+
+    @MainActor func testAnAddressThatOnlyWokeUpSlowlyIsUsedAgain() async throws {
+        let isAwake = OSAllocatedUnfairLock(initialState: false)
+        let (model, home, away) = try modelAway(from: isAwake, in: "tests.waking")
+        await model.refreshAddress()
+        XCTAssertEqual(model.accounts.current?.serverURL, away.url)
+        XCTAssertEqual(model.accounts.current?.otherURLs, [home.url], "It's kept, because it only said nothing")
+        // The look that comes with the start is over by then.
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertEqual(model.accounts.current?.serverURL, away.url)
+        isAwake.withLock { $0 = true }
+        let isBack = await eventually { model.accounts.current?.serverURL == home.url }
+        XCTAssertTrue(isBack)
+        model.accounts.signOut(try XCTUnwrap(model.accounts.current))
+    }
+
+    @MainActor func testAnAddressLeftInDoubtIsNotForgottenWhenTheNetworkChanges() async throws {
+        let isAwake = OSAllocatedUnfairLock(initialState: false)
+        let (model, home, away) = try modelAway(from: isAwake, in: "tests.interrupted")
+        await model.refreshAddress()
+        XCTAssertEqual(model.accounts.current?.serverURL, away.url)
+        // The network changes in the middle of the next look.
+        let before = home.requests.count, isLooking = await eventually { home.requests.count > before }
+        XCTAssertTrue(isLooking)
+        model.returned()
+        // It's asked twice in every look, and only wakes up after the first one that follows.
+        let cut = home.requests.count, isAsked = await eventually { home.requests.count >= cut + 2 }
+        XCTAssertTrue(isAsked)
+        isAwake.withLock { $0 = true }
+        let isBack = await eventually { model.accounts.current?.serverURL == home.url }
+        XCTAssertTrue(isBack)
+        model.accounts.signOut(try XCTUnwrap(model.accounts.current))
+    }
+
+    @MainActor func testAnAddressLeftAfterANetworkChangeIsAskedAgain() async throws {
+        let isAwake = OSAllocatedUnfairLock(initialState: true)
+        let (model, home, away) = try modelAway(from: isAwake, in: "tests.changed")
+        await model.refreshAddress()
+        XCTAssertEqual(model.accounts.current?.serverURL, home.url)
+        isAwake.withLock { $0 = false }
+        model.returned()
+        let isAway = await eventually { model.accounts.current?.serverURL == away.url }
+        XCTAssertTrue(isAway)
+        isAwake.withLock { $0 = true }
+        let isBack = await eventually { model.accounts.current?.serverURL == home.url }
+        XCTAssertTrue(isBack)
+        model.accounts.signOut(try XCTUnwrap(model.accounts.current))
+    }
+
+    @MainActor func testAnAddressLeftInDoubtIsTakenBackWhenBothAreAlike() async throws {
+        let isAwake = OSAllocatedUnfairLock(initialState: false)
+        let (model, home, away) = try modelAway(from: isAwake, taking: 0, in: "tests.alike")
+        let start = model.accounts.connection
+        await model.refreshAddress()
+        XCTAssertEqual(model.accounts.current?.serverURL, away.url)
+        isAwake.withLock { $0 = true }
+        let isBack = await eventually { model.accounts.current?.serverURL == home.url }
+        XCTAssertTrue(isBack)
+        // From then on it's the one in use, and stays.
+        await model.refreshAddress()
+        XCTAssertEqual(model.accounts.current?.serverURL, home.url)
+        XCTAssertEqual(model.accounts.connection, start + 2)
+        model.accounts.signOut(try XCTUnwrap(model.accounts.current))
+    }
+
+    @MainActor func testAnAddressLeftInDoubtGetsMoreTimeToAnswer() async throws {
+        // Longer than one in use may say nothing.
+        let home = try server(first: 2, 1, then: 0, id: serverID), away = try server(first: 0, 0, then: 0.03, id: serverID)
+        let accounts = Accounts(defaults: try account(away.url, [home.url], in: "tests.patient"))
+        accounts.leftInDoubt = home.url
+        await accounts.refresh()
+        XCTAssertEqual(accounts.current?.serverURL, home.url)
+        XCTAssertNil(accounts.leftInDoubt)
+        accounts.signOut(try XCTUnwrap(accounts.current))
+    }
+
+    @MainActor func testTwoThatAreAlikeDoNotTakeTurnsWhileAnotherIsSilent() async throws {
+        // The one that's used is a little slower than the other.
+        let silent = URL(string: "http://192.0.2.1:8096")!, used = try server(first: 0, 0, then: 0.1, id: serverID), other = try server(first: 0, 0, then: 0.08, id: serverID)
+        let accounts = Accounts(defaults: try account(silent, [used.url, other.url], in: "tests.turns"))
+        await accounts.refresh()
+        XCTAssertEqual(accounts.current?.serverURL, used.url)
+        XCTAssertEqual(accounts.leftInDoubt, silent)
+        let connection = accounts.connection
+        await accounts.refresh()
+        XCTAssertEqual(accounts.current?.serverURL, used.url)
+        XCTAssertEqual(accounts.connection, connection)
+        accounts.signOut(try XCTUnwrap(accounts.current))
+    }
+
+    @MainActor func testALookThatIsCutShortChangesNothing() async throws {
+        // The one in use has answered, but isn't done yet when the other is.
+        let me = #"{"Id":"u","Name":"Test"}"#, info = #"{"Id":"\#(serverID)","Version":"12.1.0"}"#
+        func server(_ seconds: Double) throws -> FakeServer { try FakeServer { .late($0.path == "/Users/Me" ? me : info, seconds: seconds) } }
+        let home = try server(0.2), away = try server(0), accounts = Accounts(defaults: try account(home.url, [away.url], in: "tests.cut"))
+        let look = Task { await accounts.refresh() }
+        let isUnderway = await eventually { home.requests.count >= 3 && away.requests.count == 5 }
+        XCTAssertTrue(isUnderway)
+        look.cancel()
+        _ = await look.value
+        XCTAssertEqual(accounts.current?.serverURL, home.url)
+        accounts.signOut(try XCTUnwrap(accounts.current))
+    }
+
+    @MainActor func testAnAddressThatStaysSilentIsNotAskedForever() async throws {
+        let (model, home, away) = try modelAway(from: OSAllocatedUnfairLock(initialState: false), in: "tests.silent")
+        await model.refreshAddress()
+        let moved = model.accounts.connection
+        try await Task.sleep(for: .seconds(6.5))
+        let asked = (home.requests.count, away.requests.count)
+        // What the app asks for once a look is over, like the list of wishes, isn't part of it.
+        let looks = away.requests(to: "/System/Info/Public").count + away.requests(to: "/Users/Me").count
+        XCTAssertLessThanOrEqual(looks, 15, "Three looks at most, with five questions each")
+        try await Task.sleep(for: .seconds(4))
+        XCTAssertEqual(home.requests.count, asked.0)
+        XCTAssertEqual(away.requests.count, asked.1)
+        XCTAssertEqual(model.accounts.current?.serverURL, away.url)
+        XCTAssertEqual(model.accounts.connection, moved, "Asking again changes nothing when it's still silent")
+        XCTAssertNil(model.accounts.leftInDoubt)
+        model.accounts.signOut(try XCTUnwrap(model.accounts.current))
+    }
+
+    @MainActor func testTheOpenPageIsReloadedFirstWhenTheAddressChanges() async throws {
+        let me = OSAllocatedUnfairLock(initialState: #"{"Id":"u","Name":"Test"}"#), id = serverID
+        func server(_ delay: Double) throws -> FakeServer {
+            try FakeServer { request in
+                if request.path == "/System/Info/Public" { return .json(#"{"Id":"\#(id)","Version":"12.1.0","ServerName":"Home"}"#) }
+                return .late(request.path == "/Users/Me" ? me.withLock { $0 } : #"{"Items":[{"Id":"films","Name":"Films","Type":"CollectionFolder"}],"TotalRecordCount":1}"#, seconds: delay)
+            }
+        }
+        let home = try server(0), away = try server(0.8), further = try server(0)
+        let model = AppModel(defaults: try account(home.url, [], in: "tests.reload"))
+        func move(to url: URL) throws {
+            var moved = try XCTUnwrap(model.accounts.current)
+            moved.serverURL = url
+            model.accounts.update(moved)
+            model.accounts.open(moved)
+        }
+        await model.connectionChanged()
+        XCTAssertEqual(model.revision, 0)
+        // A reload that hadn't begun yet comes with the move, so pages don't ask twice.
+        model.libraryChanged()
+        try move(to: away.url)
+        let loading = Task { await model.connectionChanged() }
+        let isFirst = await eventually(within: 0.6) { model.revision == 1 }
+        XCTAssertTrue(isFirst, "The page waited for the account")
+        await loading.value
+        XCTAssertEqual(model.revision, 1)
+        XCTAssertEqual(away.requests(to: "/UserViews").count, 1)
+        XCTAssertEqual(model.libraries.map(\.id), ["films"])
+        // What someone keeps out of the lists changes them, so then they're asked for once more.
+        me.withLock { $0 = #"{"Id":"u","Name":"Test","Configuration":{"LatestItemsExcludes":["films"]}}"# }
+        try move(to: further.url)
+        await model.connectionChanged()
+        XCTAssertEqual(model.revision, 3)
+        model.accounts.signOut(try XCTUnwrap(model.accounts.current))
+    }
+
+    @MainActor func testThePageIsReloadedOnceItIsKnownWhatSomeoneKeepsOutOfIt() async throws {
+        let server = try FakeServer { request in
+            switch request.path {
+            case "/UserViews": .json(#"{"Items":[{"Id":"films","Name":"Films","Type":"CollectionFolder"}],"TotalRecordCount":1}"#)
+            case "/Users/Me": .json(#"{"Id":"u","Name":"Test","Configuration":{"LatestItemsExcludes":["films"]}}"#)
+            default: .late(#"{"Items":[],"TotalRecordCount":0}"#, seconds: 3)
+            }
+        }
+        let model = AppModel(defaults: try account(server.url, [], in: "tests.excludes")), start = Task { await model.connectionChanged() }
+        let isSoon = await eventually(within: 2) { model.revision == 1 }
+        XCTAssertTrue(isSoon, "It doesn't wait for the playlists and collections")
+        await start.value
+        XCTAssertEqual(model.revision, 1)
+        // The next address doesn't say who this is.
+        let failing = try FakeServer { $0.path == "/Users/Me" ? .status(500) : .json(#"{"Items":[],"TotalRecordCount":0}"#) }
+        var moved = try XCTUnwrap(model.accounts.current)
+        moved.serverURL = failing.url
+        model.accounts.update(moved)
+        model.accounts.open(moved)
+        await model.connectionChanged()
+        XCTAssertEqual(failing.requests(to: "/Users/Me").count, 1)
+        XCTAssertEqual(model.user?.configuration?.latestItemsExcludes, ["films"])
+        XCTAssertEqual(model.revision, 2)
+        model.accounts.signOut(try XCTUnwrap(model.accounts.current))
+    }
+
+    #if os(macOS)
+    @MainActor func testTheHomePageIsLoadedOnceWhenNothingHasChangedSinceTheLastStart() async throws {
+        let server = try FakeServer { request in
+            switch request.path {
+            case "/UserViews": .json(#"{"Items":[{"Id":"films","Name":"Films","Type":"CollectionFolder","CollectionType":"movies"},{"Id":"kids","Name":"Kids","Type":"CollectionFolder","CollectionType":"movies"}],"TotalRecordCount":2}"#)
+            case "/Users/Me": .late(#"{"Id":"u","Name":"Test","Configuration":{"LatestItemsExcludes":["films"],"DisplayMissingEpisodes":true}}"#, seconds: 0.4)
+            default: .json(#"{"Items":[],"TotalRecordCount":0}"#)
+            }
+        }
+        let defaults = try account(server.url, [], in: "tests.again")
+        /// How often the latest titles of each library are asked for.
+        func start() async throws -> [String: Int] {
+            let before = server.requests.count, model = AppModel(defaults: defaults)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: HomePage().environment(model))
+            window.layoutIfNeeded()
+            await model.connectionChanged()
+            try await Task.sleep(for: .seconds(0.5))
+            window.contentView = nil
+            return Dictionary(server.requests.dropFirst(before).filter { $0.query["sortBy"] == "DateCreated,SortName" }.map { ($0.query["parentId"] ?? "", 1) }) { $0 + $1 }
+        }
+        let first = try await start(), second = try await start()
+        XCTAssertEqual(first["kids"], 2, "What this person set isn't known yet")
+        XCTAssertEqual(second, ["kids": 1])
+        // A page that's opened before the server has said who this is doesn't know about the missing episodes.
+        let model = AppModel(defaults: defaults), loading = Task { await model.connectionChanged() }
+        let isStarted = await eventually { !model.libraries.isEmpty }
+        XCTAssertTrue(isStarted)
+        model.open(.detail(Item(id: "show", name: "Show", type: "Series")))
+        await loading.value
+        XCTAssertEqual(model.revision, 1)
+        let accounts = Accounts(defaults: defaults)
+        accounts.signOut(try XCTUnwrap(accounts.current))
+    }
+    #endif
+
+    @MainActor func testALateAnswerAboutTheUserUndoesNothing() async throws {
+        func server(_ name: String) throws -> FakeServer {
+            try FakeServer { [serverID] request in
+                switch request.path {
+                case "/System/Info/Public": .json(#"{"Id":"\#(serverID)","Version":"12.1.0"}"#)
+                case "/Users/Me": .late(#"{"Id":"u","Name":"\#(name)"}"#, seconds: 0.5)
+                default: .json(#"{"Items":[],"TotalRecordCount":0}"#)
+                }
+            }
+        }
+        let old = try server("Old"), new = try server("New"), defaults = try account(old.url, [new.url], in: "tests.undone")
+        let model = AppModel(defaults: defaults), accounts = model.accounts
+        var saved: Account? { Accounts(defaults: defaults).all.first }
+        // The account moves while the old address is still being asked who this is.
+        let before = Task { await model.connectionChanged() }, isAsked = await eventually { !old.requests(to: "/Users/Me").isEmpty }
+        XCTAssertTrue(isAsked)
+        var moved = try XCTUnwrap(accounts.current)
+        moved.serverURL = new.url
+        moved.otherURLs = [old.url]
+        accounts.update(moved)
+        accounts.open(moved)
+        await before.value
+        XCTAssertEqual(saved?.serverURL, new.url)
+        XCTAssertEqual(saved?.userName, "Test")
+        // A passcode is set while the new one is.
+        let after = Task { await model.connectionChanged() }, isAskedAgain = await eventually { !new.requests(to: "/Users/Me").isEmpty }
+        XCTAssertTrue(isAskedAgain)
+        var locked = try XCTUnwrap(accounts.current)
+        locked.hasPasscode = true
+        accounts.update(locked)
+        await after.value
+        XCTAssertEqual(saved?.userName, "New")
+        XCTAssertEqual(saved?.hasPasscode, true)
+        XCTAssertEqual(saved?.serverURL, new.url)
+        accounts.signOut(try XCTUnwrap(accounts.current))
     }
 
     @MainActor func testASignInThatReallyExpiredAsksForThePasswordAndKeepsTheAddresses() async throws {

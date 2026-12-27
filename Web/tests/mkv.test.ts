@@ -62,7 +62,7 @@ test('styled and packed text is read too', async () => {
 })
 test('what cannot be read here is left to the server', async () => {
   const kindOf = async (file: Uint8Array, place = 2) => { serve(file); return new EmbeddedSubtitles('/film', place).open() }
-  assert.equal(await kindOf(film('S_VOBSUB', [{ time: 1, duration: 1, data: 'x' }])), null)
+  assert.equal(await kindOf(film('S_DVBSUB', [{ time: 1, duration: 1, data: 'x' }])), null)
   assert.equal(await kindOf(film('S_TEXT/UTF8', [])), null)
   assert.equal(await kindOf(film('S_TEXT/UTF8', [{ time: 1, duration: 1, data: 'x' }]), 1), null)
   assert.equal(await kindOf(film('S_TEXT/UTF8', [{ time: 1, duration: 1, data: 'x' }]), 9), null)

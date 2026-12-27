@@ -1,0 +1,253 @@
+import SwiftUI
+import Synchronization
+import XCTest
+@testable import Bloom
+
+/// What search shows when the server is slow, goes wrong or can't be reached.
+@MainActor final class SearchTests: XCTestCase {
+    private func row(_ title: String, _ names: String...) -> SearchPage.Group { (title, names.map { Item(id: $0, name: $0) }) }
+    private func lines(_ rows: [SearchPage.Group]) -> [String] { rows.map { $0.title + ": " + $0.items.map(\.id).joined(separator: ", ") } }
+
+    func testRowsAreInTheSameOrderWhateverComesFirst() {
+        let rows = [row("People", "Friendly"), row("Artists", "Friends of Mine"), row("Songs", "Friend"), row("Shows"), row("Movies", "known"), row("Movies", "answered")]
+        XCTAssertEqual(lines(SearchPage.arranged(rows, for: "frien")), ["Movies: answered", "Songs: Friend", "Artists: Friends of Mine", "People: Friendly"])
+        XCTAssertEqual(lines(SearchPage.arranged(rows.reversed(), for: "friend")), ["Songs: Friend", "Movies: known", "Artists: Friends of Mine", "People: Friendly"])
+    }
+
+    func testNothingOfTheLastWordIsAboveWhatIsKnownOfTheNewOne() {
+        let page = [row("Movies", "last"), row("Episodes", "last"), row("Collections", "last"), row("Artists", "Primal Scream", "Prince"), row("People", "last")]
+        XCTAssertEqual(lines(SearchPage.early([row("Movies", "new")], on: page, for: "prin")), ["Movies: new", "Episodes: last", "Artists: Primal Scream, Prince", "People: last"])
+        XCTAssertEqual(lines(SearchPage.early([row("Collections", "new")], on: page, for: "prin")), ["Collections: new", "Artists: Primal Scream, Prince", "People: last"])
+        // A row with an exact match goes first, and its first card still is for the last word.
+        XCTAssertEqual(lines(SearchPage.early([row("Movies", "Prince of Persia")], on: page, for: "prince")), ["Movies: Prince of Persia", "Episodes: last", "People: last"])
+    }
+
+    #if os(macOS)
+    // MARK: The page itself
+
+    private var model: AppModel!
+    private var window: NSWindow!
+    private var servers: [FakeServer] = []
+    nonisolated private static let nothing = #"{"Items":[]}"#
+    nonisolated private static func items(_ name: String) -> String { #"{"Items":[{"Id":"\#(name)","Name":"\#(name)"}]}"# }
+    /// A film and a collection for the page to know before anyone types.
+    nonisolated private static let titles = #"{"Items":[{"Id":"f","Name":"Silent River","Type":"Movie"},{"Id":"c","Name":"Silent Films","Type":"BoxSet"}]}"#
+    nonisolated private static let info = #"{"Id":"search","ServerName":"Home","Version":"12.4.0"}"#
+    nonisolated private static func kind(_ request: FakeServer.Request) -> String { request.path == "/Persons" ? "People" : request.path == "/Artists" ? "Artists" : request.query["includeItemTypes"] ?? "" }
+
+    /// A server that answers searches like this.
+    private static func server(_ answer: @escaping @Sendable (_ kind: String, _ term: String) -> FakeServer.Reply) throws -> FakeServer {
+        try FakeServer { request in request.query["searchTerm"].map { answer(kind(request), $0) } ?? .json(request.path == "/System/Info/Public" ? info : titles) }
+    }
+
+    /// Opens the page with the titles it knows, in a window that isn't on the screen.
+    private func open(_ server: FakeServer, other: FakeServer? = nil) async throws {
+        servers = [server] + [other].compactMap { $0 }
+        let defaults = UserDefaults(suiteName: "tests.search")!
+        defaults.removePersistentDomain(forName: "tests.search")
+        model = AppModel(defaults: defaults)
+        model.requests.port = 1
+        // A new one each time, because pages are kept on the disk for each user.
+        let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"\#(UUID().uuidString)","Name":"Test"}}"#.utf8))
+        model.accounts.add(result, info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(Self.info.utf8)), url: server.url, others: servers.dropFirst().map(\.url))
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: SearchPage().environment(model).environment(\.metrics, Metrics(width: 1200, height: 800)))
+        readAloud(true)
+        let isReady = await eventually { self.field != nil && server.requests.contains { Self.kind($0) == "Movie,Series,BoxSet" } }
+        XCTAssertTrue(isReady)
+        try await Task.sleep(for: .milliseconds(300))
+    }
+
+    private func close() {
+        readAloud(false)
+        window.contentView = nil
+        model.accounts.all.forEach(model.accounts.signOut)
+        (model, window, servers) = (nil, nil, [])
+    }
+
+    /// SwiftUI only says what's on a page when there's someone to read it to.
+    private func readAloud(_ isOn: Bool) { _ = NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: isOn as NSNumber, with: "AXEnhancedUserInterface") }
+
+    private var field: NSTextField? {
+        func find(_ view: NSView?) -> NSTextField? { view as? NSTextField ?? view?.subviews.lazy.compactMap(find).first }
+        return find(window.contentView)
+    }
+
+    private func type(_ words: String) {
+        if field?.currentEditor() == nil { window.makeFirstResponder(field) }
+        let editor = field?.currentEditor() as? NSTextView
+        editor?.insertText(words, replacementRange: NSRange(location: 0, length: editor!.string.utf16.count))
+    }
+
+    /// Every text on the page, with what it's on.
+    private var elements: [(text: String, element: NSObject)] {
+        func ask(_ element: NSObject, _ what: String) -> Any? { element.responds(to: NSSelectorFromString(what)) ? element.value(forKey: what) : nil }
+        func texts(_ element: NSObject) -> [(String, NSObject)] {
+            ["accessibilityLabel", "accessibilityValue"].compactMap { ask(element, $0) as? String }.map { ($0, element) } + (ask(element, "accessibilityChildren") as? [NSObject] ?? []).flatMap(texts)
+        }
+        return window.contentView.map(texts) ?? []
+    }
+    private var page: [String] { elements.map(\.text) }
+    private func shows(_ texts: String...) async -> Bool { await eventually { Set(texts).isSubset(of: self.page) } }
+
+    func testTitlesThatArriveWhileTypingAreSearchedWithoutAskingAgain() async throws {
+        let titles = FakeServer.Hold(), search = FakeServer.Hold()
+        let server = try FakeServer { request in
+            let kind = Self.kind(request)
+            if kind == "Movie,Series,BoxSet" { return .held(.json(Self.titles), by: titles) }
+            guard let term = request.query["searchTerm"] else { return .json(request.path == "/System/Info/Public" ? Self.info : Self.nothing) }
+            if term == "s" { return .json(kind == "Movie" ? Self.items("Summer") : Self.nothing) }
+            return .held(kind == "Movie" ? .status(500) : .json(kind == "Episode" ? Self.items("one") : Self.nothing), by: search)
+        }
+        try await open(server)
+        defer { titles.release(); search.release(); close() }
+        type("s")
+        let isShown = await shows("Summer")
+        XCTAssertTrue(isShown, "\(page)")
+        type("silent")
+        let asked = await eventually { server.requests.contains { $0.query["searchTerm"] == "silent" } }
+        XCTAssertTrue(asked)
+        titles.release()
+        let early = await eventually {
+            let page = self.page
+            return page.contains("Silent River") && page.contains("Collections") && !page.contains("Summer")
+        }
+        XCTAssertTrue(early, "\(page)")
+        search.release()
+        // The film search failed, but the server did say there was no collection.
+        let final = await eventually {
+            let page = self.page
+            return page.contains("Silent River") && page.contains("Episodes") && !page.contains("Collections")
+        }
+        XCTAssertTrue(final, "\(page)")
+        let count = await settled { server.requests.filter { $0.query["searchTerm"] == "silent" }.count }
+        XCTAssertEqual(count, 13)
+    }
+
+    func testLateTitlesKeepTheAnswersAlreadyOnScreen() async throws {
+        let titles = FakeServer.Hold(), movie = FakeServer.Hold()
+        let server = try FakeServer { request in
+            let kind = Self.kind(request)
+            if kind == "Movie,Series,BoxSet" { return .held(.json(Self.titles), by: titles) }
+            guard request.query["searchTerm"] == "silent" else { return .json(request.path == "/System/Info/Public" ? Self.info : Self.nothing) }
+            if kind == "Movie" { return .held(.json(Self.items("Silent Lake")), by: movie) }
+            return .json(kind == "Episode" ? Self.items("one") : Self.nothing)
+        }
+        try await open(server)
+        defer { titles.release(); movie.release(); close() }
+        type("silent")
+        let episodes = await shows("Episodes", "one")
+        XCTAssertTrue(episodes, "\(page)")
+        XCTAssertFalse(page.contains("Silent River"))
+        let requests = { server.requests.filter { $0.query["searchTerm"] == "silent" }.count }
+        let sent = await eventually { requests() == 13 }
+        XCTAssertTrue(sent)
+        // The server has answered for collections. Only the movie request is outstanding.
+        titles.release()
+        let appears = await shows("Silent River", "Episodes", "one")
+        XCTAssertTrue(appears, "\(page)")
+        XCTAssertFalse(page.contains("Collections"), "\(page)")
+        movie.release()
+        // Accessibility can still list the outgoing card while the new one fades in.
+        func hasFinalRows(_ page: [String]) -> Bool {
+            page.contains("Silent Lake") && page.contains("Episodes") && page.contains("one")
+                && !page.contains("Silent River") && !page.contains("Collections") && !page.contains("Silent Films")
+        }
+        let final = await eventually { hasFinalRows(self.page) }
+        XCTAssertTrue(final, "\(page)")
+        let count = await settled(requests)
+        XCTAssertEqual(count, 13)
+        let stable = page
+        XCTAssertTrue(hasFinalRows(stable), "\(stable)")
+    }
+
+    func testOneRequestThatHangsDoesntHoldUpTheOthers() async throws {
+        let server = try Self.server { kind, _ in kind == "Movie" || kind == "People" ? .after(60, .json(Self.nothing)) : .json(kind == "Episode" ? Self.items("one") : Self.nothing) }
+        try await open(server)
+        defer { close() }
+        type("silent")
+        let isShown = await shows("Episodes", "one")
+        XCTAssertTrue(isShown, "\(page)")
+        // The film is known, and the server says nothing about it. It does say that there's no such collection.
+        XCTAssertTrue(page.contains("Movies"), "\(page)")
+        XCTAssertFalse(page.contains("Collections"), "\(page)")
+    }
+
+    func testAGroupThatFailsKeepsWhatIsKnown() async throws {
+        let server = try Self.server { kind, _ in kind == "Movie" ? .status(500) : .json(kind == "Episode" ? Self.items("one") : Self.nothing) }
+        try await open(server)
+        defer { close() }
+        type("silent")
+        let isShown = await shows("Episodes", "Silent River")
+        XCTAssertTrue(isShown, "\(page)")
+    }
+
+    func testNotHavingItIsOnlySaidWhenTheServerSaysSo() async throws {
+        let isBroken = Mutex(true)
+        let server = try Self.server { kind, _ in kind == "Episode" && isBroken.withLock { $0 } ? .status(500) : .json(Self.nothing) }
+        try await open(server)
+        defer { close() }
+        type("nowhere")
+        var isSaid = await shows("Part of the search didn't work.", "Try again")
+        XCTAssertTrue(isSaid, "\(page)")
+        isBroken.withLock { $0 = false }
+        _ = elements.first { $0.text == "Try again" }?.element.perform(NSSelectorFromString("accessibilityPerformPress"))
+        isSaid = await shows("“nowhere” isn't in your library.")
+        XCTAssertTrue(isSaid, "\(page)")
+    }
+
+    func testKnownTitlesAreAllThereIsWithoutAServer() async throws {
+        let server = try Self.server { _, _ in .gone }
+        try await open(server)
+        defer { close() }
+        type("silent")
+        let isAsked = await eventually { server.requests.filter { $0.query["searchTerm"] != nil }.count >= 13 }
+        XCTAssertTrue(isAsked)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertTrue(page.contains("Movies") && page.contains("Collections"), "\(page)")
+        type("nowhere")
+        let isSaid = await shows("Can't reach Home.")
+        XCTAssertTrue(isSaid, "\(page)")
+    }
+
+    func testASearchStartsAgainAtTheServersOtherAddress() async throws {
+        // Away from home, where the address from last time is a dead end. The app finds the other one a second or two after it starts.
+        let away = try FakeServer { _ in .after(60, .status(404)) }
+        let server = try FakeServer { request in
+            if request.path == "/System/Info/Public" { return .after(0.3, .json(Self.info)) }
+            return .json(Self.kind(request) == "Episode" ? Self.items("one") : Self.nothing)
+        }
+        try await open(away, other: server)
+        defer { close() }
+        type("silent")
+        let isAsked = await eventually { away.requests.contains { $0.query["searchTerm"] != nil } }
+        XCTAssertTrue(isAsked)
+        let isShown = await shows("Episodes")
+        XCTAssertTrue(isShown, "\(page)")
+    }
+
+    func testRowsStayWhileSomeoneTypesOn() async throws {
+        let server = try Self.server { kind, term in
+            guard term != "silent riv" else { return .after(60, .json(Self.nothing)) }
+            let answer = kind == "Movie" ? Self.items("Silent River") : kind == "People" ? Self.items("Riva") : Self.nothing
+            return term == "silent" ? .json(answer) : .after(0.5, .json(answer))
+        }
+        try await open(server)
+        defer { close() }
+        type("silent")
+        var isShown = await shows("Movies", "People")
+        XCTAssertTrue(isShown, "\(page)")
+        type("silent r")
+        let end = Date().addingTimeInterval(1.5)
+        var isGone = false
+        while Date() < end { isGone = isGone || !page.contains("People"); try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(isGone, "The rows below the known titles went with the letter")
+        // Without an answer they don't stay for a word they may have nothing to do with.
+        type("silent riv")
+        isShown = await eventually { !self.page.contains("People") }
+        XCTAssertTrue(isShown, "\(page)")
+        XCTAssertTrue(page.contains("Movies"), "\(page)")
+    }
+    #endif
+}
