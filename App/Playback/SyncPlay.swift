@@ -12,30 +12,60 @@ final class SyncPlay {
     /// Closed the video but stayed in the group, which carries on without this device.
     private(set) var isAway = false
     var isActive: Bool { groupName != nil }
+    var isShared: Bool { isActive && !isAway && lastQueue != nil }
+    private(set) var isStarting = false
     /// There's something on that this device can come back to.
     var canRejoin: Bool { isAway && lastQueue != nil }
-    /// There's something on that this device takes part in.
-    var canGoBack: Bool { !isAway && lastQueue != nil }
 
     @ObservationIgnored weak var manager: PlaybackManager?
-    @ObservationIgnored var client: JellyfinClient? { didSet { if oldValue !== client { reset(); groups = [] } } }
-    @ObservationIgnored private var playlist: [String] = []
-    @ObservationIgnored private var offset = 0.0
-    @ObservationIgnored private var clockTask: Task<Void, Never>?
-    @ObservationIgnored private var commandTask: Task<Void, Never>?
+    @ObservationIgnored var client: JellyfinClient? {
+        didSet {
+            guard oldValue !== client else { return }
+            // A queue change still waiting for a reply belongs to the old connection.
+            guard isShared, !awaitsQueue, let client, let token = client.token, !token.isEmpty,
+                  oldValue?.token == token, oldValue?.userID == client.userID else {
+                reset()
+                groups = []
+                return
+            }
+            // A different address for the same account still belongs to this group.
+            // Ignore failures from the old connection while the new socket reconnects.
+            turn += 1
+            clearSeek()
+            if pending == nil { isStarting = false }
+        }
+    }
+    @ObservationIgnored private var groupID: String?
+    @ObservationIgnored private var returning = false
+    @ObservationIgnored private var joining = false
+    var canGoBack: Bool { isShared }
     @ObservationIgnored private var seekTask: Task<Void, Never>?
     @ObservationIgnored private var requested: (place: Double, step: Double?, at: TimeInterval)?
     var pendingSeek: Double? {
         guard let requested, Reserve.now - requested.at < 3 else { return nil }
         return requested.place
     }
+    @ObservationIgnored private var awaitsQueue = false
+    @ObservationIgnored private var offers = 0
+    @ObservationIgnored private var queues = 0
+    @ObservationIgnored private var clock = GroupClock()
+    @ObservationIgnored private var queueTask: Task<Void, Never>?
+    @ObservationIgnored private var opening = false
+    @ObservationIgnored private var pending: Command?
+    @ObservationIgnored private var playing: (when: Date, position: Double)?
+    @ObservationIgnored private var ready: (target: Double, since: Double)?
+    @ObservationIgnored private var stalled: Double?
+    @ObservationIgnored private var buffering: Task<Void, Never>?
+    @ObservationIgnored private var jumped = -Double.infinity
+    @ObservationIgnored private var drift = GroupClock.Drift()
+    @ObservationIgnored private var turn = 0
+    @ObservationIgnored private var clockTask: Task<Void, Never>?
+    @ObservationIgnored private var commandTask: Task<Void, Never>?
     @ObservationIgnored private var bufferTask: Task<Void, Never>?
     @ObservationIgnored private var lastCommand: Command?
     private var lastQueue: QueueInfo?
     @ObservationIgnored private var lastQueueUpdate = Date.distantPast
-    /// How often the group was told to open something.
-    @ObservationIgnored private var opened = 0
-    @ObservationIgnored private var waitingForReady = false
+    @ObservationIgnored private var entrySince = Date.distantPast
     /// Until when the group can be expected to go on without anyone here doing anything. That has an end because the server doesn't always
     /// say when a wait is over, for one when the last person who was still loading leaves a paused film.
     @ObservationIgnored private var goesOnUntil = Date.distantPast
@@ -43,6 +73,7 @@ final class SyncPlay {
     var goesOn: Bool { goesOnUntil > .now }
 
     private struct Command: Decodable, Equatable {
+        var groupId: String?
         var playlistItemId: String?
         var when: String?
         var positionTicks: Int64?
@@ -50,21 +81,22 @@ final class SyncPlay {
         var emittedAt: String?
     }
     private struct Update<T: Decodable>: Decodable { var type: String?; var data: T? }
-    private struct Kind: Decodable { var type: String? }
-    private struct GroupInfo: Decodable { var groupName: String?; var participants: [String]?; var state: String? }
+    private struct Kind: Decodable { var type: String?; var groupId: String? }
+    private struct GroupInfo: Decodable { var groupId: String?; var groupName: String?; var participants: [String]?; var state: String? }
     private struct StateInfo: Decodable { var state: String? }
     private struct QueueInfo: Decodable {
-        struct Entry: Decodable { var itemId: String; var playlistItemId: String }
+        struct Entry: Decodable, Equatable { var itemId: String; var playlistItemId: String }
         var reason: String?
         var lastUpdate: String?
         var playlist: [Entry]
         var playingItemIndex: Int
         var startPositionTicks: Int64?
-        var isPlaying: Bool?
+        var repeatMode: String?
+        var shuffleMode: String?
     }
     private struct Clock: Decodable { var requestReceptionTime: String; var responseTransmissionTime: String }
 
-    private var currentEntry: String? { manager.flatMap { playlist[safe: $0.index] } }
+    private var currentEntry: String? { lastQueue.flatMap { $0.playlist[safe: $0.playingItemIndex]?.playlistItemId } }
 
     // MARK: Joining and leaving
 
@@ -86,64 +118,76 @@ final class SyncPlay {
         guard isActive, !isAway else { return }
         isAway = true
         clearSeek()
-        waitingForReady = false
-        commandTask?.cancel()
+        queueTask?.cancel()
+        opening = false
+        cancelCommand()
+        manager?.groupRate(nil)
         send("SetIgnoreWait", ["ignoreWait": true])
     }
 
-    /// Goes back to what the group is watching, at the point they're at.
     func rejoin() {
-        guard canRejoin else { return }
+        guard canRejoin, let info = lastQueue else { return }
         isAway = false
-        Task {
-            try? await client?.syncPlay("SetIgnoreWait", ["ignoreWait": false])
-            await goBack()
-        }
+        returnToQueue(info, comingBack: true)
     }
 
-    /// Opens what the group is watching once more.
     func goBack() async {
-        guard !isAway, let info = lastQueue else { return }
-        var position = Double(info.startPositionTicks ?? 0) / ticksPerSecond
-        if let command = lastCommand, command.playlistItemId == info.playlist[safe: info.playingItemIndex]?.playlistItemId { position = place(of: command) }
-        await load(info, at: position)
-        for _ in 0 ..< 200 {
-            guard !Task.isCancelled, !isAway else { return }
-            if manager?.isPreparing != true && manager?.isBuffering != true { break }
-            try? await Task.sleep(for: .milliseconds(100))
+        guard isShared, let info = lastQueue else { return }
+        returnToQueue(info, comingBack: false)
+        await queueTask?.value
+    }
+
+    private func returnToQueue(_ info: QueueInfo, comingBack: Bool) {
+        let start = lastCommand.flatMap { $0.playlistItemId == currentEntry ? place(of: $0) : nil }
+        open(info, at: start ?? Double(info.startPositionTicks ?? 0) / ticksPerSecond, comingBack: comingBack)
+        if let lastCommand, lastCommand.command == "Unpause", lastCommand.playlistItemId == currentEntry { pending = lastCommand }
+    }
+
+    /// A dropped socket can remove this device from the group. Ask for the latest
+    /// position first, so reconnecting a surviving session doesn't pause everyone.
+    func reconnect() {
+        guard isActive, let id = groupID else { return }
+        if isAway { return leave() }
+        startClock()
+        returning = true
+        joining = false
+        if !opening, !isWaiting, let manager, !manager.isBuffering, let body = stateBody(playing: !manager.isPaused) {
+            send("Ready", body)
+        } else {
+            joining = true
+            control("Join", ["groupId": id])
         }
-        // Whatever the server said meanwhile found nothing here to play. It can also be on to something else by now.
-        guard !Task.isCancelled, !isAway, let manager, manager.error == nil, let command = lastCommand, let entry = currentEntry, command.playlistItemId == entry else { return }
-        // A command received while away has no timer, and its turn may still be ahead.
-        if let when = command.when.flatMap(parseDate), when > Date().addingTimeInterval(offset) {
-            return schedule(command, on: manager)
-        }
-        let now = place(of: command)
-        if abs(manager.position - now) > 0.3 { manager.applySeek(now) }
-        if command.command == "Unpause" { manager.applyPlay() }
     }
 
     /// Where the group is now, going by the last thing the server said.
     private func place(of command: Command) -> Double {
         let start = Double(command.positionTicks ?? 0) / ticksPerSecond
         guard command.command == "Unpause", let when = command.when.flatMap(parseDate) else { return start }
-        return start + max(0, Date().addingTimeInterval(offset).timeIntervalSince(when))
+        return start + max(0, clock.now().timeIntervalSince(when))
     }
 
     private func reset() {
-        clearSeek()
         groupName = nil
         participants = []
-        playlist = []
+        groupID = nil
+        offers += 1
+        awaitsQueue = false
+        clearSeek()
+        joining = false
+        returning = false
+        queueTask?.cancel()
+        opening = false
+        cancelCommand()
+        manager?.groupRate(nil)
+        clock = GroupClock()
         isWaiting = false
         goesOnUntil = .distantPast
         isAway = false
-        waitingForReady = false
         lastQueue = nil
         lastCommand = nil
         lastQueueUpdate = .distantPast
+        entrySince = .distantPast
         clockTask?.cancel()
-        commandTask?.cancel()
         bufferTask?.cancel()
     }
 
@@ -151,17 +195,22 @@ final class SyncPlay {
 
     func handle(_ message: ServerSocket.Message) {
         if message.type == "SyncPlayCommand", let command = try? JSONDecoder.jellyfin.decode(Command.self, from: message.data) { return apply(command) }
-        guard message.type == "SyncPlayGroupUpdate", let kind = try? JSONDecoder.jellyfin.decode(Kind.self, from: message.data).type else { return }
+        guard message.type == "SyncPlayGroupUpdate", let update = try? JSONDecoder.jellyfin.decode(Kind.self, from: message.data), let kind = update.type else { return }
+        if let id = update.groupId, let groupID, id != groupID, ["PlayQueue", "StateUpdate", "UserJoined", "UserLeft", "GroupLeft"].contains(kind) { return }
         func payload<T: Decodable>(_ type: T.Type) -> T? { try? JSONDecoder.jellyfin.decode(Update<T>.self, from: message.data).data }
         switch kind {
         case "GroupJoined":
             guard let info = payload(GroupInfo.self) else { return }
+            let id = info.groupId ?? update.groupId
+            if isActive, groupID != id { reset() }
+            groupID = id
+            returning = false
             groupName = info.groupName ?? "Group"
             participants = info.participants ?? []
             startClock()
             watchBuffering()
             // Whoever starts a group brings along what they're already watching.
-            if let manager, manager.isVideo, participants.count <= 1 {
+            if let manager, manager.isVideo, lastQueue == nil, participants.count <= 1 {
                 let ids = manager.queue.map(\.item.id), index = manager.index, position = manager.position
                 Task { await setQueue(ids, at: index, position: position) }
             }
@@ -170,6 +219,8 @@ final class SyncPlay {
             if manager?.isPaused == false { goesOnUntil = .now + patience }
             if let name = payload(String.self), !participants.contains(name) { participants.append(name); manager?.message = "\(name) joined" }
         case "UserLeft": if let name = payload(String.self) { participants.removeAll { $0 == name }; manager?.message = "\(name) left" }
+        case "NotInGroup" where returning:
+            if !joining, let groupID { joining = true; control("Join", ["groupId": groupID]) }
         case "GroupLeft", "NotInGroup", "GroupDoesNotExist": reset()
         case "LibraryAccessDenied":
             manager?.message = "You don't have access to what this group is watching."
@@ -184,115 +235,184 @@ final class SyncPlay {
             default: goesOnUntil = .distantPast
             }
             isWaiting = state == "Waiting"
-        case "PlayQueue": if let info = payload(QueueInfo.self) { Task { await apply(info) } }
+        case "PlayQueue": if let info = payload(QueueInfo.self) { apply(info) }
         default: break
         }
     }
 
-    private func apply(_ info: QueueInfo) async {
-        guard let manager, let client, isActive else { return }
-        // Updates can arrive out of order.
+    private func apply(_ info: QueueInfo) {
+        guard let manager, isActive else { return }
         if let stamp = info.lastUpdate.flatMap(parseDate) {
             guard stamp >= lastQueueUpdate else { return }
             lastQueueUpdate = stamp
         }
-        let previous = currentEntry
-        lastQueue = info.playlist.isEmpty ? nil : info
-        playlist = info.playlist.map(\.playlistItemId)
-        guard info.playlist.indices.contains(info.playingItemIndex) else { return }
-        // Someone picked something new, so everyone's in again.
-        let comesBack = isAway
-        if comesBack {
-            guard info.reason == "NewPlaylist" else { return }
-            isAway = false
+        returning = false
+        let previous = lastQueue.flatMap { $0.playlist[safe: $0.playingItemIndex] }
+        guard info.playlist.indices.contains(info.playingItemIndex) else {
+            if isShared { manager.stop() }
+            lastQueue = nil
+            lastCommand = nil
+            return
         }
-        let start = Double(info.startPositionTicks ?? 0) / ticksPerSecond
-        let starts = ["NewPlaylist", "SetCurrentItem", "NextItem", "PreviousItem"].contains(info.reason ?? "NewPlaylist")
-        if starts { opened += 1 }
-        if comesBack { try? await client.syncPlay("SetIgnoreWait", ["ignoreWait": false]) }
-        if starts || previous != playlist[info.playingItemIndex] {
-            clearSeek()
-            waitingForReady = true
-            // The server waits for everyone to open this, but only says so once it's over.
-            goesOnUntil = .now + patience
-            await load(info, at: start)
-            await sendReady(at: start)
-        } else {
-            manager.updateQueue(await items(info), at: info.playingItemIndex)
+        // Publish the new entry before fetching its details. Its first command can arrive immediately.
+        lastQueue = info
+        manager.groupOrder(repeatMode: info.repeatMode, shuffle: info.shuffleMode)
+        let fresh = (info.reason ?? "NewPlaylist") == "NewPlaylist"
+        if fresh { queues += 1; awaitsQueue = false }
+        let changesItem = fresh || previous != info.playlist[info.playingItemIndex] || ["SetCurrentItem", "NextItem", "PreviousItem"].contains(info.reason ?? "")
+        if changesItem {
+            lastCommand = nil
+            entrySince = info.lastUpdate.flatMap(parseDate) ?? .distantPast
+        }
+        guard !isAway || fresh else { return }
+        let comingBack = isAway
+        isAway = false
+        if changesItem {
+            open(info, at: Double(info.startPositionTicks ?? 0) / ticksPerSecond, comingBack: comingBack)
+        } else if !opening {
+            queueTask?.cancel()
+            queueTask = Task {
+                let list = await items(info)
+                guard !Task.isCancelled else { return }
+                manager.updateQueue(list, at: info.playingItemIndex)
+            }
         }
     }
 
-    private func load(_ info: QueueInfo, at start: Double) async {
-        await manager?.replaceQueue(await items(info), at: info.playingItemIndex, position: start, paused: true)
+    private func open(_ info: QueueInfo, at start: Double, comingBack: Bool) {
+        queueTask?.cancel()
+        clearSeek()
+        cancelCommand()
+        opening = true
+        goesOnUntil = .now + patience
+        manager?.groupRate(1)
+        queueTask = Task {
+            if comingBack { try? await client?.syncPlay("SetIgnoreWait", ["ignoreWait": false]) }
+            let list = await items(info)
+            guard !Task.isCancelled, isShared else { return }
+            await manager?.replaceQueue(list, at: info.playingItemIndex, position: start, paused: true)
+            guard !Task.isCancelled, isShared else { return }
+            opening = false
+            // Replaying the command after a failed retry mustn't start another retry.
+            if manager?.error != nil { pending = nil; return }
+            if pending == nil { ready = (start, GroupClock.uptime) }
+            check()
+        }
     }
 
     private func items(_ info: QueueInfo) async -> [Item] {
         guard let manager, let client else { return [] }
-        let ids = info.playlist.map(\.itemId)
+        let ids = info.playlist.map { UUID(uuidString: $0.itemId) == nil ? $0.itemId : $0.itemId.replacingOccurrences(of: "-", with: "") }
         var known = Dictionary(manager.queue.map { ($0.item.id, $0.item) }) { first, _ in first }
         let missing = Array(Set(ids.filter { known[$0] == nil }))
         for start in stride(from: 0, to: missing.count, by: 80) {
+            if Task.isCancelled { return [] }
             let chunk = missing[start ..< min(start + 80, missing.count)].joined(separator: ",")
             for item in (try? await client.items(["ids": chunk]))?.items ?? [] { known[item.id] = item }
         }
         return ids.map { known[$0] ?? Item(id: $0) }
     }
 
-    private func apply(_ command: Command) {
-        guard isActive, command != lastCommand, let manager else { return }
-        lastCommand = command
-        guard !isAway else { return }
-        if let id = command.playlistItemId, command.command != "Stop", id != currentEntry { return }
-        schedule(command, on: manager)
+    private func cancelCommand() {
+        turn += 1
+        drift = GroupClock.Drift()
+        commandTask?.cancel()
+        commandTask = nil
+        pending = nil
+        playing = nil
+        ready = nil
+        isStarting = false
+        stalled = nil
+        buffering = nil
+        if isShared { manager?.groupRate(1) }
     }
 
-    private func schedule(_ command: Command, on manager: PlaybackManager) {
-        let when = command.when.flatMap(parseDate) ?? Date()
-        let delay = when.timeIntervalSince(Date().addingTimeInterval(offset))
-        let target = Double(command.positionTicks ?? 0) / ticksPerSecond
+    private func apply(_ received: Command) {
+        var command = received
+        guard isActive, ["Unpause", "Pause", "Seek", "Stop"].contains(command.command) else { return }
+        if let id = command.groupId, groupID != id { return }
+        let emitted = command.emittedAt.flatMap(parseDate)
+        if let emitted, emitted < entrySince { return }
+        if command.command != "Stop" {
+            guard let currentEntry, command.playlistItemId == nil || command.playlistItemId == currentEntry else { return }
+            // Remember which video an untagged command was for, even while away.
+            command.playlistItemId = currentEntry
+        }
+        guard command != lastCommand else { return }
+        if let emitted {
+            if let previous = lastCommand?.emittedAt.flatMap(parseDate), emitted < previous { return }
+            clock.observe(emitted)
+        }
+        returning = false
+        lastCommand = command
+        guard isShared else { return }
+        cancelCommand()
+        // Without a deadline, an old "play" can refer to the item that is being replaced.
+        if opening, command.command == "Unpause", command.when == nil { manager?.groupWillPlay(); return }
+        pending = command
+        schedule()
+    }
+
+    private func schedule() {
+        guard let command = pending, let manager, isShared else { return }
         commandTask?.cancel()
-        commandTask = Task {
-            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
-            guard !Task.isCancelled, command.command == "Stop" || command.playlistItemId == nil || command.playlistItemId == currentEntry else { return }
-            waitingForReady = false
-            switch command.command {
-            case "Unpause":
-                // Arriving late means the others are already ahead.
-                let expected = target + max(0, -delay)
-                if abs(manager.position - expected) > 0.4 { manager.applySeek(expected) }
-                manager.applyPlay()
-            case "Pause":
-                manager.applyPause()
-                if abs(manager.position - target) > 0.1 { manager.applySeek(target) }
-            case "Seek":
-                manager.applyPause()
-                // An answer to an earlier press can arrive after the next one has been sent.
+        commandTask = nil
+        if command.command != "Stop", opening || manager.isPreparing { return }
+        let when = command.when.flatMap(parseDate)
+        if let when, when.timeIntervalSince(clock.now()) > 0.001 {
+            let delay = min(1, when.timeIntervalSince(clock.now()))
+            isStarting = command.command == "Unpause"
+            commandTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                self?.schedule()
+            }
+            return
+        }
+        pending = nil
+        isStarting = false
+        let target = place(of: command), distance = abs(manager.position - target)
+        switch command.command {
+        case "Unpause":
+            if let when { playing = (when, Double(command.positionTicks ?? 0) / ticksPerSecond) }
+            if !manager.isLive, distance > 0.12 { jump(to: target) }
+            manager.applyPlay()
+        case "Pause", "Seek":
+            manager.applyPause()
+            let seek = command.command == "Seek"
+            if seek {
                 let arrived = pendingSeek.map { abs($0 - target) < 0.01 } == true
                 let step = arrived ? requested?.step : nil
                 if arrived { requested = nil }
-                manager.applySeek(target, step: step)
+                if !manager.isLive { manager.applySeek(target, step: step) }
                 if pendingSeek != nil { manager.prepareGroupSeek() }
-                waitingForReady = true
-                await sendReady(at: target)
-            case "Stop": manager.stop()
-            default: break
-            }
+            } else if !manager.isLive, distance > 0.025 { manager.applySeek(target) }
+            if seek { ready = (target, GroupClock.uptime); check() }
+        case "Stop": manager.stop()
+        default: break
         }
     }
 
     // MARK: Requests
 
-    /// Whether the group plays it. The server doesn't say when it doesn't, as when somebody in the group isn't allowed to see it.
     @discardableResult
     func setQueue(_ ids: [String], at index: Int, position: Double) async -> Bool {
         struct Body: Encodable { let playingQueue: [String]; let playingItemPosition: Int; let startPositionTicks: Int64 }
-        let before = opened
-        do { try await client?.syncPlay("SetNewQueue", Body(playingQueue: ids, playingItemPosition: index, startPositionTicks: Int64(position * ticksPerSecond))) } catch { return opened != before }
-        for _ in 0 ..< 50 {
-            guard opened == before, isActive, !Task.isCancelled else { break }
-            try? await Task.sleep(for: .milliseconds(100))
-        }
-        return opened != before
+        guard isActive, ids.indices.contains(index) else { return false }
+        offers += 1
+        let mine = offers, before = queues, start = max(0, index - 50)
+        awaitsQueue = true
+        defer { if mine == offers { awaitsQueue = false } }
+        let list = Array(ids[start ..< min(index + 251, ids.count)])
+        // Jellyfin checks every member's access to each title. A rejected list
+        // can still get a successful HTTP response, but never comes back over the socket.
+        do {
+            try await client?.syncPlay("SetNewQueue", Body(playingQueue: list, playingItemPosition: index - start, startPositionTicks: Int64(position * ticksPerSecond)))
+            for _ in 0 ..< 50 {
+                guard isActive, queues == before, mine == offers else { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        } catch { }
+        return queues != before || mine != offers && isActive
     }
 
     private func send(_ action: String, _ body: (any Encodable & Sendable)? = nil) {
@@ -300,8 +420,17 @@ final class SyncPlay {
         Task { try? await client?.syncPlay(action, body) }
     }
 
-    func requestPlay() { send("Unpause") }
-    func requestPause() { send("Pause") }
+    func requestPlay() {
+        isStarting = true
+        control("Unpause")
+    }
+
+    func requestPause() {
+        cancelCommand()
+        manager?.applyPause()
+        control("Pause")
+    }
+
     /// Send the latest place after the previous request finishes. Two requests in flight can reach the group in reverse order.
     func requestSeek(_ time: Double, step: Double? = nil) {
         guard let client, isActive, !isAway else { return }
@@ -309,9 +438,16 @@ final class SyncPlay {
         manager?.prepareGroupSeek()
         guard seekTask == nil else { return }
         seekTask = Task {
-            while !Task.isCancelled, let next = pendingSeek {
-                try? await client.syncPlay("Seek", ["positionTicks": Int64(next * ticksPerSecond)])
-                if next == pendingSeek { break }
+            while !Task.isCancelled, let target = requested?.place {
+                do { try await client.syncPlay("Seek", ["positionTicks": Int64(target * ticksPerSecond)]) }
+                catch {
+                    if !Task.isCancelled, target == requested?.place {
+                        manager?.message = "Lost contact with the group."
+                        leave()
+                        return
+                    }
+                }
+                if target == requested?.place { break }
             }
             if !Task.isCancelled { seekTask = nil }
         }
@@ -322,6 +458,52 @@ final class SyncPlay {
         seekTask = nil
         requested = nil
     }
+    private func control(_ action: String, _ body: (any Encodable & Sendable)? = nil) {
+        let mine = turn, client = client
+        Task {
+            do { try await client?.syncPlay(action, body) }
+            catch {
+                guard mine == turn else { return }
+                manager?.message = "Lost contact with the group."
+                leave()
+            }
+        }
+    }
+
+    func requestItem(at index: Int) {
+        if let id = lastQueue?.playlist[safe: index]?.playlistItemId { send("SetPlaylistItem", ["playlistItemId": id]) }
+    }
+
+    func requestMore(_ items: [Item], next: Bool) {
+        struct Body: Encodable { var itemIds: [String]; var mode: String }
+        send("Queue", Body(itemIds: items.map(\.id), mode: next ? "QueueNext" : "Queue"))
+    }
+
+    func requestRemoval(_ indices: [Int]) {
+        struct Body: Encodable { var playlistItemIds: [String]; let clearPlaylist = false; let clearPlayingItem = false }
+        let ids = indices.compactMap { lastQueue?.playlist[safe: $0]?.playlistItemId }
+        if !ids.isEmpty { send("RemoveFromPlaylist", Body(playlistItemIds: ids)) }
+    }
+
+    func requestMove(from offsets: IndexSet, to destination: Int) {
+        struct Body: Encodable { var playlistItemId: String; var newIndex: Int }
+        guard let list = lastQueue?.playlist else { return }
+        let to = destination - offsets.filter { $0 < destination }.count
+        let moves = offsets.enumerated().compactMap { index, offset in
+            list[safe: offset].map { Body(playlistItemId: $0.playlistItemId, newIndex: to + index) }
+        }
+        let client = client, id = groupID
+        Task {
+            for move in moves {
+                guard id == groupID, isShared else { return }
+                try? await client?.syncPlay("MovePlaylistItem", move)
+            }
+        }
+    }
+
+    func requestRepeat(_ mode: RepeatMode) { send("SetRepeatMode", ["mode": mode.rawValue]) }
+    func requestShuffle(_ on: Bool) { send("SetShuffleMode", ["mode": on ? "Shuffle" : "Sorted"]) }
+
     func requestNext(automatic: Bool = false) {
         // After the last one the server has nothing more to say.
         if automatic { goesOnUntil = manager?.nextEntry == nil ? .distantPast : .now + patience }
@@ -333,63 +515,107 @@ final class SyncPlay {
 
     private func stateBody(playing: Bool) -> StateBody? {
         guard let manager, let id = currentEntry else { return nil }
-        return StateBody(when: isoString(Date().addingTimeInterval(offset)), positionTicks: Int64(manager.position * ticksPerSecond), isPlaying: playing, playlistItemId: id)
+        return StateBody(when: isoString(clock.now()), positionTicks: Int64(manager.syncPosition * ticksPerSecond), isPlaying: playing, playlistItemId: id)
     }
 
-    /// Tells the group this device has the video loaded. The server starts everyone once all are ready.
-    ///
-    /// It has to wait until the video is really at `target`: the server answers a "ready" from anywhere else
-    /// with another seek, and the two would go back and forth many times a second.
-    private func sendReady(at target: Double) async {
-        for attempt in 0 ..< 300 {
-            guard isActive, let manager, !Task.isCancelled else { return }
-            let arrived = abs(manager.position - target) < 0.3 || attempt > 100
-            if !manager.isPreparing, !manager.isBuffering, arrived { break }
-            try? await Task.sleep(for: .milliseconds(100))
+    /// Called on player events as well as a timer. Ready must describe the new frame,
+    /// or Jellyfin will respond with another seek to exactly the same place.
+    func check() {
+        guard isShared, !opening, let manager else { return }
+        if pending != nil {
+            if commandTask == nil { schedule() }
+            return
         }
-        guard !Task.isCancelled else { return }
-        waitingForReady = false
-        if let body = stateBody(playing: false) { try? await client?.syncPlay("Ready", body) }
+        let now = GroupClock.uptime
+        if let ready {
+            if manager.error != nil { self.ready = nil; return }
+            if now - ready.since >= 30 {
+                stepAway()
+                manager.message = "Couldn't reach the group's position."
+                return
+            }
+            guard !manager.isPreparing, !manager.isBuffering, manager.isLive || abs(manager.position - ready.target) < 0.3 else { return }
+            self.ready = nil
+            report(playing: false)
+            return
+        }
+        guard let playing else { return }
+        if manager.isPreparing || manager.isBuffering {
+            // Changing speed can briefly put mpv into seeking. Immediately
+            // undoing the change here makes it seek again on every correction.
+            let start = stalled ?? now
+            stalled = start
+            if buffering == nil, now - start >= 0.5, let body = stateBody(playing: !manager.isPaused) {
+                let client = client
+                buffering = Task { try? await client?.syncPlay("Buffering", body) }
+                drift = GroupClock.Drift()
+                manager.groupRate(1)
+            }
+            return
+        }
+        stalled = nil
+        if let buffering {
+            let mine = turn
+            self.buffering = nil
+            self.playing = nil
+            Task {
+                await buffering.value
+                if turn == mine { report(playing: !manager.isPaused) }
+            }
+            return
+        }
+        guard !manager.isPaused, !manager.isLive else { return }
+        let target = playing.position + clock.now().timeIntervalSince(playing.when)
+        guard target >= 0, manager.duration <= 0 || target < manager.duration else { return }
+        let canAdjustRate = !Platform.isMac || manager.airPlay.isActive
+        guard let correction = drift.sample(error: target - manager.syncPosition, rate: manager.effectiveSpeed,
+                                            sinceJump: now - jumped, at: now, canAdjustRate: canAdjustRate) else { return }
+        switch correction {
+        case let .rate(value): manager.groupRate(value)
+        case .seek: jump(to: target)
+        }
+    }
+
+    private func jump(to target: Double) {
+        jumped = GroupClock.uptime
+        manager?.groupRate(1)
+        manager?.applySeek(target)
+    }
+
+    private func report(playing: Bool) {
+        guard let body = stateBody(playing: playing) else { return }
+        // If this device was the last to recover, Jellyfin can resume everyone
+        // else without sending it another command. Its old timeline is obsolete.
+        if playing, let date = parseDate(body.when) { self.playing = (date, Double(body.positionTicks) / ticksPerSecond) }
+        control("Ready", body)
     }
 
     private func watchBuffering() {
         bufferTask?.cancel()
-        bufferTask = Task {
-            var reported = false, since: Date?
+        bufferTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(250))
-                guard let manager, manager.isVideo, !waitingForReady, !isAway else { since = nil; continue }
-                if manager.isBuffering {
-                    let start = since ?? Date()
-                    since = start
-                    if !reported, Date().timeIntervalSince(start) > 1.5, let body = stateBody(playing: true) { reported = true; send("Buffering", body) }
-                } else {
-                    since = nil
-                    if reported, let body = stateBody(playing: true) { reported = false; send("Ready", body) }
-                }
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self else { return }
+                check()
             }
         }
     }
 
-    /// Measures how far this device's clock is from the server's.
     private func startClock() {
         clockTask?.cancel()
-        clockTask = Task {
-            var samples: [(delay: Double, offset: Double)] = []
+        clockTask = Task { [weak self] in
             var count = 0
             while !Task.isCancelled {
-                let sent = Date()
-                if let clock: Clock = try? await client?.get("/GetUtcTime"), let received = parseDate(clock.requestReceptionTime), let replied = parseDate(clock.responseTransmissionTime) {
-                    let back = Date()
-                    let roundTrip = back.timeIntervalSince(sent) - replied.timeIntervalSince(received)
-                    samples.append((roundTrip, (received.timeIntervalSince(sent) + replied.timeIntervalSince(back)) / 2))
-                    samples = samples.suffix(8)
-                    let best = samples.min { $0.delay < $1.delay }!
-                    offset = best.offset
-                    send("Ping", ["ping": Int(best.delay * 500)])
+                guard let client = self?.client else { return }
+                let sent = GroupClock.uptime
+                if let answer: Clock = try? await client.get("/GetUtcTime"), !Task.isCancelled, self?.client === client,
+                   let received = parseDate(answer.requestReceptionTime), let replied = parseDate(answer.responseTransmissionTime),
+                   let ping = self?.clock.measure(sent: sent, back: GroupClock.uptime, received: received, replied: replied) {
+                    self?.send("Ping", ["ping": ping])
+                    self?.schedule()
                 }
                 count += 1
-                try? await Task.sleep(for: .seconds(count < 4 ? 1 : 30))
+                do { try await Task.sleep(for: .milliseconds(count < 4 ? 150 : 15000)) } catch { return }
             }
         }
     }

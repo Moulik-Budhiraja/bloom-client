@@ -136,6 +136,7 @@ final class JellyfinClient: Sendable {
 
     func request(_ method: String, _ path: String, _ query: Query = [:], body: Data? = nil) -> URLRequest {
         var request = URLRequest(url: url(path, query))
+        if path == "/GetUtcTime" { request.cachePolicy = .reloadIgnoringLocalCacheData }
         request.httpMethod = method
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
         request.setValue(authorization, forHTTPHeaderField: "X-Emby-Authorization")

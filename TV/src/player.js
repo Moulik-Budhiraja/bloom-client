@@ -73,6 +73,7 @@ const makeEngine = (on) => { leave(); return isTV() ? new PlaneEngine(on) : new 
 export function play(item, options = {}) {
   if (!item || !app.client) return
   if (isStarting()) { window.onload = () => play(item, options); return }
+  if (!options.group && app.sync && app.sync.isActive) return app.sync.offer(item, options.from == null ? startOf(item) : options.from, options.queue)
   const last = app.player
   if (last) last.leave(true)
   app.player = new Player(item, options, !!last)
@@ -84,6 +85,8 @@ const SKIPS = { Intro: 'Skip intro', Recap: 'Skip recap', Commercial: 'Skip ad',
 export class Player {
   constructor(item, options, isNext) {
     Object.assign(this, { isNext, item, full: item, queue: options.queue || [], segments: [], passed: [], before: null, after: null, focus: null, delay: 0, isLive: item.Type === 'TvChannel' })
+    this.group = options.group
+    this.isPaused = !!this.group
     this.build()
     this.start(options)
     this.timer = setInterval(() => this.tick(), 200)
@@ -105,8 +108,10 @@ export class Player {
     this.ends = h('div', 'ends')
     this.peek = h('div', 'peek')
     this.what = h('div', 'what')
+    this.what.addEventListener('click', () => { if (this.isShown) this.leave() })
+    this.together = h('div', 'together')
     this.options = new Buttons([])
-    this.hud = h('div', 'hud', h('div', 'shade'), this.what, this.ends, this.state, this.bar, this.rest, this.peek, this.options.el)
+    this.hud = h('div', 'hud', h('div', 'shade'), this.what, this.ends, this.together, this.state, this.bar, this.rest, this.peek, this.options.el)
     this.prompt = h('div', 'prompt')
     this.wait = h('div', 'wait')
     this.el = h('div', '', this.cover, this.pgs, this.subs, h('div', 'low'), this.hud, this.prompt, this.wait)
@@ -119,6 +124,7 @@ export class Player {
     if (this.isNext || !this.el.animate) document.documentElement.classList.add('plays')
     else this.entered.then(() => { if (!this.isGone) document.documentElement.classList.add('plays') })
     this.drawName()
+    this.drawGroup()
     this.drawState()
     this.drawTime()
   }
@@ -128,6 +134,7 @@ export class Player {
   /** Opens the title, or opens it again with other tracks or at another quality. */
   async start(options) {
     const round = this.round = {}, isMine = () => this.round === round && !this.isGone
+    this.wants = this.group ? !!this.group.playing && !this.isPaused : true
     this.isOpening = true
     this.isMoving = true
     this.setWaiting(true)
@@ -143,23 +150,23 @@ export class Player {
       this.session = session
       if (!this.isLearned) { this.isLearned = true; this.full = session.full; this.drawName(); this.drawBar(); this.learn() }
       const on = {
-        ready: () => { if (isMine()) this.tune() },
+        ready: () => { if (isMine()) this.prepared(round) },
         playing: () => { if (isMine()) this.began() },
         waiting: (is) => { if (isMine()) this.setWaiting(is) },
         ended: () => { if (isMine()) this.ended() },
         failed: () => { if (isMine()) this.failed() },
       }
-      this.wants = true
       if (engine) {
         this.engine = engine
         engine.on = on
+        if (engine.state === 'ready') this.prepared(round)
+        if (!isMine()) return
         if (Math.abs(engine.last - this.time) > 2) engine.seek(this.time)
-        if (engine.state === 'ready') this.tune()
       } else {
         this.engine = makeEngine(on)
         this.engine.open(session.url, { start: this.time, is4K: session.is4K })
       }
-      if (this.isMine(round)) this.engine.play()
+      if (this.isMine(round) && this.wants) this.engine.play()
       this.subtitles.delay = this.delay
       if (!session.isBurnedIn) this.useSubtitle(session.subtitle, words)
       this.drawOptions()
@@ -170,6 +177,29 @@ export class Player {
     }
   }
   isMine(round) { return this.round === round && !this.isGone }
+
+  prepared(round) {
+    this.tune()
+    if (!this.isMine(round) || !this.group) return
+    this.isOpening = false
+    this.setWaiting(false)
+    if (!this.wants) { this.isPaused = true; this.show('time') }
+    this.group.check()
+  }
+  prepareGroup(start) {
+    this.applyPlay(false)
+    if (!this.isLive && Math.abs(this.now - start) > 0.01) this.applySeek(start)
+  }
+  detachGroup() {
+    this.group = null
+    this.drawGroup()
+    this.drawOptions()
+    this.drawState()
+  }
+  drawGroup() {
+    const group = this.group
+    this.together.textContent = group ? group.error || (group.isWaiting ? 'Waiting for everyone' : group.groupName + ' · ' + group.participants.length) : ''
+  }
 
   /** The right sound, once the file is open. A file the TV can't switch in is sent by the server with that sound only. */
   tune() {
@@ -253,11 +283,21 @@ export class Player {
     if (!this.isOpening && this.aim == null) this.ask(now)
   }
   tell() { if (!this.isReported) return; this.reportedAt = Date.now(); report(this.session, 'progress', { time: this.now, isPaused: !!this.isPaused }) }
-  setWaiting(is) { this.waitsSince = is ? this.waitsSince || Date.now() : 0; if (!is) this.wait.classList.remove('on') }
+  setWaiting(is) {
+    this.waitsSince = is ? this.waitsSince || Date.now() : 0
+    if (!is) this.wait.classList.remove('on')
+    if (this.group) this.group.check()
+  }
 
   seek(to) {
     if (this.isLive || !this.engine) return
-    this.engine.seek(Math.max(0, Math.min(to, Math.max(0, this.length - 1))))
+    const target = Math.max(0, Math.min(to, Math.max(0, this.length - 1)))
+    if (this.group) return this.group.seek(target)
+    this.applySeek(target)
+  }
+  applySeek(to) {
+    if (!this.engine || this.isLive) return
+    this.engine.seek(to)
     this.passed = this.passed.filter((x) => x.end > to)
     this.drawTime()
     clearTimeout(this.tellTimer)
@@ -283,8 +323,15 @@ export class Player {
     this.peekTimer = setTimeout(() => this.peek.classList.remove('on'), 900)
   }
 
-  toggle(wanted = !!this.isPaused) {
-    if (!this.engine || this.isOpening || wanted === !this.isPaused) return
+  get offersPlay() { return this.isPaused && !(this.group && this.group.starting) }
+  toggle(wanted = !!this.offersPlay) {
+    if (!this.engine || this.isOpening || wanted === !this.offersPlay) return
+    if (this.group) return this.group.request(wanted)
+    this.applyPlay(wanted)
+  }
+  applyPlay(wanted) {
+    this.wants = wanted
+    if (!this.engine || wanted === !this.isPaused) return
     this.isPaused = !wanted
     if (wanted) this.engine.play(); else this.engine.pause()
     keepAwake(wanted)
@@ -300,7 +347,7 @@ export class Player {
     const credits = this.segments.filter((x) => x.type === 'Outro').pop()
     const isNearEnd = left > 0 && (credits ? now >= credits.start : left <= (this.length > 2400 ? 40 : 30))
     let kind = null
-    if (this.after && !this.isLive && prefs.next && this.length > 300 && isNearEnd) kind = 'next'
+    if (!this.group && this.after && !this.isLive && prefs.next && this.length > 300 && isNearEnd) kind = 'next'
     else if (segment && prefs.intros === 'ask') kind = segment
     if (kind && this.passed.includes(kind)) kind = null
     if (kind !== this.asked) this.showPrompt(kind, segment)
@@ -332,9 +379,9 @@ export class Player {
     if (!this.isShown) this.setFocus('prompt')
   }
 
-  next() { const { after, queue } = this; if (after) play(after, { queue: queue.slice(1), from: queue.length ? 0 : undefined }); else this.leave() }
-  previous() { if (this.now > 8 && !this.isLive) this.seek(0); else if (this.before) play(this.before) }
-  ended() { this.time = this.length; if (this.after && (prefs.next || this.queue.length) && !this.isLive) this.next(); else this.leave() }
+  next() { if (this.group) return this.group.move(true); const { after, queue } = this; if (after) play(after, { queue: queue.slice(1), from: queue.length ? 0 : undefined }); else this.leave() }
+  previous() { if (this.group) return this.group.move(false); if (this.now > 8 && !this.isLive) this.seek(0); else if (this.before) play(this.before) }
+  ended() { this.time = this.length; if (this.group) return this.next(); if (this.after && (prefs.next || this.queue.length) && !this.isLive) this.next(); else this.leave() }
 
   // What the remote does
 
@@ -348,7 +395,7 @@ export class Player {
       case 'stop': return this.leave()
       case 'forward': return this.scrub(1, times + 6)
       case 'rewind': return this.scrub(-1, times + 6)
-      case 'next': return this.after ? this.next() : undefined
+      case 'next': return this.group || this.after ? this.next() : undefined
       case 'previous': return this.previous()
       case 'channelup': return this.isLive && this.after ? play(this.after) : undefined
       case 'channeldown': return this.isLive && this.before ? play(this.before) : undefined
@@ -407,6 +454,7 @@ export class Player {
   /** Stops, and goes back to the page behind. */
   leave(isReplaced) {
     if (this.isGone) return
+    if (this.group && !isReplaced) this.group.stepAway()
     const { item } = this, length = this.length
     const told = this.close()
     this.isGone = true
@@ -473,7 +521,12 @@ export class Player {
       if (session && session.audios.length > 1) list.push(this.choiceButton('Audio'))
       if (this.chapters.length > 1) list.push(this.choiceButton('Chapters'))
       if (session && !this.isLive) list.push(this.choiceButton('Quality'))
-      if (this.isLive) { if (this.before) list.push(button('Previous channel', () => play(this.before))); if (this.after) list.push(button('Next channel', () => play(this.after))) } else if (this.after) list.push(button(this.after.Type === 'Episode' ? 'Next episode' : 'Next part', () => this.next()))
+      if (this.group) {
+        const info = this.group.info
+        if (info && info.PlayingItemIndex > 0) list.push(button('Previous', () => this.previous()))
+        if (info && info.PlayingItemIndex + 1 < info.Playlist.length) list.push(button('Next', () => this.next()))
+        list.push(button('Leave group', () => this.group.leave()))
+      } else if (this.isLive) { if (this.before) list.push(button('Previous channel', () => play(this.before))); if (this.after) list.push(button('Next channel', () => play(this.after))) } else if (this.after) list.push(button(this.after.Type === 'Episode' ? 'Next episode' : 'Next part', () => this.next()))
     } else if (name === 'Subtitles') {
       list = [button('Off', () => this.pickSubtitle(null), () => !session.subtitle), ...session.subtitles.map((x) => button(text.track(x), () => this.pickSubtitle(x), () => session.subtitle === x || (!!session.subtitle && session.subtitle.Index === x.Index)))]
       if (session.subtitle && isText(session.subtitle)) list.push(more('Size'))
@@ -513,7 +566,7 @@ export class Player {
     const under = isEpisode ? [text.code(x), x.Name].filter(Boolean).join(' · ') : this.isLive ? (x.CurrentProgram && x.CurrentProgram.Name) || '' : text.year(x)
     put(this.what, h('b', '', isEpisode ? x.SeriesName : x.Name), under ? h('span', '', under) : null)
   }
-  drawState() { put(this.state, icon(this.isPaused ? 'play' : 'pause').firstChild) }
+  drawState() { put(this.state, icon(this.offersPlay ? 'play' : 'pause').firstChild) }
   drawBar() {
     const { length } = this
     Array.from(this.bar.querySelectorAll('u')).forEach((x) => x.remove())

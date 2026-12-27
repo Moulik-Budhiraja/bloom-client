@@ -25,28 +25,38 @@ export function abilities() {
   }
 }
 
+function wait(engine, waiting) {
+  if (engine.waiting === waiting) return
+  engine.waiting = waiting
+  engine.on.waiting(waiting)
+}
+
 /**
- * Both have: open(url, { start, is4K, headers }), play(), pause(), seek(seconds), close(), time, length, pickAudio(place, streams),
+ * Both have: open(url, { start, is4K, headers }), play(), pause(), seek(seconds), isSeeking, adjustRate(rate), close(), time, length, pickAudio(place, streams),
  * and call `on.ready`, `on.playing`, `on.waiting(isWaiting)`, `on.ended`, `on.failed(words)`.
  */
 export class PlaneEngine {
   constructor(on) { this.on = on; this.state = 'closed'; this.last = 0 }
   open(url, { start = 0, is4K = false }) {
     const player = avplay()
-    attempt(() => player.stop()); attempt(() => player.close())
+    this.close()
     const mine = this.turn = {}, isMine = () => this.turn === mine
     this.state = 'opening'
+    this.waiting = true
     this.start = start
     this.last = start
+    this.duration = 0
+    this.buffering = false
+    this.reason = null
     this.track = null
     try {
       player.open(url)
       player.setListener({
-        onbufferingstart: () => { if (isMine()) this.on.waiting(true) },
+        onbufferingstart: () => { if (isMine()) { this.buffering = true; wait(this, true) } },
         onbufferingprogress: () => {},
-        onbufferingcomplete: () => { if (isMine()) this.on.waiting(false) },
+        onbufferingcomplete: () => { if (isMine()) { this.buffering = false; if (!this.isSeeking && this.state !== 'opening') wait(this, false) } },
         oncurrentplaytime: (ms) => { if (isMine() && !this.isSeeking) { this.last = ms / 1000; this.useTrack() } },
-        onstreamcompleted: () => { if (isMine()) { attempt(() => player.stop()); this.state = 'ended'; this.on.ended() } },
+        onstreamcompleted: () => { if (isMine()) { this.turn = this.moving = null; attempt(() => player.stop()); this.state = 'ended'; this.on.ended() } },
         onevent: () => {},
         onerror: (type) => { if (isMine()) this.fail(type) },
         onerrormsg: (type, words) => { if (isMine()) this.reason = words },
@@ -60,36 +70,57 @@ export class PlaneEngine {
       attempt(() => player.setBufferingParam('PLAYER_BUFFER_FOR_PLAY', 'PLAYER_BUFFER_SIZE_IN_SECOND', 2))
       attempt(() => player.setBufferingParam('PLAYER_BUFFER_FOR_RESUME', 'PLAYER_BUFFER_SIZE_IN_SECOND', 4))
       player.prepareAsync(() => {
-        if (!isMine()) return
-        const go = () => { if (!isMine()) return; this.isSeeking = false; this.state = 'ready'; this.on.ready(); if (this.wantsPlay) this.play() }
-        if (start > 0) { this.isSeeking = true; try { player.seekTo(Math.round(start * 1000), go, go) } catch (e) { go() } } else go()
+        if (!isMine() || this.state !== 'opening' || this.moving) return
+        if (this.start > 0) this.move(this.start); else this.prepared()
       }, (error) => { if (isMine()) this.fail(error && (error.name || error.message)) })
     } catch (e) { setTimeout(() => { if (isMine()) this.fail(e.name || e.message) }, 0) }
   }
-  fail(type) { this.state = 'failed'; this.on.failed(this.reason || String(type || '')) }
+  prepared() {
+    const mine = this.turn
+    this.state = 'ready'
+    this.on.ready()
+    if (this.turn === mine && !this.isSeeking && !this.buffering) wait(this, false)
+    if (this.turn === mine && this.wantsPlay) this.play()
+  }
+  fail(type) { this.turn = this.moving = null; this.state = 'failed'; this.on.failed(this.reason || String(type || '')) }
   play() {
     this.wantsPlay = true
-    if (!['ready', 'paused', 'playing'].includes(this.state)) return
+    if (this.isSeeking || !['ready', 'paused'].includes(this.state)) return
     try { avplay().play(); this.state = 'playing'; this.on.playing() } catch (e) { this.fail(e.name) }
   }
-  pause() { this.wantsPlay = false; if (this.state === 'playing') { attempt(() => avplay().pause()); this.state = 'paused' } }
+  pause() { this.wantsPlay = false; if (!this.isSeeking && this.state === 'playing') { attempt(() => avplay().pause()); this.state = 'paused' } }
+  get isSeeking() { return !!this.moving || (this.state === 'opening' && this.start > 0) }
   seek(to) {
     this.last = to
+    if (this.moving) { this.nextSeek = to; return }
+    if (this.state === 'opening') { this.start = to; return }
     if (!['ready', 'paused', 'playing'].includes(this.state)) return
-    // Only the last of several quick seeks matters, and the player takes one at a time.
-    if (this.isSeeking) { this.nextSeek = to; return }
-    this.isSeeking = true
-    const mine = this.turn, done = () => {
-      if (this.turn !== mine) return
-      this.isSeeking = false
-      this.on.waiting(false)
-      if (this.nextSeek != null) { const next = this.nextSeek; this.nextSeek = null; this.seek(next) }
+    this.move(to)
+  }
+  /** AVPlay takes one seek at a time. Wait for the last one before telling the group or starting playback. */
+  move(to) {
+    const mine = this.turn, moving = this.moving = {}
+    const done = () => {
+      if (this.moving !== moving) return
+      this.moving = null
+      if (this.nextSeek != null) {
+        const next = this.nextSeek
+        this.nextSeek = null
+        if (next !== to) return this.move(next)
+      }
+      if (this.state === 'opening') return this.prepared()
+      if (this.wantsPlay) this.play()
+      else this.pause()
+      if (this.turn === mine && !this.isSeeking && !this.buffering) wait(this, false)
     }
-    this.on.waiting(true)
+    wait(this, true)
+    if (this.turn !== mine) return
     try { avplay().seekTo(Math.round(to * 1000), done, done) } catch (e) { done() }
   }
-  get time() { if (!this.isSeeking && ['playing', 'paused'].includes(this.state)) this.last = attempt(() => avplay().getCurrentTime() / 1000, this.last); return this.last }
-  get length() { return attempt(() => avplay().getDuration() / 1000, 0) }
+  get time() { if (!this.isSeeking && ['ready', 'playing', 'paused'].includes(this.state)) this.last = attempt(() => avplay().getCurrentTime() / 1000, this.last); return this.last }
+  get length() { if (!this.isSeeking) this.duration = attempt(() => avplay().getDuration() / 1000, 0); return this.duration }
+  // AVPlay's trick-play speeds cannot make a fractional correction.
+  adjustRate() { return false }
   /** Goes to one of the file's audio tracks. The TV leaves out those it can't read, so they're matched by language when the numbers differ. */
   pickAudio(place, streams) {
     const tracks = attempt(() => avplay().getTotalTrackInfo(), []).filter((x) => x.type === 'AUDIO')
@@ -119,7 +150,7 @@ export class PlaneEngine {
     try { avplay().setSelectTrack('AUDIO', track) } catch (e) { this.fail(e.name) }
     remove('changingSound')
   }
-  close() { this.turn = null; this.wantsPlay = false; this.isSeeking = false; this.nextSeek = null; this.state = 'closed'; attempt(() => avplay().stop()); attempt(() => avplay().close()) }
+  close() { this.turn = this.moving = this.nextSeek = null; this.wantsPlay = false; this.state = 'closed'; attempt(() => avplay().stop()); attempt(() => avplay().close()) }
   /** The TV is going to another app, and back. */
   sleep() { if (this.state !== 'closed') attempt(() => avplay().suspend()) }
   wake() { if (this.state !== 'closed') attempt(() => avplay().restore()) }
@@ -133,24 +164,54 @@ export class ElementEngine {
     video.id = 'video'
     video.muted = !!window.TEST_MUTED
     video.preload = 'auto'
-    this.last = start
+    this.start = this.last = start
     this.state = 'opening'
-    const mine = (work) => () => { if (this.video === video) work() }
-    video.onloadedmetadata = mine(() => { if (start > 0) video.currentTime = start })
-    video.oncanplay = mine(() => { if (this.state === 'opening') { this.state = 'ready'; this.on.ready(); if (this.wantsPlay) this.play() } })
-    video.onplaying = mine(() => { this.state = 'playing'; this.on.waiting(false); this.on.playing() })
-    video.onwaiting = video.onseeking = mine(() => this.on.waiting(true))
-    video.onseeked = mine(() => this.on.waiting(false))
+    this.waiting = true
+    const mine = (work) => () => { if (this.video === video && this.state !== 'ended' && this.state !== 'failed') work() }
+    video.onloadedmetadata = mine(() => {
+      const to = this.start
+      this.start = 0
+      if (to > 0) video.currentTime = to
+    })
+    const ready = mine(() => {
+      if (this.isSeeking || video.readyState < 3) return
+      if (this.state === 'opening') { this.state = 'ready'; this.on.ready() }
+      if (this.video !== video || this.isSeeking) return
+      wait(this, false)
+      if (this.video === video && this.wantsPlay) this.play()
+    })
+    video.oncanplay = video.onseeked = ready
+    video.onplaying = mine(() => {
+      if (!this.wantsPlay || video.paused || this.isSeeking) return
+      wait(this, false)
+      if (this.video === video && this.wantsPlay && this.state !== 'playing') { this.state = 'playing'; this.on.playing() }
+    })
+    video.onwaiting = video.onseeking = mine(() => wait(this, true))
     video.onended = mine(() => { this.state = 'ended'; this.on.ended() })
     video.onerror = mine(() => { this.state = 'failed'; this.on.failed(video.error ? video.error.message : '') })
     document.body.insertBefore(video, document.getElementById('pages'))
     video.src = url
   }
-  play() { this.wantsPlay = true; if (this.video && this.state !== 'opening') { const p = this.video.play(); if (p) p.catch(() => {}) } }
+  play() {
+    this.wantsPlay = true
+    if (!this.video || !this.video.paused || this.isSeeking || !['ready', 'paused'].includes(this.state)) return
+    const p = this.video.play()
+    if (p) p.catch(() => {})
+  }
   pause() { this.wantsPlay = false; if (this.video) this.video.pause(); if (this.state === 'playing') this.state = 'paused' }
-  seek(to) { this.last = to; if (this.video) this.video.currentTime = to }
-  get time() { if (this.video && this.video.readyState > 0 && !this.video.seeking) this.last = this.video.currentTime; return this.last }
+  get isSeeking() { return !!this.video && (this.start > 0 || !!this.video.seeking) }
+  seek(to) {
+    this.last = to
+    if (!this.video) return
+    if (this.state === 'opening' && !this.video.readyState) this.start = to
+    else { this.start = 0; this.video.currentTime = to }
+  }
+  get time() { if (this.video && this.video.readyState > 0 && !this.isSeeking) this.last = this.video.currentTime; return this.last }
   get length() { return this.video && isFinite(this.video.duration) ? this.video.duration : 0 }
+  adjustRate(rate) {
+    if (!this.video || !('playbackRate' in this.video)) return false
+    return attempt(() => { this.video.playbackRate = rate; return Math.abs(this.video.playbackRate - rate) < 0.00001 }, false)
+  }
   pickAudio(place, streams) { return streams.length < 2 || place === 0 }
   close() { this.wantsPlay = false; this.state = 'closed'; const { video } = this; this.video = null; if (video) { video.removeAttribute('src'); video.load(); video.remove() } }
   sleep() {}

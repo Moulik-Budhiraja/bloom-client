@@ -1032,7 +1032,13 @@ final class AppModel {
             // What's on the screen is from before it went away.
             if isOffline { isOffline = false; libraryChanged() }
             Downloads.shared.connect(client)
-            Task { try? await client.announce(); await Downloads.shared.sendPlaces(to: client) }
+            let wasTogether = playback.sync.isActive
+            Task { [weak self, weak socket] in
+                try? await client.announce()
+                guard let self, let socket, socket === self.socket else { return }
+                if wasTogether { playback.sync.reconnect() }
+                await Downloads.shared.sendPlaces(to: client)
+            }
         }
         socket.onMessage = { [weak self] message in self?.handle(message) }
         self.socket = socket

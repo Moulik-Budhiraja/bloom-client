@@ -111,7 +111,7 @@ final class AirPlayEngine {
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: media, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isActive, self.willBePaused == nil, let manager = self.manager else { return }
-                if manager.sync.isActive { manager.sync.requestNext(automatic: true) } else { manager.next() }
+                if manager.sync.isShared { manager.sync.requestNext(automatic: true) } else { manager.next() }
             }
         }
         player.replaceCurrentItem(with: media)
@@ -172,9 +172,11 @@ final class AirPlayEngine {
         guard let manager else { return }
         if player.isExternalPlaybackActive, !isActive, manager.isActive {
             let neverOpened = manager.error != nil && manager.openedID != manager.item?.id, start = manager.handOver()
+            let pauses = manager.isPaused && manager.sync.isShared
             if let local = manager.player { beginHandoff(from: local) }
             isActive = true
             position = start
+            player.defaultRate = Float(manager.effectiveSpeed)
             if timeObserver == nil {
                 timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] time in
                     MainActor.assumeIsolated { if let self, time.isNumeric, self.willBePaused == nil { self.position = time.seconds } }
@@ -182,17 +184,17 @@ final class AirPlayEngine {
             }
             // The player here can still hold what was on before, and what never opened has no tracks yet.
             guard held == manager.item?.id, !neverOpened else {
-                expect(at: start, paused: false)
+                expect(at: start, paused: pauses)
                 // What's being looked up comes here by itself.
-                if neverOpened { manager.tryAgain() } else if !manager.isLookingUp { manager.reopen(at: start, paused: false) }
+                if neverOpened { manager.tryAgain() } else if !manager.isLookingUp { manager.reopen(at: start, paused: pauses) }
                 return
             }
-            // It begins once it's at its place.
-            if opening == generation { willBePaused = false; return }
+            // A group may still be waiting for the command to play when the seek finishes.
+            if opening == generation { willBePaused = pauses; return }
             // What the menu asked for may still be on its way, and would come paused.
             generation += 1
             seek(to: start)
-            play()
+            if pauses { pause() } else { play() }
         } else if !player.isExternalPlaybackActive, isActive {
             let end = position, isChanging = willBePaused != nil, paused = isPaused
             cancelHandoff()
@@ -211,6 +213,7 @@ final class AirPlayEngine {
                 preparedItem = nil
                 return manager.reopen(at: end, paused: paused)
             }
+            manager.player?.setPlaybackRate(manager.effectiveSpeed)
             manager.applySeek(end)
             if !paused { manager.player?.play() }
         }

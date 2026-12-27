@@ -23,7 +23,7 @@ struct SongRow: View {
                     .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                 } else if let number {
                     ZStack {
-                        if hovering { Image(systemName: isCurrent && !model.playback.isPaused ? "pause.fill" : "play.fill").font(.system(size: 14)) }
+                        if hovering { Image(systemName: isCurrent && !model.playback.offersPlay ? "pause.fill" : "play.fill").font(.system(size: 14)) }
                         else if isCurrent { Image(systemName: "speaker.wave.2.fill").font(.system(size: 14)) }
                         else { Text("\(number)").monospacedDigit().foregroundStyle(Theme.soft) }
                     }
@@ -315,7 +315,7 @@ struct PlayingBar: View {
                 let back = model.preferences.skipBack, forward = model.preferences.skipForward
                 if playback.isAudiobook { IconButton(PlayerView.symbol("gobackward", back), "Back \(back) seconds", size: 20) { playback.skip(-Double(back)) } }
                 else if !metrics.isCompact { IconButton("backward.fill", "Previous", size: 17) { playback.previous() } }
-                IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 23, box: 46) { playback.togglePlay() }
+                IconButton(playback.offersPlay ? "play.fill" : "pause.fill", playback.offersPlay ? "Play" : "Pause", size: 23, box: 46) { playback.togglePlay() }
                 if playback.isAudiobook { IconButton(PlayerView.symbol("goforward", forward), "Forward \(forward) seconds", size: 20) { playback.skip(Double(forward)) } }
                 else { IconButton("forward.fill", "Next", size: 17) { playback.next() } }
             }
@@ -539,14 +539,14 @@ struct NowPlayingPage: View {
                     let back = model.preferences.skipBack, forward = model.preferences.skipForward
                     Spacer()
                     IconButton(PlayerView.symbol("gobackward", back), "Back \(back) seconds", size: 27, box: 54) { playback.skip(-Double(back)) }
-                    IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
+                    IconButton(playback.offersPlay ? "play.fill" : "pause.fill", playback.offersPlay ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
                     IconButton(PlayerView.symbol("goforward", forward), "Forward \(forward) seconds", size: 27, box: 54) { playback.skip(Double(forward)) }
                     Spacer()
                 } else {
                     IconButton("shuffle", "Shuffle", size: 18, isOn: playback.isShuffled) { playback.toggleShuffle() }.opacity(playback.isShuffled ? 1 : 0.55)
                     Spacer()
                     IconButton("backward.fill", "Previous", size: 24, box: 54) { playback.previous() }
-                    IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
+                    IconButton(playback.offersPlay ? "play.fill" : "pause.fill", playback.offersPlay ? "Play" : "Pause", size: 36, box: 66) { playback.togglePlay() }
                     IconButton("forward.fill", "Next", size: 24, box: 54) { playback.next() }
                     Spacer()
                     IconButton(playback.repeatMode == .one ? "repeat.1" : "repeat", "Repeat", size: 18, isOn: playback.repeatMode != .none) { playback.cycleRepeat() }.opacity(playback.repeatMode == .none ? 0.55 : 1)
@@ -581,7 +581,7 @@ struct NowPlayingPage: View {
             else if tab == .chapters { ChapterList() }
             else if tab == .options {
                 VStack(alignment: .leading, spacing: 26) {
-                    options("Speed") { SpeedOptions(playback: playback) }
+                    if !playback.sync.isShared { options("Speed") { SpeedOptions(playback: playback) } }
                     options("Sleep timer") { SleepOptions(playback: playback) }
                 }
                 .padding(.top, 14)

@@ -640,6 +640,217 @@ final class PlaybackTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertEqual(manager.entry?.item.id, "song-30")
     }
+
+    func testTheGroupFollowsTheAccountToAnotherAddress() async throws {
+        let home = try server(), away = try server()
+        start(home)
+        let sync = manager.sync
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#.utf8)))
+        let ready = await eventually { !home.requests(to: "/SyncPlay/Ready").isEmpty }
+        guard ready else { return XCTFail("The first address never received the ready position") }
+        sync.requestSeek(5)
+        XCTAssertEqual(sync.pendingSeek, 5)
+        manager.use(JellyfinClient(base: away.url, token: "t", userID: "user", version: "12.4.0"))
+        XCTAssertTrue(sync.isShared)
+        XCTAssertNil(sync.pendingSeek)
+        sync.reconnect()
+        let returned = await eventually {
+            let ready = !away.requests(to: "/SyncPlay/Ready").isEmpty
+            let joining = !away.requests(to: "/SyncPlay/Join").isEmpty
+            return (ready || joining) && !away.requests(to: "/GetUtcTime").isEmpty
+        }
+        XCTAssertTrue(returned)
+        XCTAssertEqual(sync.groupName, "Friday")
+        XCTAssertEqual(manager.entry?.item.id, "song-30")
+        XCTAssertTrue(away.requests(to: "/SyncPlay/Leave").isEmpty)
+
+        // Do not send an unanswered queue change to both addresses.
+        let offer = Task { await sync.setQueue(["song-5"], at: 0, position: 0) }
+        let sent = await eventually { !away.requests(to: "/SyncPlay/SetNewQueue").isEmpty }
+        XCTAssertTrue(sent)
+        manager.use(JellyfinClient(base: home.url, token: "t", userID: "user", version: "12.4.0"))
+        XCTAssertFalse(sync.isActive)
+        let accepted = await offer.value
+        XCTAssertFalse(accepted)
+        XCTAssertTrue(home.requests(to: "/SyncPlay/SetNewQueue").isEmpty)
+    }
+
+    func testTheGroupDoesNotFollowAnotherSignIn() async throws {
+        let home = try server()
+        start(home)
+        let sync = manager.sync
+        func join() {
+            sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
+            sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#.utf8)))
+            XCTAssertTrue(sync.isShared)
+        }
+        join()
+        manager.use(JellyfinClient(base: home.url, token: "t", userID: "other"))
+        XCTAssertFalse(sync.isActive)
+        join()
+        manager.use(JellyfinClient(base: home.url, token: "new", userID: "other"))
+        XCTAssertFalse(sync.isActive)
+        join()
+        manager.use(nil)
+        XCTAssertFalse(sync.isActive)
+    }
+
+    func testTheNewestSeekSurvivesAnEarlierFailure() async throws {
+        let media = try server(), release = DispatchSemaphore(value: 0)
+        let group = try FakeServer { request in
+            guard request.path == "/SyncPlay/Seek" else { return .json("{}") }
+            let ticks = request.json.first { $0.key.lowercased() == "positionticks" }?.value as? Int
+            if ticks == 50_000_000 { _ = release.wait(timeout: .now() + 10); return .status(503) }
+            return .status(ticks == 140_000_000 ? 503 : 204)
+        }
+        defer { release.signal(); withExtendedLifetime(media) {} }
+        start(media)
+        let sync = manager.sync
+        sync.client = JellyfinClient(base: group.url, token: "t", userID: "user", version: "12.4.0")
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#.utf8)))
+        let opened = await eventually { !group.requests(to: "/SyncPlay/Ready").isEmpty }
+        XCTAssertTrue(opened)
+        func seeks() -> [Int] {
+            group.requests(to: "/SyncPlay/Seek").compactMap { $0.json.first { $0.key.lowercased() == "positionticks" }?.value as? Int }
+        }
+        manager.seek(to: 5)
+        let sent = await eventually { seeks() == [50_000_000] }
+        XCTAssertTrue(sent)
+        manager.skip(5)
+        manager.skip(2)
+        XCTAssertEqual(sync.pendingSeek, 12)
+        release.signal()
+        let latest = await eventually { seeks() == [50_000_000, 120_000_000] }
+        XCTAssertTrue(latest)
+        XCTAssertTrue(sync.isShared)
+        manager.seek(to: 14)
+        let left = await eventually { !sync.isActive }
+        XCTAssertTrue(left)
+        XCTAssertNil(sync.pendingSeek)
+        XCTAssertEqual(seeks(), [50_000_000, 120_000_000, 140_000_000])
+        XCTAssertTrue(manager.isActive)
+    }
+
+    func testSkippingWhileAwayDoesNotMoveTheGroup() async throws {
+        let server = try server()
+        start(server)
+        let sync = manager.sync
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#.utf8)))
+        let opened = await eventually { !server.requests(to: "/SyncPlay/Ready").isEmpty }
+        XCTAssertTrue(opened)
+        sync.stepAway()
+        manager.skip(10)
+        let moved = await eventually { abs(self.manager.position - 10) < 0.4 }
+        XCTAssertTrue(moved)
+        XCTAssertTrue(server.requests(to: "/SyncPlay/Seek").isEmpty)
+        XCTAssertTrue(sync.canRejoin)
+        let away = try self.server()
+        manager.use(JellyfinClient(base: away.url, token: "t", userID: "user"))
+        sync.reconnect()
+        XCTAssertFalse(sync.isActive)
+        XCTAssertTrue(away.requests(to: "/SyncPlay/Join").isEmpty)
+    }
+
+    func testClosingAGroupBeforeItsFirstFrameCancelsTheLoad() async throws {
+        let server = try server()
+        start(server)
+        let sync = manager.sync
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#.utf8)))
+        manager.stop()
+        sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","PlaylistItemId":"p","Command":"Unpause","PositionTicks":10000000}"#.utf8)))
+        let ignored = await eventually { !server.requests(to: "/SyncPlay/SetIgnoreWait").isEmpty }
+        XCTAssertTrue(ignored)
+        XCTAssertFalse(manager.isActive)
+        XCTAssertTrue(sync.canRejoin)
+        XCTAssertTrue(server.requests(to: "/SyncPlay/Ready").isEmpty)
+        XCTAssertTrue(server.requests(to: "/SyncPlay/Leave").isEmpty)
+        XCTAssertTrue(server.requests(to: "/SyncPlay/Pause").isEmpty)
+    }
+
+    func testReturningUsesAnUntaggedCommandOnlyForTheVideoItCameWith() async throws {
+        let server = try server()
+        start(server)
+        let sync = manager.sync
+        func update(_ details: String) {
+            sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(details.utf8)))
+        }
+        update(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#)
+        update(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0}}"#)
+        manager.stop()
+        sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","Command":"Pause","PositionTicks":120000000}"#.utf8)))
+        sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","Command":"Pause","PlaylistItemId":"other","PositionTicks":70000000}"#.utf8)))
+        sync.rejoin()
+        let returned = await eventually { !self.manager.isPreparing && abs(self.manager.position - 12) < 0.25 }
+        XCTAssertTrue(returned)
+        manager.stop()
+        // The replacement uses the same entry id. Both late messages came from the old film.
+        update(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NextItem","LastUpdate":"2026-01-01T00:00:02Z","Playlist":[{"ItemId":"song-20","PlaylistItemId":"p"}],"PlayingItemIndex":0,"StartPositionTicks":30000000}}"#)
+        sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","Command":"Pause","EmittedAt":"2026-01-01T00:00:01Z","PositionTicks":120000000}"#.utf8)))
+        sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","Command":"Pause","PlaylistItemId":"p","EmittedAt":"2026-01-01T00:00:01Z","PositionTicks":90000000}"#.utf8)))
+        XCTAssertTrue(sync.canRejoin)
+        sync.rejoin()
+        let next = await eventually { self.manager.openedID == "song-20" && !self.manager.isPreparing && abs(self.manager.position - 3) < 0.25 }
+        XCTAssertTrue(next)
+        // Stop can lack an entry id. Only the one sent since the new film started applies.
+        sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","Command":"Stop","EmittedAt":"2026-01-01T00:00:01Z"}"#.utf8)))
+        XCTAssertTrue(manager.isActive)
+        sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","Command":"Stop","EmittedAt":"2026-01-01T00:00:03Z"}"#.utf8)))
+        XCTAssertFalse(manager.isActive)
+    }
+
+    func testTheLatestGroupCommandWinsAndLeavingRestoresSpeed() async throws {
+        let server = try server()
+        start(server)
+        manager.setSpeed(1.5)
+        let sync = manager.sync
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
+        sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","Playlist":[{"ItemId":"song-30","PlaylistItemId":"p"}],"PlayingItemIndex":0,"StartPositionTicks":0}}"#.utf8)))
+        // A command may arrive before the file opens and before the first clock sample.
+        func command(_ action: String, sent: Int, at time: Int, group: String = "g", entry: String = "p", place: Int = 0) {
+            let data = #"{"GroupId":"\#(group)","PlaylistItemId":"\#(entry)","Command":"\#(action)","EmittedAt":"2020-01-01T00:00:0\#(sent)Z","When":"2020-01-01T00:00:0\#(time)Z","PositionTicks":\#(place * 10_000_000)}"#
+            sync.handle(.init(type: "SyncPlayCommand", data: Data(data.utf8)))
+        }
+        command("Unpause", sent: 1, at: 1)
+        let plays = await eventually(within: 15) { !self.manager.isPaused && self.manager.position > 0.15 }
+        XCTAssertTrue(plays)
+        XCTAssertEqual(manager.speed, 1.5)
+        XCTAssertEqual(manager.effectiveSpeed, 1, accuracy: 0.06)
+        XCTAssertTrue(server.requests(to: "/SyncPlay/Unpause").isEmpty)
+        command("Pause", sent: 2, at: 2, place: 4)
+        let paused = await eventually { self.manager.isPaused && abs(self.manager.position - 4) < 0.2 }
+        XCTAssertTrue(paused)
+        command("Unpause", sent: 1, at: 1)
+        command("Unpause", sent: 3, at: 3, group: "other")
+        command("Unpause", sent: 3, at: 3, entry: "other")
+        XCTAssertTrue(manager.offersPlay)
+        manager.seek(to: 7, exact: false)
+        XCTAssertNil(sync.pendingSeek)
+        manager.seek(to: 6)
+        manager.skip(5)
+        manager.skip(-2)
+        XCTAssertEqual(sync.pendingSeek, 9)
+        let asked = await eventually { !server.requests(to: "/SyncPlay/Seek").isEmpty }
+        XCTAssertTrue(asked)
+        XCTAssertEqual(server.requests(to: "/SyncPlay/Seek").count, 1)
+        XCTAssertEqual(server.requests(to: "/SyncPlay/Seek").first?.json.first { $0.key.lowercased() == "positionticks" }?.value as? Int, 90_000_000)
+        command("Seek", sent: 4, at: 4, place: 9)
+        XCTAssertNil(sync.pendingSeek)
+        let ready = await eventually { !server.requests(to: "/SyncPlay/Ready").isEmpty }
+        XCTAssertTrue(ready)
+        command("Unpause", sent: 5, at: 6, place: 9)
+        XCTAssertFalse(manager.offersPlay)
+        manager.togglePlay()
+        XCTAssertTrue(manager.offersPlay)
+        sync.leave()
+        try await Task.sleep(for: .milliseconds(1150))
+        XCTAssertTrue(manager.isPaused)
+        XCTAssertEqual(manager.effectiveSpeed, 1.5)
+        XCTAssertEqual(server.requests(to: "/SyncPlay/Pause").count, 1)
+    }
 }
 
 /// Takes pictures out of a video, or gets them from the server.

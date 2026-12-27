@@ -1,3 +1,4 @@
+import AVFoundation
 import MPVUI
 import Observation
 import SwiftUI
@@ -178,6 +179,7 @@ final class PlaybackManager {
     }
     private(set) var clock = Date()
     @ObservationIgnored private var openedAt: Date?
+    var offersPlay: Bool { isPaused && !sync.isStarting }
     /// How long the server may take to send something.
     @ObservationIgnored var patience = 60.0
     var isPaused: Bool { airPlay.isActive ? airPlay.isPaused : isMovingOn ? isMeantToPause : player?.isPaused ?? leaving?.isPaused ?? true }
@@ -189,6 +191,11 @@ final class PlaybackManager {
         // A player that has stopped gives the length as its place, and what opens next goes on from where it broke off.
         if isPreparing, player?.state == .ended { return lastPosition }
         return (sync.isActive ? nil : aim?.time) ?? player?.currentPosition.seconds ?? leaving?.position ?? 0
+    }
+    /// AirPlay refreshes its labels twice a second. Drift needs the current frame.
+    var syncPosition: Double {
+        if airPlay.isActive, airPlay.player.currentTime().isNumeric { return airPlay.player.currentTime().seconds }
+        return position
     }
     /// Where to go on. After a failure the player's own place can be anywhere, and what never opened has none yet.
     var resumePlace: Double { error == nil ? position : openedID == item?.id ? lastPosition : again?.place ?? item?.resumePosition ?? 0 }
@@ -474,7 +481,7 @@ final class PlaybackManager {
         updateQueue(items, at: newIndex)
         guard sameItem else { return await load(newIndex, position: position, paused: paused) }
         if paused { applyPause() }
-        if abs(self.position - position) > 0.3 { applySeek(position) }
+        if abs(self.position - position) > 0.025 { applySeek(position) }
     }
 
     /// Changes what comes before and after without touching what's playing.
@@ -650,7 +657,7 @@ final class PlaybackManager {
                     player.setProperty("demuxer", to: url.pathExtension == "m3u8" ? "+lavf" : "")
                     player.load(reserve?.source(for: .film, name: "film" + chosen.fileExtension) ?? .init(url: url), playAutomatically: !paused, startTime: .seconds(start))
                 }
-                player.setPlaybackRate(isLive ? 1 : speed)
+                player.setPlaybackRate(isLive ? 1 : effectiveSpeed)
             }
             // Only now, as nothing reads from it any more.
             if let last, last !== reserve { last.close() }
@@ -1125,6 +1132,7 @@ final class PlaybackManager {
         guard let player, event.generation == player.generation else { return }
         switch event.change {
         case let .stateChanged(state):
+            defer { sync.check() }
             if state == .seeking { aim?.hasLeft = true } else { settle() }
             // While something is looked up, this is still about what was on before, and says nothing about what comes.
             guard lookedUp == nil else { return nowPlaying.stateChanged() }
@@ -1149,6 +1157,7 @@ final class PlaybackManager {
             nowPlaying.stateChanged()
             if player.isPaused { fillPreviews() }
         case .seekCompleted:
+            sync.check()
             report()
             nowPlaying.stateChanged()
         case let .error(failure, fatal):
@@ -1238,17 +1247,17 @@ final class PlaybackManager {
 
     // MARK: Controls
 
-    func togglePlay() { isPaused || asksStillWatching ? resume() : pause() }
+    func togglePlay() { offersPlay || asksStillWatching ? resume() : pause() }
 
     func pause() {
-        if sync.isActive { return sync.requestPause() }
+        if sync.isShared { return sync.requestPause() }
         applyPause()
     }
 
     func resume() {
         if asksStillWatching { return keepWatching() }
         autoplayed = 0
-        if sync.isActive { return sync.requestPlay() }
+        if sync.isShared, error == nil { return sync.requestPlay() }
         applyPlay()
     }
 
@@ -1256,6 +1265,11 @@ final class PlaybackManager {
         isMeantToPause = true
         if airPlay.isActive { airPlay.pause() } else { player?.pause() }
     }
+    /// The controls can reflect the group's intent while the old player stays paused.
+    func groupWillPlay() {
+        if isPreparing && isMovingOn { isMeantToPause = false }
+    }
+
     func applyPlay() {
         isMeantToPause = false
         if airPlay.isActive, !airPlay.isHalted { return airPlay.play() }
@@ -1274,7 +1288,7 @@ final class PlaybackManager {
         guard !showsStaleFrame, !isLive || player?.isSeekable == true else { return }
         let target = reachable(time)
         // Everybody in the group goes along, but only to where the hand lets go.
-        if sync.isActive { if exact { sync.requestSeek(target) }; return }
+        if sync.isShared { if exact, error == nil { sync.requestSeek(target) }; return }
         applySeek(target, exact: exact, slack: .init(before: slack, after: slack))
     }
 
@@ -1309,7 +1323,8 @@ final class PlaybackManager {
     /// Goes on by one step. Several of them quickly after another add up, wherever the picture has got to.
     func skip(_ seconds: Double) {
         guard !showsStaleFrame, !isLive || player?.isSeekable == true else { return }
-        if sync.isActive {
+        if sync.isShared {
+            guard error == nil else { return }
             // The clock stays where the group is until the server answers, but the next press starts at the last target.
             let from = sync.pendingSeek ?? aim?.time ?? position
             return sync.requestSeek(reachable(from + seconds), step: seconds)
@@ -1372,25 +1387,26 @@ final class PlaybackManager {
         makeWay()
         var aims = glide.aims(at: lastLook, duration: duration)
         // A group goes exactly where it's told.
-        if sync.isActive { for index in aims.indices { aims[index].slack = 0 } }
+        if sync.isShared { for index in aims.indices { aims[index].slack = 0 } }
         reserve?.look(at: aims)
         previews?.expect(aims.first?.time)
     }
 
     func next() {
-        if sync.isActive { return sync.requestNext() }
+        if sync.isShared { return sync.requestNext() }
         guard queue.count > 0 else { return }
         if index + 1 < queue.count { advance(to: index + 1) } else if repeatMode == .all { advance(to: 0) }
     }
 
     /// Goes back to the start first, and to the previous item when already near it.
     func previous() {
-        if sync.isActive { return sync.requestPrevious() }
+        if sync.isShared { return sync.requestPrevious() }
         if position > 5 || index == 0 { seek(to: 0) } else { advance(to: index - 1) }
     }
 
     func jump(to entry: QueueEntry) {
         guard let target = queue.firstIndex(where: { $0.id == entry.id }) else { return }
+        if sync.isShared { return sync.requestItem(at: target) }
         advance(to: target)
     }
 
@@ -1422,7 +1438,18 @@ final class PlaybackManager {
         seek(to: segment.end)
     }
 
+    @ObservationIgnored private var temporaryRate: Double?
+    var effectiveSpeed: Double { temporaryRate ?? speed }
+
+    /// SyncPlay corrections are local to the current player and never change the user's preference.
+    func groupRate(_ rate: Double?) {
+        guard temporaryRate != rate else { return }
+        temporaryRate = rate
+        if airPlay.isActive { airPlay.setSpeed(effectiveSpeed) } else { player?.setPlaybackRate(isLive ? 1 : effectiveSpeed) }
+    }
+
     func setSpeed(_ value: Double) {
+        guard !sync.isShared else { return }
         speed = min(4, max(0.25, value))
         if preferences.rememberSpeed { preferences.speed = speed }
         if airPlay.isActive { airPlay.setSpeed(speed) } else { player?.setPlaybackRate(speed) }
@@ -1456,10 +1483,19 @@ final class PlaybackManager {
         if preferences.rememberSpeed, speed == 1 { speed = preferences.speed }
     }
 
-    func setRepeat(_ mode: RepeatMode) { repeatMode = mode; report() }
+    func groupOrder(repeatMode: String?, shuffle: String?) {
+        if let repeatMode, let mode = RepeatMode(rawValue: repeatMode) { self.repeatMode = mode }
+        if let shuffle { isShuffled = shuffle == "Shuffle" }
+    }
+    func setRepeat(_ mode: RepeatMode) {
+        if sync.isShared { return sync.requestRepeat(mode) }
+        repeatMode = mode
+        report()
+    }
     func cycleRepeat() { setRepeat(repeatMode == .none ? .all : repeatMode == .all ? .one : .none) }
 
     func toggleShuffle() {
+        if sync.isShared { return sync.requestShuffle(!isShuffled) }
         guard let current = entry else { return }
         isShuffled.toggle()
         if isShuffled {
@@ -1502,7 +1538,7 @@ final class PlaybackManager {
         }
     }
 
-    func stepFrame(forward: Bool) { forward ? player?.stepForward() : player?.stepBackward() }
+    func stepFrame(forward: Bool) { guard !sync.isShared else { return }; forward ? player?.stepForward() : player?.stepBackward() }
 
     func stop() {
         sync.stepAway()
@@ -1569,6 +1605,7 @@ final class PlaybackManager {
     // MARK: Queue editing
 
     func playNext(_ items: [Item]) {
+        if sync.isShared { return sync.requestMore(items, next: true) }
         guard isActive else { return play(items) }
         let entries = items.map { QueueEntry(item: $0) }
         queue.insert(contentsOf: entries, at: index + 1)
@@ -1577,6 +1614,7 @@ final class PlaybackManager {
     }
 
     func addToQueue(_ items: [Item]) {
+        if sync.isShared { return sync.requestMore(items, next: false) }
         guard isActive else { return play(items) }
         let entries = items.map { QueueEntry(item: $0) }
         queue += entries
@@ -1586,12 +1624,14 @@ final class PlaybackManager {
 
     func remove(_ entry: QueueEntry) {
         guard let target = queue.firstIndex(where: { $0.id == entry.id }), target != index else { return }
+        if sync.isShared { return sync.requestRemoval([target]) }
         queue.remove(at: target)
         originalOrder.removeAll { $0.id == entry.id }
         if target < index { index -= 1 }
     }
 
     func move(from offsets: IndexSet, to destination: Int) {
+        if sync.isShared { return sync.requestMove(from: offsets, to: destination) }
         let current = entry?.id
         queue.move(fromOffsets: offsets, toOffset: destination)
         index = queue.firstIndex { $0.id == current } ?? index
@@ -1599,6 +1639,7 @@ final class PlaybackManager {
 
     func clearUpcoming() {
         guard index + 1 < queue.count else { return }
+        if sync.isShared { return sync.requestRemoval(Array((index + 1) ..< queue.count)) }
         let removed = Set(queue[(index + 1)...].map(\.id))
         queue.removeSubrange((index + 1)...)
         originalOrder.removeAll { removed.contains($0.id) }
@@ -1644,7 +1685,7 @@ final class PlaybackManager {
             setSleepTimer(nil)
             return closeAfterFinish()
         }
-        if sync.isActive { return sync.requestNext(automatic: true) }
+        if sync.isShared { return sync.requestNext(automatic: true) }
         let isLast = index + 1 >= queue.count
         if isLast, repeatMode != .all { return closeAfterFinish() }
         if entry.item.type == "Episode" {

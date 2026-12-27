@@ -65,6 +65,11 @@ final class PlayerControls {
 }
 
 struct PlayerView: View {
+    @State private var overTitle = false
+    #if os(iOS)
+    @State private var overCenter = false
+    @State private var centerPressed = false
+    #endif
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     #if os(macOS)
@@ -86,8 +91,23 @@ struct PlayerView: View {
             shades
             captions
             #if os(macOS)
-            Color.clear.contentShape(Rectangle())
-                .onTapGesture(count: 1) { point in tap(point) }
+            if playback.sync.isShared {
+                // Decide whether this is a double click before pausing everyone. A new item discards the first click.
+                Color.clear.contentShape(Rectangle())
+                    .gesture(TapGesture(count: 2).exclusively(before: TapGesture()).onEnded { click in
+                        guard playback.showsPlayer, playback.sync.isShared else { return }
+                        guard controls.tray == nil else { return controls.close() }
+                        guard playback.error == nil, !playback.asksStillWatching else { return }
+                        switch click {
+                        case .first: NSApp.keyWindow?.toggleFullScreen(nil)
+                        case .second: playback.togglePlay(); controls.wake()
+                        }
+                    })
+                    .id(playback.entry?.id)
+            } else {
+                Color.clear.contentShape(Rectangle())
+                    .onTapGesture(count: 1) { point in tap(point) }
+            }
             // The top moves and maximizes the window, with or without the controls on the screen. A double click on the rest of the picture goes to full screen.
             if !model.isFullScreen { WindowHandle().frame(height: Theme.barHeight).frame(maxHeight: .infinity, alignment: .top) }
             #else
@@ -237,9 +257,15 @@ struct PlayerView: View {
         let scale: CGFloat = min(metrics.width, metrics.height) < 500 ? 1 : 1.3
         return HStack(spacing: 0) {
             if !playback.isLive { SkipButton(seconds: model.preferences.skipBack, isForward: false, scale: scale) { playback.skip(-Double(model.preferences.skipBack)); controls.wake() } }
-            IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: 36 * scale, box: 92 * scale, weight: .bold) { playback.togglePlay(); controls.wake() }
-                .frame(minWidth: 50, maxWidth: 150 * scale)
+            IconFace(symbol: playback.offersPlay ? "play.fill" : "pause.fill", size: 36 * scale, box: 92 * scale, weight: .bold, isBright: overCenter)
+                .accessibilityHidden(true)
+                .scaleEffect(centerPressed ? 0.93 : 1)
+                .animation(.easeOut(duration: 0.15), value: centerPressed)
                 .opacity(playback.isBuffering ? 0 : 1)
+                .frame(minWidth: 50, maxWidth: 150 * scale)
+                .overlay { CenterButton(model: model, controls: controls, height: metrics.height, pressed: $centerPressed) }
+                .onHover { overCenter = $0 }
+                .help(playback.offersPlay ? "Play" : "Pause")
             if !playback.isLive { SkipButton(seconds: model.preferences.skipForward, isForward: true, scale: scale) { playback.skip(Double(model.preferences.skipForward)); controls.wake() } }
         }
         .padding(.horizontal, 50)
@@ -249,17 +275,36 @@ struct PlayerView: View {
 
     private var head: some View {
         HStack(spacing: 6) {
-            IconButton("chevron.left", "Back", size: 20) { model.closePlayer() }
-            title
-            Spacer()
-            if playback.sync.isActive { Text(playback.sync.isWaiting ? "Waiting for everyone" : "Watching together, \(playback.sync.participants.count)").font(.ui(16, 550)).foregroundStyle(Theme.softOnArt).padding(.trailing, 10) }
-            AirPlayButton(engine: playback.airPlay).frame(width: 40, height: 40).help("AirPlay")
-            if playback.player?.pictureInPicture.isSupported == true {
-                IconButton("pip.enter", "Picture in picture", size: 19) { playback.togglePictureInPicture() }
+            Button { model.closePlayer() } label: {
+                HStack(spacing: 6) {
+                    IconFace(symbol: "chevron.left", size: 20, isBright: overTitle)
+                    title
+                }
+                .padding(.leading, model.isFullScreen ? metrics.margin - 12 : 12)
+                .padding(.trailing, model.isFullScreen ? 0 : 18)
+                .frame(maxWidth: model.isFullScreen ? .infinity : nil, alignment: .leading)
+                .frame(height: Theme.barHeight)
+                .padding(.top, metrics.safe.top)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help("Back")
+            .accessibilityLabel("Back")
+            .accessibilityValue((playback.item ?? playback.entry?.item)?.title ?? "")
+            .onHover { overTitle = $0 }
+            // The window buttons and the empty part of a Mac title bar keep their own clicks and drags.
+            if !model.isFullScreen { Spacer(minLength: 0) }
+            HStack(spacing: 6) {
+                if playback.sync.isActive { Text(playback.sync.isWaiting ? "Waiting for everyone" : "Watching together, \(playback.sync.participants.count)").font(.ui(16, 550)).foregroundStyle(Theme.softOnArt).padding(.trailing, 10) }
+                AirPlayButton(engine: playback.airPlay).frame(width: 40, height: 40).help("AirPlay")
+                if playback.player?.pictureInPicture.isSupported == true {
+                    IconButton("pip.enter", "Picture in picture", size: 19) { playback.togglePictureInPicture() }
+                }
+            }
+            .padding(.top, metrics.safe.top)
         }
-        .padding(.leading, model.isFullScreen ? metrics.margin - 12 : 84).padding(.trailing, metrics.margin - 9)
-        .frame(height: Theme.barHeight).background(WindowHandle()).touchRow().padding(.top, metrics.safe.top)
+        .padding(.leading, model.isFullScreen ? 0 : 72).padding(.trailing, metrics.margin - 9)
+        .frame(height: metrics.bar).background(WindowHandle()).touchRow()
     }
 
     private var title: some View {
@@ -280,7 +325,7 @@ struct PlayerView: View {
         let box = min(60, max(46, metrics.width * 0.029)), size = min(30, max(Platform.isMac ? 21 : 23, metrics.width * 0.0142))
         return HStack(spacing: 4) {
             #if os(macOS)
-            IconButton(playback.isPaused ? "play.fill" : "pause.fill", playback.isPaused ? "Play" : "Pause", size: size * 1.25, box: box + 6) { playback.togglePlay() }
+            IconButton(playback.offersPlay ? "play.fill" : "pause.fill", playback.offersPlay ? "Play" : "Pause", size: size * 1.25, box: box + 6) { playback.togglePlay() }
             if playback.hasPrevious { IconButton("backward.end.fill", "Previous", size: size * 0.86, box: box) { playback.goPrevious() } }
             if playback.hasNext { IconButton("forward.end.fill", "Next", size: size * 0.86, box: box) { playback.next() } }
             VolumeControl(volume: playback.volume, isMuted: playback.isMuted, iconSize: size * 0.9, box: box, showsSlider: metrics.width > 1000, set: playback.setVolume, mute: { playback.setMuted(!playback.isMuted) })

@@ -151,7 +151,7 @@ struct TrayView: View {
     private var more: some View {
         VStack(alignment: .leading, spacing: 2) {
             lines {
-                if !playback.isLive {
+                if !playback.isLive, !playback.sync.isShared {
                     line("Speed") {
                         SpeedOptions(playback: playback)
                     }

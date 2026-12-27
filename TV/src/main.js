@@ -60,6 +60,7 @@ window.addEventListener('online', refreshPreferences)
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refreshPreferences()
   if (document.hidden) { if (app.player) app.player.sleep(); else drop(true) } else if (app.player) app.player.wake(); else if (top() && top().shown) top().shown(false)
+  if (!document.hidden && app.sync) app.sync.wake()
 })
 
 if (window.tizen) document.documentElement.classList.add('tizen')

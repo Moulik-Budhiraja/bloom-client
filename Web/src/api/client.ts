@@ -43,7 +43,7 @@ export class Client {
       if (body !== undefined) headers['Content-Type'] = 'application/json'
       let response: Response
       try {
-        response = await fetch(withQuery(path, query), { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), signal: late.signal, credentials: 'omit' })
+        response = await fetch(withQuery(path, query), { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), signal: late.signal, credentials: 'omit', cache: path === '/GetUtcTime' ? 'no-store' : 'default' })
       } catch (error) {
         if (signal?.aborted) throw error
         throw unreachable()

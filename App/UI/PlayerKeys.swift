@@ -62,7 +62,7 @@ final class PlayerKeys {
 
     private func resizeSubtitles(_ change: Double) { model.preferences.settings.resizeSubtitles(by: change); controls.flash("Subtitles \(Int(model.preferences.subtitleSize))%") }
 
-    private func speed(_ change: Double) { model.playback.setSpeed(model.playback.speed + change); controls.flash("\(model.playback.speed.formatted())×") }
+    private func speed(_ change: Double) { guard !model.playback.sync.isShared else { return }; model.playback.setSpeed(model.playback.speed + change); controls.flash("\(model.playback.speed.formatted())×") }
 
     private func toggleSubtitles() {
         let playback = model.playback

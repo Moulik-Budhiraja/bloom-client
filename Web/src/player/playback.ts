@@ -569,7 +569,8 @@ function rush(rate: number | null) { engine.element.playbackRate = rate ?? pace.
 
 // MARK: Controls
 
-function toggle() { if (isPaused.value || asksStillWatching.value) resume(); else pause() }
+const offersPlay = computed(() => isPaused.value && !sync.isStarting.value)
+function toggle() { if (offersPlay.value || asksStillWatching.value) resume(); else pause() }
 function pause() { if (sync.isShared.value) sync.requestPause(); else hold() }
 function hold() {
   clearTimeout(retry)
@@ -1103,7 +1104,7 @@ if (typeof document !== 'undefined') {
 }
 
 export const playback = {
-  queue, index, entry, item, source, method, error, isPreparing, isHalted, hasStarted, hasPicture, isPaused, isWaiting, position, loadedTo, duration, segments, lyrics, chapters,
+  queue, index, entry, item, source, method, error, isPreparing, isHalted, hasStarted, hasPicture, isPaused, offersPlay, isWaiting, position, loadedTo, duration, segments, lyrics, chapters,
   audioIndex, subtitleIndex, secondSubtitleIndex, audioDelay, subtitleDelay, speed, canChangeSpeed, pace, repeat, isShuffled, bitrateLimit, fit, sleepTimer, asksStillWatching, dismissedUpNext, currentSegment, showsUpNext, showsPlayer, isSmall, isFullScreen, isBlocked, message,
   isActive, isAudio: isMusic, isVideo: isFilm, isLive, program, programProgress, next: goNext, nextEntry: next, hasNext, hasPrevious,
   /** Between choosing something and seeing it, and whenever it runs dry. */

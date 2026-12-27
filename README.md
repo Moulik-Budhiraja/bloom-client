@@ -20,13 +20,15 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Several servers and accounts, Quick Connect, and a passcode for an account
 - More than one address for a server, such as one at home and one from outside. The app measures them when it opens and when the network changes, and uses the quickest one that takes your sign-in.
 - On the iPhone and iPad, a swipe to the right anywhere on a page goes back. Photos, trailers, books and the playing song close when they're pulled down.
-- On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x
+- On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x and swipe down from the middle to close the video
 
 The web version has everything here except requests, several servers, more than one address, and downloads that play without a connection. Download saves the original file there. It reads MKV and MP4 films by itself and decodes the Dolby and DTS sound that browsers don't know, so most films play from the original file. The server repackages or converts the rest, such as a film whose picture the browser can't decode.
 
-The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. Downloads, SyncPlay and playback speed aren't in it either.
+The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. It doesn't offer downloads or a choice of playback speed.
 
 The web version and the TV app don't use Seerr, so they search only your library, and their suggestions are the server's own.
+
+To watch together, open SyncPlay beside Search and start or join a group. Bloom uses the Jellyfin server's clock to keep the players together. Play, pause and seeking affect everyone. To step away, select the arrow or title above the video, swipe down from the middle on a phone or tablet, or press Back on the TV. The others can keep watching. Open SyncPlay again to return to the video or leave the group.
 
 ## Building
 
