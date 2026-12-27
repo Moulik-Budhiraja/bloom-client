@@ -25,7 +25,8 @@ export function closeMenu(returnsFocus = false) {
   const now = menu.peek()
   if (!now) return
   closedAt = performance.now()
-  closedOwner = now.owner ?? null
+  // Choosing an item or pressing Escape already finished the press. The next click can reopen at once.
+  closedOwner = returnsFocus ? null : now.owner ?? null
   menu.value = null
   if (returnsFocus && now.owner instanceof HTMLElement) now.owner.focus({ preventScroll: true })
 }
@@ -69,6 +70,8 @@ export function MenuLayer() {
     const away = (event: Event) => {
       const target = event.target as Element
       if (target.closest?.('.menu')) return
+      // A neighbouring row can still be scrolling the choice just made into view.
+      if (event.type === 'scroll' && now.owner && target.matches?.('.fading') && !target.contains(now.owner)) return
       closeMenu()
       // The other icons in the bar open their own menu right away.
       if (event.type === 'pointerdown' && (event as PointerEvent).button === 0 && !target.closest?.('[aria-haspopup]')) swallowClick()

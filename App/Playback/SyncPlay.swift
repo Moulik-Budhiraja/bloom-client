@@ -14,6 +14,8 @@ final class SyncPlay {
     var isActive: Bool { groupName != nil }
     /// There's something on that this device can come back to.
     var canRejoin: Bool { isAway && lastQueue != nil }
+    /// There's something on that this device takes part in.
+    var canGoBack: Bool { !isAway && lastQueue != nil }
 
     @ObservationIgnored weak var manager: PlaybackManager?
     @ObservationIgnored var client: JellyfinClient? { didSet { if oldValue !== client { reset(); groups = [] } } }
@@ -21,10 +23,18 @@ final class SyncPlay {
     @ObservationIgnored private var offset = 0.0
     @ObservationIgnored private var clockTask: Task<Void, Never>?
     @ObservationIgnored private var commandTask: Task<Void, Never>?
+    @ObservationIgnored private var seekTask: Task<Void, Never>?
+    @ObservationIgnored private var requested: (place: Double, step: Double?, at: TimeInterval)?
+    var pendingSeek: Double? {
+        guard let requested, Reserve.now - requested.at < 3 else { return nil }
+        return requested.place
+    }
     @ObservationIgnored private var bufferTask: Task<Void, Never>?
     @ObservationIgnored private var lastCommand: Command?
     private var lastQueue: QueueInfo?
     @ObservationIgnored private var lastQueueUpdate = Date.distantPast
+    /// How often the group was told to open something.
+    @ObservationIgnored private var opened = 0
     @ObservationIgnored private var waitingForReady = false
     /// Until when the group can be expected to go on without anyone here doing anything. That has an end because the server doesn't always
     /// say when a wait is over, for one when the last person who was still loading leaves a paused film.
@@ -75,6 +85,7 @@ final class SyncPlay {
     func stepAway() {
         guard isActive, !isAway else { return }
         isAway = true
+        clearSeek()
         waitingForReady = false
         commandTask?.cancel()
         send("SetIgnoreWait", ["ignoreWait": true])
@@ -82,19 +93,34 @@ final class SyncPlay {
 
     /// Goes back to what the group is watching, at the point they're at.
     func rejoin() {
-        guard canRejoin, let info = lastQueue else { return }
+        guard canRejoin else { return }
         isAway = false
-        let command = lastCommand
         Task {
             try? await client?.syncPlay("SetIgnoreWait", ["ignoreWait": false])
-            var position = Double(info.startPositionTicks ?? 0) / ticksPerSecond
-            if let command, command.playlistItemId == info.playlist[safe: info.playingItemIndex]?.playlistItemId { position = place(of: command) }
-            await load(info, at: position)
-            guard let command, command.command == "Unpause", !isAway, let manager else { return }
-            for _ in 0 ..< 200 where manager.isPreparing || manager.isBuffering { try? await Task.sleep(for: .milliseconds(100)) }
-            // A newer command has already put it right.
-            if command == lastCommand { manager.applySeek(place(of: command)); manager.applyPlay() }
+            await goBack()
         }
+    }
+
+    /// Opens what the group is watching once more.
+    func goBack() async {
+        guard !isAway, let info = lastQueue else { return }
+        var position = Double(info.startPositionTicks ?? 0) / ticksPerSecond
+        if let command = lastCommand, command.playlistItemId == info.playlist[safe: info.playingItemIndex]?.playlistItemId { position = place(of: command) }
+        await load(info, at: position)
+        for _ in 0 ..< 200 {
+            guard !Task.isCancelled, !isAway else { return }
+            if manager?.isPreparing != true && manager?.isBuffering != true { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        // Whatever the server said meanwhile found nothing here to play. It can also be on to something else by now.
+        guard !Task.isCancelled, !isAway, let manager, manager.error == nil, let command = lastCommand, let entry = currentEntry, command.playlistItemId == entry else { return }
+        // A command received while away has no timer, and its turn may still be ahead.
+        if let when = command.when.flatMap(parseDate), when > Date().addingTimeInterval(offset) {
+            return schedule(command, on: manager)
+        }
+        let now = place(of: command)
+        if abs(manager.position - now) > 0.3 { manager.applySeek(now) }
+        if command.command == "Unpause" { manager.applyPlay() }
     }
 
     /// Where the group is now, going by the last thing the server said.
@@ -105,6 +131,7 @@ final class SyncPlay {
     }
 
     private func reset() {
+        clearSeek()
         groupName = nil
         participants = []
         playlist = []
@@ -174,14 +201,17 @@ final class SyncPlay {
         playlist = info.playlist.map(\.playlistItemId)
         guard info.playlist.indices.contains(info.playingItemIndex) else { return }
         // Someone picked something new, so everyone's in again.
-        if isAway {
+        let comesBack = isAway
+        if comesBack {
             guard info.reason == "NewPlaylist" else { return }
             isAway = false
-            try? await client.syncPlay("SetIgnoreWait", ["ignoreWait": false])
         }
         let start = Double(info.startPositionTicks ?? 0) / ticksPerSecond
         let starts = ["NewPlaylist", "SetCurrentItem", "NextItem", "PreviousItem"].contains(info.reason ?? "NewPlaylist")
+        if starts { opened += 1 }
+        if comesBack { try? await client.syncPlay("SetIgnoreWait", ["ignoreWait": false]) }
         if starts || previous != playlist[info.playingItemIndex] {
+            clearSeek()
             waitingForReady = true
             // The server waits for everyone to open this, but only says so once it's over.
             goesOnUntil = .now + patience
@@ -213,13 +243,17 @@ final class SyncPlay {
         lastCommand = command
         guard !isAway else { return }
         if let id = command.playlistItemId, command.command != "Stop", id != currentEntry { return }
+        schedule(command, on: manager)
+    }
+
+    private func schedule(_ command: Command, on manager: PlaybackManager) {
         let when = command.when.flatMap(parseDate) ?? Date()
         let delay = when.timeIntervalSince(Date().addingTimeInterval(offset))
         let target = Double(command.positionTicks ?? 0) / ticksPerSecond
         commandTask?.cancel()
         commandTask = Task {
             if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, command.command == "Stop" || command.playlistItemId == nil || command.playlistItemId == currentEntry else { return }
             waitingForReady = false
             switch command.command {
             case "Unpause":
@@ -232,7 +266,12 @@ final class SyncPlay {
                 if abs(manager.position - target) > 0.1 { manager.applySeek(target) }
             case "Seek":
                 manager.applyPause()
-                manager.applySeek(target)
+                // An answer to an earlier press can arrive after the next one has been sent.
+                let arrived = pendingSeek.map { abs($0 - target) < 0.01 } == true
+                let step = arrived ? requested?.step : nil
+                if arrived { requested = nil }
+                manager.applySeek(target, step: step)
+                if pendingSeek != nil { manager.prepareGroupSeek() }
                 waitingForReady = true
                 await sendReady(at: target)
             case "Stop": manager.stop()
@@ -243,9 +282,17 @@ final class SyncPlay {
 
     // MARK: Requests
 
-    func setQueue(_ ids: [String], at index: Int, position: Double) async {
+    /// Whether the group plays it. The server doesn't say when it doesn't, as when somebody in the group isn't allowed to see it.
+    @discardableResult
+    func setQueue(_ ids: [String], at index: Int, position: Double) async -> Bool {
         struct Body: Encodable { let playingQueue: [String]; let playingItemPosition: Int; let startPositionTicks: Int64 }
-        try? await client?.syncPlay("SetNewQueue", Body(playingQueue: ids, playingItemPosition: index, startPositionTicks: Int64(position * ticksPerSecond)))
+        let before = opened
+        do { try await client?.syncPlay("SetNewQueue", Body(playingQueue: ids, playingItemPosition: index, startPositionTicks: Int64(position * ticksPerSecond))) } catch { return opened != before }
+        for _ in 0 ..< 50 {
+            guard opened == before, isActive, !Task.isCancelled else { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return opened != before
     }
 
     private func send(_ action: String, _ body: (any Encodable & Sendable)? = nil) {
@@ -255,7 +302,26 @@ final class SyncPlay {
 
     func requestPlay() { send("Unpause") }
     func requestPause() { send("Pause") }
-    func requestSeek(_ time: Double) { send("Seek", ["positionTicks": Int64(time * ticksPerSecond)]) }
+    /// Send the latest place after the previous request finishes. Two requests in flight can reach the group in reverse order.
+    func requestSeek(_ time: Double, step: Double? = nil) {
+        guard let client, isActive, !isAway else { return }
+        requested = (time, step, Reserve.now)
+        manager?.prepareGroupSeek()
+        guard seekTask == nil else { return }
+        seekTask = Task {
+            while !Task.isCancelled, let next = pendingSeek {
+                try? await client.syncPlay("Seek", ["positionTicks": Int64(next * ticksPerSecond)])
+                if next == pendingSeek { break }
+            }
+            if !Task.isCancelled { seekTask = nil }
+        }
+    }
+
+    private func clearSeek() {
+        seekTask?.cancel()
+        seekTask = nil
+        requested = nil
+    }
     func requestNext(automatic: Bool = false) {
         // After the last one the server has nothing more to say.
         if automatic { goesOnUntil = manager?.nextEntry == nil ? .distantPast : .now + patience }

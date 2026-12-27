@@ -157,9 +157,10 @@ extension Shared where Value == Memory {
 extension JellyfinClient {
     private struct DisplayPreferences: Codable, Sendable { var client: String?; var customPrefs: [String: String?]? }
 
-    func kept<Value: Decodable>(on shelf: String, or empty: Value) async throws -> Value {
+    func kept<Value: Decodable>(on shelf: String, or empty: Value, strict: Bool = false) async throws -> Value {
         let found: DisplayPreferences = try await get("/DisplayPreferences/" + shelf, ["userId": userID, "client": "Bloom"])
         let text = found.customPrefs?["bloom"] ?? nil
+        if strict, let text { return try JSONDecoder().decode(Value.self, from: Data(text.utf8)) }
         return text.flatMap { try? JSONDecoder().decode(Value.self, from: Data($0.utf8)) } ?? empty
     }
 

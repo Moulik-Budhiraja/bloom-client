@@ -79,7 +79,7 @@ struct EnlargedView: View {
             let window = geometry.size, picture = CGSize(width: enlarged.image.width, height: enlarged.image.height)
             let open = Lie(picture: picture, in: window), home = isOpen ? nil : home(picture, geometry), lie = home ?? open
             // It gets a little smaller as it's pulled away, and the page comes through.
-            let way: CGFloat = min(1, abs(pull.height) / max(1, window.height * 0.5)), shade: Double = isOpen ? 1 - Double(way) * 0.7 : 0
+            let way: CGFloat = min(1, max(abs(pull.height), pull.width) / max(1, window.height * 0.5)), shade: Double = isOpen ? 1 - Double(way) * 0.7 : 0
             let size: CGFloat = lie.scale * zoom.scale * (1 - way * 0.25), offset: CGSize = lie.offset + zoom.offset + pull
             ZStack {
                 Color.black.opacity(shade).onTapGesture { leave() }
@@ -122,9 +122,12 @@ struct EnlargedView: View {
         // A finger that's still down after a pinch has nothing to pull any more.
         guard isOpen else { return }
         guard let thrown else { return pull = way }
-        if abs(way.height) > 90 || abs(thrown.height) > 260 { return leave() }
+        if Self.isAway(way, thrown) { return leave() }
         withAnimation(.smooth(duration: 0.25)) { pull = .zero }
     }
+
+    /// Up or down, and to the right, where a swipe goes back everywhere else.
+    static func isAway(_ way: CGSize, _ thrown: CGSize) -> Bool { max(abs(way.height), way.width) > 90 || max(abs(thrown.height), thrown.width) > 260 }
 
     private func leave() { model.shrink() }
 

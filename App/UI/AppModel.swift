@@ -143,6 +143,7 @@ final class AppModel {
         Stopwatch.launch("app starts")
         preferences = Preferences(defaults: defaults)
         accounts = Accounts(defaults: defaults)
+        preferences.use(nil, account: accounts.current?.id)
         playback = PlaybackManager(preferences: preferences)
         devices = Devices()
         remembered = Remembered(defaults: defaults)
@@ -167,12 +168,18 @@ final class AppModel {
                 startedWith = account
             }
         }
+        ConvertingOutside.shared.reconnect = { [weak self] in await self?.goOnWithDownloads() }
+        ConvertingOutside.shared.film = { [weak self] in (self?.playback.isVideo ?? false, self?.playback.playsOutside ?? false) }
         #endif
+        Downloads.shared.knows = { [weak self] in self?.accounts.client(for: $0) }
+        // One that waits for the app to come back needs nothing until then, and the system would leave the downloads alone for as long.
+        playback.askForConnection = { [weak self] in Downloads.shared.hold($0 && (!Downloads.shared.isAway || self?.playback.playsOutside == true)) }
         Stopwatch.launch("model made")
     }
 
     /// Back from the background, where the connection was cut and time passed.
     func returned() {
+        accounts.wake()
         guard client != nil else { return }
         // What the server said meanwhile wasn't heard.
         counted = [:]
@@ -180,6 +187,7 @@ final class AppModel {
         socket?.start()
         networkChanged()
         remembered.refresh()
+        preferences.refresh()
         refreshLibrary()
     }
 
@@ -190,11 +198,16 @@ final class AppModel {
             for wait in [1, secondLook] {
                 try? await Task.sleep(for: .seconds(wait))
                 guard !Task.isCancelled else { return }
-                // Coming back from the background looks again anyway.
-                if wait == secondLook, prefetcher.isAway { return networkTask = nil }
+                // Coming back from the background looks again anyway. Only downloads go on until then, and would do that at the slower address.
+                if wait == secondLook, prefetcher.isAway, !Downloads.shared.hasMore { return networkTask = nil }
                 await refreshAddress()
                 guard !Task.isCancelled else { return }
+                preferences.refresh()
                 requests.use(client, account: accounts.current)
+                #if os(iOS)
+                // No page is shown that would follow the server to its other address.
+                if Downloads.shared.isAway { connectDownloads() }
+                #endif
                 playback.use(client)
                 prefetcher.again()
                 if isOffline { refreshLibrary() }
@@ -208,6 +221,25 @@ final class AppModel {
     /// An address that said nothing may only have been slow, as when the server or the Wi-Fi is still waking up. So once it's been left, it's asked again this many seconds later, counted anew when the network changes in between. That's all, or it would go on for as long as someone is away.
     @ObservationIgnored var secondLook = 4.0
 
+    #if os(iOS)
+    /// The system gave the app some time while nobody looks at it, maybe somewhere else than where it was left.
+    private func goOnWithDownloads() async {
+        accounts.wake()
+        await refreshAddress()
+        // The address may only have been slow. It's asked again in a second, and nothing has to move there and back.
+        for _ in 0 ..< 40 where accounts.leftInDoubt != nil && networkTask != nil { try? await Task.sleep(for: .milliseconds(100)) }
+        connectDownloads()
+        await Downloads.shared.pickedUp()
+    }
+
+    private func connectDownloads() {
+        // One behind a passcode isn't opened for this.
+        guard let account = (accounts.current ?? accounts.locked)?.id, let client = accounts.client(for: account) else { return }
+        if Downloads.shared.account == nil { Downloads.shared.account = account }
+        Downloads.shared.connect(client)
+    }
+    #endif
+
     /// Moves to the server's quickest address, and says so when one turned out to be another server.
     func refreshAddress() async {
         let gone = await accounts.refresh().map { $0.host() ?? $0.absoluteString }
@@ -218,6 +250,8 @@ final class AppModel {
     var client: JellyfinClient? { accounts.client }
     var page: Page { _ = moves; return stack[stack.count - 1] }
     var canGoBack: Bool { stack.count > 1 }
+    /// Whether there's a page or something open over it to go back from.
+    var goesBack: Bool { canGoBack || enlarged?.isLeaving == false || sizes != nil || requests.seasons != nil || !selection.isEmpty }
     /// The bar already says where you are on its own places, and an arrow there would push them all aside.
     var showsBack: Bool {
         if usesTabs { return canGoBack }
@@ -244,6 +278,7 @@ final class AppModel {
         socket?.stop()
         socket = nil
         playback.use(client)
+        preferences.use(client, account: accounts.current?.id)
         remembered.use(client, account: accounts.current?.id)
         requests.use(client, account: accounts.current)
         if let id = accounts.current?.id, id == openAccount {
@@ -397,8 +432,12 @@ final class AppModel {
         if requests.seasons != nil { return requests.closeSeasons() }
         if !selection.isEmpty { return selection = [] }
         guard canGoBack else { return }
-        move(turning) { leavePage(); stack.removeLast() }
+        let open = page
+        move(turning) { leavePage(); leave(open) }
     }
+
+    /// Only this page goes. When the music stops at the same moment, the page about it leaves by itself, and taking away the last one after that would take away home.
+    private func leave(_ page: Page) { stack.removeAll { $0 == page } }
 
     /// Sends the picture that's enlarged back into its place.
     func shrink() { enlarged?.isLeaving = true }
@@ -418,7 +457,8 @@ final class AppModel {
     /// The page has already been swiped away by hand.
     func finishSwipe() {
         guard canGoBack else { return }
-        move(nil) { hasBrightArt = false; stack.removeLast() }
+        let open = page
+        move(nil) { leavePage(); leave(open) }
     }
 
     func select(_ new: Tab) {

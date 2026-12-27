@@ -55,6 +55,7 @@ struct RootView: View {
         .onChange(of: isCovered) { _, covered in if covered { Platform.endEditing() } }
         .onChange(of: model.page.id) { if model.page.route != .search { Platform.endEditing() } }
         #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.preferences.refresh() }
         .background(WindowSetup(model: model, controls: controls, showsButtons: showsWindowButtons, showsPlayer: model.playback.showsPlayer))
         #endif
     }
@@ -124,19 +125,25 @@ struct RootView: View {
             TopBar().accessibilityElement(children: .contain).accessibilityHidden(isCovered)
             #endif
             if let enlarged = model.enlarged { EnlargedView(enlarged).id(enlarged.id).transition(.identity).zIndex(2) }
-            if let book = model.book { BookReader(item: book).transition(.opacity).zIndex(2) }
             #if os(iOS)
             let isSideways = Platform.isPhone && metrics.width > metrics.height
-            TurnedAway(value: model.photo, isSideways: isSideways) { PhotoViewer(show: $0) }.zIndex(2)
-            TurnedAway(value: model.trailer, isSideways: isSideways) { TrailerView(url: $0) }.zIndex(2)
+            // The upright pages under a phone that lies on its side aren't for seeing.
+            let behind = isSideways ? PulledDown.Behind.black : .page
+            // A video lies over all of these.
+            let isFree = !model.playback.showsPlayer
+            if let book = model.book { BookReader(item: book).modifier(PulledDown(isOpen: isFree) { model.book = nil }).transition(.opacity).zIndex(2) }
+            TurnedAway(value: model.photo, isSideways: isSideways) { PhotoViewer(show: $0).modifier(PulledDown(isOpen: isFree && model.photo != nil, behind: behind) { model.photo = nil }) }.zIndex(2)
+            TurnedAway(value: model.trailer, isSideways: isSideways) { TrailerView(url: $0).modifier(PulledDown(isOpen: isFree && model.trailer != nil, behind: behind) { model.trailer = nil }) }.zIndex(2)
             // The small window's picture belongs to the player's own view, which has to stay for as long as the window does.
             let isAside = !model.playback.showsPlayer, isSmall = isAside && model.playback.isInPictureInPicture
             TurnedAway(value: !isAside || isSmall ? true : nil, isSideways: isSideways) { _ in
                 PlayerView(controls: controls)
                     .onChange(of: isAside) { _, isAside in if isAside { withAnimation(Motion.turn) { controls.tray = nil; controls.isVisible = false } } else { controls.wake() } }
             }
+            .accessibilityAction(.escape) { if controls.tray != nil { controls.close() } else { model.closePlayer() } }
             .allowsHitTesting(!isAside).accessibilityHidden(isAside).zIndex(isSmall ? -1 : 3)
             #else
+            if let book = model.book { BookReader(item: book).transition(.opacity).zIndex(2) }
             if let show = model.photo { PhotoViewer(show: show).transition(.opacity).zIndex(2) }
             if let trailer = model.trailer { TrailerView(url: trailer).transition(.opacity).zIndex(2) }
             if model.playback.showsPlayer { PlayerView(controls: controls).transition(.opacity).zIndex(3) }

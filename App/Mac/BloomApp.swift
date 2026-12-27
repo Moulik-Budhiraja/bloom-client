@@ -26,12 +26,17 @@ struct BloomApp: App {
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { true }
 
-    /// Gives the server the last position before quitting.
+    /// Gives the server the last position before quitting, and puts away what's still being downloaded.
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.playback.isActive else { return .terminateNow }
+        guard let model, model.playback.isActive || Downloads.shared.isLoading else { return .terminateNow }
         Task {
             await withTaskGroup(of: Void.self) { group in
-                group.addTask { await model.playback.finishBeforeQuitting() }
+                group.addTask {
+                    // What there is of a download is kept too.
+                    async let kept: Void = Downloads.shared.close()
+                    if await model.playback.isActive { await model.playback.finishBeforeQuitting() }
+                    await kept
+                }
                 group.addTask { try? await Task.sleep(for: .seconds(2)) }
                 await group.next()
                 group.cancelAll()
@@ -225,7 +230,7 @@ struct WindowSetup: NSViewRepresentable {
             }
             if closeTop() { return true }
             if model.sizes == nil, model.requests.seasons == nil, model.selection.isEmpty, let part = model.unfolded.last { part.close(); return true }
-            if model.sizes != nil || model.requests.seasons != nil || model.canGoBack || !model.selection.isEmpty { model.back(); return true }
+            if model.goesBack { model.back(); return true }
             return false
         }
 

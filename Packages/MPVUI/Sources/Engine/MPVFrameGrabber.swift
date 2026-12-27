@@ -11,7 +11,8 @@ public final class MPVFrameGrabber: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "mpvui.frame-grabber", qos: .userInitiated)
     private let signal = DispatchSemaphore(value: 0)
-    private let url: URL
+    private let source: MPVMediaSource
+    private let streams = MPVStreamRegistry()
     private let headers: String?
     private let width: Int
     private var handle: OpaquePointer?
@@ -24,8 +25,11 @@ public final class MPVFrameGrabber: @unchecked Sendable {
     /// - Parameters:
     ///   - headers: Sent along with every request, one "Name: value".
     ///   - width: How wide the pictures are, in pixels.
-    public init(url: URL, headers: String? = nil, width: Int = 480) {
-        self.url = url
+    public convenience init(url: URL, headers: String? = nil, width: Int = 480) { self.init(source: .init(url: url), headers: headers, width: width) }
+
+    /// Takes pictures out of whatever a source reads, so that the player's own copy of a file can serve both.
+    public init(source: MPVMediaSource, headers: String? = nil, width: Int = 480) {
+        self.source = source
         self.headers = headers
         self.width = width
     }
@@ -33,7 +37,7 @@ public final class MPVFrameGrabber: @unchecked Sendable {
     deinit {
         // Closing waits for the connection, which mustn't hold up whoever let go of this.
         nonisolated(unsafe) let handle = handle, renderer = renderer
-        queue.async { [signal] in Self.destroy(handle, renderer); _ = signal }
+        queue.async { [signal, streams] in Self.destroy(handle, renderer); _ = (signal, streams) }
     }
 
     /// Opens the file and returns the picture's width over its height. Nil when it can't be read or has no picture.
@@ -83,7 +87,8 @@ public final class MPVFrameGrabber: @unchecked Sendable {
             Unmanaged<DispatchSemaphore>.fromOpaque(context).takeUnretainedValue().signal()
         }
         mpv_set_wakeup_callback(new, wake, context)
-        guard mpv_initialize(new) >= 0 else { close(); return false }
+        guard streams.install(on: new) >= 0, mpv_initialize(new) >= 0 else { close(); return false }
+        let url = streams.bind(source, as: .primary) { _ in }
 
         let created = "sw".withCString { name in
             var parameters = [mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: UnsafeMutableRawPointer(mutating: name)), mpv_render_param()]

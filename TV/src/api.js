@@ -177,6 +177,12 @@ export class Client {
   }
   saveMemory(memory) { return this.post('/DisplayPreferences/bloom', { Client: 'Bloom', CustomPrefs: { bloom: JSON.stringify(memory) } }, { userId: this.user, client: 'Bloom' }) }
 
+  async settings() {
+    const { CustomPrefs } = await this.get('/DisplayPreferences/bloomsettings', { userId: this.user, client: 'Bloom' })
+    return CustomPrefs && CustomPrefs.bloom != null ? JSON.parse(CustomPrefs.bloom) : {}
+  }
+  saveSettings(settings) { return this.post('/DisplayPreferences/bloomsettings', { Client: 'Bloom', CustomPrefs: { bloom: JSON.stringify(settings) } }, { userId: this.user, client: 'Bloom' }) }
+
   // Playing
 
   playbackInfo(id, body) { return this.post(`/Items/${id}/PlaybackInfo`, body, { userId: this.user }) }

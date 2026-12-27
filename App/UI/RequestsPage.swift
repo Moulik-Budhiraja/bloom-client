@@ -161,6 +161,9 @@ struct SeasonsPanel: View {
                         Theme.background
                     }
                 }
+                #if os(iOS)
+                .modifier(PulledDown(behind: .nothing) { model.requests.closeSeasons() })
+                #endif
                 .accessibilityElement(children: .contain).accessibilityAddTraits(.isModal)
                 .transition(.opacity.combined(with: .offset(y: 14)))
                 .id(choice.id)

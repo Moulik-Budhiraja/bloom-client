@@ -5,12 +5,19 @@ import Network
 final class FakeServer: @unchecked Sendable {
     struct Request: Sendable { let method: String; let path: String; let query: [String: String]; let body: Data; var range: String?; var authorization: String?; var cookie: String?
         var json: [String: Any] { (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:] }
+        /// The part that was asked for, when both its ends were given.
+        var span: Range<Int>? {
+            let ends = range?.dropFirst(6).split(separator: "-").compactMap { Int($0) } ?? []
+            return ends.count == 2 && ends[0] <= ends[1] ? ends[0] ..< ends[1] + 1 : nil
+        }
     }
     enum Reply: Sendable { case json(String), data(Data), status(Int)
         /// JSON along with a cookie to keep.
         case signed(String, cookie: String)
         /// A refusal that says why.
         case refusal(Int, String)
+        /// An error with a page about it, as a proxy sends it.
+        case page(Int, String)
         /// JSON from a server that takes its time.
         case late(String, seconds: Double)
         /// Any other answer, after a while.
@@ -21,8 +28,28 @@ final class FakeServer: @unchecked Sendable {
         case cut(Data, after: Int)
         /// A file as Jellyfin sends it for downloading, which breaks off at some point if it's told to.
         case file(Data, breaksAt: Int?)
+        /// The same, but it only breaks off once it's told to. After so many bytes just a little more comes at a time.
+        case held(Data, after: Int, until: Flag)
+        /// A complete response for only the given bytes, even when the whole file was requested.
+        case slice(Data, Range<Int>)
+        /// The connection closing is the only sign that the file has ended.
+        case unmeasured(Data)
+        /// All of it, whatever part was asked for.
+        case whole(Data)
+        /// The same, but it goes away after so many bytes.
+        case cutWhole(Data, after: Int)
+        /// The same in chunks, without saying how much it is.
+        case chunked(Data, after: Int?)
+        /// Exactly this.
+        case raw(String)
+        /// It's somewhere else.
+        case moved(String)
         /// The same, but nothing more comes after so many bytes and the connection stays.
         case stuck(Data, after: Int)
+        /// Just the part that was asked for, as Jellyfin sends a film. It can take a while, end before it should, or come in at so many bytes a second.
+        case part(Data, after: Double = 0, stamp: String? = "Tue, 22 Dec 2026 10:00:00 GMT", tag: String? = nil, only: Int? = nil, pace: Int? = nil)
+        /// A partial reply whose description can disagree with its contents.
+        case partial(Data, contentRange: String)
     }
 
     private let listener: NWListener
@@ -68,8 +95,41 @@ final class FakeServer: @unchecked Sendable {
             lock.withLock { self.seen.append(request) }
             let reply = answer(request)
             var wait = 0.0
-            switch reply { case let .late(_, seconds), let .after(seconds, _): wait = seconds; default: break }
-            queue.asyncAfter(deadline: .now() + wait) { connection.send(content: self.response(reply, range: header("range")), completion: .contentProcessed { _ in if case .stuck = reply { return }; connection.cancel() }) }
+            switch reply {
+            case let .late(_, seconds), let .after(seconds, _), let .part(_, seconds, _, _, _, _): wait = seconds
+            default: break
+            }
+            queue.asyncAfter(deadline: .now() + wait) {
+                let all = self.response(reply, range: header("range"))
+                if case let .part(_, _, _, _, _, pace?) = reply { return self.trickle(all, pace, connection) }
+                if case let .held(file, limit, isOver) = reply {
+                    return connection.send(content: all, completion: .contentProcessed { _ in self.drip(connection, file.dropFirst(limit), until: isOver) })
+                }
+                guard case .stuck = reply else { return connection.send(content: all, completion: .contentProcessed { _ in connection.cancel() }) }
+                // How far a download is only gets told when more comes in, so the last of it comes a moment later.
+                connection.send(content: all.dropLast(100), completion: .contentProcessed { _ in self.queue.asyncAfter(deadline: .now() + 0.3) { connection.send(content: all.suffix(100), completion: .contentProcessed { _ in }) } })
+            }
+        }
+    }
+
+    /// Sends something bit by bit, as much as is due by now.
+    private func trickle(_ data: Data, _ pace: Int, _ connection: NWConnection, sent: Int = 0, since: DispatchTime = .now()) {
+        guard sent < data.count else { return connection.cancel() }
+        let due = min(data.count, max(sent + 1024, Int(Double(DispatchTime.now().uptimeNanoseconds - since.uptimeNanoseconds) / 1e9 * Double(pace))))
+        connection.send(content: data[data.startIndex + sent ..< data.startIndex + due], completion: .contentProcessed { error in
+            guard error == nil else { return connection.cancel() }
+            self.queue.asyncAfter(deadline: .now() + 0.01) { self.trickle(data, pace, connection, sent: due, since: since) }
+        })
+    }
+
+    /// How far a download is only gets told while more comes in, however slowly that is.
+    private func drip(_ connection: NWConnection, _ rest: Data, until isOver: Flag) {
+        queue.asyncAfter(deadline: .now() + 0.1) {
+            if isOver.isSet { return connection.cancel() }
+            connection.send(content: rest.prefix(100), completion: .contentProcessed { error in
+                if error != nil { return connection.cancel() }
+                self.drip(connection, rest.dropFirst(100), until: isOver)
+            })
         }
     }
 
@@ -77,26 +137,53 @@ final class FakeServer: @unchecked Sendable {
         func make(_ status: Int, _ type: String, _ body: Data, _ extra: String = "") -> Data {
             Data("HTTP/1.1 \(status) X\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\(extra)\r\n".utf8) + body
         }
+        /// Where a part ends, when that was asked for.
+        func end(_ data: Data) -> Int { min(data.count, (range?.split(separator: "-", omittingEmptySubsequences: false).last.flatMap { Int($0) }).map { $0 + 1 } ?? data.count) }
         switch reply {
+        case let .whole(data): return make(200, "application/octet-stream", data)
+        case let .cutWhole(data, limit): return make(200, "application/octet-stream", data).dropLast(data.count - limit)
         case let .json(text), let .late(text, _): return make(200, "application/json", Data(text.utf8))
         case let .signed(text, cookie): return make(200, "application/json", Data(text.utf8), "Set-Cookie: \(cookie); Path=/; HttpOnly\r\n")
         case let .refusal(code, text): return make(code, "application/json", Data(text.utf8))
+        case let .partial(data, contentRange): return make(206, "video/mp4", data, "Content-Range: \(contentRange)\r\n")
         case let .status(code): return make(code, "text/html", Data())
         case .gone: return Data()
         case let .after(_, reply): return response(reply, range: range)
+        case let .page(code, text): return make(code, "text/html", Data(text.utf8))
         case let .cut(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             guard start < limit else { return make(503, "text/html", Data()) }
-            return Data("HTTP/1.1 206 X\r\nContent-Type: application/octet-stream\r\nContent-Length: \(data.count - start)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n\r\n".utf8) + data[start ..< limit]
-        case let .stuck(data, limit): return response(.file(data, breaksAt: limit), range: range)
+            return Data("HTTP/1.1 206 X\r\nContent-Type: application/octet-stream\r\nContent-Length: \(end(data) - start)\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(end(data) - 1)/\(data.count)\r\n\r\n".utf8) + data[start ..< min(limit, end(data))]
+        case let .chunked(data, limit):
+            let size = 100_000, head = Data("HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)
+            let all = stride(from: 0, to: limit ?? data.count, by: size).reduce(into: head) { all, start in
+                let chunk = data[start ..< min(start + size, data.count)]
+                all += Data("\(String(chunk.count, radix: 16))\r\n".utf8) + chunk + Data("\r\n".utf8)
+            }
+            return limit == nil ? all + Data("0\r\n\r\n".utf8) : all
+        case let .raw(text): return Data(text.utf8)
+        case let .moved(place): return make(302, "text/html", Data(), "Location: \(place)\r\n")
+        case let .unmeasured(data): return Data("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n".utf8) + data
+        case let .slice(data, bytes):
+            // Byte offsets can have leading zeros.
+            return make(206, "application/octet-stream", data[bytes], "Content-Range: bytes 0\(bytes.lowerBound)-\(bytes.upperBound - 1)/\(data.count)\r\n")
+        case let .stuck(data, limit), let .held(data, limit, _): return response(.file(data, breaksAt: limit), range: range)
         case let .file(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0, last = range.flatMap { Int($0.split(separator: "-").dropFirst().first ?? "") }
             let end = min(data.count, (last ?? data.count - 1) + 1)
             let head = range == nil ? "200 OK" : "206 X", part = range == nil ? "" : "Content-Range: bytes \(start)-\(end - 1)/\(data.count)\r\n"
             return Data("HTTP/1.1 \(head)\r\nContent-Type: video/x-matroska\r\nContent-Length: \(end - start)\r\nLast-Modified: Tue, 22 Dec 2026 10:00:00 GMT\r\nETag: \"one\"\r\nConnection: close\r\nAccept-Ranges: bytes\r\n\(part)\r\n".utf8) + data[start ..< min(end, limit ?? end)]
+        case let .part(data, _, stamp, tag, only, _):
+            let ends = (range ?? "").dropFirst(6).split(separator: "-", omittingEmptySubsequences: false).map { Int($0) }
+            guard let start = ends.first ?? nil, start < data.count else { return make(range == nil ? 200 : 416, "video/mp4", range == nil ? data : Data()) }
+            let end = min(data.count, ((ends.count > 1 ? ends[1] : nil) ?? data.count - 1) + 1)
+            let modified = stamp.map { "Last-Modified: \($0)\r\n" } ?? ""
+            let etag = tag.map { "ETag: \($0)\r\n" } ?? ""
+            return Data("HTTP/1.1 206 X\r\nContent-Type: video/mp4\r\nContent-Length: \(end - start)\r\n\(modified)\(etag)Connection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(end - 1)/\(data.count)\r\n\r\n".utf8)
+                + data[data.startIndex + start ..< data.startIndex + min(end, start + (only ?? end))]
         case let .data(data):
             guard let range, let start = Int(range.dropFirst(6).prefix { $0.isNumber }), start < data.count else { return make(200, "application/octet-stream", data, "Accept-Ranges: bytes\r\n") }
-            return make(206, "application/octet-stream", data.dropFirst(start), "Accept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(data.count - 1)/\(data.count)\r\n")
+            return make(206, "application/octet-stream", data[start ..< end(data)], "Accept-Ranges: bytes\r\nContent-Range: bytes \(start)-\(end(data) - 1)/\(data.count)\r\n")
         }
     }
 }

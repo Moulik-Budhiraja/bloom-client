@@ -54,6 +54,8 @@ final class DownloadCardTests: XCTestCase {
         XCTAssertEqual(song.standing, "Downloaded")
         XCTAssertEqual(song.summary, "Downloaded")
         XCTAssertNil(one(0.4).standing)
+        // One of them that can't be made doesn't make the others a failure.
+        XCTAssertEqual([season(done: 11, failed: 1, isOver: true), season(done: 0, failed: 12, isOver: true), season(done: 0, failed: 1)].map(\.hasFailed), [false, true, false])
     }
 
     /// What goes on later says what it waits for, and never that it failed.
@@ -66,6 +68,9 @@ final class DownloadCardTests: XCTestCase {
         waiting.waits = .server
         XCTAssertEqual(waiting.progress, "Waiting for the server")
         XCTAssertEqual(waiting.contents, "Open Bloom to continue")
+        // The system asks the server by itself, so nobody has to do anything.
+        waiting.waits = .answer
+        XCTAssertEqual([waiting.progress, waiting.summary, waiting.contents], Array(repeating: "Waiting for the server", count: 3))
     }
 
     func testABrokenConnectionIsNoFailure() async throws {
@@ -117,6 +122,78 @@ final class DownloadCardTests: XCTestCase {
         }
     }
 
+    /// The system wakes the app for a moment in the middle, and the running bar and the time were gone from then on.
+    func testAWokenAppLeavesTheBarAlone() {
+        let old = DownloadActivity.state(one(0.38, left: 700, speed: 4_600_000), isAwake: false, now: now), later = now + 300
+        for share in [0, 0.38] {
+            let woken = DownloadActivity.state(one(share), isAwake: false, after: old, now: later)
+            XCTAssertEqual(woken, old)
+            XCTAssertFalse(DownloadActivity.isWorthSending(woken, after: old, age: 300, isSeen: true, now: later))
+        }
+        // The app was gone before it could take back the speed. That goes, and the rest stays.
+        let open = DownloadActivity.state(one(0.38, left: 700, speed: 4_600_000), now: now), next = DownloadActivity.state(one(0), isAwake: false, after: open, now: later)
+        XCTAssertNil(next.now)
+        XCTAssertEqual([next.began, next.ends], [open.began, open.ends])
+        XCTAssertTrue(DownloadActivity.isWorthSending(next, after: open, age: 300, isSeen: true, now: later))
+        XCTAssertEqual(next.detail(isOld: true), "Still downloading")
+        // It knows better: how fast it goes, that it stands still, or what it waits for.
+        XCTAssertEqual(DownloadActivity.state(one(0.5, left: 100, speed: 4_600_000), isAwake: false, after: old, now: later).ends, later + 100)
+        XCTAssertNil(DownloadActivity.state(one(0.4), after: old, now: later).ends)
+        var waiting = one(0.4)
+        waiting.waits = .server
+        XCTAssertNil(DownloadActivity.state(waiting, isAwake: false, after: old, now: later).ends)
+        // It stood still when the app fell asleep, or the card was about something else.
+        XCTAssertNil(DownloadActivity.state(season(done: 3), isAwake: false, after: old, now: later).ends)
+        XCTAssertNil(DownloadActivity.state(one(0.4), isAwake: false, after: DownloadActivity.state(one(0.4), now: now), now: later).ends)
+    }
+
+    /// The server started again while the phone was locked. The download went on at once, and the bar stood still until it was over.
+    func testTheBarGoesOnAfterAWait() throws {
+        let old = DownloadActivity.state(one(0.3, left: 700, speed: 4_600_000), isAwake: false, now: now)
+        for wait in [Overview.Wait.answer, .server] {
+            var waiting = one(0.3)
+            waiting.waits = wait
+            let stopped = DownloadActivity.state(waiting, isAwake: false, after: old, now: now + 350), still = DownloadActivity.state(waiting, isAwake: true, after: stopped, now: now + 5000)
+            XCTAssertNil(stopped.ends)
+            if wait == .answer { XCTAssertEqual(try XCTUnwrap(stopped.share), 0.65, accuracy: 0.001, "the bar stays where it was") } else { XCTAssertNil(stopped.share) }
+            XCTAssertFalse(DownloadActivity.isWorthSending(DownloadActivity.state(waiting, isAwake: false, after: stopped, now: now + 5000), after: stopped, age: 4650, now: now + 5000))
+            // The app may have been started for this, and hasn't heard anything yet.
+            for share in [0, 0.3] {
+                let next = DownloadActivity.state(one(share), isAwake: false, after: still, now: now + 6000)
+                XCTAssertEqual(next.phase, .coming)
+                XCTAssertEqual(try XCTUnwrap(next.ends).timeIntervalSince(now), 6350, accuracy: 0.01)
+                XCTAssertEqual(try XCTUnwrap(next.ends).timeIntervalSince(XCTUnwrap(next.began)), 1000, accuracy: 0.01)
+                XCTAssertGreaterThan(try XCTUnwrap(next.share), 0)
+                XCTAssertEqual(next.detail(isOld: true), "Still downloading")
+                XCTAssertEqual(DownloadActivity.state(one(share), isAwake: false, after: next, now: now + 6100), next)
+            }
+        }
+        // It took longer than it should have before it had to wait.
+        var waiting = one(0.9)
+        waiting.waits = .answer
+        let late = DownloadActivity.state(one(0.9), isAwake: false, after: DownloadActivity.state(waiting, isAwake: false, after: old, now: now + 900), now: now + 1000)
+        XCTAssertEqual(try XCTUnwrap(late.ends).timeIntervalSince(now), 1000, accuracy: 0.01)
+        // A card from the version before has nothing to go on from, and can still be read.
+        let before = try JSONDecoder().decode(DownloadActivity.State.self, from: Data(#"{"title":"A film","lasting":"4.2 GB","done":0,"phase":"waiting","isLateWhenOld":false}"#.utf8))
+        XCTAssertNil(DownloadActivity.state(one(0.3), isAwake: false, after: before, now: now).ends)
+    }
+
+    /// The card only named the size for as long as the server was away.
+    func testTheSystemTriesAgainInAMinute() {
+        let old = DownloadActivity.state(one(0.3, left: 700, speed: 4_600_000), isAwake: false, now: now)
+        var delayed = one(0)
+        delayed.isDelayed = true
+        let state = DownloadActivity.state(delayed, isAwake: false, after: old, now: now + 350)
+        XCTAssertEqual(state.detail(isOld: false), "Waiting for the server")
+        XCTAssertEqual(state.share, 0)
+        XCTAssertNil(state.ends)
+        XCTAssertTrue(DownloadActivity.isWorthSending(state, after: old, age: 350, isSeen: true, now: now + 350))
+        // Nobody says when it goes on, so it only holds for a while.
+        XCTAssertNotNil(DownloadActivity.content(state).staleDate)
+        XCTAssertEqual(state.detail(isOld: true), "4.2 GB")
+        XCTAssertEqual(delayed.summary, "Waiting for the server")
+    }
+
     func testWhatWaitsOrIsOver() {
         var waiting = one(0.38)
         waiting.waits = .app
@@ -129,10 +206,30 @@ final class DownloadCardTests: XCTestCase {
         XCTAssertEqual(DownloadActivity.state(waiting, now: now).detail(isOld: false), "Waiting for the server")
         XCTAssertEqual(DownloadActivity.state(waiting, isAwake: false, now: now).detail(isOld: false), "Open Bloom to continue")
         XCTAssertNil(DownloadActivity.state(waiting, now: now).share, "Nobody knows how much of it is still there")
+        waiting.waits = .answer
+        XCTAssertEqual(DownloadActivity.state(waiting, isAwake: false, now: now).detail(isOld: true), "Waiting for the server")
+        XCTAssertEqual(DownloadActivity.state(waiting, now: now).phase, .waiting)
+        XCTAssertEqual(DownloadActivity.state(waiting, now: now).share, 0.38)
+        waiting.share = 0
+        XCTAssertNil(DownloadActivity.state(waiting, now: now).share)
         XCTAssertEqual(DownloadActivity.state(season(done: 12, isOver: true)).phase, .over)
         XCTAssertEqual(DownloadActivity.state(season(done: 11, failed: 1, isOver: true)).phase, .over)
         XCTAssertEqual(DownloadActivity.state(season(done: 0, failed: 12, isOver: true)).phase, .failed)
         XCTAssertNil(DownloadActivity.state(season(done: 12, isOver: true)).share)
+    }
+
+    /// A cancelled download left a card about one from the day before.
+    func testOlderOnesGetNoCard() {
+        var old = one(1), new = one(0.4)
+        (old.isOver, old.batch, new.batch) = (true, now - 86400, now)
+        XCTAssertTrue(DownloadActivity.isAnother(old, than: now))
+        XCTAssertFalse(DownloadActivity.isAnother(old, than: old.batch), "it was the one on the card")
+        XCTAssertFalse(DownloadActivity.isAnother(old, than: nil), "the app was closed meanwhile")
+        XCTAssertFalse(DownloadActivity.isAnother(new, than: old.batch))
+        (old.isOver, old.waits) = (false, .server)
+        XCTAssertTrue(DownloadActivity.isAnother(old, than: now))
+        old.waits = nil
+        XCTAssertFalse(DownloadActivity.isAnother(old, than: now), "it's on its way again")
     }
 
     func testWhatIsSentWhen() {
