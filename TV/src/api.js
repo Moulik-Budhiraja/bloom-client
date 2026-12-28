@@ -107,6 +107,11 @@ export class Client {
   quickConnect(secret) { return this.get('/QuickConnect/Connect', { secret }) }
   finishQuickConnect(secret) { return this.post('/Users/AuthenticateWithQuickConnect', { Secret: secret }) }
   signOut() { return this.post('/Sessions/Logout') }
+  /** Lets another device in with the code that it shows. */
+  approveQuickConnect(code) { return this.send('POST', '/QuickConnect/Authorize', { code, userId: this.user }) }
+  me() { return this.get('/Users/Me') }
+  saveConfiguration(configuration) { return this.isModern ? this.post('/Users/Configuration', configuration, { userId: this.user }) : this.post(`/Users/${this.user}/Configuration`, configuration) }
+  changePassword(now, next) { const body = { CurrentPw: now, NewPw: next }; return this.isModern ? this.post('/Users/Password', body, { userId: this.user }) : this.post(`/Users/${this.user}/Password`, body) }
 
   // Watching together
 
@@ -130,8 +135,12 @@ export class Client {
     const query = { limit: 20, mediaTypes: 'Video', fields: ROW, enableImageTypes: IMAGES, recursive: true, userId: this.isModern ? this.user : null }
     return trimAll((await this.get(this.isModern ? '/UserItems/Resume' : `/Users/${this.user}/Items/Resume`, query)).Items)
   }
-  async nextUp(seriesId) {
-    return trimAll((await this.get('/Shows/NextUp', { userId: this.user, seriesId, limit: seriesId ? 1 : 20, fields: ROW, enableImageTypes: IMAGES, enableResumable: this.isModern ? false : null, disableFirstEpisode: true })).Items)
+  /** `days` leaves out shows that were last watched longer ago. */
+  async nextUp(seriesId, { days, rewatches } = {}) {
+    return trimAll((await this.get('/Shows/NextUp', {
+      userId: this.user, seriesId, limit: seriesId ? 1 : 20, fields: ROW, enableImageTypes: IMAGES, enableResumable: this.isModern ? false : null, disableFirstEpisode: true,
+      nextUpDateCutoff: days ? new Date(Date.now() - days * 86400000).toISOString() : null, enableRewatching: rewatches ? true : null,
+    })).Items)
   }
   /** The newest things in a library, watched or not. The server's own list leaves out what's been watched unless someone finds the setting for it. */
   async latest({ Id: parentId, CollectionType: kind }) {
@@ -161,8 +170,18 @@ export class Client {
   }
   /** Something about a title has changed, such as how far it was watched. */
   forget() { this.asked.clear() }
-  async seasons(id) { return trimAll((await this.get(`/Shows/${id}/Seasons`, { userId: this.user, fields: GRID, isMissing: false })).Items) }
-  async episodes(id, seasonId) { return trimAll((await this.get(`/Shows/${id}/Episodes`, { userId: this.user, seasonId, fields: 'Overview,PrimaryImageAspectRatio', isMissing: false })).Items) }
+  /** With `missing` there are also those that the server only knows of. */
+  async seasons(id, missing) { return trimAll((await this.get(`/Shows/${id}/Seasons`, { userId: this.user, fields: GRID, isMissing: missing ? null : false })).Items) }
+  async episodes(id, seasonId, missing) { return trimAll((await this.get(`/Shows/${id}/Episodes`, { userId: this.user, seasonId, fields: 'Overview,PrimaryImageAspectRatio', isMissing: missing ? null : false })).Items) }
+  /** The same with those that are missing, also for an account that doesn't want them: the server has them in the season itself. */
+  async episodesWithMissing(id, seasonId) {
+    const [list, all] = await Promise.all([this.episodes(id, seasonId), this.items({ parentId: seasonId, includeItemTypes: 'Episode', isMissing: true, fields: 'Overview,PrimaryImageAspectRatio', enableTotalRecordCount: false })])
+    for (const one of all.Items.filter((x) => x.LocationType === 'Virtual')) {
+      const after = list.findIndex((x) => x.ParentIndexNumber === one.ParentIndexNumber && x.IndexNumber > one.IndexNumber)
+      list.splice(after < 0 ? list.length : after, 0, one)
+    }
+    return list
+  }
   async similar(id) { return trimAll((await this.get(`/Items/${id}/Similar`, { userId: this.user, limit: 16, fields: GRID })).Items) }
   async extras(id) {
     const list = await (this.isModern ? this.get(`/Items/${id}/SpecialFeatures`, { userId: this.user }) : this.get(`/Users/${this.user}/Items/${id}/SpecialFeatures`))
@@ -171,6 +190,13 @@ export class Client {
   async genres(parentId, types) { return (await this.get('/Genres', { userId: this.user, parentId, includeItemTypes: types, sortBy: 'SortName', enableTotalRecordCount: false })).Items }
   async people(searchTerm) { return trimAll((await this.get('/Persons', { userId: this.user, searchTerm, limit: 12 })).Items) }
   async channels() { return trimAll((await this.get('/LiveTv/Channels', { userId: this.user, addCurrentProgram: true, enableFavoriteSorting: true, fields: 'PrimaryImageAspectRatio,ChannelInfo', enableUserData: true })).Items) }
+  async recordings() { return trimAll((await this.get('/LiveTv/Recordings', { userId: this.user, isInProgress: true, fields: ROW, enableImageTypes: IMAGES })).Items) }
+  /** What's shown before a film, and the address of the music that goes with a title. */
+  async intros(id) { return (await (this.isModern ? this.get(`/Items/${id}/Intros`, { userId: this.user }) : this.get(`/Users/${this.user}/Items/${id}/Intros`))).Items || [] }
+  async theme(id) {
+    const { ThemeSongsResult: found } = await this.get(`/Items/${id}/ThemeMedia`, { userId: this.user, inheritFromParent: true }), song = found && found.Items && found.Items[0]
+    return song ? this.url(`/Audio/${song.Id}/stream`, { static: true, ApiKey: this.token }) : null
+  }
   async remoteImages(id) { return (await this.get(`/Items/${id}/RemoteImages`, null, 40000)).Images || [] }
 
   // Marks
@@ -201,6 +227,15 @@ export class Client {
 
   // Playing
 
+  /** Whether the TV is on the server's own network. */
+  async isAtHome() { const { IsLocal, IsInNetwork } = await this.get('/System/Endpoint'); return !!(IsLocal || IsInNetwork) }
+  /** Megabits per second, going by one download. */
+  async measureSpeed(size) {
+    const from = Date.now(), answer = await within(60000, fetch(this.url('/Playback/BitrateTest', { size }), { headers: { Authorization: this.authorization }, cache: 'no-store' }))
+    if (!answer.ok) throw new ServerError(answer.status)
+    const { byteLength } = await within(60000, answer.arrayBuffer())
+    return byteLength * 8 / Math.max(1, Date.now() - from) / 1000
+  }
   playbackInfo(id, body) { return this.post(`/Items/${id}/PlaybackInfo`, body, { userId: this.user }) }
 
   async segments(id) {

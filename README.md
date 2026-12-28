@@ -24,7 +24,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 
 The web version has everything here except requests, several servers, more than one address, and downloads that play without a connection. Download saves the original file there. It reads MKV and MP4 films by itself and decodes the Dolby and DTS sound that browsers don't know, so most films play from the original file. The server repackages or converts the rest, such as a film whose picture the browser can't decode.
 
-The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. It doesn't offer downloads or a choice of playback speed.
+The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. It doesn't offer downloads or a choice of playback speed. It has the same settings as the other apps, except the ones for what it lacks, for touch screens, for the Mac's renderer, for passcodes and for a second server address.
 
 The web version and the TV app don't use Seerr, so they search only your library, and their suggestions are the server's own.
 
@@ -95,5 +95,7 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 ## Licences
 
 MPVUI is under the MIT licence. The Mac app uses a [replaceable build of libmpv](MacRelease/Player/README.md) with GPL features disabled in mpv and FFmpeg. The iOS app still uses MPVUI's GPL build. Instrument Sans is under the SIL Open Font License.
+
+The TV app comes with Arimo, Nunito Sans, Gelasio and Courier Prime for subtitles, which are under the SIL Open Font License, and with DejaVu Sans, which has [its own licence](TV/app/fonts/LICENSES.txt).
 
 The web version contains hls.js and PDF.js, which are under the Apache License 2.0, Preact, fflate and libarchive.js, which are under the MIT licence, and libass as JASSUB builds it, which is under the LGPL 2.1 or later. Its decoders for Dolby and DTS sound come from Mediabunny, which is under the Mozilla Public License 2.0, and contain FFmpeg's, which are under the LGPL 2.1 or later. The Liberation Sans font that comes with it is under the SIL Open Font License.

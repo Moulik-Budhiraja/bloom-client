@@ -56,8 +56,9 @@ export function watchLine(item) {
 }
 
 const names = { eng: 'English', fre: 'French', fra: 'French', ger: 'German', deu: 'German', spa: 'Spanish', ita: 'Italian', jpn: 'Japanese', kor: 'Korean', chi: 'Chinese', zho: 'Chinese', hin: 'Hindi', por: 'Portuguese', rus: 'Russian', ara: 'Arabic', dut: 'Dutch', nld: 'Dutch', swe: 'Swedish', nor: 'Norwegian', nob: 'Norwegian', dan: 'Danish', fin: 'Finnish', pol: 'Polish', tur: 'Turkish', cze: 'Czech', ces: 'Czech', hun: 'Hungarian', gre: 'Greek', ell: 'Greek', heb: 'Hebrew', tha: 'Thai', vie: 'Vietnamese', ind: 'Indonesian', ukr: 'Ukrainian', rum: 'Romanian', ron: 'Romanian', bul: 'Bulgarian', hrv: 'Croatian', slo: 'Slovak', slk: 'Slovak', slv: 'Slovenian', srp: 'Serbian', may: 'Malay', msa: 'Malay', cat: 'Catalan', est: 'Estonian', lav: 'Latvian', lit: 'Lithuanian', ice: 'Icelandic', isl: 'Icelandic', tam: 'Tamil', tel: 'Telugu', pan: 'Punjabi', urd: 'Urdu', ben: 'Bengali', fil: 'Filipino', per: 'Persian', fas: 'Persian' }
-export const LANGUAGES = [['', 'Any'], ['eng', 'English'], ['fre', 'French'], ['spa', 'Spanish'], ['ger', 'German'], ['ita', 'Italian'], ['jpn', 'Japanese'], ['hin', 'Hindi']]
-export const language = (stream) => (stream.Language && stream.Language !== 'und' ? names[stream.Language.toLowerCase()] || stream.Language.toUpperCase() : '')
+export const languageName = (code) => names[code.toLowerCase()] || code.toUpperCase()
+export const LANGUAGES = [['', 'Any']].concat(['eng', 'spa', 'fre', 'ger', 'ita', 'por', 'dut', 'pol', 'swe', 'dan', 'nor', 'fin', 'tur', 'ara', 'hin', 'jpn', 'kor', 'chi', 'rus', 'ukr'].map((code) => [code, languageName(code)]))
+export const language = (stream) => (stream.Language && stream.Language !== 'und' ? languageName(stream.Language) : '')
 export const speaks = (stream, wanted) => !!wanted && !!stream.Language && language(stream) === (names[wanted] || wanted)
 
 /** The name of an audio or subtitle track. */
