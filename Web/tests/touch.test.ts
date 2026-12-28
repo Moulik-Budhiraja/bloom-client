@@ -121,3 +121,19 @@ test('a second finger turns a swipe into a pinch and sideways movement still scr
   assert.equal(controls.isScrubbing.value, false)
   assert.equal(playback.showsPlayer.value, true)
 })
+
+test('what another device asks for doesn’t bring up the controls', (t) => {
+  player(t)
+  controls.hide()
+  controls.steered()
+  controls.paused()
+  assert.equal(controls.isVisible.value, false)
+  // The next episode comes on.
+  controls.reset()
+  assert.equal(controls.isVisible.value, false)
+  // Later on a pause does.
+  const now = performance.now()
+  t.mock.method(performance, 'now', () => now + 5000)
+  controls.paused()
+  assert.equal(controls.isVisible.value, true)
+})

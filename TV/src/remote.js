@@ -1,7 +1,7 @@
 // What this account's other devices ask of the TV: to play something, and to steer what's on.
 import { app, close, open, trouble } from './app.js'
 import { TICKS } from './api.js'
-import { play } from './player.js'
+import { play, someoneIsThere } from './player.js'
 import { prefs } from './preferences.js'
 import { button } from './ui.js'
 import * as volume from './volume.js'
@@ -53,12 +53,13 @@ function whenOpen(run) {
 
 function steer({ Command: command, SeekPositionTicks: ticks }) {
   if (command === 'Stop') { starts++; if (app.player) app.player.leave(); return }
-  const keys = { Pause: 'pause', Unpause: 'play', PlayPause: 'playpause', NextTrack: 'next', PreviousTrack: 'previous' }
-  const seek = { Seek: () => (ticks || 0) / TICKS, FastForward: (now) => now + prefs.skipForward, Rewind: (now) => now - prefs.skipBack }[command]
-  whenOpen((player) => {
-    if (keys[command]) player.key(keys[command])
-    else if (seek) { player.seek(seek(player.now)); player.show('time') }
-  })
+  // The other device shows what came of it, so the controls here stay as they are.
+  const steps = {
+    Pause: (player) => player.toggle(false), Unpause: (player) => player.toggle(true), PlayPause: (player) => player.toggle(),
+    NextTrack: (player) => { if (player.group || player.after) player.next() }, PreviousTrack: (player) => player.previous(),
+    Seek: (player) => player.seek((ticks || 0) / TICKS), FastForward: (player) => player.seek(player.now + prefs.skipForward), Rewind: (player) => player.seek(player.now - prefs.skipBack),
+  }
+  if (steps[command]) whenOpen((player) => { someoneIsThere(); steps[command](player) })
 }
 
 function obey(name, values) {

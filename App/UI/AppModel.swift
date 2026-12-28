@@ -1126,6 +1126,7 @@ final class AppModel {
             }
         case "Playstate":
             guard let request = try? JSONDecoder.jellyfin.decode(PlaystateRequest.self, from: message.data), isOurs(request.controllingUserId) else { return }
+            playback.steeredAt = .now
             switch request.command {
             case "Stop": playback.stop()
             case "Pause": playback.pause()

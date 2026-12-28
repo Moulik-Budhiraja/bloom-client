@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { FakePlane, wait } from './setup.mjs'
 const { app, start, top, useAccount } = await import('../src/app.js')
 const player = await import('../src/player.js')
+const { hear } = await import('../src/remote.js')
 const { refreshPreferences, setLocal, setPref } = await import('../src/preferences.js')
 const { chooseTracks, deviceProfile, pick, picked, startOf } = await import('../src/session.js')
 const { subtitlePlace, subtitleStyle } = await import('../src/look.js')
@@ -163,6 +164,28 @@ test('episodes sent from another device go by the same settings, and what’s ad
   await tv.on(trailers[0])
   app.player.enqueue([episodes[0]], true)
   assert.deepEqual(app.player.queue.map((x) => x.Id), ['t2', 'film', 'e1'])
+})
+test('what another device asks for doesn’t bring up the controls, and leaves them there when they are', async (t) => {
+  const tv = await begin(t), ask = async (Command, more) => { hear({ type: 'Playstate', data: { Command, ...more } }); await wait(30) }
+  await tv.play(episodes[1])
+  tv.at(100)
+  await ask('Pause')
+  assert.deepEqual([app.player.isPaused, !!app.player.isShown], [true, false])
+  await ask('Seek', { SeekPositionTicks: 300e7 })
+  assert.deepEqual([tv.plane.at, !!app.player.isShown], [300000, false])
+  await ask('FastForward')
+  await ask('Rewind')
+  await ask('Unpause')
+  await ask('PlayPause')
+  assert.deepEqual([app.player.isPaused, !!app.player.isShown], [true, false])
+  await ask('NextTrack')
+  await tv.on(episodes[2])
+  assert.ok(!app.player.isShown)
+  // The TV's own remote still does.
+  app.player.key('pause')
+  assert.ok(app.player.isShown)
+  await ask('Seek', { SeekPositionTicks: 200e7 })
+  assert.ok(app.player.isShown)
 })
 test('Left and Right skip as far as they’re told, and the controls go when they’re told', async (t) => {
   const tv = await begin(t, { settings: { skipBack: 30, skipForward: 15, controlsSeconds: 2 } }), now = t.mock.method(Date, 'now')

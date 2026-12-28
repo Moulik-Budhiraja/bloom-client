@@ -129,8 +129,8 @@ struct PlayerView: View {
         .environment(\.softInk, Theme.softOnArt)
         .onChange(of: model.preferences.controlsSeconds, initial: true) { _, new in controls.stay = new }
         .onAppear { controls.isLocked = false; controls.slideTime = nil; controls.wake() }
-        .onChange(of: playback.entry?.id) { _, _ in controls.tray = nil; controls.wake() }
-        .onChange(of: playback.isPaused) { _, paused in if paused { controls.wake() } }
+        .onChange(of: playback.entry?.id) { _, _ in controls.tray = nil; if !playback.isSteered { controls.wake() } }
+        .onChange(of: playback.isPaused) { _, paused in if paused, !playback.isSteered { controls.wake() } }
     }
 
     // MARK: The picture

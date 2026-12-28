@@ -74,6 +74,8 @@ const makeEngine = (on) => { leave(); return isTV() ? new PlaneEngine(on) : new 
 
 /** How many episodes have come by themselves since anyone pressed a button. */
 let autoplayed = 0
+/** Whoever uses the remote, or another device in its place, is still watching. */
+export const someoneIsThere = () => { autoplayed = 0 }
 /** `options` can have `from` in seconds, `queue`, the parts that follow, and `trailers`, how many of what's left are only there before a film. */
 export function play(item, options = {}) {
   if (!item || !app.client) return
@@ -467,8 +469,7 @@ export class Player {
   /** `times` counts up while a key is held. */
   key(key, times = 0) {
     this.usedAt = Date.now()
-    // Someone is there.
-    autoplayed = 0
+    someoneIsThere()
     switch (key) {
       case 'playpause': this.toggle(); return this.isPaused ? this.show('time') : undefined
       case 'play': return this.toggle(true)

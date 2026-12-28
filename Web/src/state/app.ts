@@ -4,6 +4,7 @@ import { Client, ServerError } from '../api/client'
 import { isAudio, isBook, isChannel, isLookedAt, isPhoto, isPlayableFolder, isVideo, progress, title, versionNames } from '../api/item'
 import { Socket, type Message } from '../api/socket'
 import { TICKS, type Item, type User, type UserData } from '../api/types'
+import { controls } from '../player/controls'
 import { contents, sent } from '../player/queue'
 import { playback } from '../player/playback'
 import { NEAR, sync } from '../player/syncplay'
@@ -618,6 +619,7 @@ export async function startFrom(request: { ItemIds?: string[]; StartPositionTick
 }
 
 function steer(request: { Command?: string; SeekPositionTicks?: number }) {
+  controls.steered()
   switch (request?.Command) {
     case 'Stop': return playback.stop()
     case 'Pause': return playback.pause()

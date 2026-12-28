@@ -36,11 +36,11 @@ function setup(t, sessions = []) {
   return kept
 }
 /** Stands in for a film that's on. */
-const playing = (more) => Object.assign({ keys: [], key(key) { this.keys.push(key) }, seek(to) { this.keys.push(`seek ${to}`) }, show() {}, leave() { this.keys.push('leave'); app.player = null }, tellSoon() {}, now: 100 }, more)
+const playing = (more) => Object.assign({ keys: [], toggle(wanted) { this.keys.push(wanted ? 'play' : 'pause') }, next() { this.keys.push('next') }, seek(to) { this.keys.push(`seek ${to}`) }, leave() { this.keys.push('leave'); app.player = null }, tellSoon() {}, now: 100 }, more)
 
 test('the TV is told only by devices of its own account, whoever else the server lets through', async (t) => {
   setup(t)
-  const player = app.player = playing(), ask = (Command, ControllingUserId) => hear({ type: 'Playstate', data: { Command, ControllingUserId } })
+  const player = app.player = playing({ after: {} }), ask = (Command, ControllingUserId) => hear({ type: 'Playstate', data: { Command, ControllingUserId } })
   ask('Pause', 'bob')
   ask('Stop', 'bob')
   hear({ type: 'Play', data: { ItemIds: ['one'], PlayCommand: 'PlayNow', ControllingUserId: 'b0b' } })

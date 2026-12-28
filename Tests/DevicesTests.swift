@@ -89,6 +89,19 @@ import XCTest
         XCTAssertTrue(asked)
     }
 
+    func testWhatAnotherDeviceAsksForLeavesTheControlsAlone() throws {
+        let model = try model()
+        func send(_ command: String, from user: String) { model.handle(.init(type: "Playstate", data: Data(#"{"Command":"\#(command)","ControllingUserId":"\#(user)"}"#.utf8))) }
+        XCTAssertFalse(model.playback.isSteered)
+        send("Pause", from: "9f9f")
+        XCTAssertFalse(model.playback.isSteered)
+        send("Pause", from: "0a1b")
+        XCTAssertTrue(model.playback.isSteered)
+        // A pause a little later is somebody's here.
+        model.playback.steeredAt = .now - 5
+        XCTAssertFalse(model.playback.isSteered)
+    }
+
     // MARK: Counting on
 
     func testItCountsOnBetweenAnswers() throws {
