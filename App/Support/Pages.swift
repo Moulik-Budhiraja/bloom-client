@@ -100,6 +100,12 @@ final class Loaded<Value: Codable & Equatable & Sendable> {
         } catch { if !Task.isCancelled { withAnimation(Motion.arrive) { failure = error.localizedDescription } } }
     }
 
+    /// Most of it is in, which will do for a page that has nothing yet. It isn't kept for the next time.
+    func fill(_ part: Value) {
+        guard value == nil, !Task.isCancelled else { return }
+        withAnimation(Motion.arrive) { value = part }
+    }
+
     func edit(_ change: (inout Value) -> Void) {
         guard var copy = value else { return }
         change(&copy)
@@ -122,28 +128,43 @@ struct PageRequest<Value: Codable & Equatable & Sendable>: Sendable {
 }
 
 extension PageRequest where Value == DetailData {
-    static func detail(_ id: String, user: String, missing: Bool = false) -> Self {
+    /// - Parameters:
+    ///   - known: the title as a list had it. What kind it is says what else to ask for, so that doesn't wait for the title itself.
+    ///   - shown: what the page has already. Whatever fails this time stays as it is there.
+    ///   - early: gets the page without the rows it can do without, when those take long.
+    static func detail(_ id: String, user: String, missing: Bool = false, known: Item? = nil, shown: DetailData? = nil, early: @escaping @MainActor @Sendable (DetailData) -> Void = { _ in }) -> Self {
         let key = "detail/" + user + id
         return .init(key: key) { client in
-            let previous: DetailData? = await PageStore.shared.value(key)
-            let item = try await client.item(id)
-            var result = previous ?? DetailData(item: item)
-            result.item = item
-            let show = item.type == "Series" ? item.id : item.type == "Episode" ? item.seriesId : nil
+            let previous = await PageStore.shared.value(key, as: DetailData.self) ?? shown
+            async let title = client.item(id)
+            let kind: Item
+            if let known, known.type != nil, known.type != "Episode" || known.seriesId != nil { kind = known } else { kind = try await title }
+            let show = kind.type == "Series" ? id : kind.type == "Episode" ? kind.seriesId : nil
             // Films and shows have a better list, which the page gets by itself.
-            async let similar = ["Episode", "Movie", "Series"].contains(item.type ?? "") ? [] : try? client.similar(to: item)
+            async let similar = ["Episode", "Movie", "Series"].contains(kind.type ?? "") ? [] : try? client.similar(to: kind)
+            async let sets = kind.type == "Movie" || kind.type == "Series" ? try? client.collections(containing: id) : []
+            async let seasons = show == nil ? [] : try? client.seasons(of: show!, missing: missing)
+            async let next = kind.type == "Series" ? DetailPage.upNext(client, series: id) : nil
+            let item = try await title
             async let extras = (item.specialFeatureCount ?? 0) > 0 ? try? client.extras(id) : []
             async let trailers = (item.localTrailerCount ?? 0) > 0 ? try? client.trailers(id) : []
-            async let sets = item.type == "Movie" || item.type == "Series" ? try? client.collections(containing: id) : []
-            async let seasons = show == nil ? [] : try? client.seasons(of: show!, missing: missing)
-            async let next = item.type == "Series" ? DetailPage.upNext(client, series: item.id) : nil
+            var result = previous ?? DetailData(item: item)
+            result.item = item
             result.seasons = await seasons ?? result.seasons
-            result.upNext = await next
+            result.upNext = await next ?? result.upNext
             if let show, let season = result.openingSeason, let episodes = try? await client.episodes(of: show, season: season.id, missing: missing) { result.episodes = [season.id: episodes] }
+            // The rest is waited for a little, so that it all comes at once.
+            let most = result
+            async let _: Void = {
+                try await Task.sleep(for: .seconds(1))
+                await early(most)
+            }()
             result.similar = await similar ?? result.similar
             result.extras = await extras ?? result.extras
-            result.trailer = await trailers?.first
+            if let found = await trailers { result.trailer = found.first }
             result.collections = await sets ?? result.collections
+            // Whatever was given up on the way is missing.
+            try Task.checkCancellation()
             return result
         }
     }

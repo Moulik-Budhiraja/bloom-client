@@ -235,6 +235,9 @@ struct DetailPage: View {
     @State private var cover: (url: URL, image: CGImage)?
     @State private var showsMore = false
     @State private var related: [Item] = []
+    @State private var needsNumber = false
+    /// Waits for the server's own trailer after a press.
+    @State private var trailerTask: Task<Void, Never>?
 
     init(initial: Item) {
         self.initial = initial
@@ -251,7 +254,8 @@ struct DetailPage: View {
     private var hasNothing: Bool { model.client.map { Artwork.hasNothing(item, client: $0) } ?? false }
     private var isShow: Bool { item.type == "Series" }
     private var standing: Standing? { model.requests.standing(item) }
-    private struct Alike: Equatable { let id: TitleID?; let isOn, isReached, isReady: Bool }
+    /// Give the library time to supply the number before asking again with the one on the page.
+    private struct Alike: Equatable { let id: String; let type: String?; let number: TitleID?; let isOn, isReached, isReady: Bool }
 
     var body: some View {
         ZStack {
@@ -288,11 +292,14 @@ struct DetailPage: View {
         .task(id: model.revision) { await load(); Stopwatch.note("page up to date") }
         .task(id: season?.id) { await loadEpisodes() }
         .task(id: item.id) { await playTheme() }
-        .task(id: Alike(id: item.titleID, isOn: model.requests.isOn, isReached: model.requests.isReached, isReady: parts > 2)) {
+        .task(id: Alike(id: item.id, type: item.type, number: needsNumber ? item.titleID : nil, isOn: model.requests.isOn, isReached: model.requests.isReached, isReady: parts > 2)) {
             guard parts > 2, ["Movie", "Series"].contains(item.type ?? "") else { return }
             if related.isEmpty { related = model.requests.knownRelated(to: item) }
-            let new = await model.requests.related(to: item) { some in if related.isEmpty { withAnimation(Motion.arrive) { related = some } } }
-            if !Task.isCancelled, new != related { withAnimation(Motion.arrive) { related = new } }
+            let title = item
+            let new = await model.requests.related(to: title) { some in if related.isEmpty { withAnimation(Motion.arrive) { related = some } } }
+            guard !Task.isCancelled else { return }
+            if title.titleID == nil, model.requests.copies[title.id]?.titleID == nil { needsNumber = true }
+            if new != related { withAnimation(Motion.arrive) { related = new } }
         }
         // A request is only followed while someone looks at it.
         .task(id: isActive && standing?.isOnItsWay == true) { if isActive, standing?.isOnItsWay == true { await model.requests.follow() } }
@@ -301,7 +308,9 @@ struct DetailPage: View {
                   let image = await ImageLoader.shared.image(coverURL, unreached: {}), !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.25)) { cover = (coverURL, image) }
         }
-        .onDisappear { model.themes.stop(); model.prefetcher.close(playTarget) }
+        .onDisappear { model.themes.stop(); model.prefetcher.close(playTarget); trailerTask?.cancel() }
+        // Whoever has gone on to something else doesn't want the trailer over it.
+        .onChange(of: isActive) { _, active in if !active { trailerTask?.cancel() } }
         .task(id: Playable(id: playTarget.id, isActive: isActive && data.value != nil)) {
             // Once the page itself is there.
             try? await Task.sleep(for: .milliseconds(120))
@@ -434,8 +443,17 @@ struct DetailPage: View {
     }
 
     private func playTrailer() {
+        trailerTask?.cancel()
         if let local = data.value?.trailer { return model.playback.play([local]) }
-        if let link = item.remoteTrailers?.last?.url, let url = URL(string: link) { model.trailer = url }
+        trailerTask = Task {
+            // The server's own may still be on its way.
+            var local: Item?
+            if (item.localTrailerCount ?? 0) > 0, let client = model.client { local = await PlaybackManager.value(of: Task { try? await client.trailers(item.id).first }, within: 2) }
+            // The wait doesn't end by itself when this is cancelled.
+            guard !Task.isCancelled else { return }
+            if let local { return model.playback.play([local]) }
+            if let link = item.remoteTrailers?.last?.url, let url = URL(string: link) { model.trailer = url }
+        }
     }
 
     // MARK: Further down
@@ -546,7 +564,7 @@ struct DetailPage: View {
             await data.load(.listed(title, model.requests, user: client.userID), from: client)
             return await library
         }
-        let request = PageRequest.detail(initial.id, user: client.userID, missing: model.user?.configuration?.displayMissingEpisodes == true)
+        let request = PageRequest.detail(initial.id, user: client.userID, missing: model.user?.configuration?.displayMissingEpisodes == true, known: initial, shown: data.value) { data.fill($0); chooseSeason() }
         await data.recall(request.key)
         chooseSeason()
         await data.load(request, from: client)
@@ -567,8 +585,9 @@ struct DetailPage: View {
     /// The episode to carry on with: one that's half watched, then the next one, then the first.
     static func upNext(_ client: JellyfinClient, series: String) async -> Item? {
         let base: Query = ["parentId": series, "recursive": "true", "includeItemTypes": "Episode", "limit": "1", "fields": "Overview", "isMissing": "false"]
+        async let next = try? client.nextUp(series: series, limit: 1).first
         if let half = try? await client.items(base.merging(["filters": "IsResumable", "sortBy": "DatePlayed", "sortOrder": "Descending"]) { $1 }).items.first { return half }
-        if let next = try? await client.nextUp(series: series, limit: 1).first { return next }
+        if let next = await next { return next }
         let regular = try? await client.items(base.merging(["sortBy": "ParentIndexNumber,IndexNumber", "limit": "40"]) { $1 }).items
         return regular?.first { $0.parentIndexNumber != 0 } ?? regular?.first
     }

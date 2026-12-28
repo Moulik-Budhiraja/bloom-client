@@ -156,7 +156,7 @@ final class Prefetcher {
             if item.isListed, let title = item.titleID {
                 guard let requests = model?.requests, requests.isOn else { return false }
                 isKnown = await have(.listed(title, requests, user: user), client)
-            } else { isKnown = await have(.detail(item.id, user: user, missing: model?.user?.configuration?.displayMissingEpisodes == true), client) }
+            } else { isKnown = await have(.detail(item.id, user: user, missing: model?.user?.configuration?.displayMissingEpisodes == true, known: item), client) }
             guard !isSaving, !Task.isCancelled else { return false }
             // It may have left the screen meanwhile, and its pictures are far bigger than what's on its page.
             if urgency == .soon, onScreen[item.id] == nil, !listed.contains(item.id) { return false }

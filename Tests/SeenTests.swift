@@ -42,7 +42,7 @@ import XCTest
                 return .json(#"{"Id":"poster-only","Name":"Film","Type":"Movie","ImageTags":{"Primary":"\#(tag)","Logo":"\#(tag)"}}"#)
             }
             guard let id = request.path.split(separator: "/").last.map(String.init), id.hasPrefix("film-") else { return .late(#"{"Items":[]}"#, seconds: trouble.rest) }
-            return .late(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie","BackdropImageTags":["\#(tag)"],"ImageTags":{"Primary":"\#(tag)","Logo":"\#(tag)"}}"#, seconds: trouble.delay)
+            return .late(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie","SpecialFeatureCount":1,"BackdropImageTags":["\#(tag)"],"ImageTags":{"Primary":"\#(tag)","Logo":"\#(tag)"}}"#, seconds: trouble.delay)
         }
         let defaults = UserDefaults(suiteName: "tests.seen")!
         defaults.removePersistentDomain(forName: "tests.seen")
@@ -183,7 +183,7 @@ import XCTest
     func testNoHalfPageIsKeptWhenThePointerLeaves() async throws {
         trouble.rest = 1
         ahead.point(at: film(1), true)
-        let isHalf = await eventually { self.server.requests.contains { $0.path.hasSuffix("film-1/Collections") } }
+        let isHalf = await eventually { self.server.requests.contains { $0.path.hasSuffix("film-1/SpecialFeatures") } }
         XCTAssertTrue(isHalf)
         ahead.point(at: film(1), false)
         try await quiet()

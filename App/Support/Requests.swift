@@ -962,7 +962,8 @@ final class Requests {
         if kept == nil { kept = await DiskCache.shared.read(key); if let kept { PageStore.shared.set(kept, key) } }
         if let kept, kept.isWhole, Date.now.timeIntervalSince(kept.date) < 14 * 86400 { return kept.items }
         await findLibrary()
-        let own = copies[item.id] ?? item, client = isOn && isReached ? client : nil
+        let copy = copies[item.id] ?? item, client = isOn && isReached ? client : nil
+        let own = copy.titleID == nil && item.titleID != nil ? item : copy
         let waiting = kept == nil && client != nil ? Task {
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled else { return }
