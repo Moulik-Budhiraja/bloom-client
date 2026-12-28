@@ -415,10 +415,17 @@ package extension MPVSession {
         // mpv restores the previous file's option backups and can reset track
         // IDs when the layout changes. Reapply the available selections here,
         // before decoding starts, including an explicit Off after reader failure.
+        let tracks = Self.parseTracks(getNode("track-list"))
         for name in ["aid", "sid", "secondary-sid"] {
             guard let desired = desiredProperties[name] else { continue }
 
-            let available = selectionWhileRestoring(desired, for: name)
+            var available = selectionWhileRestoring(desired, for: name)
+            // A file with fewer tracks than expected still plays with sound, also once
+            // an external track is added, which has the desired selections written again.
+            if name == "aid", let number = Int(available), number > 0, !tracks.contains(where: { $0.type == .audio && $0.mpvID == number }) {
+                available = "auto"
+                desiredProperties[name] = available
+            }
             let status = setPropertyImmediately("file-local-options/\(name)", to: available)
             if status < 0 {
                 publishCommandError(status, context: "Restore \(name)")

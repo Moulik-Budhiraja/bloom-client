@@ -659,6 +659,9 @@ final class PlaybackManager {
                     // When a converted stream can't be opened, mpv would otherwise read its playlist as a list of files and try each in turn.
                     player.setProperty("demuxer", to: url.pathExtension == "m3u8" ? "+lavf" : "")
                     player.load(reserve?.source(for: .film, name: "film" + chosen.fileExtension) ?? .init(url: url), playAutomatically: !paused, startTime: .seconds(start))
+                    // Only the file itself has the tracks that the server lists. A converted stream has one, and what was wanted of the last file would leave it silent.
+                    let hasThemAll = target.isVideo && !isLive && method == .direct
+                    name(hasThemAll ? (audioIndex, subtitleIndex) : (nil, nil), of: chosen, to: player)
                 }
                 player.setPlaybackRate(isLive ? 1 : effectiveSpeed)
             }
@@ -1051,6 +1054,7 @@ final class PlaybackManager {
             player.load(ready.reserve?.source(for: .film, name: "film" + source.fileExtension) ?? .init(url: url), playAutomatically: false, startTime: .seconds(answer.start))
             ready.player = player
             Stopwatch.note("ahead: opening")
+            name(Self.tracks(in: source, audio: nil, subtitle: nil, like: afterThis ? userTracks : nil), of: source, to: player)
             ready.source = source.id
             ready.start = answer.start
             if let few {
@@ -1971,15 +1975,23 @@ final class PlaybackManager {
     // MARK: Tracks
 
     private func chooseTracks(in source: MediaSource, audio: Int?, subtitle: Int?) {
-        audioIndex = audio ?? Self.match(userTracks?.audio, in: source.audio) ?? source.defaultAudioStreamIndex ?? source.audio.first?.index
-        if let subtitle {
-            subtitleIndex = subtitle >= 0 ? subtitle : nil
-        } else if userTracks?.subtitlesOff == true {
-            subtitleIndex = nil
-        } else {
-            let standard = source.defaultSubtitleStreamIndex.flatMap { $0 >= 0 ? $0 : nil }
-            subtitleIndex = Self.match(userTracks?.subtitle, in: source.subtitles) ?? standard
-        }
+        (audioIndex, subtitleIndex) = Self.tracks(in: source, audio: audio, subtitle: subtitle, like: userTracks)
+    }
+
+    private static func tracks(in source: MediaSource, audio: Int?, subtitle: Int?, like picked: UserTracks?) -> (audio: Int?, subtitle: Int?) {
+        let heard = audio ?? match(picked?.audio, in: source.audio) ?? source.defaultAudioStreamIndex ?? source.audio.first?.index
+        if let subtitle { return (heard, subtitle >= 0 ? subtitle : nil) }
+        if picked?.subtitlesOff == true { return (heard, nil) }
+        let standard = source.defaultSubtitleStreamIndex.flatMap { $0 >= 0 ? $0 : nil }
+        return (heard, match(picked?.subtitle, in: source.subtitles) ?? standard)
+    }
+
+    /// Says which tracks are wanted while the file is still being opened. mpv would otherwise pick its own, and read the same stretch again once it's told.
+    private func name(_ tracks: (audio: Int?, subtitle: Int?), of source: MediaSource, to player: MPVPlayer) {
+        player.setProperty("secondary-sid", to: "no")
+        player.setProperty("aid", to: Self.place(of: tracks.audio, in: source.audio).map { "\($0 + 1)" } ?? "auto")
+        // Subtitles in a file of their own are added later, and so is a second track of them.
+        player.setProperty("sid", to: Self.place(of: tracks.subtitle, in: source.subtitles).map { "\($0 + 1)" } ?? "no")
     }
 
     /// Finds the closest track in another episode: same language and title, then same language.
@@ -2005,11 +2017,16 @@ final class PlaybackManager {
 
     /// Pairs the server's stream with mpv's track by position, because the two number them differently.
     private func trackID(for index: Int?, type: MPVTrackType) -> MPVMediaTrackIdentifier? {
-        guard let index, let source, let player else { return nil }
-        let streams = (type == .audio ? source.audio : source.subtitles).filter { $0.isExternal != true }.sorted { ($0.index ?? 0) < ($1.index ?? 0) }
+        guard let source, let player else { return nil }
         let tracks = (type == .audio ? player.audioTracks : player.subtitleTracks).filter { !$0.isExternal }
-        guard let place = streams.firstIndex(where: { $0.index == index }), tracks.indices.contains(place) else { return nil }
+        guard let place = Self.place(of: index, in: type == .audio ? source.audio : source.subtitles), tracks.indices.contains(place) else { return nil }
         return tracks[place].id
+    }
+
+    /// Where a stream comes among those of its kind in the file.
+    private static func place(of index: Int?, in streams: [MediaStream]) -> Int? {
+        guard let index else { return nil }
+        return streams.filter { $0.isExternal != true }.sorted { ($0.index ?? 0) < ($1.index ?? 0) }.firstIndex { $0.index == index }
     }
 
     func selectAudio(_ index: Int) {
