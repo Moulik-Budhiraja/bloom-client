@@ -318,6 +318,8 @@ final class DownloadTests: XCTestCase {
         let rest = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first { $0.pathExtension == "rest" })
         let text = try String(decoding: Data(contentsOf: rest), as: UTF8.self), name = try XCTUnwrap(text.firstMatch(of: #/CFNetworkDownload_\w+\.tmp/#)).output
         let file = FileManager.default.temporaryDirectory.appending(path: String(name))
+        // Older versions left the bytes in the system's temporary folder.
+        try FileManager.default.moveItem(at: rest.deletingPathExtension().appendingPathExtension("part"), to: file)
         XCTAssertGreaterThan(try XCTUnwrap(file.resourceValues(forKeys: [.fileSizeKey]).fileSize), 1_000_000)
         try downloads.remove(XCTUnwrap(downloads.entries.first))
         let isFreed = await eventually { !FileManager.default.fileExists(atPath: file.path) }
@@ -361,9 +363,13 @@ final class DownloadTests: XCTestCase {
     /// The server answered with an error in the middle, and nothing was left of it. The bar and the room still counted what had been there.
     func testWhatIsLostDoesNotCount() async throws {
         let body = Data(count: 4_000_000), tries = Mutex(0), isSeen = Flag()
+        let part = folder.appending(path: "11111111-e1.mkv.part")
         let server = try FakeServer { request in
             guard request.path.hasSuffix("/Download") else { return .json(#"{"Id":"e1","Name":"e1","Type":"Movie","MediaSources":[{"Id":"e1","Container":"mkv","Size":4000000}]}"#) }
-            return tries.withLock { $0 += 1; return $0 == 1 } ? .heldFile(body, after: 1_500_000, until: isSeen) : .status(500)
+            if tries.withLock({ $0 += 1; return $0 == 1 }) { return .heldFile(body, after: 1_500_000, until: isSeen) }
+            // The system lost its copy and there's no saved copy to fall back on.
+            try? FileManager.default.removeItem(at: part)
+            return .status(500)
         }
         let downloads = Downloads(folder: folder)
         downloads.waits = [0.5, 60]
