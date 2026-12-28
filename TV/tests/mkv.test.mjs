@@ -7,7 +7,7 @@ const { Client } = await import('../src/api.js')
 const { FileSubtitles } = await import('../src/mkv.js')
 const { PGS } = await import('../src/pgs.js')
 const player = await import('../src/player.js')
-const { picked } = await import('../src/session.js')
+const { pick, picked } = await import('../src/session.js')
 const { Subtitles } = await import('../src/subtitles.js')
 const { Page } = await import('../src/ui.js')
 
@@ -316,7 +316,7 @@ function set(t, { stream = SHOWN, video = 'SDR', container = 'mkv', usual = 3, i
   }
   app.pressedAt = 0
   it.end = async () => { if (app.player) app.player.leave(); player.drop(true); await it.release(); await settle(); time.end() }
-  t.after(async () => { await it.end(); delete globalThis.webapis; picked.isOff = false; picked.subtitle = null })
+  t.after(async () => { await it.end(); delete globalThis.webapis; picked.of = null })
   return it
 }
 const isPictures = (stream) => stream.Codec === 'PGSSUB'
@@ -347,7 +347,7 @@ for (const [name, change] of Object.entries(UNREADABLE)) test(`${name}, picked b
     assert.match(plane.url, /drawn\.m3u8\?subtitle=3/)
     assert.deepEqual([opened(), film.session.subtitle.Index], [2, 3])
     // It stays so at another quality, and the file itself is played again without subtitles.
-    film.again({ bitrate: 20, tries: 0 })
+    film.again({ bitrate: 20000000, tries: 0 })
     await tv.go(30000)
     assert.match(plane.url, /drawn\.m3u8\?subtitle=3/)
     assert.equal(opened(), 3)
@@ -474,12 +474,15 @@ test('nothing is read ahead where nothing is opened, without subtitles, or for t
   await none({ video: 'HDR10' }, true, true)
   await none({ usual: 0 })
   await none({ container: 'mp4' })
-  picked.isOff = true
-  await none({})
-  picked.isOff = false
-  // The language of the last episode counts more than the server's usual one.
-  picked.subtitle = { Language: 'eng' }
+  const off = set(t)
+  pick(off.item(), { subtitle: null, isOff: true })
+  player.ready(off.item(), true)
+  await off.go(2000)
+  assert.deepEqual(off.asked, [])
+  await off.end()
   const tv = set(t, { usual: 0 })
+  // The language of the last episode counts more than the server's usual one.
+  pick(tv.item(), { subtitle: { Language: 'eng' }, isOff: false })
   player.ready(tv.item(), true)
   await tv.go(2000)
   assert.ok(tv.asked.length > 0)

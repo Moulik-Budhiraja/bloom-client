@@ -239,11 +239,11 @@ for (const action of ['Seek', 'Unpause']) test(`a direct ${action} reopens a fin
 
 test('automatic intro skipping becomes a manual choice while watching together', async (t) => {
   const { load } = setup(t)
-  const player = await load(), previous = prefs.intros
-  t.after(() => { prefs.intros = previous })
-  prefs.intros = 'always'
+  const player = await load(), previous = prefs['segmentActions.Intro']
+  t.after(() => { prefs['segmentActions.Intro'] = previous })
+  prefs['segmentActions.Intro'] = 'skip'
   const intro = { type: 'Intro', start: 0, end: 15 }, seeks = []
-  Object.assign(player, { segments: [intro], passed: [], showPrompt(kind) { this.asked = kind }, seek(time) { seeks.push(time) } })
+  Object.assign(player, { segments: [intro], passed: [], pass: Player.prototype.pass, showPrompt(kind) { this.asked = kind }, seek(time) { seeks.push(time) } })
   for (const paused of [true, false]) {
     player.isPaused = paused
     Player.prototype.ask.call(player, 5)

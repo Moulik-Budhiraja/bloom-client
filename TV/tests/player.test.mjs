@@ -249,12 +249,26 @@ test('sound the TV can’t play gives way to the same language, not to another',
 })
 test('subtitles follow what was picked, then the settings, then the server', () => {
   const streams = [{ Index: 5, Codec: 'PGSSUB', Language: 'eng' }, { Index: 6, Codec: 'subrip', Language: 'eng' }, { Index: 7, Codec: 'subrip', Language: 'fre', IsForced: true }]
-  assert.equal(chooseSubtitle(streams, null, { mode: 'default' }), null)
-  assert.equal(chooseSubtitle(streams, 7, { mode: 'default' }).Index, 7)
-  assert.equal(chooseSubtitle(streams, 7, { mode: 'off' }), null)
-  assert.equal(chooseSubtitle(streams, null, { mode: 'always', language: 'eng' }).Index, 6)
-  assert.equal(chooseSubtitle(streams, 7, { mode: 'default', isOff: true }), null)
-  assert.equal(chooseSubtitle(streams, null, { mode: 'default', wanted: { Language: 'fre' } }).Index, 7)
+  const choose = (usual, how) => (chooseSubtitle(streams, usual, how) || {}).Index
+  // Without a mode of its own the TV goes by what the server chose.
+  assert.equal(choose(null, {}), undefined)
+  assert.equal(choose(7, {}), 7)
+  assert.equal(choose(7, { isOff: true }), undefined)
+  assert.equal(choose(null, { wanted: { Language: 'fre' } }), 7)
+  assert.equal(choose(7, { mode: 'None' }), undefined)
+  assert.equal(choose(null, { mode: 'Always', language: 'eng' }), 6)
+  assert.equal(choose(null, { mode: 'Always' }), 6)
+  assert.equal(choose(null, { mode: 'Default' }), undefined)
+  assert.equal(choose(5, { mode: 'Default' }), 5)
+  assert.equal(choose(5, { mode: 'OnlyForced', language: 'fre' }), 7)
+  assert.equal(choose(5, { mode: 'OnlyForced', language: 'eng' }), undefined)
+  // Words are for when the sound is in another language than the one that's read.
+  assert.equal(choose(null, { mode: 'Smart', language: 'eng', spoken: { Language: 'jpn' } }), 6)
+  assert.equal(choose(null, { mode: 'Smart', language: 'eng', spoken: { Language: 'eng' } }), undefined)
+  assert.equal(choose(null, { mode: 'Smart', language: 'fre', spoken: { Language: 'fre' } }), 7)
+  // What was picked for this title before, or that there was none.
+  assert.equal(choose(6, { mode: 'Always', remembered: 5 }), 5)
+  assert.equal(choose(6, { mode: 'Always', remembered: -1 }), undefined)
 })
 test('the next episode skips copies and specials', () => {
   const list = [[0, 1], [1, 1], [1, 1], [1, 2], [2, 1]].map(([ParentIndexNumber, IndexNumber], i) => ({ Id: `${i}`, ParentIndexNumber, IndexNumber }))

@@ -1,26 +1,30 @@
 // The pages to browse: home, libraries, people, search and settings.
-import { app, changed, close, gather, idle, load, open, prepare, serverName, signOut, start, swap, trouble } from './app.js'
+import { app, changed, close, gather, idle, load, open, prepare, serverName, signOut, start, swap, top, trouble } from './app.js'
 import * as art from './art.js'
 import { ServerError } from './api.js'
 import { arrive } from './motion.js'
 import { read, write } from './store.js'
-import { isLocal, prefs, ratesIncluding, refreshPreferences, setLocal, setPref } from './preferences.js'
+import { isHidden, prefs } from './preferences.js'
 import * as text from './text.js'
-import { Buttons, button, Grid, h, icon, Menu, Page, Row } from './ui.js'
+import { Buttons, button, cardSize, Grid, h, icon, Menu, Page, Row } from './ui.js'
 import * as remembered from './remembered.js'
 import { SignInPage } from './signin.js'
 import { Groups, watchGroup } from './groups.js'
 import { openElsewhere, watchDevices } from './devices.js'
+import { SettingsPage } from './settings.js'
 import { credits, getReady, titleData, TitlePage } from './title.js'
 import { drop, play, ready, still } from './player.js'
 
 const WATCHABLE = ['movies', 'tvshows', 'homevideos', 'musicvideos', 'boxsets', 'livetv', 'playlists', 'folders', undefined, null, '']
-const libraries = () => app.libraries.filter((x) => WATCHABLE.includes(x.CollectionType))
+export const watchable = () => app.libraries.filter((x) => WATCHABLE.includes(x.CollectionType))
+const libraries = () => watchable().filter((x) => !isHidden(x))
 
 // Cards
 
-// The sizes the server makes. Large posters need more than the others.
-const posterWidth = () => (prefs.posters === 2 ? 320 : 268), wideWidth = () => (prefs.posters === 2 ? 560 : 530)
+// The sizes the server makes. There are only a few, because it takes it a while to make the first of each.
+const widthFor = (shape, widths) => { const width = Math.max(cardSize(shape).width, cardSize(shape, undefined, true).width); return widths.find((x) => x >= width) || widths[widths.length - 1] }
+export const posterWidth = () => widthFor('poster', [268, 320, 410, 480])
+export const wideWidth = () => widthFor('wide', [530, 620, 760, 920])
 export const posterCard = (item) => ({ picture: art.poster(item, posterWidth()), title: text.name(item), line: text.line(item, true), progress: item.Type === 'Movie' ? text.progress(item) : 0, isPlayed: text.isPlayed(item) })
 export const wideCard = (item) => ({ picture: art.wide(item, wideWidth()), title: text.name(item), line: text.line(item), progress: text.progress(item), isPlayed: text.isPlayed(item) })
 export const watchCard = (item) => ({ picture: art.wide(item, wideWidth()), title: text.name(item), line: text.watchLine(item), progress: text.progress(item) })
@@ -69,7 +73,7 @@ export function pointedAt(item, next) {
   const getData = async (one) => (isTitle(one) ? prepare(`title ${one.Id}`, (early) => titleData(one, early)) : null)
   const getPictures = (one, isFirst) => {
     if (!isTitle(one)) return
-    art.prefetch(art.find(art.logo(one, 760), 500, isFirst))
+    if (prefs.showsLogos) art.prefetch(art.find(art.logo(one, 760), 500, isFirst))
     if (isFirst) art.prefetch(art.find(art.backdrop(one, 1920), 1920))
   }
   cancelReady = idle(() => {
@@ -87,7 +91,7 @@ export function pointedAt(item, next) {
 }
 function prefetchDetails({ item, episodes, upNext }) {
   const at = Math.max(0, episodes.findIndex((x) => upNext && x.Id === upNext.Id)), people = credits(item.People || []).slice(0, 7)
-  for (const x of people.reverse()) art.prefetch(art.find(art.poster(x, 268), 268, false))
+  for (const x of people.reverse()) art.prefetch(art.find(art.poster(x, posterWidth()), posterWidth(), false))
   for (const x of episodes.slice(at, at + 4).reverse()) art.prefetch(art.find(art.wide(x, 530), 530, false))
 }
 /** In the rows where OK plays right away, the video is opened too once focus stays on it. */
@@ -131,11 +135,22 @@ function barFor(current) {
   bar.refresh()
   return bar
 }
+/** Another bar in the place of the one that's there, for when it has other libraries. The page is under the settings then, so nothing on it may move. */
+function renewBar(page, key) {
+  const { bar } = page, hadFocus = page.line === bar, fromEnd = bar.list.length - bar.at
+  page.bar = page.add(barFor(key), bar)
+  watch(page.bar)
+  page.bar.at = Math.max(0, page.bar.list.length - fromEnd)
+  if (hadFocus) { page.at = page.lines.indexOf(page.bar); page.bar.focus() }
+  page.drop(bar)
+}
+const isAboutLibraries = (keys) => keys.some((x) => x.startsWith('hiddenLibraries.'))
 
 // Home
 
 /** What was just taken out of a row, until the server's list goes without it. */
 const withdrawn = new Set()
+const isWatched = (row) => row === 'resume' || row === 'next'
 const isShown = (item, row) => !withdrawn.has(`${row} ${item.Id}`) && !(row === 'next' && remembered.isHidden(item))
 
 export class HomePage extends Page {
@@ -158,6 +173,14 @@ export class HomePage extends Page {
     this.timer = setInterval(() => this.load(), 300000)
   }
   hidden() { clearInterval(this.timer); clearTimeout(this.soon); cancelReady(); cancelOpening(); drop() }
+  preferencesChanged(keys) {
+    if (isAboutLibraries(keys)) renewBar(this, 'home')
+    if (!isAboutLibraries(keys) && !keys.some((x) => ['homeSections', 'nextUpDays', 'nextUpRewatching'].includes(x))) return
+    if (this.data) this.show(this.data, true)
+    // Someone who's going through the choices makes a few of these in a row.
+    clearTimeout(this.soon)
+    this.soon = setTimeout(() => { changed(); this.load(true) }, 600)
+  }
   back() { if (this.line === this.bar) return false; const first = this.lines.find((l) => l.isReady && !l.isBar); return this.line === first ? this.focus(this.bar) : this.focus(first) }
 
   /** `isStale` is for after something was changed: what's on its way then may be from before that. */
@@ -199,29 +222,52 @@ export class HomePage extends Page {
     if (hadFocus || this.at < 0) this.focus(bar)
   }
   show(data, isCopy) {
-    const wanted = [], shown = (row) => data[row].filter((x) => isShown(x, row)), resume = shown('resume'), next = shown('next')
+    const wanted = [], shown = (row) => data[row].filter((x) => isShown(x, row))
     this.data = data
     if (!isCopy) for (const row of ['resume', 'next']) withdrawn.forEach((x) => { if (x.startsWith(`${row} `) && !data[row].some((y) => x === `${row} ${y.Id}`)) withdrawn.delete(x) })
-    if (resume.length) wanted.push(['resume', 'Continue watching', resume, 'wide', watchCard, play])
-    if (next.length) wanted.push(['next', 'Next up', next, 'still', watchCard, play])
-    for (const shelf of data.shelves) {
-      const shape = shapeOf(shelf.items[0])
-      wanted.push([shelf.id, shelf.id === 'live' ? 'On now' : `Recently added in ${shelf.name}`, shelf.items, shape, cardFor(shelf.items[0]), show])
+    const add = (id, title, items, shape, draw, run) => { if (items.length) wanted.push([id, title, items, shape, draw, run]) }
+    const isLiveHidden = app.libraries.some((x) => x.CollectionType === 'livetv' && isHidden(x)), shelves = (are) => data.shelves.filter((x) => are(x) && !(x.id === 'live' ? isLiveHidden : isHidden({ Id: x.id }))).forEach((x) => add(x.id, x.id === 'live' ? 'On now' : `Recently added in ${x.name}`, x.items, shapeOf(x.items[0]), cardFor(x.items[0]), show))
+    const sections = {
+      continueWatching: () => { add('resume', 'Continue watching', shown('resume'), 'wide', watchCard, play); add('next', 'Next up', shown('next'), 'still', watchCard, play) },
+      recordings: () => !isLiveHidden && add('recordings', 'Recording now', data.recordings || [], 'still', wideCard, play),
+      latest: () => shelves((x) => x.id !== 'live'),
+      liveTV: () => shelves((x) => x.id === 'live'),
     }
+    for (const section of prefs.homeSections) if (sections[section]) sections[section]()
     for (const id of Object.keys(this.rows)) if (!wanted.some((w) => w[0] === id)) { const row = this.rows[id]; delete this.rows[id]; this.drop(row) }
+    // Rows that come in another order now are put in their new places.
+    const places = wanted.filter((w) => this.rows[w[0]]).map((w) => this.lines.indexOf(this.rows[w[0]]))
+    if (places.some((x, i) => i && x < places[i - 1])) this.arrange(wanted.map((w) => this.rows[w[0]]).filter(Boolean))
     wanted.forEach(([id, title, items, shape, draw, run], i) => {
       if (this.rows[id]) return this.rows[id].set(items)
       const after = wanted.slice(i + 1).map((w) => this.rows[w[0]]).find(Boolean)
-      this.rows[id] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: run, hold: run === play ? (item) => this.ask(item, id) : show, sleeps: true, focused: run === play ? pointedAtPlayable : (item, next) => { cancelOpening(); drop(); pointedAt(item, next) } }), after)
+      this.rows[id] = this.add(new Row({ title, items, shape, draw, open: run, hold: isWatched(id) ? (item) => this.ask(item, id) : show, sleeps: true, focused: (item, next) => this.pointedAt(item, next, isWatched(id)) }), after)
       // A copy is there from the first moment, along with the page.
       if (!isCopy) arrive(this.rows[id].el)
     })
     if (wanted.length) { if (this.message) { this.message.remove(); this.message = null } }
     // Before the libraries are known nobody can say that.
-    else if (this.hasBar && !this.message) this.message = this.scroll.appendChild(h('h2', 'quiet', 'This server has nothing to watch yet.'))
+    else if (this.hasBar && !this.message && prefs.homeSections.length) this.message = this.scroll.appendChild(h('h2', 'quiet', 'This server has nothing to watch yet.'))
     // The bar has focus only until there's something to watch, unless someone went there.
     if (!this.wasUsed && wanted.length) { this.wasUsed = true; this.focus(this.rows[wanted[0][0]]) } else this.wakeNear()
     this.reveal(true)
+  }
+  /** The settings can change what's here while they're over it, and then there's nothing to get ready for. */
+  pointedAt(item, next, isPlayable) {
+    if (top() !== this) return
+    if (isPlayable) return pointedAtPlayable(item, next)
+    cancelOpening()
+    drop()
+    pointedAt(item, next)
+  }
+  /** Puts the rows in this order, under the bar. The one with focus keeps it. */
+  arrange(rows) {
+    const { line } = this
+    this.lines = this.lines.filter((x) => !rows.includes(x)).concat(rows)
+    for (const row of rows) this.scroll.appendChild(row.el)
+    if (this.message) this.scroll.appendChild(this.message)
+    this.places.clear()
+    this.at = this.lines.indexOf(line)
   }
   /** What can be done to something in Continue watching or Next up. */
   ask(item, row) {
@@ -263,18 +309,25 @@ export class HomePage extends Page {
 
 /** What couldn't be fetched stays as it was in `old`. `early` hears of what's in while there's more to come. The libraries that only `views` knows are asked about once it's there. */
 async function homeData(old, early, views) {
-  const { client } = app, before = old || { resume: [], next: [], shelves: [] }, order = { movies: 0, tvshows: 1, homevideos: 3, musicvideos: 5 }
-  const asked = { resume: client.resume(), next: client.nextUp() }, rows = { resume: before.resume, next: before.next }
+  const { client } = app, before = old || { resume: [], next: [], shelves: [] }, order = { movies: 0, tvshows: 1, homevideos: 3, musicvideos: 5 }, wants = (section) => prefs.homeSections.includes(section)
+  const asked = wants('continueWatching') ? { resume: client.resume(), next: client.nextUp(null, { days: prefs.nextUpDays, rewatches: prefs.nextUpRewatching }) } : {}, rows = { resume: before.resume, next: before.next, recordings: before.recordings }
   for (const x of before.shelves) rows[x.id] = x.items
-  const sources = () => app.libraries.filter((x) => WATCHABLE.includes(x.CollectionType) && !['livetv', 'boxsets', 'playlists', 'folders'].includes(x.CollectionType))
+  const live = () => libraries().some((x) => x.CollectionType === 'livetv')
+  const sources = () => libraries().filter((x) => !['livetv', 'boxsets', 'playlists', 'folders'].includes(x.CollectionType))
     .map((x, i) => ({ id: x.Id, name: x.Name, get: () => client.latest(x), rank: (order[x.CollectionType] == null ? 2 : order[x.CollectionType]) * 1000 + i })).sort((a, b) => a.rank - b.rank)
-    .concat(app.libraries.some((x) => x.CollectionType === 'livetv') ? { id: 'live', name: 'Live TV', get: () => client.channels().then((list) => list.slice(0, 20)) } : [])
-  const askMore = () => { const now = {}; for (const x of sources()) if (!asked[x.id]) now[x.id] = asked[x.id] = x.get(); return now }
+    .concat(live() ? { id: 'live', name: 'Live TV', get: () => client.channels().then((list) => list.slice(0, 20)) } : [])
+  // What's off is kept as it was, for when it's on again.
+  const askMore = () => {
+    const now = {}
+    for (const x of sources()) if (!asked[x.id] && wants(x.id === 'live' ? 'liveTV' : 'latest')) now[x.id] = asked[x.id] = x.get()
+    if (!asked.recordings && live() && wants('recordings')) now.recordings = asked.recordings = client.recordings()
+    return now
+  }
   const made = () => {
     const resume = withoutVersions(rows.resume), seen = resume.map((x) => x.Id)
-    return { resume, next: rows.next.filter((x) => !seen.includes(x.Id)), shelves: sources().map((x) => ({ id: x.id, name: x.name, items: rows[x.id] || [] })).filter((x) => x.items.length) }
+    return { resume, next: rows.next.filter((x) => !seen.includes(x.Id)), shelves: sources().map((x) => ({ id: x.id, name: x.name, items: rows[x.id] || [] })).filter((x) => x.items.length), recordings: rows.recordings }
   }
-  const has = (data) => data.shelves.length || ['resume', 'next'].some((row) => data[row].some((x) => isShown(x, row)))
+  const has = (data) => data.shelves.length || (data.recordings || []).length || ['resume', 'next'].some((row) => data[row].some((x) => isShown(x, row)))
   askMore()
   const failed = await gather(asked, rows, () => { const data = made(); if (has(data)) early(data) }, views.then(askMore, () => ({})))
   // The channels are still the same, but there's something else on them by now.
@@ -351,7 +404,7 @@ export class ListPage extends Page {
     if (!count) return this.say('Nothing here')
     const query = this.query, shape = this.shape || shapeOf(first.Items[0])
     const grid = new Grid({
-      shape, size: prefs.posters, draw: (item) => cardFor(item)(item), open: show, focused: (item, next) => { if (app.pages.includes(this)) { pointedAt(item, next); this.lookAhead() } },
+      shape, draw: (item) => cardFor(item)(item), open: show, focused: (item, next) => { if (app.pages.includes(this)) { pointedAt(item, next); this.lookAhead() } },
       need: (i) => {
         const page = Math.floor(i / PAGE), { asked } = grid
         if (asked[page]) return
@@ -407,14 +460,14 @@ function prepareLibrary(id) {
   const library = app.libraries.find((x) => x.Id === id)
   if (!library || library.CollectionType === 'livetv') return Promise.resolve()
   return prepare(`list library ${id}`, () => app.client.items(Object.assign({ startIndex: 0, limit: PAGE }, usualQuery(library))), { keeps: true }).then((first) => {
-    if (first) for (const item of first.Items.slice(0, 28).reverse()) art.prefetch(art.find(cardFor(item)(item).picture, shapeOf(item) === 'wide' ? 530 : 268, false))
+    if (first && app.client) for (const item of first.Items.slice(0, 28).reverse()) art.prefetch(art.find(cardFor(item)(item).picture, shapeOf(item) === 'wide' ? wideWidth() : posterWidth(), false))
     return first
   })
 }
 
 // Making a library's page takes the TV far longer than showing it, so each is made once, ahead of time, and used again.
 const built = new Map()
-const signOf = () => JSON.stringify([app.account.user, app.account.userName, prefs.posters, app.libraries.map((x) => x.Id + x.Name)])
+const signOf = () => JSON.stringify([app.account.user, app.account.userName, prefs.cardSize, prefs.textSize, prefs.showsNames, prefs.showsWatchedMarks, libraries().map((x) => x.Id + x.Name)])
 function libraryPage(library) {
   const known = built.get(library.Id)
   if (known && known.sign === signOf() && !known.isOther && !app.pages.includes(known)) { known.reset(); return known }
@@ -474,7 +527,7 @@ export class LibraryPage extends ListPage {
   }
   addBar() {
     if (this.bar) return
-    this.bar = barFor(this.key_.slice(8))
+    this.bar = barFor(this.library.Id)
     this.places.clear()
     this.lines.unshift(this.bar)
     if (this.at >= 0) this.at++
@@ -485,6 +538,7 @@ export class LibraryPage extends ListPage {
     watch(this.bar)
     super.shown(isNew)
   }
+  preferencesChanged(keys) { if (isAboutLibraries(keys)) renewBar(this, this.library.Id) }
   /** As new, to be opened once more. */
   reset() {
     if (this.opened) this.showChoices()
@@ -689,52 +743,15 @@ export class SearchPage extends Page {
       const row = this.rows[title]
       if (row) { if (isNew && !row.hasFocus && title !== 'Recent') row.rewind(); return row.set(items) }
       const after = list.slice(i + 1).map((x) => this.rows[x[0]]).find(Boolean)
-      this.rows[title] = this.add(new Row({ title, items, shape, size: prefs.posters, draw, open: (x) => this.open(x), hold, focused: pointedAt, sleeps: true }), after)
+      this.rows[title] = this.add(new Row({ title, items, shape, isNamed: title === 'Recent', draw, open: (x) => this.open(x), hold, focused: pointedAt, sleeps: true }), after)
       arrive(this.rows[title].el)
     })
     this.wakeNear()
     this.reveal(true)
   }
   back() { if (this.line === this.input || this.line === this.bar) return false; return this.focus(this.input) }
+  preferencesChanged(keys) { if (isAboutLibraries(keys) && this.bar) renewBar(this, 'search') }
 }
 const KINDS = { Movie: 'Movie', Series: 'Show', Person: 'Person', BoxSet: 'Collection', TvChannel: 'Channel', Video: 'Video', MusicVideo: 'Video' }
 const recentCard = (item) => ({ picture: art.poster(item, posterWidth()), title: item.Name, line: item.Type === 'Episode' ? [item.SeriesName, text.code(item)].filter(Boolean).join(' · ') : [KINDS[item.Type], ['Movie', 'Series'].includes(item.Type) ? item.ProductionYear : ''].filter(Boolean).join(' · ') })
-const personItem = (item) => ({ picture: art.poster(item, 268), title: item.Name, line: '' })
-
-// Settings
-
-export class SettingsPage extends Page {
-  constructor() {
-    super('settings')
-    this.scroll.appendChild(h('h1', '', 'Settings'))
-    this.update = {}
-    const line = (label, key, list) => {
-      const buttons = new Buttons([], list === text.LANGUAGES ? 'languages' : '', label)
-      const scope = button('', () => { setLocal(key, !isLocal(key)); this.update[key]() })
-      scope.el.classList.add('scope')
-      this.update[key] = () => {
-        const onScope = buttons.list[buttons.at] === scope
-        const choices = key === 'bitrate' ? ratesIncluding(prefs.bitrate) : list
-        scope.el.textContent = isLocal(key) ? 'This TV' : 'All devices'
-        scope.el.classList.toggle('local', isLocal(key))
-        buttons.at = onScope ? choices.length : choices.findIndex(([value]) => prefs[key] === value)
-        buttons.set(choices.map(([value, name]) => button(name, () => setPref(key, value), () => prefs[key] === value)).concat(scope))
-        buttons.refresh()
-      }
-      this.update[key]()
-      return this.add(buttons)
-    }
-    this.preferred = line('Subtitle size', 'subtitleSize', [[0, 'Small'], [1, 'Medium'], [2, 'Large'], [3, 'Extra large']])
-    line('Poster size', 'posters', [[0, 'Small'], [1, 'Medium'], [2, 'Large']])
-    line('Subtitles', 'subtitles', [['default', 'As the server says'], ['off', 'Off'], ['always', 'Always']])
-    line('Subtitle language', 'subtitleLanguage', text.LANGUAGES)
-    line('Audio language', 'audioLanguage', text.LANGUAGES)
-    line('Play the next episode', 'next', [[true, 'On'], [false, 'Off']])
-    line('Skip intros', 'intros', [['ask', 'Ask'], ['always', 'Always'], ['never', 'Never']])
-    line('Quality', 'bitrate')
-    this.add(new Buttons([button('Sign out', async () => { await signOut(); start(new SignInPage()) })], '', `${app.account.userName} on ${serverName()}`))
-    this.scroll.appendChild(h('p', 'quiet', `Bloom ${VERSION}`))
-  }
-  shown() { refreshPreferences() }
-  preferencesChanged(keys) { for (const key of keys) this.update[key]() }
-}
+const personItem = (item) => ({ picture: art.poster(item, posterWidth()), title: item.Name, line: '' })

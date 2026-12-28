@@ -2,6 +2,7 @@
 import { app, close, open, trouble } from './app.js'
 import { TICKS } from './api.js'
 import { play } from './player.js'
+import { prefs } from './preferences.js'
 import { button } from './ui.js'
 import * as volume from './volume.js'
 
@@ -53,7 +54,7 @@ function whenOpen(run) {
 function steer({ Command: command, SeekPositionTicks: ticks }) {
   if (command === 'Stop') { starts++; if (app.player) app.player.leave(); return }
   const keys = { Pause: 'pause', Unpause: 'play', PlayPause: 'playpause', NextTrack: 'next', PreviousTrack: 'previous' }
-  const seek = { Seek: () => (ticks || 0) / TICKS, FastForward: (now) => now + 30, Rewind: (now) => now - 10 }[command]
+  const seek = { Seek: () => (ticks || 0) / TICKS, FastForward: (now) => now + prefs.skipForward, Rewind: (now) => now - prefs.skipBack }[command]
   whenOpen((player) => {
     if (keys[command]) player.key(keys[command])
     else if (seek) { player.seek(seek(player.now)); player.show('time') }
