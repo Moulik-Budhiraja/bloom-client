@@ -413,15 +413,17 @@ final class AwakeTests: XCTestCase {
         let opened = await eventually { self.manager.openedID == "film-60" && !self.manager.isPreparing }
         XCTAssertTrue(opened)
         manager.sync.stepAway()
-        let start = Date().addingTimeInterval(3)
-        manager.sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","PlaylistItemId":"p-film-60","PositionTicks":200000000,"Command":"Unpause","When":"\#(isoString(start))"}"#.utf8)))
+        // The server starts in three seconds, even if the device clock changes while we wait.
+        let sent = ContinuousClock.now
+        manager.sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","PlaylistItemId":"p-film-60","PositionTicks":200000000,"Command":"Unpause","EmittedAt":"2026-01-01T00:00:01Z","When":"2026-01-01T00:00:04Z"}"#.utf8)))
         manager.sync.rejoin()
-        let ready = await eventually { abs(self.manager.position - 20) < 0.5 && !self.manager.isBuffering }
-        XCTAssertTrue(ready)
-        while Date() < start.addingTimeInterval(-0.1) {
-            guard manager.isPaused else { return XCTFail("The group hasn't started yet") }
+        var ready = false
+        while sent.duration(to: .now) < .milliseconds(2900) {
+            guard manager.isPaused else { return XCTFail("Playback started after \(sent.duration(to: .now)) with the group due at 3 seconds") }
+            if abs(manager.position - 20) < 0.5 && !manager.isBuffering { ready = true }
             try await Task.sleep(for: .milliseconds(50))
         }
+        XCTAssertTrue(ready, "The film should be cued at 20 seconds before the group starts")
         await plays("film-60", past: 20.3)
     }
 
