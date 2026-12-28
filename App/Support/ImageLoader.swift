@@ -18,6 +18,8 @@ actor ImageLoader {
         case next
         /// On the screen.
         case now
+        /// The big one a page opens with.
+        case page
         static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
     }
 
@@ -28,6 +30,8 @@ actor ImageLoader {
     private static let largeCost = 8 << 20
     /// The longest side of the biggest screen. A picture with more in it only takes more memory.
     nonisolated(unsafe) static var screen = 3840
+    /// How long everything further along leaves the connection to the picture a page opens with. That one may never come.
+    nonisolated(unsafe) static var pagePatience = Duration.seconds(4)
 
     private static func cache(megabytes: Int) -> NSCache<NSURL, CGImage> {
         let cache = NSCache<NSURL, CGImage>()
@@ -51,6 +55,9 @@ actor ImageLoader {
         var isHeld = false
         /// How often the connection failed for it, and how often it was asked for again while others came.
         var misses = 0, chances = 0
+        /// When a page asked for it to open with.
+        var asked: ContinuousClock.Instant?
+        var isOverdue: Bool { asked.map { $0.duration(to: .now) >= ImageLoader.pagePatience } ?? false }
 
         /// What's needed soonest goes first, and of that what never failed. An old page's covers would hold up a new page otherwise.
         func goesBefore(_ other: Job) -> Bool { (other.urgency, min(misses, 1), order) < (urgency, min(other.misses, 1), other.order) }
@@ -135,6 +142,7 @@ actor ImageLoader {
                 job.urgency = max(job.urgency, urgency)
                 if !job.isRunning { job.headers = headers }
                 if isSheet { job.isSheet = true }
+                if urgency == .page, job.asked == nil { job.asked = ContinuousClock.now; startAfterPatience() }
                 jobs[url] = job
                 start()
             }
@@ -159,6 +167,12 @@ actor ImageLoader {
         start()
     }
 
+    /// Moves pictures up that came onto the screen while they waited, or down again when they left it. One that's waited for somewhere else too stays up.
+    func move(_ urls: [URL], _ urgency: Urgency) {
+        for url in urls { if let job = jobs[url], job.urgency < urgency || job.waiting.count == 1 { jobs[url]?.urgency = urgency } }
+        start()
+    }
+
     func rest(_ on: Bool) {
         isResting = on
         start()
@@ -179,10 +193,18 @@ actor ImageLoader {
         if job.misses > 0 { wait(job.source) }
     }
 
+    private func startAfterPatience() { Task { try? await Task.sleep(for: Self.pagePatience); start() } }
+
+    private var isPageOpening: Bool { jobs.values.contains { $0.urgency == .page && !$0.isHeld && !$0.isOverdue } }
+    /// A page's picture that still isn't here after that takes no place from the few that go at a time.
+    private var overdue: Int { jobs.values.count { $0.isRunning && $0.isOverdue } }
+
     /// What's on the screen may use every connection. Everything else goes a few at a time, and only once nothing on the screen is waiting.
+    /// While a video plays, what nobody waits for doesn't go at all.
     private func start() {
-        while let (url, job) = jobs.lazy.filter({ !$0.value.isRunning && !$0.value.isHeld }).min(by: { $0.value.goesBefore($1.value) }) {
-            guard running < (job.urgency == .now ? 12 : job.urgency == .next ? 6 : 3), job.urgency >= .next || !isResting else { return }
+        let isResting = isResting
+        while let (url, job) = jobs.lazy.filter({ !$0.value.isRunning && !$0.value.isHeld && !(isResting && $0.value.urgency < .next && $0.value.waiting.isEmpty) }).min(by: { $0.value.goesBefore($1.value) }) {
+            guard running < (job.urgency >= .now ? 12 : job.urgency == .next ? 6 : 3 + overdue), job.urgency >= .next || !isPageOpening else { return }
             jobs[url]?.isRunning = true
             running += 1
             let headers = job.headers, session = session
