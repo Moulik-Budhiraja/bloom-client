@@ -39,7 +39,7 @@ export function PlayerView() {
   useLayoutEffect(() => (playback.showsPlayer.value ? takeKeys(pressKey) : undefined), [playback.showsPlayer.value])
   const key = playback.entry.value?.key, isPaused = playback.isPaused.value
   useEffect(() => { controls.reset() }, [key])
-  useEffect(() => { if (isPaused) controls.wake() }, [isPaused])
+  useEffect(() => { if (isPaused) controls.paused() }, [isPaused])
   const isAsking = !!playback.error.value || playback.asksStillWatching.value, isVisible = controls.isVisible.value, tray = controls.tray.value, isOn = playback.showsPlayer.value
 
   // The first click plays or pauses at once, and the second one of a double click puts it back as it was. In a group that would stop everyone for a moment, so there it waits for the second one first.

@@ -30,7 +30,7 @@
 .playing-glass { z-index: 3; height: calc(var(--height) + 40px + var(--below)); pointer-events: none; background: rgba(22, 23, 25, .55); -webkit-backdrop-filter: blur(22px) saturate(1.4); backdrop-filter: blur(22px) saturate(1.4); --edge: linear-gradient(to top, var(--fade)) 0 0 / 100% 50px no-repeat, linear-gradient(#000 0 0) 0 49px / 100% 100% no-repeat; -webkit-mask: var(--edge); mask: var(--edge) }
 .playing-bar { z-index: 5; bottom: var(--below); display: flex; align-items: center; gap: 18px; height: var(--height); padding-inline: var(--margin); transform: translateY(30px) }
 .playing-bar.on { transform: none }
-.compact .playing-glass, .compact .playing-bar { --height: 68px; --below: calc(52px + var(--safe-bottom)) }
+.compact .playing-glass, .compact .playing-bar { --below: calc(52px + var(--safe-bottom)) }
 .compact .playing-glass.low, .compact .playing-bar.low { --below: var(--safe-bottom) }
 .compact .playing-bar { gap: 2px }
 .playing-song.remote { max-width: 340px }

@@ -178,6 +178,9 @@ final class PlaybackManager {
         return min(1, max(0, clock.timeIntervalSince(start) / end.timeIntervalSince(start)))
     }
     private(set) var clock = Date()
+    /// When another device last steered what's on. It shows what came of that itself, so for a moment nothing here comes up for it.
+    @ObservationIgnored var steeredAt = Date.distantPast
+    var isSteered: Bool { abs(steeredAt.timeIntervalSinceNow) < 3 }
     @ObservationIgnored private var openedAt: Date?
     var offersPlay: Bool { isPaused && !sync.isStarting }
     /// How long the server may take to send something.

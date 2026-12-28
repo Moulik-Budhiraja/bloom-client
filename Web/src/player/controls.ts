@@ -23,6 +23,9 @@ const slideTime = signal<number | null>(null)
 const isLocked = signal(false)
 
 let hideTimer = 0, flashTimer = 0
+/** When another device last steered what's on. It shows what came of that itself, so for a moment nothing here comes up for it. */
+let steeredAt = -Infinity
+const isSteered = () => performance.now() - steeredAt < 3000
 /** The pointer rests on the controls, or the keyboard is in them. */
 let isBusy = () => false
 
@@ -48,7 +51,10 @@ export const controls = {
   lock: () => batch(() => { tray.value = null; isLocked.value = true; hide(); flash('Hold to unlock') }),
   unlock: () => { isLocked.value = false; wake() },
   /** A new video starts with nothing open. */
-  reset: () => batch(() => { tray.value = null; slideTime.value = null; isScrubbing.value = false; isPeeking.value = false; wake() }),
+  reset: () => batch(() => { tray.value = null; slideTime.value = null; isScrubbing.value = false; isPeeking.value = false; if (!isSteered()) wake() }),
+  /** It was paused, by whatever means. */
+  paused: () => { if (!isSteered()) wake() },
+  steered: () => { steeredAt = performance.now() },
   watchBusy: (look: () => boolean) => { isBusy = look },
 }
 

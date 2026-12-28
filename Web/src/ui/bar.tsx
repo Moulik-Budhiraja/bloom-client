@@ -171,7 +171,7 @@ export const showsElsewhere = () => devices.target.value !== null || (devices.ba
 /** Room for what's playing, here or on another device, at the foot of the window. */
 export const showsFooter = () => route.value.page !== 'elsewhere' && (showsElsewhere() || (hasMusic() && route.value.page !== 'playing'))
 export function useFooter() {
-  const compact = isCompact.value, bar = !showsFooter() ? 0 : compact ? 68 : 84
+  const compact = isCompact.value, bar = showsFooter() ? 84 : 0
   useEffect(() => {
     const style = document.documentElement.style, foot = compact ? 'var(--safe-bottom)' : '0px'
     style.setProperty('--page-footer', `calc(${bar}px + ${foot})`)
