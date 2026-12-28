@@ -273,10 +273,12 @@ struct ArtistPage: View {
 
 // MARK: - Playing music
 
-/// What's playing, at the foot of every page. It also controls another device when one is chosen.
+/// What's playing, at the foot of every page, here or on another device.
 struct PlayingBar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
+    /// While the bar goes away it still shows what was on.
+    @State private var last: RemotePlayer?
 
     var body: some View {
         let height = model.playingBarHeight + 40 + model.bottomInset + (model.isImmersive ? 0 : model.tabBarHeight)
@@ -285,13 +287,16 @@ struct PlayingBar: View {
             Rectangle().fill(Material.ultraThin).materialActiveAppearance(.active)
                 .mask(LinearGradient(gradient: .eased(.black, from: 0, to: 1), startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 50 / height)))
                 .allowsHitTesting(false)
-            Group { if let target = model.devices.target { RemoteBar(session: target) } else { music } }
+            Group { if let player = remote { RemoteBar(player: player) } else { music } }
                 .padding(.horizontal, metrics.margin).frame(height: model.playingBarHeight).touchRow()
                 .padding(.bottom, model.isImmersive ? model.bottomInset : model.tabBarHeight + model.bottomInset)
         }
         .frame(height: height)
         .frame(maxHeight: .infinity, alignment: .bottom)
+        .onChange(of: model.devices.bar, initial: true) { _, new in if let new { last = new } }
     }
+
+    private var remote: RemotePlayer? { model.showsElsewhere ? model.devices.bar : model.playback.isActive ? nil : last }
 
     private var music: some View {
         let playback = model.playback, item = playback.item ?? playback.entry?.item
@@ -369,6 +374,8 @@ struct VolumeControl: View {
     var iconSize: CGFloat = 19
     var box: CGFloat = 40
     var showsSlider = true
+    /// As long as there's room, for a page that's about nothing else.
+    var isWide = false
     let set: (Double) -> Void
     let mute: () -> Void
 
@@ -386,7 +393,7 @@ struct VolumeControl: View {
                     .frame(maxHeight: .infinity).contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 0).onChanged { set(100 * Double(min(1, max(0, $0.location.x / width)))) })
                 }
-                .frame(width: 92, height: 28)
+                .frame(maxWidth: isWide ? .infinity : 92).frame(height: 28)
                 .accessibilityElement().accessibilityLabel("Volume").accessibilityValue("\(Int(volume)) percent")
                 .accessibilityAdjustableAction { set(volume + ($0 == .increment ? 5 : -5)) }
             }
@@ -394,65 +401,15 @@ struct VolumeControl: View {
     }
 }
 
-struct RemoteBar: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
-    let session: RemoteSession
+/// A cover that's blurred past recognition, behind everything about what's playing.
+struct OutOfFocus: View {
+    let url: URL?
+    let hash: String?
 
     var body: some View {
-        let item = session.nowPlayingItem
-        if metrics.isCompact {
-            VStack(spacing: 6) {
-                HStack(spacing: 0) {
-                    title
-                    Spacer(minLength: 8)
-                    if item != nil { buttons }
-                    IconButton("xmark", "Disconnect", size: 15) { model.devices.disconnect() }.padding(.trailing, -10)
-                }
-                if let item { scrubber(item) }
-            }
-        } else {
-            HStack(spacing: 18) {
-                title.frame(maxWidth: 340, alignment: .leading)
-                if let item {
-                    buttons
-                    scrubber(item)
-                    if let volume = session.playState?.volumeLevel {
-                        VolumeControl(volume: Double(volume), isMuted: session.playState?.isMuted ?? false, set: { model.devices.setVolume(Int($0)) }, mute: {
-                            if let id = session.id { Task { try? await model.client?.sendCommand("ToggleMute", to: id) } }
-                        })
-                    }
-                } else { Spacer() }
-                TextOption(title: "Disconnect", size: 16) { model.devices.disconnect() }
-            }
-        }
-    }
-
-    private var title: some View {
-        let item = session.nowPlayingItem
-        return HStack(spacing: 14) {
-            if let item, let client = model.client, !metrics.isCompact {
-                Picture(url: Artwork.wide(item, client: client, width: 240)).frame(width: 84, height: 48).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-            }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item?.title ?? "Nothing playing").font(.ui(16, 600)).foregroundStyle(Theme.ink).lineLimit(1)
-                Text("On \(session.deviceName ?? session.client ?? "another device")").font(.ui(15)).foregroundStyle(Theme.softOnArt).lineLimit(1)
-            }
-        }
-    }
-
-    private var buttons: some View {
-        let isPaused = session.playState?.isPaused == true
-        return HStack(spacing: 0) {
-            IconButton("backward.fill", "Previous", size: 17) { model.devices.command("PreviousTrack") }
-            IconButton(isPaused ? "play.fill" : "pause.fill", isPaused ? "Play" : "Pause", size: 23, box: 46) { model.devices.command("PlayPause") }
-            IconButton("forward.fill", "Next", size: 17) { model.devices.command("NextTrack") }
-            IconButton("stop.fill", "Stop", size: 17) { model.devices.command("Stop") }
-        }
-    }
-
-    private func scrubber(_ item: Item) -> some View {
-        Scrubber(position: Double(session.playState?.positionTicks ?? 0) / ticksPerSecond, duration: item.runtime) { model.devices.command("Seek", seek: $0) }
+        Picture(url: url, hash: hash)
+            .overlay { Rectangle().fill(Material.regular).materialActiveAppearance(.active) }
+            .overlay { Color.black.opacity(0.18) }
     }
 }
 
@@ -471,9 +428,7 @@ struct NowPlayingPage: View {
         ZStack {
             Theme.background
             if let item {
-                Picture(url: playback.cover(of: item, width: 600), hash: Artwork.hash(item, .square))
-                    .overlay { Rectangle().fill(Material.regular).materialActiveAppearance(.active) }
-                    .overlay { Color.black.opacity(0.18) }
+                OutOfFocus(url: playback.cover(of: item, width: 600), hash: Artwork.hash(item, .square))
                     .id(item.albumId ?? item.id).transition(.opacity)
             }
             if let item {

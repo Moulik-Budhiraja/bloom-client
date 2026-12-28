@@ -142,7 +142,7 @@ final class PagesController: UIViewController {
         }
         for one in [swipe, trackpad] { one.isEnabled = model.canGoBack && !wanted.isCovered || one.state == .changed }
         // What's playing can also be pulled down, as in every other player.
-        swipe.ways = now.page.route == .nowPlaying ? [.right, .down] : [.right]
+        swipe.ways = now.page.route.isPlaying ? [.right, .down] : [.right]
         let isTurning = before !== now
         let gone = sheets.values.filter { !known.contains($0.page.id) }
         for sheet in gone {

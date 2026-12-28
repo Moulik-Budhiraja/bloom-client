@@ -99,10 +99,11 @@ struct MobileSetup: ViewModifier {
             .onChange(of: phase) { _, new in
                 model.playback.leaving(new != .active)
                 if new == .active { DownloadActivity.shared.opened(); model.playback.cameBack() }
-                if new == .background { wasAway = true; ConvertingOutside.shared.left(); model.prefetcher.away(true); Task { await wentAway() } }
+                if new == .background { wasAway = true; model.devices.rest(); ConvertingOutside.shared.left(); model.prefetcher.away(true); Task { await wentAway() } }
                 if new == .active, wasAway {
                     wasAway = false
                     model.prefetcher.away(false)
+                    if model.client != nil { model.devices.follow() }
                     model.returned()
                     // The system puts everything upright again, going by how the phone was held meanwhile.
                     if turns { Orientation.turn(free: true, sideways: model.playback.showsPlayer || model.trailer != nil) }

@@ -109,10 +109,6 @@ extension AppModel {
     private func join(_ group: SyncGroup) { Task { do { try await playback.sync.join(group) } catch { show("That group couldn't be joined.") } } }
 }
 
-private extension RemoteSession {
-    var name: String { deviceName ?? client ?? "Device" }
-}
-
 private extension [BarEntry] {
     /// The server lists them in another order every time.
     var inOrder: [BarEntry] { sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending } }

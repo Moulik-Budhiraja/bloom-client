@@ -8,7 +8,7 @@ import XCTest
 /// Does what the app's own view does when the music stops. It shows something of the pages too, and that's why it's told about the music in the middle of going back.
 private struct Listener: View {
     let music: Music, model: AppModel
-    var body: some View { Text("\(model.stack.count)").onChange(of: music.isOn) { model.leaveNowPlaying() } }
+    var body: some View { Text("\(model.stack.count)").onChange(of: music.isOn) { model.leave(.nowPlaying) } }
 }
 
 /// What tells a pull from a scroll, and what keeps its own swipes.
@@ -270,7 +270,7 @@ private struct Listener: View {
                 let pull = try XCTUnwrap(controller.view.gestureRecognizers?.compactMap { $0 as? PullRecognizer }.first)
                 let finger = Finger(on: pull, controller, "pull:")
                 finger.pull(240, 0, letsGo: false)
-                model.leaveNowPlaying()
+                model.leave(.nowPlaying)
                 // When the song was further back, even an immediate update must leave the swipe alone.
                 if !songOnTop { show() }
                 finger.letGo()

@@ -2188,7 +2188,12 @@ final class PlaybackManager {
         let last = item?.id == id ? item : entry?.item
         Task {
             var known: Item?
-            do { try await client.post("/Sessions/Playing/Stopped", body: report); known = last }
+            do {
+                try await client.post("/Sessions/Playing/Stopped", body: report)
+                known = last
+                // The server takes a while over this, and forgets what has begun since.
+                self.report()
+            }
             catch let error as JellyfinError where error == .unreachable || error == .blocked { Downloads.shared.keepPlace(place, of: id, isFinished: isFinished) } catch {}
             if transcoding, let session {
                 _ = try? await client.data("DELETE", "/Videos/ActiveEncodings", ["deviceId": client.deviceID, "playSessionId": session])

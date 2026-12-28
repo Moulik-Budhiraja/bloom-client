@@ -13,6 +13,11 @@ enum Route: Hashable {
     case genre(Item, library: Item?)
     case liveTV(Item)
     case nowPlaying
+    /// What's on another device.
+    case elsewhere
+
+    /// Pages about what's playing, which can also be pulled down.
+    var isPlaying: Bool { self == .nowPlaying || self == .elsewhere }
 }
 
 enum Tab: CaseIterable { case home, library, search, downloads }
@@ -270,7 +275,7 @@ final class AppModel {
     /// Pages that are about one thing hide the bar and leave the art alone.
     var isImmersive: Bool {
         switch page.route {
-        case .detail, .nowPlaying: true
+        case .detail, .nowPlaying, .elsewhere: true
         default: false
         }
     }
@@ -517,9 +522,9 @@ final class AppModel {
         usesTabs = on
     }
 
-    /// The page about the current song has nothing to show once the music is over or a video took its place.
-    func leaveNowPlaying() {
-        func isIt(_ page: Page) -> Bool { page.route == .nowPlaying }
+    /// The page about the current song has nothing to show once the music is over or a video took its place, and neither has the one about another device when that stops.
+    func leave(_ route: Route) {
+        func isIt(_ page: Page) -> Bool { page.route == route }
         guard stack.contains(where: isIt) || parked.values.contains(where: { $0.contains(where: isIt) }) else { return }
         move(turning) {
             for tab in parked.keys { parked[tab]?.removeAll(where: isIt) }
@@ -1058,6 +1063,7 @@ final class AppModel {
             if isOffline { isOffline = false; refreshLibrary() }
             Task { await ImageLoader.shared.again() }
             Downloads.shared.connect(client)
+            devices.follow()
             let wasTogether = playback.sync.isActive
             Task { [weak self, weak socket] in
                 try? await client.announce()
@@ -1072,13 +1078,21 @@ final class AppModel {
     }
 
     private struct ChangedData: Decodable { var userDataList: [UserData]? }
-    private struct PlayRequest: Decodable { var itemIds: [String]?; var startPositionTicks: Int64?; var playCommand: String?; var startIndex: Int?; var audioStreamIndex: Int?; var subtitleStreamIndex: Int? }
-    private struct PlaystateRequest: Decodable { var command: String?; var seekPositionTicks: Int64? }
-    private struct GeneralCommand: Decodable { var name: String?; var arguments: [String: String]? }
+    private struct PlayRequest: Decodable { var itemIds: [String]?; var startPositionTicks: Int64?; var playCommand: String?; var startIndex: Int?; var controllingUserId: String?; var audioStreamIndex: Int?; var subtitleStreamIndex: Int? }
+    private struct PlaystateRequest: Decodable { var command: String?; var seekPositionTicks: Int64?; var controllingUserId: String? }
+    private struct GeneralCommand: Decodable { var name: String?; var arguments: [String: String]?; var controllingUserId: String? }
+
+    /// Only this account's own devices have a say in what plays here. The server lets administrators, and anyone it's told to, control everybody's. It leaves the name out when the request came from itself.
+    private func isOurs(_ user: String?) -> Bool {
+        guard let user, user.contains(where: { $0 != "0" && $0 != "-" }), let client else { return true }
+        return sameID(user, client.userID)
+    }
 
     func handle(_ message: ServerSocket.Message) {
         switch message.type {
         case "UserDataChanged":
+            // Also sent when another device starts or stops something.
+            devices.look()
             PageStore.shared.expire()
             let changes = (try? JSONDecoder.jellyfin.decode(ChangedData.self, from: message.data))?.userDataList ?? []
             // Goes by what was known before.
@@ -1095,7 +1109,7 @@ final class AppModel {
         case "TimerCreated", "TimerCancelled", "SeriesTimerCreated", "SeriesTimerCancelled": libraryChanged()
         case "SyncPlayCommand", "SyncPlayGroupUpdate": playback.sync.handle(message)
         case "Play":
-            guard let request = try? JSONDecoder.jellyfin.decode(PlayRequest.self, from: message.data), let ids = request.itemIds, !ids.isEmpty, let client else { return }
+            guard let request = try? JSONDecoder.jellyfin.decode(PlayRequest.self, from: message.data), let ids = request.itemIds, !ids.isEmpty, isOurs(request.controllingUserId), let client else { return }
             Task {
                 guard let found = try? await client.items(["ids": ids.prefix(100).joined(separator: ",")]).items else { return }
                 let items = ids.compactMap { id in found.first { $0.id == id } }
@@ -1111,7 +1125,7 @@ final class AppModel {
                 }
             }
         case "Playstate":
-            guard let request = try? JSONDecoder.jellyfin.decode(PlaystateRequest.self, from: message.data) else { return }
+            guard let request = try? JSONDecoder.jellyfin.decode(PlaystateRequest.self, from: message.data), isOurs(request.controllingUserId) else { return }
             switch request.command {
             case "Stop": playback.stop()
             case "Pause": playback.pause()
@@ -1125,7 +1139,7 @@ final class AppModel {
             default: break
             }
         case "GeneralCommand":
-            guard let command = try? JSONDecoder.jellyfin.decode(GeneralCommand.self, from: message.data) else { return }
+            guard let command = try? JSONDecoder.jellyfin.decode(GeneralCommand.self, from: message.data), isOurs(command.controllingUserId) || command.name == "DisplayMessage" else { return }
             let value = command.arguments ?? [:]
             func argument(_ name: String) -> String? { value.first { $0.key.lowercased() == name.lowercased() }?.value }
             switch command.name {
@@ -1151,87 +1165,5 @@ final class AppModel {
             }
         default: break
         }
-    }
-}
-
-/// Another screen or speaker that this device is controlling.
-@MainActor @Observable
-final class Devices {
-    private(set) var available: [RemoteSession] = []
-    private(set) var target: RemoteSession?
-    @ObservationIgnored weak var model: AppModel?
-    @ObservationIgnored private var pollTask: Task<Void, Never>?
-
-    func refresh() async {
-        guard let client = model?.client else { return available = [] }
-        available = (try? await client.controllableSessions()) ?? []
-        if let id = target?.id { target = available.first { $0.id == id } ?? target }
-    }
-
-    func choose(_ session: RemoteSession?) {
-        target = session
-        pollTask?.cancel()
-        guard session != nil else { return }
-        pollTask = Task {
-            while !Task.isCancelled {
-                await refresh()
-                try? await Task.sleep(for: .seconds(1.5))
-            }
-        }
-    }
-
-    func disconnect() { choose(nil) }
-    /// Another account has other devices.
-    func forget() { choose(nil); available = [] }
-
-    func play(_ item: Item, from position: Double?, shuffled: Bool) {
-        guard let client = model?.client else { return }
-        Task {
-            guard let (items, start) = try? await QueueBuilder(client: client).build(for: item, shuffled: shuffled), !items.isEmpty else { return }
-            let ticks = position.map { Int64($0 * ticksPerSecond) } ?? items[start].userData?.playbackPositionTicks ?? 0
-            await send(items, at: start, ticks: ticks)
-        }
-    }
-
-    func play(_ items: [Item], at index: Int) { Task { await send(items, at: index, ticks: 0) } }
-
-    private func send(_ items: [Item], at index: Int, ticks: Int64) async {
-        guard let target, let id = target.id, let client = model?.client else { return }
-        // The list travels in the URL, so send what's ahead rather than everything.
-        let ahead = Array(items[index...].prefix(100))
-        do {
-            try await client.play(on: id, ids: ahead.map(\.id), startTicks: ticks)
-            model?.show("Playing on \(target.deviceName ?? "the other device")")
-        } catch { model?.show("\(target.deviceName ?? "That device") didn't answer.") }
-    }
-
-    func command(_ name: String, seek: Double? = nil) {
-        guard let id = target?.id, let client = model?.client else { return }
-        Task {
-            try? await client.sendPlaystate(name, to: id, seekTicks: seek.map { Int64($0 * ticksPerSecond) })
-            try? await Task.sleep(for: .milliseconds(250))
-            await refresh()
-        }
-    }
-
-    func setVolume(_ value: Int) {
-        guard let id = target?.id, let client = model?.client else { return }
-        Task { try? await client.sendCommand("SetVolume", to: id, arguments: ["Volume": "\(value)"]) }
-    }
-}
-
-extension JellyfinClient {
-    /// Tells the server what this device can be asked to do from another device.
-    func announce() async throws {
-        struct Body: Encodable, Sendable {
-            let playableMediaTypes = ["Video", "Audio", "Photo", "Book"]
-            let supportedCommands = [
-                "VolumeUp", "VolumeDown", "Mute", "Unmute", "ToggleMute", "SetVolume", "SetAudioStreamIndex", "SetSubtitleStreamIndex",
-                "DisplayContent", "GoHome", "GoToSearch", "DisplayMessage", "SetRepeatMode", "SetShuffleQueue", "PlayNext", "PlayState", "ToggleFullscreen", "PlayMediaSource",
-            ]
-            let supportsMediaControl = true
-            let supportsPersistentIdentifier = true
-        }
-        try await post("/Sessions/Capabilities/Full", body: Body())
     }
 }

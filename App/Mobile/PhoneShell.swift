@@ -16,7 +16,7 @@ struct PhonePage: View {
 
     /// Where it's opened from doesn't change while the page lives, so it's worked out once and holds while the page slides away.
     @State private var isRoot: Bool
-    private var isImmersive: Bool { switch page.route { case .detail, .nowPlaying: true; default: false } }
+    private var isImmersive: Bool { switch page.route { case .detail, .nowPlaying, .elsewhere: true; default: false } }
     private var isTop: Bool { model.page.id == page.id }
 
     private var title: String? {
@@ -42,6 +42,7 @@ struct PhonePage: View {
                         IconButton("chevron.left", "Back", size: 20, box: 44) { model.back() }.padding(.leading, -13)
                     }
                     if isPlace { places }
+                    else if page.route == .elsewhere { DeviceNames() }
                     else {
                         if let title { Text(title).font(.ui(isRoot ? 28 : 24, 650)).tracking(-0.4).foregroundStyle(Theme.ink).accessibilityAddTraits(.isHeader) }
                         Spacer(minLength: 0)
