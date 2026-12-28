@@ -371,6 +371,49 @@ import XCTest
         }
     }
 
+    func testTheBarStopsWaitingForItsPictureBehindAVideo() async throws {
+        let item = film(1)
+        let url = try XCTUnwrap(Artwork.wide(item, client: model.client!, width: 240))
+        model.devices.take([RemoteSession(id: "tv", deviceName: "TV", nowPlayingItem: item)])
+        XCTAssertTrue(model.showsFooter)
+        trouble.status = 503
+        trouble.failing = ["film-1/Images/"]
+        try await show(Stage(), PlayingBar()) {
+            try await ends(attempts(url) > 0, true)
+            model.playback.showsPlayer = true
+            ahead.rest(true)
+            try await quiet()
+            let before = attempts(url)
+            trouble.failing = []
+            await ImageLoader.shared.again()
+            try await quiet()
+            XCTAssertEqual(attempts(url), before)
+            XCTAssertNil(ImageLoader.cached(url))
+            // Picture in picture shows the bar again while the video still uses the connection.
+            model.playback.showsPlayer = false
+            try await ends(ImageLoader.cached(url)?.width, 40)
+            XCTAssertEqual(attempts(url), before + 1)
+        }
+    }
+
+    func testTheBarOnlyAsksForTheLatestPictureWhenABookCloses() async throws {
+        let client = try XCTUnwrap(model.client)
+        let first = try XCTUnwrap(Artwork.wide(film(1), client: client, width: 240))
+        let second = try XCTUnwrap(Artwork.wide(film(2), client: client, width: 240))
+        model.book = Item(id: "book", name: "Book", type: "Book")
+        model.devices.take([RemoteSession(id: "tv", deviceName: "TV", nowPlayingItem: film(1))])
+        try await show(Stage(), PlayingBar()) {
+            XCTAssertEqual(attempts(first), 0)
+            model.devices.take([RemoteSession(id: "tv", deviceName: "TV", nowPlayingItem: film(2))])
+            try await quiet()
+            XCTAssertEqual(attempts(second), 0)
+            model.book = nil
+            try await ends(ImageLoader.cached(second)?.width, 40)
+            XCTAssertEqual(attempts(first), 0)
+            XCTAssertEqual(attempts(second), 1)
+        }
+    }
+
     func testPicturesAndPreviewsWaitOnlyForTheFrontPage() async throws {
         let full = small(1), preview = small(2)
         let pictures = VStack { Picture(url: full); Picture(url: nil, first: preview) }

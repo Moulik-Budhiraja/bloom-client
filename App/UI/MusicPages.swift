@@ -288,6 +288,7 @@ struct PlayingBar: View {
                 .mask(LinearGradient(gradient: .eased(.black, from: 0, to: 1), startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 50 / height)))
                 .allowsHitTesting(false)
             Group { if let player = remote { RemoteBar(player: player) } else { music } }
+                .environment(\.isActivePage, !model.pagesAreCovered)
                 .padding(.horizontal, metrics.margin).frame(height: model.playingBarHeight).touchRow()
                 .padding(.bottom, model.isImmersive ? model.bottomInset : model.tabBarHeight + model.bottomInset)
         }
