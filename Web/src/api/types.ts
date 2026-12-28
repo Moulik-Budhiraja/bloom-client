@@ -274,6 +274,7 @@ export interface RemoteSession {
   PlayableMediaTypes?: string[]
   SupportedCommands?: string[]
   NowPlayingItem?: Item
+  NowPlayingQueue?: { Id: string }[]
   PlayState?: PlayState
 }
 export interface SyncGroup { GroupId?: string; GroupName?: string; State?: string; Participants?: string[] }

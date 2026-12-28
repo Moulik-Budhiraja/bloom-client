@@ -1,12 +1,13 @@
 // The bar at the top, the places at the foot of a phone, and the menus under the icons.
 import { useEffect, useRef, useState } from 'preact/hooks'
-import type { RemoteSession, SyncGroup } from '../api/types'
+import type { SyncGroup } from '../api/types'
 import { playback } from '../player/playback'
 import { sync } from '../player/syncplay'
 import { accounts, current, open as openAccount, openDashboard, signOut } from '../state/accounts'
 import { addAccount, devices, go, hasBrightArt, isAdmin, isImmersive, place, placeOf, selection, selectionActions, show, showsBack, user, visibleLibraries } from '../state/app'
 import { thisDevice } from '../state/device'
 import { settings } from '../state/preferences'
+import { nameOf } from '../state/remote'
 import { back, hashOf, page, pages, route, same, type Route } from '../state/router'
 import { Icon, type IconName } from './icons'
 import { menu, openUnder, type Entry, type Part } from './menu'
@@ -27,7 +28,6 @@ export function accountParts(): Part[] {
   ]
 }
 
-const nameOf = (session: RemoteSession) => session.DeviceName ?? session.Client ?? 'Device'
 export function deviceParts(isLooking = false): Part[] {
   const target = devices.target.value, others = [...devices.available.value]
   // The one that's playing stays in the list, even when the server has just lost sight of it.
@@ -121,7 +121,7 @@ function SelectionLine() {
 
 export function TopBar() {
   const isSelecting = selection.value.length > 0, immersive = isImmersive.value && !isSelecting, compact = isCompact.value, now = route.value
-  if (now.page === 'playing' && !isSelecting) return null
+  if ((now.page === 'playing' || now.page === 'elsewhere') && !isSelecting) return null
   // On a phone the libraries and favourites are one place, with the other ones beside it.
   const isPlace = !showsBack.value && now.page !== 'home' && now.page !== 'search'
   const title = now.page === 'home' ? 'Home' : now.page === 'settings' ? 'Settings' : null
@@ -165,10 +165,13 @@ export function TabBar() {
   )
 }
 
-/** Room for the music bar or the remote control at the foot of the window. */
-export const showsFooter = () => (playback.isActive.value && playback.isAudio.value && route.value.page !== 'playing') || devices.target.value !== null
+const hasMusic = () => playback.isActive.value && playback.isAudio.value
+/** Music that plays here comes first, unless another device was chosen. */
+export const showsElsewhere = () => devices.target.value !== null || (devices.bar.value !== null && !hasMusic())
+/** Room for what's playing, here or on another device, at the foot of the window. */
+export const showsFooter = () => route.value.page !== 'elsewhere' && (showsElsewhere() || (hasMusic() && route.value.page !== 'playing'))
 export function useFooter() {
-  const compact = isCompact.value, bar = !showsFooter() ? 0 : compact ? (devices.target.value ? 116 : 68) : 84
+  const compact = isCompact.value, bar = !showsFooter() ? 0 : compact ? 68 : 84
   useEffect(() => {
     const style = document.documentElement.style, foot = compact ? 'var(--safe-bottom)' : '0px'
     style.setProperty('--page-footer', `calc(${bar}px + ${foot})`)

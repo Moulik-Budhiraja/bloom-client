@@ -65,8 +65,8 @@ function CoverNow({ item, size }: { item: Item; size: number }) {
 }
 
 /** The cover out of focus, over the whole window. Another one fades in over the last. */
-function Behind({ item }: { item: Item }) {
-  const owner = client.value, { url } = useArt(owner && poster(item, owner, 600)), known = knownFrost(url)?.url, [shown, setShown] = useState<string[]>(known ? [known] : []), hash = blurUrl(blurOf(item, 'square'))
+export function Behind({ item, shape = 'square' }: { item: Item; shape?: 'square' | 'poster' }) {
+  const owner = client.value, { url } = useArt(owner && poster(item, owner, 600)), known = knownFrost(url)?.url, [shown, setShown] = useState<string[]>(known ? [known] : []), hash = blurUrl(blurOf(item, shape))
   useEffect(() => {
     let isOver = false, timer = 0
     const put = (frost: string | null) => {

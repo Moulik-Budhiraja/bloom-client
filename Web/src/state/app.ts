@@ -3,15 +3,17 @@ import { batch, computed, effect, signal, untracked } from '@preact/signals'
 import { Client, ServerError } from '../api/client'
 import { isAudio, isBook, isChannel, isLookedAt, isPhoto, isPlayableFolder, isVideo, progress, title, versionNames } from '../api/item'
 import { Socket, type Message } from '../api/socket'
-import { TICKS, type Item, type RemoteSession, type User, type UserData } from '../api/types'
+import { TICKS, type Item, type User, type UserData } from '../api/types'
 import { contents, sent } from '../player/queue'
 import { playback } from '../player/playback'
 import { NEAR, sync } from '../player/syncplay'
 import { beforeSignOut, client, current, expire, openDashboard, returnToLast, showSignIn, update } from './accounts'
+import { devices } from './devices'
 import { refreshSettings, settings } from './preferences'
 import type { PagedItems } from './paged'
 import { returns, revision, store } from './pages'
 import * as remembered from './remembered'
+import { sameId } from './remote'
 import { showsMissing } from './requests'
 import { addLayer, back, dropLayer, leaveLayers, note, onTurn, open as openRoute, pageTitle, restart, routeOf, route, uncovered, type Route } from './router'
 import { disk, session } from './storage'
@@ -67,7 +69,7 @@ export function placeOf(routes: Route[]): Route | null {
 }
 export const showsBack = computed(() => !isPlace(route.value) && route.value.page !== 'search')
 /** Pages that are about one thing hide the bar and leave the art alone. */
-export const isImmersive = computed(() => route.value.page === 'title' || route.value.page === 'playing')
+export const isImmersive = computed(() => route.value.page === 'title' || route.value.page === 'playing' || route.value.page === 'elsewhere')
 
 /** `like` is a page that was left earlier, to go on there. */
 export function go(to: Route, like?: number) {
@@ -133,7 +135,7 @@ let starts = 0
 export function play(item: Item, options: PlayOptions = {}) {
   starts++
   if (isLookedAt(item)) return look([item], item)
-  if (devices.target.value) return devices.play(item, options)
+  if (devices.target.value) return playThere(item, options)
   // There may be only pictures or books in it.
   if ((item.Type === 'PhotoAlbum' || item.Type === 'BoxSet') && !options.shuffled) return void playFound(client.value ? contents(client.value, item) : undefined)
   playback.play(item, options)
@@ -400,45 +402,13 @@ export const leaveSignIn = returnToLast
 
 // MARK: Other screens and speakers
 
-export const devices = {
-  available: signal<RemoteSession[]>([]),
-  /** The one that this browser is controlling. */
-  target: signal<RemoteSession | null>(null),
-  timer: 0,
-  async refresh() {
-    const owner = client.value, found = await owner?.sessions().catch(() => null)
-    if (!found || !isStill(owner)) return
-    this.available.value = found
-    const id = this.target.value?.Id
-    if (id) this.target.value = found.find((one) => one.Id === id) ?? this.target.value
-  },
-  choose(session: RemoteSession | null) {
-    this.target.value = session
-    clearInterval(this.timer)
-    if (session) this.timer = window.setInterval(() => { if (!document.hidden) this.refresh() }, 1500)
-  },
-  async play(item: Item, { from, shuffled }: PlayOptions) {
-    const mine = starts, { build } = await import('../player/queue')
-    const made = await build(client.value!, item, shuffled).catch((problem: Error) => problem)
-    if (mine !== starts) return
-    if (made instanceof Error) show(made.message); else if (!made.items.length) show("There's nothing to play here."); else this.send(made.items, made.start, from != null ? from * TICKS : dataOf(made.items[made.start])?.PlaybackPositionTicks ?? 0)
-  },
-  async send(items: Item[], index: number, ticks: number) {
-    const target = this.target.value
-    if (!target?.Id) return
-    try {
-      // The list travels in the address, so only what's ahead goes along.
-      await client.value!.playOn(target.Id, items.slice(index, index + 100).map((item) => item.Id), ticks)
-      show(`Playing on ${target.DeviceName ?? 'the other device'}`)
-    } catch { show(`${target.DeviceName ?? 'That device'} didn't answer.`) }
-  },
-  async command(name: string, seconds?: number) {
-    const id = this.target.value?.Id
-    if (!id) return
-    await client.value?.sendPlaystate(name, id, seconds).catch(() => {})
-    setTimeout(() => this.refresh(), 250)
-  },
-  setVolume(value: number) { const id = this.target.value?.Id; if (id) client.value?.sendCommand('SetVolume', id, { Volume: String(Math.round(value)) }).catch(() => {}) },
+export { devices }
+/** Plays something on the device that was chosen. */
+async function playThere(item: Item, { from, shuffled }: PlayOptions) {
+  const mine = starts, { build } = await import('../player/queue')
+  const made = await build(client.value!, item, shuffled).catch((problem: Error) => problem)
+  if (mine !== starts) return
+  if (made instanceof Error) show(made.message); else if (!made.items.length) show("There's nothing to play here."); else devices.send(made.items, made.start, from != null ? from * TICKS : dataOf(made.items[made.start])?.PlaybackPositionTicks ?? 0)
 }
 
 // MARK: Keeping up with the server
@@ -531,11 +501,11 @@ async function connect() {
   if (isSame && owner) { dropLayer('sign-in'); playback.renew() }
   if (!isSame) {
     playback.leave()
-    devices.choose(null)
+    devices.forget()
     store.clear()
     // An Undo or a question from before would be about the wrong person's things. What only says something can stay.
     if (notice.value?.answers.length || notice.value?.submit) dismissNotice()
-    batch(() => { devices.available.value = []; libraries.value = []; playlists.value = []; collections.value = []; userData.value = {}; withdrawn.value = []; selection.value = []; user.value = null; isOffline.value = false; knowsLibraries.value = false })
+    batch(() => { libraries.value = []; playlists.value = []; collections.value = []; userData.value = {}; withdrawn.value = []; selection.value = []; user.value = null; isOffline.value = false; knowsLibraries.value = false })
     // The first page may have been asked for by its address. After a reload, those before it can still be someone else's.
     const whose = openedFor ?? session.get('bloom.pages')
     if (account && whose !== null && whose !== account.userId) restart()
@@ -557,6 +527,7 @@ async function connect() {
     const announced = owner.announce().catch(() => {})
     if (!isFirst) sync.reconnect(announced)
     if (!isFirst || isOffline.value) catchUp()
+    devices.follow()
     isFirst = false
   }
   socket.onMessage = handle
@@ -578,9 +549,12 @@ export function startApp() {
   // The page about the current song has nothing to show once the music is over or a video took its place.
   const hasNothing = () => !(playback.isActive.value && playback.isAudio.value) && !playback.showsPlayer.value && route.value.page === 'playing'
   effect(() => { if (hasNothing()) queueMicrotask(() => { if (hasNothing()) uncovered(() => { if (hasNothing()) back() }) }) })
+  // After a reload the page about another device waits to hear what's on there.
+  effect(() => { if (route.value.page === 'elsewhere' && devices.isKnown.value && !devices.shown.value) devices.leavePage() })
   let away = 0
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { away = Date.now(); return }
+    if (client.value) devices.follow()
     // Time passed, and the connection may have been cut without anyone noticing.
     if (away && Date.now() - away > 60_000) { socket?.check(); catchUp() } else refreshSettings()
   })
@@ -596,6 +570,8 @@ function handle({ type, data }: Message) {
     case 'UserDataChanged': {
       // Another tab can have someone else in it, and to the server both are the same browser.
       if (data?.UserId && data.UserId.replaceAll('-', '') !== client.value?.userId.replaceAll('-', '')) break
+      // Also sent when another device starts or stops something.
+      devices.look()
       store.expire()
       const all = { ...userData.value }
       for (const one of (data?.UserDataList ?? []) as UserData[]) if (one.ItemId) all[one.ItemId.replaceAll('-', '')] = one
@@ -607,12 +583,16 @@ function handle({ type, data }: Message) {
     case 'LibraryChanged': playback.forget(); libraryChanged(); break
     case 'TimerCreated': case 'TimerCancelled': case 'SeriesTimerCreated': case 'SeriesTimerCancelled': libraryChanged(); break
     case 'SyncPlayCommand': case 'SyncPlayGroupUpdate': sync.handle({ type, data }); break
-    case 'Play': startFrom(data); break
-    case 'Playstate': steer(data); break
-    case 'GeneralCommand': obey(data?.Name, data?.Arguments ?? {}); break
+    case 'Play': if (isOurs(data)) startFrom(data); break
+    case 'Playstate': if (isOurs(data)) steer(data); break
+    // A message from whoever runs the server is for everybody.
+    case 'GeneralCommand': if (isOurs(data) || data?.Name === 'DisplayMessage') obey(data?.Name, data?.Arguments ?? {}); break
     default:
   }
 }
+
+/** Only this account's own devices have a say in what plays here. The server lets administrators, and anyone it's told to, control everybody's. It leaves the name out when the request came from itself. */
+const isOurs = (request?: { ControllingUserId?: string }) => !/[^0-]/.test(request?.ControllingUserId ?? '') || sameId(request!.ControllingUserId, client.value?.userId)
 
 /** Another device sends something to play here. */
 export async function startFrom(request: { ItemIds?: string[]; StartPositionTicks?: number; PlayCommand?: string; StartIndex?: number }) {

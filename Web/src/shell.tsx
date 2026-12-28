@@ -31,6 +31,7 @@ const LiveTVPage = later<{ id: string }>(() => import('./pages/livetv').then((on
 const AlbumPage = later<{ id: string }>(() => import('./pages/album').then((one) => one.AlbumPage), true)
 const ArtistPage = later<{ id: string }>(() => import('./pages/artist').then((one) => one.ArtistPage), true)
 const PlayingPage = later(() => import('./pages/playing').then((one) => one.PlayingPage), true)
+const ElsewherePage = later(() => import('./pages/elsewhere').then((one) => one.ElsewherePage), true)
 const PlayingBar = later(() => import('./ui/playing-bar').then((one) => one.PlayingBar))
 const PhotoViewer = later(() => import('./viewers/photo').then((one) => one.PhotoViewer))
 const BookViewer = later(() => import('./viewers/book').then((one) => one.BookViewer))
@@ -43,6 +44,7 @@ function Contents({ page: { route } }: { page: Page }) {
     case 'favorites': return <FavoritesPage />
     case 'settings': return <SettingsPage />
     case 'playing': return <PlayingPage />
+    case 'elsewhere': return <ElsewherePage />
     case 'library': return <LibraryPage id={route.id} />
     case 'livetv': return <LiveTVPage id={route.id} />
     case 'title': return <TitlePage id={route.id} />

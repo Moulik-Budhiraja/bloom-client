@@ -1,32 +1,33 @@
-// What's playing, at the foot of every page. It also controls another device when one is chosen.
+// What's playing, at the foot of every page, here or on another device.
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { artistLine, runtime, title } from '../api/item'
-import { TICKS, type Item, type RemoteSession } from '../api/types'
+import { artistLine, isAudio, title } from '../api/item'
+import type { Item } from '../api/types'
 import { playback } from '../player/playback'
 import '../player/now-playing'
 import { client } from '../state/accounts'
 import { devices, go, isCovered, isImmersive } from '../state/app'
 import { settings } from '../state/preferences'
+import type { RemotePlayer } from '../state/remote'
 import { hashOf } from '../state/router'
-import { pixels, poster, wide } from './art'
-import { showsFooter } from './bar'
+import { pixels, poster, shapeOf, wide } from './art'
+import { showsElsewhere, showsFooter } from './bar'
 import { isCompact, metrics } from './metrics'
 import { Cover, Picture, useArt } from './picture'
-import { IconButton, TextOption, usePresence } from './pieces'
+import { IconButton, usePresence } from './pieces'
 import { Scrubber, VolumeControl } from './scrubber'
 
 export function PlayingBar() {
-  const isOn = showsFooter(), target = devices.target.value, item = playback.item.value ?? playback.entry.value?.item, { isThere, isShown } = usePresence(isOn, 300)
+  const isOn = showsFooter(), player = showsElsewhere() ? devices.bar.value : null, item = playback.item.value ?? playback.entry.value?.item, { isThere, isShown } = usePresence(isOn, 300)
   // While it goes away it still shows what was on.
-  const last = useRef<{ target: RemoteSession | null; item?: Item }>({ target: null })
-  if (isOn) last.current = { target, item }
+  const last = useRef<{ player: RemotePlayer | null; item?: Item }>({ player: null })
+  if (isOn) last.current = { player, item }
   if (!isThere) return null
-  const now = last.current, state = `${isShown ? 'on' : ''} ${isImmersive.value ? 'low' : ''} ${now.target ? 'remote' : ''}`
+  const now = last.current, state = `${isShown ? 'on' : ''} ${isImmersive.value ? 'low' : ''}`
   return (
     <>
       <div class={`playing-glass ${state}`} />
-      <section class={`playing-bar ${state}`} aria-label={now.target ? 'Remote control' : 'Now playing'} inert={!isOn || isCovered.value}>
-        {now.target ? <RemoteBar key="remote" session={now.target} /> : now.item && <MusicBar key="music" item={now.item} />}
+      <section class={`playing-bar ${state}`} aria-label={now.player ? 'Playing on another device' : 'Now playing'} inert={!isOn || isCovered.value}>
+        {now.player ? <RemoteBar key="remote" player={now.player} /> : now.item && <MusicBar key="music" item={now.item} />}
       </section>
     </>
   )
@@ -62,56 +63,44 @@ function MusicBar({ item }: { item: Item }) {
   )
 }
 
-/** What was just chosen, until the other device says something new. It does so every ten seconds. What's chosen for one song says nothing about the next. */
-function useHeld<T>(now: T, song?: string): [T, (value: T) => void] {
-  const [held, setHeld] = useState<{ value: T; over: T; song?: string } | null>(null), isNews = held && (held.over !== now || held.song !== song)
-  useEffect(() => {
-    if (isNews) return setHeld(null)
-    const timer = held && setTimeout(() => setHeld(null), 12_000)
-    return () => { if (timer) clearTimeout(timer) }
-  }, [held, isNews])
-  return [held && !isNews ? held.value : now, (value) => setHeld({ value, over: now, song })]
+/** Where it is on the other device, counting on between two answers of the server. */
+export function RemoteScrubber({ player }: { player: RemotePlayer }) {
+  const [, draw] = useState(0)
+  useEffect(() => { const timer = setInterval(() => draw((n) => n + 1), 500); return () => clearInterval(timer) }, [])
+  return <div class="remote-scrubber" inert={!player.canSeek}><Scrubber position={player.position()} duration={player.duration} onSeek={(time) => devices.seek(player, time)} /></div>
 }
 
-function RemoteBar({ session }: { session: RemoteSession }) {
-  const compact = isCompact.value, owner = client.value, item = session.NowPlayingItem, state = session.PlayState, isPaused = state?.IsPaused === true, { url } = useArt(item && owner && !compact ? wide(item, owner, 240) : null)
-  const [position, holdPosition] = useHeld((state?.PositionTicks ?? 0) / TICKS, item?.Id), [volume, holdVolume] = useHeld(state?.VolumeLevel), [isMuted, holdMuted] = useHeld(state?.IsMuted === true)
-  const waiting = useRef<{ timer: number; volume: number }>({ timer: 0, volume: 0 })
-  const setVolume = (now: number) => {
-    holdVolume(now)
-    if (now > 0) holdMuted(false)
-    // The pointer moves far more often than the other device can follow.
-    waiting.current.volume = now
-    waiting.current.timer ||= window.setTimeout(() => { waiting.current.timer = 0; devices.setVolume(waiting.current.volume) }, 120)
-  }
-  const words = <span class="playing-words"><b>{item ? title(item) : 'Nothing playing'}</b><span>On {session.DeviceName ?? session.Client ?? 'another device'}</span></span>
-  const buttons = item && (
-    <div class="playing-buttons">
-      <IconButton icon="previous" label="Previous" size={26} onClick={() => devices.command('PreviousTrack')} />
-      <IconButton icon={isPaused ? 'play' : 'pause'} label={isPaused ? 'Play' : 'Pause'} size={32} box={46} onClick={() => devices.command('PlayPause')} />
-      <IconButton icon="next" label="Next" size={26} onClick={() => devices.command('NextTrack')} />
-      <IconButton icon="stop" label="Stop" size={25} onClick={() => devices.command('Stop')} />
+/** Back, play and forward for a film, and the song before and after for music. `isFull` is larger and has all of them. */
+export function RemoteKeys({ player, isFull = false }: { player: RemotePlayer; isFull?: boolean }) {
+  const { item } = player, { skipBack, skipForward } = settings.value, isSong = !!item && isAudio(item) && item.Type !== 'AudioBook', hasNext = isSong || (isFull && item?.Type === 'Episode')
+  const size = isFull ? 36 : 26, box = isFull ? 54 : 40, skips = !isSong && player.canSeek
+  return (
+    <div class={`playing-buttons ${isFull ? 'full' : ''}`}>
+      {hasNext && <IconButton icon="previous" label="Previous" size={size} box={box} onClick={() => devices.previous(player)} />}
+      {skips && <IconButton icon="rewind" label={`Back ${skipBack} seconds`} size={size} box={box} seconds={skipBack} onClick={() => devices.skip(player, -skipBack)} />}
+      <IconButton icon={player.isPaused ? 'play' : 'pause'} label={player.isPaused ? 'Play' : 'Pause'} size={isFull ? 50 : 32} box={isFull ? 66 : 46} onClick={() => devices.togglePlay(player)} />
+      {skips && <IconButton icon="ahead" label={`Forward ${skipForward} seconds`} size={size} box={box} seconds={skipForward} onClick={() => devices.skip(player, skipForward)} />}
+      {hasNext && <IconButton icon="next" label="Next" size={size} box={box} onClick={() => devices.next(player)} />}
     </div>
   )
-  const scrubber = item && <Scrubber position={position} duration={runtime(item)} onSeek={(time) => { holdPosition(time); devices.command('Seek', time) }} />
-  if (compact) {
-    return (
-      <>
-        <div class="playing-line">{words}{buttons}<IconButton icon="close" label="Disconnect" size={22} class="playing-close" onClick={() => devices.choose(null)} /></div>
-        {scrubber}
-      </>
-    )
-  }
+}
+
+function RemoteBar({ player }: { player: RemotePlayer }) {
+  const compact = isCompact.value, owner = client.value, { item } = player, isSquare = !!item && shapeOf(item) === 'square', { url } = useArt(item && owner ? (isSquare ? poster : wide)(item, owner, 240) : null), hasLength = player.duration > 0
+  const inside = (
+    <>
+      {url && <span class={isSquare ? 'playing-art' : 'playing-still'}><Picture url={url} isEager />{compact && !isSquare && hasLength && <i class="playing-progress"><b style={{ width: `${player.position() / player.duration * 100}%` }} /></i>}</span>}
+      <span class="playing-words"><b>{item ? item.SeriesName ?? title(item) : 'Nothing playing'}</b><span>On {player.deviceName}</span></span>
+    </>
+  )
+  const see = () => { devices.pick(player); go({ page: 'elsewhere' }) }
   return (
     <>
-      <div class="playing-title">{url && <span class="playing-still"><Picture url={url} isEager /></span>}{words}</div>
-      {item ? (
-        <>
-          {buttons}{scrubber}
-          {volume != null && <VolumeControl volume={volume} isMuted={isMuted} size={24} onChange={setVolume} onMute={() => { holdMuted(!isMuted); if (session.Id) owner?.sendCommand('ToggleMute', session.Id).catch(() => {}) }} />}
-        </>
-      ) : <span class="playing-gap" />}
-      <TextOption title="Disconnect" size={16} onClick={() => devices.choose(null)} />
+      {item ? <a class="playing-song remote" href={hashOf({ page: 'elsewhere' })} title={`Playing on ${player.deviceName}`} draggable={false} onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey) return; event.preventDefault(); see() }}>{inside}</a> : <span class="playing-song remote">{inside}</span>}
+      {item && player.canControl && (compact ? <IconButton icon={player.isPaused ? 'play' : 'pause'} label={player.isPaused ? 'Play' : 'Pause'} size={32} box={46} onClick={() => devices.togglePlay(player)} /> : <RemoteKeys player={player} />)}
+      {!compact && (item && hasLength ? <RemoteScrubber player={player} /> : <span class="playing-gap" />)}
+      {!compact && item && metrics.value.width > 1000 && player.takes('SetVolume') && player.volume != null && <VolumeControl volume={player.volume} isMuted={player.isMuted} size={24} onChange={(to) => devices.setVolume(player, to)} onMute={() => devices.toggleMute(player)} />}
+      <IconButton icon="close" label={devices.target.value ? 'Disconnect' : 'Hide'} size={22} class="playing-close" onClick={devices.putAway} />
     </>
   )
 }
