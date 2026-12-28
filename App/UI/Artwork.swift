@@ -154,6 +154,7 @@ struct Picture: View {
     var onMissing: ((Bool) -> Void)?
     /// Anything slower than this is seen to be missing first, so it fades in.
     static let instant = Duration.milliseconds(25)
+    @Environment(\.rowCovers) private var row
     @State private var loaded: (url: URL, image: CGImage)?
     @State private var early: (url: URL, image: CGImage)?
 
@@ -176,8 +177,12 @@ struct Picture: View {
             .task(id: isActive ? url : nil) {
                 guard isActive, let url, loaded?.url != url else { return }
                 if let image = ImageLoader.cached(url) { loaded = (url, image); onMissing?(false); return }
-                let asked = ContinuousClock.now
-                let image = await ImageLoader.shared.image(url) { onMissing?(true) }
+                let asked = ContinuousClock.now, id = UUID()
+                row?.waiting[id] = url
+                defer { row?.waiting[id] = nil }
+                // What a page opens with may ask in the same moment, and goes ahead.
+                if row?.isSeen == false { await Task.yield() }
+                let image = await ImageLoader.shared.image(url, first == nil ? row?.urgency ?? .now : .page) { onMissing?(true) }
                 guard !Task.isCancelled else { return }
                 guard let image else { onMissing?(true); return }
                 // One that's here within a frame or two comes along with whatever it's on.
@@ -191,6 +196,35 @@ struct Picture: View {
             }
             // A long list keeps every card it ever showed, and shouldn't keep their pictures too.
             .onDisappear { loaded = nil; early = nil }
+    }
+}
+
+/// The covers a row still waits for. While nobody can see the row they come after what's on the screen.
+/// Nothing that's drawn depends on this, so a page isn't drawn again when its rows come and go.
+@MainActor final class RowCovers {
+    var waiting: [UUID: URL] = [:]
+    var urgency: ImageLoader.Urgency { isSeen ? .now : .soon }
+    var isSeen = false {
+        didSet {
+            guard isSeen != oldValue, !waiting.isEmpty else { return }
+            let urls = Array(waiting.values), urgency = urgency
+            // With the priority that they're asked for with, so that it can't overtake that.
+            Task(priority: .userInitiated) { await ImageLoader.shared.move(urls, urgency) }
+        }
+    }
+}
+
+extension EnvironmentValues { @Entry var rowCovers: RowCovers? }
+
+/// Lets the covers in a row know whether anybody can see it.
+struct CoversInView: ViewModifier {
+    @Environment(\.isActivePage) private var isActive
+    @State private var covers = RowCovers()
+    @State private var isInView = false
+    func body(content: Content) -> some View {
+        content.environment(\.rowCovers, covers)
+            .onScrollVisibilityChange(threshold: 0.05) { isInView = $0 }
+            .onChange(of: isActive && isInView) { _, isSeen in covers.isSeen = isSeen }
     }
 }
 
