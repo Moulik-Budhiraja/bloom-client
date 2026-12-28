@@ -3,6 +3,7 @@ import { app, top } from './app.js'
 import { find, hashOf, load } from './art.js'
 import { reuse, soft } from './blur.js'
 import { arrive, decoded, move, together } from './motion.js'
+import { prefs } from './preferences.js'
 
 export function h(name, className, ...children) {
   const el = document.createElement(name)
@@ -31,6 +32,10 @@ const ICONS = {
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
   heart: '<path d="M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7a4.3 4.3 0 0 1 7.5 2.8C19.5 15.4 12 20 12 20z"/>',
   next: '<path d="M9 5l7 7-7 7"/>',
+  minus: '<path d="M5 12h14"/>',
+  plus: '<path d="M5 12h14M12 5v14"/>',
+  up: '<path d="M12 20V4M5 11l7-7 7 7"/>',
+  down: '<path d="M12 4v16M5 13l7 7 7-7"/>',
 }
 export function icon(name) {
   const el = h('span', `icon ${name}`)
@@ -62,17 +67,20 @@ const middle = (el) => { const box = el.getBoundingClientRect(); return box.left
 
 /** Words and symbols that do something, side by side. */
 export class Buttons {
-  /** `list` has `{ el, run, isOn }`. With `keeps`, coming back goes to the one that's on. */
+  /** `list` has `{ el, run, isOn }`, and `isLabel` for what only says something. */
   constructor(list, className = '', label) {
     this.strip = h('div', 'strip')
-    this.el = h('div', `buttons ${className}`, label ? h('span', 'label', label) : null, h('div', 'clip', this.strip))
+    this.el = h('div', `buttons ${className}`, label != null ? h('span', 'label', label) : null, h('div', 'clip', this.strip))
     this.set(list)
   }
   set(list) {
-    this.list = list.filter(Boolean)
+    const all = list.filter(Boolean)
+    this.end = all.length ? all[all.length - 1].el : null
+    // One that stands apart, at the far end of the line, comes after the others.
+    this.list = all.filter((x) => !x.isLabel).concat(this.apart || [])
     // At first it stands at the one that's on.
     const at = this.at == null ? this.list.findIndex((b) => b.isOn && b.isOn()) : this.at, hadFocus = this.hasFocus
-    put(this.strip, this.list.map((x) => x.el))
+    put(this.strip, all.map((x) => x.el))
     this.at = Math.max(0, Math.min(at, this.list.length - 1))
     if (hadFocus) { this.hasFocus = false; this.focus() }
   }
@@ -80,23 +88,30 @@ export class Buttons {
   focus(x) {
     if (x != null && !this.hasFocus) {
       const on = this.list.findIndex((b) => b.isOn && b.isOn())
-      this.at = on >= 0 ? on : near(this.list.map((b) => b.el), x)
+      this.at = on >= 0 ? on : this.nearest(this.list, x)
     }
     this.blur()
     this.hasFocus = true
     const button = this.list[this.at]
     button.el.classList.add('f')
+    this.bring(button)
+    if (button.focused) button.focused()
+  }
+  nearest(list, x) { return near(list.map((b) => b.el), x) }
+  /** Moves the line along until one of them is in sight, with some of what's next to it. */
+  bring(button) {
+    if (button === this.apart) return
     const before = this.shift || 0
     // The first one is always in sight. Measuring makes the TV lay out the whole page, which is a lot while one opens.
     if (this.at === 0) this.shift = 0
     else {
-      const width = this.strip.parentNode.offsetWidth, last = this.list[this.list.length - 1].el
-      const over = Math.min(button.el.offsetLeft + button.el.offsetWidth + 60, last.offsetLeft + last.offsetWidth) - width
-      this.shift = Math.max(0, Math.min(Math.max(before, over), button.el.offsetLeft - 60))
+      const width = this.strip.parentNode.offsetWidth, all = this.end.offsetLeft + this.end.offsetWidth
+      const over = Math.min(button.el.offsetLeft + button.el.offsetWidth + this.room, all) - width
+      this.shift = Math.max(0, Math.min(Math.max(before, over), Math.max(0, button.el.offsetLeft - this.room)))
     }
     if (this.shift !== before) move(this.strip, -this.shift, 0)
-    if (button.focused) button.focused()
   }
+  get room() { return 60 }
   blur() { this.hasFocus = false; for (const b of this.list) b.el.classList.remove('f') }
   /** Marks the ones that are on. */
   refresh() { for (const b of this.list) if (b.isOn) b.el.classList.toggle('on', !!b.isOn()) }
@@ -114,20 +129,20 @@ export class Buttons {
 }
 export const button = (text, run, isOn) => ({ el: h('div', 'button', text), run, isOn })
 
-export const SHAPES = {
-  poster: { height: 1.5, columns: [7, 6, 5] },
-  wide: { height: 9 / 16, columns: [4, 3, 3] },
-  square: { height: 1, columns: [7, 6, 5] },
-  still: { height: 9 / 16, columns: [4, 3, 3] },
-  person: { height: 1.5, columns: [7, 7, 7] },
+/** How wide cards are at 100%, how high for that, and the space between them. */
+const SHAPES = {
+  poster: { width: 254, height: 1.5, gap: 43 },
+  square: { width: 254, height: 1, gap: 43 },
+  person: { width: 211, height: 1.5, gap: 43 },
+  wide: { width: 504, height: 9 / 16, gap: 36 },
+  still: { width: 504, height: 9 / 16, gap: 36 },
 }
-const WIDTH = 1740, GAP = 43
-/** How wide a card is. Wide ones are a little narrower than a third, so that the next one shows. */
-export function cardSize(shape, size) {
-  const { height, columns } = SHAPES[shape], n = columns[size]
-  const gap = shape === 'poster' || shape === 'square' ? GAP : 36
-  const width = shape === 'wide' || shape === 'still' ? [432, 504, 548][size] : Math.floor((WIDTH - gap * (n - 1)) / n)
-  return { width, height: Math.round(width * height), gap, columns: shape === 'wide' || shape === 'still' ? 3 : n }
+const WIDTH = 1740
+/** How large a card is. In a grid as many of about that size as fill the width, where wide ones may leave some of it. */
+export function cardSize(shape, percent = prefs.cardSize, isGrid) {
+  const { height, gap, width: usual } = SHAPES[shape], isWide = usual > 500, wanted = Math.round(usual * percent / 100), columns = Math.max(1, Math.round((WIDTH + gap) / (wanted + gap)))
+  const whole = Math.floor((WIDTH - gap * (columns - 1)) / columns), width = !isGrid ? wanted : isWide ? Math.min(wanted, whole) : whole
+  return { width, height: Math.round(width * height), gap, columns }
 }
 
 /** `old` is the card this title had before. Its picture stays on the screen when it's the same one. */
@@ -135,7 +150,7 @@ function makeCard(line, i, old) {
   const item = line.items[i], { width, height } = line.size
   const el = h('div', `card ${line.shape}`)
   el.style.width = `${width}px`
-  el.style.height = `${height + captionHeight(line.hasText)}px`
+  el.style.height = `${height + captionHeight(line)}px`
   if (!item) { const blank = h('div', 'picture'); blank.style.height = `${height}px`; return add(el, [blank]) }
   const view = line.draw(item), keeps = old && old.view && JSON.stringify([old.view.picture, old.view.title]) === JSON.stringify([view.picture, view.title])
   // It may have moved since.
@@ -143,9 +158,11 @@ function makeCard(line, i, old) {
   const pic = keeps ? old.firstChild : picture(view.picture, width, view.title, isSeen)
   if (keeps) Array.from(pic.children).forEach((x) => { if (/^(progress|seen)$/.test(x.className)) x.remove() })
   el.view = view
+  if (view.isDim) el.classList.add('dim')
   pic.style.height = `${height}px`
   if (view.progress > 0 && view.progress < 1) { const bar = h('i'); bar.style.width = `${view.progress * 100}%`; pic.appendChild(h('div', 'progress', bar)) }
-  if (view.isPlayed) pic.appendChild(h('div', 'seen', icon('check')))
+  if (view.isPlayed && prefs.showsWatchedMarks) pic.appendChild(h('div', 'seen', icon('check')))
+  if (!captionHeight(line)) return add(el, [pic])
   return add(el, [pic, h('div', 'words', h('p', 'name', view.title), h('p', 'line', view.line || ' '), view.text ? h('p', 'text', view.text) : null)])
 }
 /** The cards there are, by title, while a line gets new items. Those that show the same as before stay as they are. */
@@ -168,7 +185,8 @@ function cardAt(line, i, old) {
   const el = makeCard(line, i)
   return old && old.size && line.sees(i) ? arrive(el) : el
 }
-const captionHeight = (hasText) => (hasText ? 202 : 88)
+/** How much room the words under a card take. Posters can do without: they have the name in the picture. */
+const captionHeight = ({ shape, hasText, isNamed }) => (!hasText && !isNamed && shape === 'poster' && !prefs.showsNames ? 0 : 20 + Math.round((hasText ? 182 : 68) * prefs.textSize / 100))
 /** The page on top is in sight, and so is the one that a menu is over. */
 const isInSight = (page) => page === top() || (top() instanceof Menu && page === app.pages[app.pages.length - 2])
 /** Whether a row of pictures is on the screen once its page has stopped moving. It starts `from` under the top of its line, or else it's the only one there and ends with it. */
@@ -176,7 +194,7 @@ function isOnScreen(line, from) {
   const { page, size: { height } } = line
   if (!page) return true
   if (!isInSight(page) || !page.el.parentNode) return false
-  const place = page.placeOf(line), y = place.top - page.y + (from == null ? place.height - captionHeight(line.hasText) - height : from)
+  const place = page.placeOf(line), y = place.top - page.y + (from == null ? place.height - captionHeight(line) - height : from)
   return y < 1080 && y + height > 0
 }
 
@@ -207,25 +225,26 @@ class Ring {
 /** A row of cards under a heading. Only the ones near the screen exist, and none before the row itself is near when it `sleeps`. */
 export class Row {
   /** `draw` turns an item into `{ picture, title, line, text, progress, isPlayed }`. */
-  constructor({ title, head, items, shape, size = 1, draw, open, hold, focused, hasText, sleeps }) {
-    Object.assign(this, { shape, draw, open, hold, focused, hasText, isAsleep: !!sleeps, at: 0, shift: 0, cards: new Map() })
-    this.size = cardSize(shape, size)
+  constructor({ title, head, items, shape, draw, open, hold, focused, hasText, isNamed, sleeps }) {
+    Object.assign(this, { shape, draw, open, hold, focused, hasText, isNamed, isAsleep: !!sleeps, at: 0, shift: 0, cards: new Map() })
+    this.size = this.measured
     this.ring = new Ring(this.size)
     this.holder = h('div', 'cards')
     this.track = h('div', 'track', this.holder, this.ring.el)
-    this.track.style.height = `${this.size.height + captionHeight(hasText)}px`
+    this.track.style.height = `${this.size.height + captionHeight(this)}px`
     this.el = h('div', 'row', title ? h('h2', '', title) : null, head, this.track)
     this.set(items || [])
   }
-  resize(size) {
-    if (this.hasText) return // Episodes include a synopsis and have a fixed size.
-    this.size = cardSize(this.shape, size)
+  /** Episodes come with a synopsis, which wants the usual width. */
+  get measured() { return cardSize(this.shape, this.hasText ? 100 : undefined) }
+  resize() {
+    this.size = this.measured
     this.cards.forEach(discard)
     this.cards.clear()
     this.ring.el.remove()
     this.ring = new Ring(this.size)
     this.track.appendChild(this.ring.el)
-    this.track.style.height = `${this.size.height + captionHeight(this.hasText)}px`
+    this.track.style.height = `${this.size.height + captionHeight(this)}px`
     this.place(true)
     this.render()
     if (this.hasFocus) this.ring.show(this.at * this.step, 0)
@@ -301,17 +320,17 @@ export class Row {
 
 /** Many cards in rows, fetched a page at a time and only drawn near the screen. */
 export class Grid {
-  constructor({ shape, size = 1, draw, open, hold, focused, need }) {
+  constructor({ shape, draw, open, hold, focused, need }) {
     Object.assign(this, { shape, draw, open, hold, focused, need, at: 0, cards: new Map(), items: [], count: 0, holders: new Map() })
-    this.size = cardSize(shape, size)
+    this.size = cardSize(shape, undefined, true)
     this.ring = new Ring(this.size)
     this.el = h('div', 'grid', this.ring.el)
   }
   release() { this.isOver = true; clearTimeout(this.timer); this.timer = 0; this.cards.forEach(giveUp) }
   get isReady() { return this.count > 0 }
   sees(i) { return isOnScreen(this, Math.floor(i / this.columns) * this.pitch) }
-  resize(size) {
-    this.size = cardSize(this.shape, size)
+  resize() {
+    this.size = cardSize(this.shape, undefined, true)
     this.cards.forEach(discard)
     this.cards.clear()
     this.holders.clear()
@@ -320,7 +339,7 @@ export class Grid {
     this.set(this.items, this.count)
   }
   get columns() { return this.size.columns }
-  get pitch() { return this.size.height + captionHeight() + 51 }
+  get pitch() { return this.size.height + captionHeight(this) + (captionHeight(this) ? 51 : this.size.gap) }
   /** `items` can have holes, which `need` fills. */
   set(items, count) {
     const old = keepCards(this)
@@ -357,7 +376,7 @@ export class Grid {
     if (!el) {
       el = h('div', 'cards')
       el.style.top = `${row * this.pitch}px`
-      el.style.height = `${this.size.height + captionHeight()}px`
+      el.style.height = `${this.size.height + captionHeight(this)}px`
       this.holders.set(row, el)
       this.el.insertBefore(el, this.ring.el)
     }
@@ -503,10 +522,10 @@ export class Page {
     for (let i = this.at + (key === 'up' ? -1 : 1); i >= 0 && i < this.lines.length; i += key === 'up' ? -1 : 1) if (this.lines[i].isReady) { this.focus(this.lines[i], x); return true }
     return true
   }
-  /** A new poster size can arrive from the server while the page is already open. */
-  resizePosters(size) {
+  /** Another size of posters or words can arrive from the server while the page is already open. */
+  resize() {
     this.places.clear()
-    for (const line of this.lines) if (line.resize) line.resize(size)
+    for (const line of this.lines) if (line.resize) line.resize()
     this.reveal(true)
   }
   // What a page can add: shown(), hidden(), back(), closed()

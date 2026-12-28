@@ -2,10 +2,9 @@
 import { app, close, top } from './app.js'
 import { Buttons, button, h, Page } from './ui.js'
 
-/** A library's bar can come back even after the page stopped showing. */
 export function watchGroup(bar) {
   const label = bar.groups, sync = app.sync
-  if (!label || !sync || bar.release) return
+  if (!label || !sync) return () => {}
   const update = () => {
     const { isActive, participants } = sync
     const text = isActive ? `SyncPlay · ${participants.length}` : 'SyncPlay'
@@ -15,8 +14,7 @@ export function watchGroup(bar) {
     if (bar.hasFocus && bar.at >= bar.list.indexOf(label)) bar.focus()
   }
   update()
-  const stop = sync.subscribe(update)
-  bar.release = () => { stop(); bar.release = null }
+  return sync.subscribe(update)
 }
 
 export class Groups extends Page {

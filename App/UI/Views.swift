@@ -63,9 +63,12 @@ extension AppModel {
     var footerHeight: CGFloat { playingBarHeight + tabBarHeight + bottomInset }
     /// The same for pages of their own, which have no bar of places under them.
     var pageFooterHeight: CGFloat { playingBarHeight + bottomInset }
-    var playingBarHeight: CGFloat { !showsFooter ? 0 : usesTabs ? (devices.target == nil ? 68 : 116) : 84 }
+    var playingBarHeight: CGFloat { !showsFooter ? 0 : usesTabs ? 68 : 84 }
     var tabBarHeight: CGFloat { usesTabs ? 52 : 0 }
-    var showsFooter: Bool { (playback.isActive && playback.isAudio && page.route != .nowPlaying) || devices.target != nil }
+    var showsFooter: Bool { page.route != .elsewhere && (showsMusic || showsElsewhere) }
+    var showsMusic: Bool { playback.isActive && playback.isAudio && page.route != .nowPlaying && devices.target == nil }
+    /// Music that plays here comes first, unless another device was chosen.
+    var showsElsewhere: Bool { devices.target != nil || devices.bar != nil && !(playback.isActive && playback.isAudio) }
 }
 
 // MARK: - Cards

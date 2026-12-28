@@ -22,7 +22,7 @@ import XCTest
 
     private func titles(_ parts: [BarPart]) -> [[String]] { parts.map { $0.entries.map(\.title) } }
     private func pick(_ title: String, _ parts: [BarPart]) throws { try XCTUnwrap(parts.flatMap(\.entries).first { $0.title == title }?.run)() }
-    private func session(_ id: String, _ name: String, _ app: String = "Jellyfin") -> String { #"{"Id":"\#(id)","DeviceName":"\#(name)","Client":"\#(app)","DeviceId":"d\#(id)","SupportsRemoteControl":true,"PlayableMediaTypes":["Video"]}"# }
+    private func session(_ id: String, _ name: String, _ app: String = "Jellyfin", user: String = "one") -> String { #"{"Id":"\#(id)","UserId":"\#(user)","DeviceName":"\#(name)","Client":"\#(app)","DeviceId":"d\#(id)","SupportsRemoteControl":true,"PlayableMediaTypes":["Video"]}"# }
 
     private func join(_ model: AppModel, _ people: [String]) {
         let names = people.map { "\"\($0)\"" }.joined(separator: ",")
@@ -72,7 +72,7 @@ import XCTest
     // MARK: Devices
 
     func testDevicesFillInWhileTheMenuIsOpen() async throws {
-        let sessions = "[" + [session("2", "Living room TV"), session("1", "iPad")].joined(separator: ",") + "]"
+        let sessions = "[" + [session("2", "Living room TV"), session("3", "Somebody else's TV", user: "two"), session("1", "iPad")].joined(separator: ",") + "]"
         let model = try model { $0.path == "/Sessions" ? .late(sessions, seconds: 0.3) : .json("{}") }
         var told: [[[String]]] = []
         let menu = OpenMenu(.devices, model) { told.append(self.titles($0)) }

@@ -1,4 +1,5 @@
 import { deviceName, ownDevice, version } from '../state/device'
+import { sameId } from '../state/remote'
 import { TICKS, type AuthResult, type BrandingInfo, type Filters, type Item, type ItemsResult, type Lyrics, type MediaSource, type PlaybackInfo, type PublicInfo, type QuickConnectResult, type RecordingTimer, type RemoteImage, type RemoteSession, type RemoteSubtitle, type Segment, type SyncGroup, type ThemeMedia, type User, type UserConfiguration } from './types'
 
 export type Query = Record<string, string | number | boolean | null | undefined>
@@ -214,9 +215,10 @@ export class Client {
 
   // MARK: Other devices
 
+  /** This account's other devices. An administrator is told about everybody's, and nobody else's are any of ours. */
   async sessions() {
-    const all = await this.get<RemoteSession[]>('/Sessions', { controllableByUserId: this.userId })
-    return all.filter((one) => one.DeviceId !== this.deviceId && one.SupportsRemoteControl !== false && one.PlayableMediaTypes?.length)
+    const all = await this.get<RemoteSession[]>('/Sessions')
+    return all.filter((one) => one.DeviceId !== this.deviceId && sameId(one.UserId, this.userId))
   }
   playOn(session: string, ids: string[], startTicks = 0) { return this.post(`/Sessions/${session}/Playing`, { playCommand: 'PlayNow', itemIds: ids.join(), startPositionTicks: Math.round(startTicks) }) }
   sendPlaystate(command: string, session: string, seconds?: number) { return this.post(`/Sessions/${session}/Playing/${command}`, { seekPositionTicks: seconds == null ? undefined : Math.round(seconds * TICKS) }) }

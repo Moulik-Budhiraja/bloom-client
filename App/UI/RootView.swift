@@ -55,7 +55,8 @@ struct RootView: View {
         .onChange(of: isCovered) { _, covered in if covered { Platform.endEditing() } }
         .onChange(of: model.page.id) { if model.page.route != .search { Platform.endEditing() } }
         #if os(macOS)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.preferences.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.preferences.refresh(); model.devices.isAway = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in model.devices.isAway = true }
         .background(WindowSetup(model: model, controls: controls, showsButtons: showsWindowButtons, showsPlayer: model.playback.showsPlayer))
         #endif
     }
@@ -153,7 +154,7 @@ struct RootView: View {
         // What was open or locked over one video has no place over the next.
         .onChange(of: model.playback.showsPlayer) { _, shows in if !shows { controls.tray = nil; controls.isLocked = false } }
         .onChange(of: model.playback.isInPictureInPicture) { _, isOn in model.playback.pictureInPictureChanged(isOn) }
-        .onChange(of: model.playback.isActive && model.playback.isAudio) { _, isOn in if !isOn { model.leaveNowPlaying() } }
+        .onChange(of: model.playback.isActive && model.playback.isAudio) { _, isOn in if !isOn { model.leave(.nowPlaying) } }
         .animation(.easeOut(duration: 0.3), value: model.showsFooter)
         .animation(Motion.turn, value: model.photo == nil)
         .animation(Motion.turn, value: model.book?.id)
@@ -210,6 +211,7 @@ struct PageView: View {
             case let .genre(item, library): GenrePage(genre: item, library: library)
             case let .liveTV(item): LiveTVPage(library: item)
             case .nowPlaying: NowPlayingPage()
+            case .elsewhere: ElsewherePage()
             }
         }
     }
@@ -254,7 +256,10 @@ struct TopBar: View {
                         Spacer(minLength: 0)
                         BarIcons()
                     }
-                } else { Spacer() }
+                } else {
+                    if model.page.route == .elsewhere { DeviceNames() }
+                    Spacer()
+                }
             }
             .padding(.leading, model.isFullScreen ? metrics.margin - 12 : 84).padding(.trailing, metrics.margin - 4)
             .frame(height: Theme.barHeight).background(WindowHandle()).touchRow().padding(.top, metrics.safe.top)

@@ -4,11 +4,13 @@ import { app, changed, close as closePage, open as openPage, serverName, top, tr
 import * as art from './art.js'
 import { TICKS } from './api.js'
 import { unhide } from './remembered.js'
-import { prefs, ratesIncluding, setPref } from './preferences.js'
+import { prefs, ratesIncluding, setPref, step, usual, usualRate } from './preferences.js'
+import { subtitlePlace, subtitleStyle } from './look.js'
+import { stopTheme } from './theme.js'
 import * as text from './text.js'
-import { Buttons, button, h, icon, picture, put } from './ui.js'
+import { Buttons, button, h, icon, Message, picture, put } from './ui.js'
 import { ElementEngine, isStarting, isTV, PlaneEngine } from './engines.js'
-import { isPGS, isText, makeSession, neighbours, picked, report, startOf } from './session.js'
+import { carryOn, isPGS, isText, makeSession, neighbours, pick, pickedFor, report, startOf } from './session.js'
 import { readAhead, Subtitles } from './subtitles.js'
 import { Behind } from './title.js'
 
@@ -16,7 +18,8 @@ import { Behind } from './title.js'
 
 const answers = new Map()
 let warm = null
-const keyOf = (item) => JSON.stringify([app.account.user, item.Id, picked, prefs.bitrate, prefs.subtitles, prefs.subtitleLanguage, prefs.audioLanguage])
+const MATTERS = ['maxHeight', 'hdr', 'audioChannels', 'resumeRewind', 'burnInSubtitles', 'SubtitleMode', 'SubtitleLanguagePreference', 'AudioLanguagePreference', 'PlayDefaultAudioTrack', 'RememberAudioSelections', 'RememberSubtitleSelections']
+const keyOf = (item) => JSON.stringify([app.account.user, item.Id, pickedFor(item), usualRate(), MATTERS.map((name) => prefs[name])])
 
 function answerFor(item) {
   const key = keyOf(item), known = answers.get(key)
@@ -69,9 +72,12 @@ function leave() { const engine = leaving; leaving = null; if (engine) engine.cl
 // There's only one player in a TV, so what's left of the last film goes first.
 const makeEngine = (on) => { leave(); return isTV() ? new PlaneEngine(on) : new ElementEngine(on) }
 
-/** `options` can have `from` in seconds, and `queue`, the parts that follow. */
+/** How many episodes have come by themselves since anyone pressed a button. */
+let autoplayed = 0
+/** `options` can have `from` in seconds, `queue`, the parts that follow, and `trailers`, how many of what's left are only there before a film. */
 export function play(item, options = {}) {
   if (!item || !app.client) return
+  if (!options.isAutomatic) autoplayed = 0
   if (isStarting()) { window.onload = () => play(item, options); return }
   if (!options.group && app.sync && app.sync.isActive) return app.sync.offer(item, options.from == null ? startOf(item) : options.from, options.queue)
   const last = app.player
@@ -79,27 +85,37 @@ export function play(item, options = {}) {
   app.player = new Player(item, options, !!last)
 }
 
-const SIZES = [38, 48, 60, 74], SIZE_NAMES = ['Small', 'Medium', 'Large', 'Extra large']
-const SKIPS = { Intro: 'Skip intro', Recap: 'Skip recap', Commercial: 'Skip ad', Preview: 'Skip preview' }
+const SKIPS = { Intro: 'Skip intro', Recap: 'Skip recap', Outro: 'Skip credits', Commercial: 'Skip ad', Preview: 'Skip preview' }
 
 export class Player {
   constructor(item, options, isNext) {
     Object.assign(this, { isNext, item, full: item, queue: options.queue || [], segments: [], passed: [], before: null, after: null, focus: null, delay: 0, isLive: item.Type === 'TvChannel' })
     this.group = options.group
+    this.trailers = options.trailers || 0
+    this.wantsTrailers = prefs.cinemaMode && item.Type === 'Movie' && !this.group && options.trailers == null && (options.from == null ? startOf(item) : options.from) === 0
     this.isPaused = !!this.group
+    stopTheme(true)
     this.build()
     this.start(options)
     this.timer = setInterval(() => this.tick(), 200)
   }
 
-  resizeSubtitles() { this.subs.style.cssText = sizeOf(prefs.subtitleSize) }
+  drawLook() {
+    this.subs.style.bottom = `${subtitlePlace()}px`
+    this.words.style.cssText = subtitleStyle()
+    // The time takes more room when it says how long all of it is.
+    this.width = Math.round(1672 - (prefs.showsRemainingTime ? 158 : 288) * Math.max(1, prefs.textSize / 100))
+    this.bar.style.width = `${this.width}px`
+    this.drawTime()
+  }
+  preferencesChanged() { this.drawLook(); if (this.choice === 'Size') this.sized() }
 
   build() {
     this.cover = h('div', 'cover', new Behind(this.item, true).el)
     this.pgs = h('canvas', 'pgs')
     this.pgs.width = 1920; this.pgs.height = 1080
-    this.subs = h('div', 'subs')
-    this.resizeSubtitles()
+    this.words = h('p')
+    this.subs = h('div', 'subs', this.words)
     this.state = h('span', 'icon state')
     this.done = h('i')
     this.knob = h('em')
@@ -116,7 +132,8 @@ export class Player {
     this.wait = h('div', 'wait')
     this.el = h('div', '', this.cover, this.pgs, this.subs, h('div', 'low'), this.hud, this.prompt, this.wait)
     this.el.id = 'player'
-    this.subtitles = new Subtitles(this.subs, this.pgs)
+    this.subtitles = new Subtitles(this.words, this.pgs)
+    this.drawLook()
     document.body.appendChild(this.el)
     arrive(this.el, 200)
     // The page stays under it until it's there. After another film there's none to see.
@@ -126,7 +143,6 @@ export class Player {
     this.drawName()
     this.drawGroup()
     this.drawState()
-    this.drawTime()
   }
 
   // Opening
@@ -140,7 +156,13 @@ export class Player {
     this.setWaiting(true)
     this.time = options.from != null ? options.from : this.isLive ? 0 : startOf(this.item)
     try {
-      const isPlain = !Object.keys(options).some((x) => !['from', 'queue'].includes(x)), key = keyOf(this.item)
+      if (this.wantsTrailers) {
+        this.wantsTrailers = false
+        const list = await app.client.intros(this.item.Id).catch(() => [])
+        if (!isMine()) return
+        if (list.length) return play(list[0], { from: 0, queue: list.slice(1).concat(this.item, this.queue), trailers: list.length })
+      }
+      const isPlain = !Object.keys(options).some((x) => !['from', 'queue', 'trailers', 'isAutomatic'].includes(x)), key = keyOf(this.item)
       let engine = null, words = null
       if (isPlain && warm && warm.key === key && warm.engine && warm.engine.state !== 'failed') { ({ engine, words } = warm); this.session = warm.session; warm = null } else drop()
       const session = engine ? this.session : isPlain && !this.isLive ? await answerFor(this.item) : await makeSession(this.item, options)
@@ -173,7 +195,7 @@ export class Player {
       this.drawTime()
     } catch (error) {
       if (!isMine()) return
-      if (options.isDrawn) this.again({ subtitle: -1 }); else this.giveUp(error.status === 0 ? `${serverName()} isn’t answering` : error.message)
+      if (options.isDrawn) this.again({ subtitle: -1 }); else if (this.trailers && error.status !== 0) this.next(); else this.giveUp(error.status === 0 ? `${serverName()} isn’t answering` : error.message)
     }
   }
   isMine(round) { return this.round === round && !this.isGone }
@@ -215,11 +237,14 @@ export class Player {
   }
   /** Lets go of the video, and tells the server. */
   close() {
-    if (this.engine) { this.time = this.now; this.engine.close(); this.engine = null }
+    if (this.engine) { this.time = this.isOver ? this.length : this.now; this.engine.close(); this.engine = null }
     this.subtitles.stop()
     if (!this.isReported) return Promise.resolve()
     this.isReported = false
-    return report(this.session, 'stop', { time: this.time, isPaused: false })
+    const told = report(this.session, 'stop', { time: this.time, isPaused: false })
+    // The server takes a while over this, and forgets what has begun since.
+    told.then(() => { if (app.player) app.player.tell() }, () => {})
+    return told
   }
 
   began() {
@@ -238,6 +263,7 @@ export class Player {
     // The server can't draw the subtitle either, so the film goes on without it.
     if (session.isDrawn) return this.again({ subtitle: -1 })
     if (session.tries < 2) return this.again({ tries: session.tries + 1 })
+    if (this.trailers) return this.next()
     this.giveUp(`${this.item.Name} can’t be played on this TV`)
   }
   giveUp(words) {
@@ -286,7 +312,7 @@ export class Player {
     if (!this.isOpening) this.subtitles.at(now)
     if (this.isShown) {
       this.drawTime()
-      if (!this.isPaused && this.aim == null && Date.now() - this.usedAt > 4000) this.hide()
+      if (!this.isPaused && this.aim == null && Date.now() - this.usedAt > prefs.controlsSeconds * 1000) this.hide()
     }
     if (this.isReported && Date.now() - this.reportedAt > 10000) this.tell()
     if (!this.isOpening && this.aim == null) this.ask(now)
@@ -307,16 +333,17 @@ export class Player {
   applySeek(to) {
     if (!this.engine || this.isLive) return
     this.engine.seek(to)
-    this.passed = this.passed.filter((x) => x.end > to)
+    this.passed = this.passed.filter((x) => x.end >= to)
     this.drawTime()
-    clearTimeout(this.tellTimer)
-    this.tellTimer = setTimeout(() => this.tell(), 1500)
+    this.tellSoon(1500)
   }
+  /** Several changes in a row are told once. */
+  tellSoon(wait = 300) { clearTimeout(this.tellTimer); this.tellTimer = setTimeout(() => this.tell(), wait) }
   /** Left and right move a mark first. The video follows once the presses stop, and faster steps come with holding. */
   scrub(way, times) {
     if (this.isLive || !this.length) return
-    const step = times < 6 ? 10 : times < 18 ? 30 : Math.max(60, this.length / 60)
-    this.aim = Math.max(0, Math.min(this.length - 5, (this.aim == null ? this.now : this.aim) + way * step))
+    const first = way < 0 ? prefs.skipBack : prefs.skipForward, by = times < 6 ? first : times < 18 ? Math.max(30, first) : Math.max(60, this.length / 60)
+    this.aim = Math.max(0, Math.min(this.length - 5, (this.aim == null ? this.now : this.aim) + way * by))
     this.show('time')
     this.drawTime()
     this.drawPeek(this.aim)
@@ -351,16 +378,26 @@ export class Player {
   // What's asked over the video
 
   ask(now) {
-    const segment = this.segments.find((x) => SKIPS[x.type] && now >= x.start && now < x.end - 1), left = this.length - now
-    if (!this.group && segment && prefs.intros === 'always' && !this.passed.includes(segment)) { this.passed.push(segment); return this.seek(segment.end) }
+    const here = this.segments.filter((x) => SKIPS[x.type] && now >= x.start && now < x.end - 1), left = this.length - now, action = (x) => prefs[`segmentActions.${x.type}`]
+    const passing = !this.group && here.find((x) => action(x) === 'skip' && !this.passed.includes(x))
+    if (passing) return this.pass(passing, true)
+    // A group moves together, so there it's only offered.
+    const segment = here.find((x) => (action(x) === 'ask' || (this.group && action(x) === 'skip')) && !this.passed.includes(x))
     const credits = this.segments.filter((x) => x.type === 'Outro').pop()
     const isNearEnd = left > 0 && (credits ? now >= credits.start : left <= (this.length > 2400 ? 40 : 30))
-    let kind = null
-    if (!this.group && this.after && !this.isLive && prefs.next && this.length > 300 && isNearEnd) kind = 'next'
-    else if (segment && (prefs.intros === 'ask' || (this.group && prefs.intros === 'always'))) kind = segment
-    if (kind && this.passed.includes(kind)) kind = null
+    let kind = segment || null
+    if (!this.group && this.after && !this.isLive && !this.trailers && prefs.playNext && this.length > 300 && isNearEnd && !this.passed.includes('next')) kind = 'next'
     if (kind !== this.asked) this.showPrompt(kind, segment)
     if (kind === 'next') this.when.textContent = left < 60 ? `Next episode in ${Math.ceil(left)}` : 'Next episode'
+  }
+  /** Goes to what comes after a part. Credits that nothing follows are the end, as far as the next episode goes. */
+  pass(segment, isAutomatic) {
+    this.passed.push(segment)
+    if (segment.type !== 'Outro' || segment.end < this.length - 5 || !this.after) return this.seek(segment.end)
+    if (!isAutomatic) return this.next()
+    this.isOver = true
+    this.engine.pause()
+    return this.ended()
   }
   showPrompt(kind, segment) {
     this.asked = kind
@@ -373,7 +410,8 @@ export class Player {
     this.promptButtons = null
     this.el.classList.toggle('asks', kind === 'next')
     if (!kind) { if (this.focus === 'prompt') { this.focus = null; if (this.isShown) this.setFocus('time') } return }
-    const pass = () => { this.passed.push(kind); this.showPrompt(null) }
+    // Whoever wants to see the credits doesn't want to be asked about them again.
+    const pass = () => { this.passed.push(kind, ...this.segments.filter((x) => x.type === 'Outro')); this.showPrompt(null) }
     if (kind === 'next') {
       const { after } = this
       this.promptButtons = new Buttons([button('Watch credits', pass), { el: h('div', 'button', icon('play'), 'Play'), run: () => this.next() }])
@@ -382,13 +420,27 @@ export class Player {
       add(this.prompt, h('div', '', h('h2', '', after.IndexNumber == null || after.Type !== 'Episode' ? after.Name : `${after.IndexNumber}. ${after.Name}`), this.when, this.promptButtons.el), picture(art.wide(after, 440), 440))
       app.player = null; ready(after, false); app.player = this
     } else {
-      this.promptButtons = new Buttons([button(SKIPS[segment.type], () => { this.passed.push(kind); this.showPrompt(null); this.seek(segment.end) })])
+      this.promptButtons = new Buttons([button(SKIPS[segment.type], () => { this.showPrompt(null); this.pass(segment) })])
       add(this.prompt, this.promptButtons.el)
     }
     if (!this.isShown) this.setFocus('prompt')
   }
 
-  next() { if (this.group) return this.group.move(true); const { after, queue } = this; if (after) play(after, { queue: queue.slice(1), from: queue.length ? 0 : undefined }); else this.leave() }
+  /** Another device adds to what comes after this. What was asked for goes on after its trailers. */
+  enqueue(items, isNext) {
+    const at = isNext ? this.trailers : this.queue.length
+    this.queue = this.queue.slice(0, at).concat(items, this.queue.slice(at))
+    this.after = this.queue[0]
+    if (this.asked === 'next') this.showPrompt(null)
+    this.drawOptions()
+  }
+  next(isAutomatic) {
+    if (this.group) return this.group.move(true)
+    const { after, queue, trailers } = this
+    if (!after) return this.leave()
+    if (queue.length && !trailers) carryOn(this.item, after)
+    return play(after, Object.assign({ queue: queue.slice(1), from: queue.length ? 0 : undefined, isAutomatic }, trailers ? { trailers: trailers - 1 } : {}))
+  }
   previous() { if (this.group) return this.group.move(false); if (this.now > 8 && !this.isLive) this.seek(0); else if (this.before) play(this.before) }
   ended() {
     this.time = this.length
@@ -397,7 +449,17 @@ export class Player {
       if (!this.group.loading && this.group.player === this) this.next()
       return
     }
-    if (this.after && (prefs.next || this.queue.length) && !this.isLive) this.next(); else this.leave()
+    const { after, queue } = this, isEpisode = !!after && after.Type === 'Episode'
+    if (!after || this.isLive || (!prefs.playNext && (isEpisode || !queue.length))) return this.leave()
+    if (queue.length && !isEpisode) return this.next(true)
+    autoplayed++
+    if (prefs.stillWatchingAfter && autoplayed >= prefs.stillWatchingAfter) return this.askIfWatching()
+    return this.next(true)
+  }
+  askIfWatching() {
+    const { after, queue } = this
+    this.leave()
+    openPage(new Message('Still watching?', [{ el: h('div', 'button', icon('play'), 'Keep watching'), run: () => { closePage(); play(after, { queue: queue.slice(1), from: queue.length ? 0 : undefined }) } }, button('Stop', closePage)]))
   }
 
   // What the remote does
@@ -405,6 +467,8 @@ export class Player {
   /** `times` counts up while a key is held. */
   key(key, times = 0) {
     this.usedAt = Date.now()
+    // Someone is there.
+    autoplayed = 0
     switch (key) {
       case 'playpause': this.toggle(); return this.isPaused ? this.show('time') : undefined
       case 'play': return this.toggle(true)
@@ -445,7 +509,7 @@ export class Player {
     if (this.aim != null) { clearTimeout(this.aimTimer); this.aim = null; this.peek.classList.remove('on'); return this.drawTime() }
     if (this.choice) return this.openChoice(this.choice === 'Size' || this.choice === 'Timing' ? 'Subtitles' : null)
     if (this.isShown) return this.hide()
-    if (this.focus === 'prompt') { this.passed.push(this.asked); return this.showPrompt(null) }
+    if (this.focus === 'prompt') { this.passed.push(this.asked); if (this.asked === 'next') this.passed.push(...this.segments.filter((x) => x.type === 'Outro')); return this.showPrompt(null) }
     return this.leave()
   }
 
@@ -493,8 +557,13 @@ export class Player {
     told.then(refresh, refresh)
   }
   /** Another app comes up, or Bloom does again. */
-  sleep() { if (this.engine) { this.tell(); this.engine.sleep() } }
-  wake() { if (this.engine) this.engine.wake() }
+  sleep() {
+    if (!this.engine) return
+    // It stands still until it's back, or for good when the TV is switched off.
+    if (this.isReported) report(this.session, 'progress', { time: this.now, isPaused: true })
+    this.engine.sleep()
+  }
+  wake() { if (this.engine) { this.engine.wake(); this.tellSoon() } }
 
   // Tracks and the rest of the options
 
@@ -509,17 +578,16 @@ export class Player {
   }
   pickSubtitle(stream) {
     const { session } = this
-    picked.subtitle = stream
-    picked.isOff = !stream
+    pick(this.item, { subtitle: stream, isOff: !stream })
     this.isChosen = true
-    if (session.isBurnedIn || (stream && !isText(stream) && !isPGS(stream))) { this.again({ subtitle: stream ? stream.Index : -1 }); return }
+    if (session.isBurnedIn || (stream && ((!isText(stream) && !isPGS(stream)) || (prefs.burnInSubtitles && !session.isDirect)))) { this.again({ subtitle: stream ? stream.Index : -1 }); return }
     session.subtitle = stream
     this.useSubtitle(stream)
     this.tell()
   }
   pickAudio(stream) {
     const { session } = this, inside = session.audios.filter((x) => !x.IsExternal)
-    picked.audio = stream
+    pick(this.item, { audio: stream })
     if (session.isDirect && inside.includes(stream) && this.engine.pickAudio(inside.indexOf(stream), inside)) { session.audio = stream; this.tell(); return }
     this.again({ audio: stream.Index, tries: session.isDirect ? 1 : session.tries })
   }
@@ -543,7 +611,7 @@ export class Player {
         if (info && info.PlayingItemIndex > 0) list.push(button('Previous', () => this.previous()))
         if (info && info.PlayingItemIndex + 1 < info.Playlist.length) list.push(button('Next', () => this.next()))
         list.push(button('Leave group', () => this.group.leave()))
-      } else if (this.isLive) { if (this.before) list.push(button('Previous channel', () => play(this.before))); if (this.after) list.push(button('Next channel', () => play(this.after))) } else if (this.after) list.push(button(this.after.Type === 'Episode' ? 'Next episode' : 'Next part', () => this.next()))
+      } else if (this.isLive) { if (this.before) list.push(button('Previous channel', () => play(this.before))); if (this.after) list.push(button('Next channel', () => play(this.after))) } else if (this.after) list.push(button(this.trailers > 1 ? 'Next trailer' : this.trailers ? 'Skip to the movie' : this.after.Type === 'Episode' ? 'Next episode' : 'Next part', () => this.next()))
     } else if (name === 'Subtitles') {
       list = [button('Off', () => this.pickSubtitle(null), () => !session.subtitle), ...session.subtitles.map((x) => button(text.track(x), () => this.pickSubtitle(x), () => session.subtitle === x || (!!session.subtitle && session.subtitle.Index === x.Index)))]
       if (session.subtitle && isText(session.subtitle)) list.push(more('Size'))
@@ -551,10 +619,14 @@ export class Player {
     } else if (name === 'Audio') list = session.audios.map((x) => button(text.track(x, true), () => this.pickAudio(x), () => !!session.audio && session.audio.Index === x.Index))
     else if (name === 'Chapters') list = this.chapters.map((x, i, all) => button(x.name || `Chapter ${i + 1}`, () => this.seek(x.start), () => this.now >= x.start && (!all[i + 1] || this.now < all[i + 1].start)))
     else if (name === 'Quality') {
-      const rate = session.bitrate == null ? prefs.bitrate : session.bitrate
-      list = ratesIncluding(rate, [40, 20, 10, 5, 2]).map(([value, words]) => button(words, () => this.again({ bitrate: value, tries: 0 }), () => value === rate))
-    } else if (name === 'Size') list = SIZE_NAMES.map((words, i) => button(words, () => setPref('subtitleSize', i), () => prefs.subtitleSize === i))
-    else if (name === 'Timing') {
+      const rate = session.bitrate == null ? usualRate() : session.bitrate
+      list = ratesIncluding(rate).map(([value, words]) => button(words, () => this.again({ bitrate: value, tries: 0 }), () => value === rate))
+    } else if (name === 'Size') {
+      const value = h('div', 'button plain'), by = (way) => () => setPref('subtitleSize', step('subtitleSize', way))
+      this.sized = () => { value.textContent = `${Math.round(prefs.subtitleSize)}%` }
+      this.sized()
+      list = [button('Smaller', by(-1)), button('Larger', by(1)), button('Reset', () => setPref('subtitleSize', usual.subtitleSize)), { el: value, isLabel: true, run() {} }]
+    } else if (name === 'Timing') {
       const value = h('div', 'button plain'), write = () => { value.textContent = this.delay ? `${Math.abs(this.delay).toFixed(1)} s ${this.delay < 0 ? 'earlier' : 'later'}` : 'As in the file' }
       const by = (n) => () => { this.delay = Math.round((this.delay + n) * 10) / 10; this.subtitles.delay = this.delay; write() }
       write()
@@ -594,15 +666,15 @@ export class Player {
     this.el.classList.toggle('endless', !length)
     if (!length) { this.ends.textContent = ''; this.rest.textContent = this.isLive ? 'Live' : ''; return }
     const share = Math.max(0, Math.min(1, now / length)), rest = Math.max(0, length - now)
-    move(this.done, (share - 1) * 1514, 0)
-    move(this.knob, share * 1514, 0)
-    this.rest.textContent = `-${text.clock(rest)}`
+    move(this.done, (share - 1) * this.width, 0)
+    move(this.knob, share * this.width, 0)
+    this.rest.textContent = prefs.showsRemainingTime ? `-${text.clock(rest)}` : `${text.clock(now)} / ${text.clock(length)}`
     this.ends.textContent = `Ends at ${new Date(Date.now() + rest * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
   }
   /** The time under the mark, with a picture when the server has made them. */
   drawPeek(at) {
     clearTimeout(this.peekTimer)
-    const list = this.chapters, chapter = list.length > 1 ? list.filter((x) => x.start <= at).pop() : null, x = 158 + 1514 * at / this.length
+    const list = this.chapters, chapter = list.length > 1 ? list.filter((x) => x.start <= at).pop() : null, x = 158 + this.width * at / this.length
     put(this.peek, this.preview(at), text.clock(at), chapter && chapter.name && !/^chapter \d+$/i.test(chapter.name) ? h('span', '', chapter.name) : null)
     // It glides along, but doesn't come in from where it was last.
     this.peek.classList.toggle('still', !this.peek.classList.contains('on'))
@@ -623,7 +695,6 @@ export class Player {
   }
 }
 const add = (el, ...children) => { children.forEach((x) => el.appendChild(x)); return el }
-const sizeOf = (i) => `font-size:${SIZES[i]}px;line-height:${Math.round(SIZES[i] * 1.24)}px`
 
 /** The TV puts up its screen saver when nothing is pressed, unless it's told that something is on. */
 function keepAwake(is) {

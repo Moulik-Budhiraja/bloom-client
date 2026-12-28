@@ -438,7 +438,10 @@ struct RemoteSession: Codable, Hashable, Identifiable, Sendable {
     var playableMediaTypes: [String]?
     var supportedCommands: [String]?
     var nowPlayingItem: Item?
+    var nowPlayingQueue: [Queued]?
     var playState: PlayState?
+
+    struct Queued: Codable, Hashable, Sendable { var id: String? }
 
     struct PlayState: Codable, Hashable, Sendable {
         var positionTicks: Int64?

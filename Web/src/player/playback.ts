@@ -1045,6 +1045,8 @@ function reportStop() {
   told = opener.post('/Sessions/Playing/Stopped', {}, made).catch(() => {}).then(() => {
     // A channel counts its viewers, and this report already took one off. Closing it as well would take it away from someone else.
     if (now) release({ ...now, stream: null })
+    // The server takes a while over this, and forgets what has begun since.
+    if (hasReported) report()
     playback.onLibraryChange()
   })
 }

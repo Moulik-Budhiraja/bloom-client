@@ -1,7 +1,10 @@
-// Jellyfin sends group changes and playback commands over the TV's own session.
+// Jellyfin sends group changes, and what other devices ask of the TV, over its own session. Without this line it isn't offered to them.
+const WANTED = ['SyncPlayCommand', 'SyncPlayGroupUpdate', 'Play', 'Playstate', 'GeneralCommand', 'UserDataChanged']
+
 export class Socket {
-  constructor(client) {
+  constructor(client, commands = () => []) {
     this.client = client
+    this.commands = commands
     this.first = true
     this.delay = 1000
   }
@@ -36,7 +39,7 @@ export class Socket {
     socket.onopen = async () => {
       if (this.socket !== socket) return
       this.keepAlive(30)
-      try { await this.client.announce() } catch (e) {
+      try { await this.client.announce(this.commands()) } catch (e) {
         if (this.socket === socket) this.lost()
         return
       }
@@ -54,7 +57,7 @@ export class Socket {
       if (this.socket !== socket) return
       const { MessageType: type, Data: data } = message
       if (type === 'ForceKeepAlive') this.keepAlive(Math.max(5, Math.min(30, Number(data) / 2 || 30)))
-      if (this.onMessage && (type === 'SyncPlayCommand' || type === 'SyncPlayGroupUpdate')) this.onMessage({ type, data })
+      if (this.onMessage && WANTED.includes(type)) this.onMessage({ type, data })
     }
     socket.onerror = socket.onclose = () => { if (this.socket === socket) this.lost() }
     return opening

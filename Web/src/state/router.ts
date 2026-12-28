@@ -4,11 +4,11 @@ import type { Item } from '../api/types'
 import { session } from './storage'
 
 export type Route =
-  | { page: 'home' | 'search' | 'favorites' | 'settings' | 'playing' }
+  | { page: 'home' | 'search' | 'favorites' | 'settings' | 'playing' | 'elsewhere' }
   | { page: 'library' | 'livetv' | 'title' | 'collection' | 'album' | 'artist' | 'person'; id: string }
   | { page: 'genre'; id: string; library?: string }
 
-const PLAIN = ['home', 'search', 'favorites', 'settings', 'playing'] as const
+const PLAIN = ['home', 'search', 'favorites', 'settings', 'playing', 'elsewhere'] as const
 const WITH_ID = ['library', 'livetv', 'title', 'collection', 'album', 'artist', 'person'] as const
 
 export function hashOf(route: Route): string {

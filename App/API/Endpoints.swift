@@ -404,9 +404,10 @@ extension JellyfinClient {
 
     // MARK: Other devices
 
-    func controllableSessions() async throws -> [RemoteSession] {
-        let sessions: [RemoteSession] = try await get("/Sessions", ["controllableByUserId": userID])
-        return sessions.filter { $0.deviceId != deviceID && $0.supportsRemoteControl != false && !($0.playableMediaTypes ?? []).isEmpty }
+    /// This account's other devices. An administrator is told about everybody's, and nobody else's are any of ours.
+    func sessions() async throws -> [RemoteSession] {
+        let sessions: [RemoteSession] = try await get("/Sessions")
+        return sessions.filter { $0.deviceId != deviceID && $0.belongs(to: userID) }
     }
 
     func play(on session: String, ids: [String], command: String = "PlayNow", startTicks: Int64 = 0, startIndex: Int = 0) async throws {

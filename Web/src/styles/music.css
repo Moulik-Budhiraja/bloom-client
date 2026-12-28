@@ -31,11 +31,13 @@
 .playing-bar { z-index: 5; bottom: var(--below); display: flex; align-items: center; gap: 18px; height: var(--height); padding-inline: var(--margin); transform: translateY(30px) }
 .playing-bar.on { transform: none }
 .compact .playing-glass, .compact .playing-bar { --height: 68px; --below: calc(52px + var(--safe-bottom)) }
-.compact .playing-glass.remote, .compact .playing-bar.remote { --height: 116px }
 .compact .playing-glass.low, .compact .playing-bar.low { --below: var(--safe-bottom) }
 .compact .playing-bar { gap: 2px }
-.compact .playing-bar.remote { flex-direction: column; justify-content: center; align-items: stretch; gap: 6px }
-.compact .playing-bar.remote .scrubber { flex: none }
+.playing-song.remote { max-width: 340px }
+.compact .playing-song.remote { max-width: none }
+.remote-scrubber { display: flex; flex: 1 1 0; min-width: 0 }
+.playing-progress { position: absolute; inset: auto 6px 5px; height: 3px; border-radius: 99px; background: rgba(255, 255, 255, .4); overflow: hidden }
+.playing-progress b { display: block; height: 100%; border-radius: 99px; background: var(--ink) }
 .playing-song { display: flex; align-items: center; gap: 14px; flex: 1 1 0; min-width: 0; max-width: 300px; transition: transform .15s ease-out }
 .compact .playing-song { max-width: none }
 .playing-song:active { transform: scale(.97) }
@@ -47,9 +49,6 @@
 .playing-words span { margin-top: 1px }
 .playing-buttons { display: flex; align-items: center; flex: none }
 .compact .playing-close { margin-right: -10px }
-.playing-title { display: flex; align-items: center; gap: 14px; flex: 1 1 0; min-width: 0; max-width: 340px }
-.playing-line { display: flex; align-items: center; min-width: 0 }
-.playing-line .playing-words { margin-right: 8px }
 .playing-gap { flex: 1 1 0 }
 .word-link { color: inherit }
 @media (hover: hover) { a.word-link:hover { text-decoration: underline } }
@@ -123,3 +122,32 @@
 .words-of-song button { width: 100%; opacity: .38; overflow-wrap: anywhere; transition: opacity .3s ease-out }
 .words-of-song button.now { opacity: 1 }
 .words-of-song p { overflow-wrap: anywhere }
+
+/* What's on another device */
+.elsewhere .top .bar { gap: 10px }
+.compact .elsewhere .top .bar { gap: 6px }
+.device-names { margin-left: -11px }
+.elsewhere > .playing-name, .elsewhere > .remote-scrubber, .elsewhere > .playing-buttons, .elsewhere > .volume { position: relative }
+.elsewhere .playing-halves { justify-content: center }
+.elsewhere .picture { flex: none }
+.elsewhere .playing-name button { max-width: 100%; text-align: left; transition: transform .15s ease-out }
+.elsewhere .playing-name button:active { transform: scale(.985) }
+.elsewhere .playing-name span { display: block; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.elsewhere .remote-scrubber { flex: none; margin-top: 12px }
+.elsewhere .playing-buttons.full { justify-content: center; gap: 4px; padding-top: 8px }
+.elsewhere.upright .volume { margin: 4px 0 0 -8px; gap: 8px }
+.elsewhere.upright .volume-line { flex: 1 }
+.elsewhere-line { position: relative; display: flex; align-items: center; padding-top: 14px }
+.elsewhere-line .solid { flex: none; margin-right: 11px }
+.elsewhere-list { display: flex; flex-direction: column; justify-content: safe center }
+.elsewhere-list .playing-chapter { flex: none }
+.elsewhere-list .faint { opacity: .68 }
+.elsewhere-side .playing-name { padding-top: 0 }
+.elsewhere-side .playing-name h1 { font-size: var(--title) }
+.elsewhere-side .remote-scrubber { margin-top: 24px }
+.elsewhere-side .playing-buttons.full { padding-top: 0; margin-left: -10px }
+.elsewhere-keys { display: flex; align-items: center; justify-content: space-between; padding-top: 10px }
+.elsewhere-tracks { padding-top: 20px }
+.elsewhere-tracks h2 { font-size: var(--menu); font-weight: 550; line-height: 1.25; color: var(--soft-on-art) }
+.elsewhere-tracks .fading { margin-left: -11px }
+.elsewhere-side > .solid { margin-top: 28px }

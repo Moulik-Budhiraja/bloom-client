@@ -4,11 +4,15 @@ import * as art from './art.js'
 import { trim } from './api.js'
 import { soft } from './blur.js'
 import { arrive, decoded, depart } from './motion.js'
-import { prefs } from './preferences.js'
+import { isLocal, prefs } from './preferences.js'
+import { playTheme, stopTheme } from './theme.js'
 import * as text from './text.js'
 import { Buttons, h, icon, Page, put, Row } from './ui.js'
-import { cardFor, pointedAt, shapeOf, show } from './pages.js'
+import { cardFor, pointedAt, posterWidth, shapeOf, show, wideWidth } from './pages.js'
 import { drop, play, ready } from './player.js'
+
+/** The server goes by the account's setting for those that are missing, and this TV may have its own. */
+const episodesOf = (id, season) => (prefs.DisplayMissingEpisodes && isLocal('DisplayMissingEpisodes') ? app.client.episodesWithMissing(id, season) : app.client.episodes(id, season, prefs.DisplayMissingEpisodes))
 
 /** Everything a title's page shows. `early` gets what the first screen needs before the rest is here. */
 export async function titleData(item, early = () => {}) {
@@ -16,20 +20,20 @@ export async function titleData(item, early = () => {}) {
   const others = Promise.all([quiet(client.similar(item.Id), []), quiet(client.extras(item.Id), [])])
   const [all, seasons, half, next] = await Promise.all([
     client.item(item.Id),
-    isShow ? quiet(client.seasons(item.Id), []) : [],
-    isShow ? quiet(client.items({ parentId: item.Id, recursive: true, includeItemTypes: 'Episode', limit: 1, filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' }).then((x) => x.Items), []) : [],
+    isShow ? quiet(client.seasons(item.Id, prefs.DisplayMissingEpisodes), []) : [],
+    isShow ? quiet(client.items({ parentId: item.Id, recursive: true, includeItemTypes: 'Episode', isMissing: false, limit: 1, filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' }).then((x) => x.Items), []) : [],
     isShow ? quiet(client.nextUp(item.Id), []) : [],
   ])
   let upNext = half[0] || next[0] || null
   if (isShow && !upNext) {
-    const list = await quiet(client.items({ parentId: item.Id, recursive: true, includeItemTypes: 'Episode', limit: 40, sortBy: 'ParentIndexNumber,IndexNumber' }).then((x) => x.Items), [])
+    const list = await quiet(client.items({ parentId: item.Id, recursive: true, includeItemTypes: 'Episode', isMissing: false, limit: 40, sortBy: 'ParentIndexNumber,IndexNumber' }).then((x) => x.Items), [])
     upNext = list.find((x) => x.ParentIndexNumber !== 0) || list[0] || null
   }
   const season = seasons.find((x) => upNext && x.Id === upNext.SeasonId) || seasons.find((x) => x.IndexNumber !== 0) || seasons[0]
   const show = trim(all)
   // Without its episodes there's enough for the first screen.
   if (season) early({ item: show, seasons, upNext, season: season.Id, episodes: null, similar: [], extras: [] })
-  const episodes = season ? await quiet(client.episodes(item.Id, season.Id), []) : []
+  const episodes = season ? await quiet(episodesOf(item.Id, season.Id), []) : []
   const data = { item: show, seasons, upNext, season: season ? season.Id : null, episodes, similar: [], extras: [] }
   early(data)
   const [similar, extras] = await others
@@ -157,6 +161,9 @@ export class Behind {
   }
 }
 
+/** The server knows of it, but has no file. */
+const isMissing = (item) => item.LocationType === 'Virtual'
+
 class About {
   constructor(tagline, overview) {
     this.words = h('p', '', overview)
@@ -190,9 +197,18 @@ export class TitlePage extends Page {
   shown(isNew) {
     if (isNew) this.openedAt = Date.now()
     load(`title ${this.item.Id}`, (early) => titleData(this.item, early), (data) => { if (app.pages.includes(this)) this.show(data) }).catch((e) => { if (!this.data) put(this.facts, h('span', '', e.message)) })
-    if (this.target) ready(this.target, true)
+    this.getTargetReady()
+    this.hum()
   }
-  hidden() { drop() }
+  hidden() { drop(); stopTheme() }
+  /** The TV has one player, and what it opens ahead would cut off the music. */
+  getTargetReady() { if (this.target) ready(this.target, !prefs.showBackdropMusic) }
+  hum() { playTheme(this.item.Id, () => app.client.theme(this.item.Id)) }
+  preferencesChanged(keys) {
+    if (keys.includes('showsLogos')) this.drawFront()
+    if (top() !== this) return
+    if (keys.includes('DisplayMissingEpisodes')) { this.filled = null; this.shown() } else if (keys.includes('showBackdropMusic')) this.hum()
+  }
   closed() { clearTimeout(this.later) }
   key(key) { if (key === 'down') this.showRest(); return super.key(key) }
   reveal() { if (this.line === this.actions) this.scrollTo(0); else super.reveal() }
@@ -203,12 +219,12 @@ export class TitlePage extends Page {
   // The first screen
 
   drawFront() {
-    const { item } = this, wanted = JSON.stringify(art.logo(item, 760))
+    const { item } = this, logo = prefs.showsLogos ? art.logo(item, 760) : null, wanted = JSON.stringify([logo, item.Name])
     if (this.logoKey !== wanted || !this.hasName) {
       this.logoKey = wanted
       this.hasName = true
       const words = () => put(this.name, arrive(h('h1', item.Name.length > 26 ? 'long' : '', item.Name)))
-      const url = art.find(art.logo(item, 760), 500)
+      const url = art.find(logo, 500)
       const show = (found) => {
         if (this.logoKey !== wanted) return
         if (!found) return words()
@@ -259,7 +275,7 @@ export class TitlePage extends Page {
     this.item = data.item
     this.behind.set(data.item)
     this.drawFront()
-    if (this.target && top() === this) ready(this.target, true)
+    if (top() === this) this.getTargetReady()
     if (!data.episodes) return
     this.pending = data
     clearTimeout(this.later)
@@ -277,7 +293,7 @@ export class TitlePage extends Page {
     this.isWhole = true
     const { item } = data, row = (key, options) => {
       if (this[key]) return this[key].set(options.items)
-      if (options.items.length) this[key] = this.add(new Row(Object.assign({ size: prefs.posters, focused: pointedAt, sleeps: true }, options)))
+      if (options.items.length) this[key] = this.add(new Row(Object.assign({ focused: pointedAt, sleeps: true }, options)))
     }
     if (isFirst) {
       const tagline = item.Taglines && item.Taglines[0]
@@ -285,11 +301,11 @@ export class TitlePage extends Page {
       else { this.scroll.appendChild(h('div', 'about')); this.places.clear() }
     }
     if (data.seasons.length) this.showSeasons(data)
-    row('cast', { title: 'Cast and crew', items: credits(item.People || []), shape: 'person', focused: null, draw: (x) => ({ picture: art.poster(x, 268), title: x.Name, line: x.roles.join(', ') }), open: show })
+    row('cast', { title: 'Cast and crew', items: credits(item.People || []), shape: 'person', focused: null, draw: (x) => ({ picture: art.poster(x, posterWidth()), title: x.Name, line: x.roles.join(', ') }), open: show })
     const others = () => {
       // The page may be gone by then, or know more.
       if (!app.pages.includes(this) || data !== this.data) return
-      row('extras', { title: 'Extras', items: data.extras, shape: 'wide', draw: (x) => ({ picture: art.wide(x, 530), title: x.Name, line: text.seconds(x) ? text.runtime(text.seconds(x)) : '' }), open: play, focused: null })
+      row('extras', { title: 'Extras', items: data.extras, shape: 'wide', draw: (x) => ({ picture: art.wide(x, wideWidth()), title: x.Name, line: text.seconds(x) ? text.runtime(text.seconds(x)) : '' }), open: play, focused: null })
       if (data.similar.length) row('similar', { title: 'More like this', items: data.similar, shape: shapeOf(data.similar[0]), draw: (x) => cardFor(x)(x), open: show })
       this.wakeNear()
     }
@@ -303,8 +319,8 @@ export class TitlePage extends Page {
     if (!this.seasons) {
       this.seasons = this.add(new Buttons([], 'seasons'))
       this.row = this.add(new Row({
-        items: [], shape: 'wide', size: 1, hasText: true, sleeps: true, open: play, hold: (x) => this.markEpisode(x), focused: (x) => getReady(x),
-        draw: (x) => ({ picture: art.wide(x, 530), title: `${x.IndexNumber == null ? '' : `${x.IndexNumber}. `}${x.Name}`, line: text.place(x) ? text.left(text.seconds(x) - text.place(x)) : text.seconds(x) ? text.runtime(text.seconds(x)) : '', text: x.Overview || ' ', progress: text.progress(x), isPlayed: text.isPlayed(x) }),
+        items: [], shape: 'wide', hasText: true, sleeps: true, open: (x) => { if (!isMissing(x)) play(x) }, hold: (x) => { if (!isMissing(x)) this.markEpisode(x) }, focused: (x) => { if (!isMissing(x)) getReady(x) },
+        draw: (x) => ({ picture: art.wide(x, 530), title: `${x.IndexNumber == null ? '' : `${x.IndexNumber}. `}${x.Name}`, line: text.place(x) ? text.left(text.seconds(x) - text.place(x)) : text.seconds(x) ? text.runtime(text.seconds(x)) : '', text: isMissing(x) ? 'Not on the server' : x.Overview || ' ', progress: text.progress(x), isPlayed: text.isPlayed(x), isDim: isMissing(x) }),
       }))
     }
     const pressSeason = (x) => { this.season = x.Id; this.seasons.refresh(); this.showEpisodes() }
@@ -317,7 +333,7 @@ export class TitlePage extends Page {
     const { season } = this
     clearTimeout(this.seasonTimer)
     this.seasonTimer = setTimeout(() => {
-      load(`episodes ${season}`, () => app.client.episodes(this.item.Id, season), (list) => { if (season === this.season) this.fillEpisodes(list) }).catch(() => {})
+      load(`episodes ${season}`, () => episodesOf(this.item.Id, season), (list) => { if (season === this.season) this.fillEpisodes(list) }).catch(() => {})
     }, 120)
   }
   fillEpisodes(list) {

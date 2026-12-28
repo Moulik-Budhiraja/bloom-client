@@ -22,6 +22,8 @@ class FakeElement {
   getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 100 } }
   getContext() { return new Proxy({}, { get: (x, k) => (k === 'createLinearGradient' ? () => ({ addColorStop() {} }) : () => {}), set: () => true }) }
   setAttribute() {}
+  focus() {}
+  blur() {}
 }
 const element = (name) => new FakeElement(name)
 globalThis.document = { getElementById: element, createElement: element, createTextNode: (words) => Object.assign(element(), { words }), documentElement: element(), body: element(), addEventListener() {} }

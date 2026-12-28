@@ -26,7 +26,8 @@ function server(count, type) {
     const path = url.replace('http://server', ''), from = +(path.match(/startIndex=(\d+)/) || [0, 0])[1], id = (path.match(/^\/Items\/(m\d+)\?/) || [])[1]
     const value = path.startsWith('/Items?') ? { Items: Array.from({ length: Math.max(0, Math.min(100, count - from)) }, (x, i) => film(from + i, type)), TotalRecordCount: count } : id ? Object.assign(film(id.slice(1), type), { People: [{ Id: `cast${id}`, Name: 'Someone', Type: 'Actor', PrimaryImageTag: `p${run}` }] }) : { Items: [] }
     const go = () => resolve({ ok: true, text: async () => JSON.stringify(value) })
-    kept.asked.push(path)
+    // What's on elsewhere is asked for now and then, whatever this page is up to.
+    if (path !== '/Sessions') kept.asked.push(path)
     if (kept.held && kept.held.test(path)) waiting.push(go); else go()
   })
   /** The pages of the list that were asked for, the titles, and those of which the rest was asked for as well. */
