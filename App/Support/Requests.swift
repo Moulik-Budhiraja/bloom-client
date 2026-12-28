@@ -424,7 +424,8 @@ final class Requests {
         guard let jellyfin else { return }
         let request = PageRequest.titles(user: jellyfin.userID), titles = Loaded<[Item]>(request.key), new = arrived
         if catalog.isEmpty { await titles.recall(request.key); if let items = titles.value, self.jellyfin === jellyfin { await use(items) } }
-        await titles.load(request, from: jellyfin)
+        // It's Seerr that a page asks again for, unless something has changed here as well.
+        await titles.load(request.key, unlessYoungerThan: Reach.isAgain ? 3600 : 60) { try await request.fetch(jellyfin) }
         guard let items = titles.value, self.jellyfin === jellyfin else { return }
         // One that was given up on has only the copy from the last time.
         let isFresh = titles.failure == nil && !Task.isCancelled
@@ -562,7 +563,7 @@ final class Requests {
     func follow(all: Bool = false) async {
         while !Task.isCancelled {
             await refresh(all: all)
-            try? await Task.sleep(for: .seconds(pause))
+            await Reach.rest(pause)
         }
     }
 

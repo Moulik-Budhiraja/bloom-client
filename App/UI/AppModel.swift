@@ -87,7 +87,11 @@ final class AppModel {
     /// The songs that were played here, with their albums and folders, and whether each was a favorite when the server last spoke of it.
     @ObservationIgnored private var counted: [String: Bool] = [:]
     /// Goes up when the server's library or someone's progress changes, so open pages reload.
-    private(set) var revision = 0 { didSet { PageStore.shared.expire() } }
+    private(set) var revision = 0 { didSet { PageStore.shared.expire(); reloadsAt = .now } }
+    /// Goes up when the server may be within reach again.
+    var reconnections = 0
+    /// When `revision` goes up next, or last did.
+    @ObservationIgnored private(set) var reloadsAt = ContinuousClock.now
     /// The first reload that can account for the latest change to titles, even on pages we haven't fetched.
     @ObservationIgnored private(set) var titleRevision = 0
     private(set) var isOffline = false {
@@ -221,6 +225,7 @@ final class AppModel {
                 playback.use(client)
                 prefetcher.again()
                 if isOffline { refreshLibrary() }
+                reconnections += 1
                 guard accounts.leftInDoubt != nil else { break }
             }
             networkTask = nil
@@ -822,6 +827,7 @@ final class AppModel {
         if checkTitles { titleRevision = revision + 1 }
         // Changes arrive in bursts, so wait for a quiet moment.
         reloadTask?.cancel()
+        reloadsAt = .now + .milliseconds(400)
         reloadTask = Task {
             try? await Task.sleep(for: .milliseconds(400))
             guard !Task.isCancelled else { return }
@@ -1062,6 +1068,7 @@ final class AppModel {
             // What's on the screen is from before it went away.
             if isOffline { isOffline = false; refreshLibrary() }
             Task { await ImageLoader.shared.again() }
+            reconnections += 1
             Downloads.shared.connect(client)
             devices.follow()
             let wasTogether = playback.sync.isActive

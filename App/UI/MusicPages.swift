@@ -137,7 +137,7 @@ struct AlbumPage: View {
             .padding(.horizontal, metrics.margin)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task(id: model.revision) {
+        .loads(id: model.revision) {
             guard let client = model.client else { return }
             await data.load(.album(initial, user: client.userID), from: client)
         }
@@ -263,7 +263,7 @@ struct ArtistPage: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task(id: model.revision) {
+        .loads(id: model.revision) {
             guard let client = model.client else { return }
             await data.load(.artist(initial, user: client.userID), from: client)
         }

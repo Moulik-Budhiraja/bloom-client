@@ -25,6 +25,12 @@ import XCTest
     #if os(macOS)
     // MARK: The page itself
 
+    @Observable fileprivate final class Front { var isActive = true }
+    private struct Host: View {
+        let front: Front
+        var body: some View { SearchPage().environment(\.isActivePage, front.isActive) }
+    }
+    private let front = Front()
     private var model: AppModel!
     private var window: NSWindow!
     private var servers: [FakeServer] = []
@@ -52,7 +58,7 @@ import XCTest
         model.accounts.add(result, info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(Self.info.utf8)), url: server.url, others: servers.dropFirst().map(\.url))
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: SearchPage().environment(model).environment(\.metrics, Metrics(width: 1200, height: 800)))
+        window.contentView = NSHostingView(rootView: Host(front: front).environment(model).environment(\.metrics, Metrics(width: 1200, height: 800)))
         readAloud(true)
         let isReady = await eventually { self.field != nil && server.requests.contains { Self.kind($0) == "Movie,Series,BoxSet" } }
         XCTAssertTrue(isReady)
@@ -160,6 +166,108 @@ import XCTest
         XCTAssertEqual(count, 13)
         let stable = page
         XCTAssertTrue(hasFinalRows(stable), "\(stable)")
+    }
+
+    func testTitlesArrivingBetweenSearchAttemptsKeepTheEpisodeAndTheEmptyAnswer() async throws {
+        try await retryWithLateTitles(betweenAttempts: true)
+    }
+
+    func testTitlesArrivingDuringARetryKeepTheEpisodeAndTheEmptyAnswer() async throws {
+        try await retryWithLateTitles(betweenAttempts: false)
+    }
+
+    private func retryWithLateTitles(betweenAttempts: Bool) async throws {
+        let titles = FakeServer.Hold(), movie = FakeServer.Hold()
+        let calls = Mutex([String: Int]())
+        let server = try FakeServer { request in
+            let kind = Self.kind(request)
+            if kind == "Movie,Series,BoxSet" { return .held(.json(Self.titles), by: titles) }
+            guard request.query["searchTerm"] == "silent" else { return .json(request.path == "/System/Info/Public" ? Self.info : Self.nothing) }
+            let first = calls.withLock { counts in
+                counts[kind, default: 0] += 1
+                return counts[kind] == 1
+            }
+            switch kind {
+            case "Movie": return first ? .status(503) : .held(.json(Self.items("Silent Lake")), by: movie)
+            case "Episode": return first ? .json(Self.items("one")) : .status(500)
+            case "BoxSet": return first ? .json(Self.nothing) : .status(500)
+            default: return .json(Self.nothing)
+            }
+        }
+        // A page behind another can finish its first search but waits to retry until it comes back.
+        front.isActive = !betweenAttempts
+        try await open(server)
+        defer { titles.release(); movie.release(); close() }
+        model.libraries = [Item(id: "films", name: "Films", type: "CollectionFolder")]
+        type("silent")
+        let first = await shows("Episodes", "one")
+        XCTAssertTrue(first, "\(page)")
+        func movieCount() -> Int { calls.withLock { $0["Movie", default: 0] } }
+        if !betweenAttempts {
+            let retry = await eventually { movieCount() == 2 }
+            XCTAssertTrue(retry)
+        }
+        titles.release()
+        let local = await shows("Silent River", "Episodes", "one")
+        XCTAssertTrue(local, "\(page)")
+        XCTAssertFalse(page.contains("Silent Films"), "\(page)")
+        if betweenAttempts {
+            XCTAssertEqual(movieCount(), 1)
+            front.isActive = true
+            let retry = await eventually { movieCount() == 2 }
+            XCTAssertTrue(retry)
+        }
+        movie.release()
+        let replaced = await eventually {
+            let page = self.page
+            return page.contains("Silent Lake") && page.contains("one") && !page.contains("Silent River") && !page.contains("Collections")
+        }
+        XCTAssertTrue(replaced, "\(page)")
+        XCTAssertEqual(movieCount(), 2)
+    }
+
+    func testEmptySearchAnswersSurviveFailuresUntilReplacedOrTheWordsChange() async throws {
+        let calls = Mutex([String: Int]())
+        let secondReply = FakeServer.Hold()
+        let server = try Self.server { kind, term in
+            guard term == "silent" else { return kind == "Movie" ? .status(500) : .json(Self.nothing) }
+            let attempt = calls.withLock { counts in
+                counts[kind, default: 0] += 1
+                return counts[kind, default: 0]
+            }
+            switch (kind, attempt) {
+            case ("Episode", 1): return .status(503)
+            case ("Movie", 2), ("BoxSet", 2): return .status(503)
+            case ("Episode", 2): return .held(.json(Self.items("second")), by: secondReply)
+            case ("Movie", 3): return .json(Self.items("Silent Lake"))
+            default: return .json(Self.nothing)
+            }
+        }
+        try await open(server)
+        defer { secondReply.release(); close() }
+        model.libraries = [Item(id: "films", name: "Films", type: "CollectionFolder")]
+        // Let the initial network notification pass before counting retries.
+        _ = await eventually(within: 5) { self.model.reconnections > 0 }
+        type("silent")
+        let empty = await shows("Part of the search didn't work.")
+        XCTAssertTrue(empty, "\(page)")
+        secondReply.release()
+        let second = await shows("Episodes", "second")
+        XCTAssertTrue(second, "\(page)")
+        XCTAssertFalse(page.contains("Movies") || page.contains("Collections"), "\(page)")
+        // A second partial reply stops automatic retries. A reconnect gives the server another chance.
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertEqual(calls.withLock { $0["Movie"] }, 2)
+        model.reconnections += 1
+        let third = await eventually { self.page.contains("Silent Lake") && !self.page.contains("second") }
+        XCTAssertTrue(third, "\(page)")
+        XCTAssertEqual(calls.withLock { $0["Movie"] }, 3)
+        type("river")
+        let fresh = await eventually {
+            server.requests.contains { $0.query["searchTerm"] == "river" && Self.kind($0) == "Movie" }
+                && self.page.contains("Silent River") && !self.page.contains("Silent Lake")
+        }
+        XCTAssertTrue(fresh, "\(page)")
     }
 
     func testOneRequestThatHangsDoesntHoldUpTheOthers() async throws {

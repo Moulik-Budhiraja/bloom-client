@@ -14,8 +14,10 @@ struct HomeData: Codable, Equatable, Sendable {
     typealias Ask = (row: WritableKeyPath<HomeData, [Item]>, keeps: @Sendable (Item) -> Bool, fetch: @Sendable () async throws -> [Item])
 
     /// Asks for everything at once. What's in is shown a moment after the first answer, and again a moment after there's more, so that one that takes long doesn't hold up the others. As a rule all of them are in by then, and the page comes in one go.
-    /// - Parameter old: the page as it was. A row that can't be fetched stays like that.
-    @MainActor static func gather(_ asks: [Ask], onto old: HomeData, every moment: Duration = .milliseconds(400), show: (HomeData) -> Void) async throws -> HomeData {
+    /// - Parameters:
+    ///   - old: the page as it was. A row that can't be fetched stays like that.
+    ///   - settled: hears which of them needn't be asked for again.
+    @MainActor static func gather(_ asks: [Ask], onto old: HomeData, every moment: Duration = .milliseconds(400), settled: (Int) -> Void = { _ in }, show: (HomeData) -> Void) async throws -> HomeData {
         var data = old, left = asks.count, answers = 0, isWaiting = false, failure: (any Error)?
         let start = ContinuousClock.now
         await withTaskGroup(of: (Int?, Result<[Item], any Error>).self) { group in
@@ -30,11 +32,13 @@ struct HomeData: Codable, Equatable, Sendable {
                 case let .success(items):
                     data[keyPath: asks[index].row] = items
                     answers += 1
+                    settled(index)
                     // On a slow line they come further apart, so the moment is longer by what the first one took, up to twice as long.
                     if !isWaiting { isWaiting = true; group.addTask { try? await Task.sleep(for: moment + min(moment, start.duration(to: .now))); return (nil, .success([])) } }
                 case let .failure(error):
                     data[keyPath: asks[index].row].removeAll { !asks[index].keeps($0) }
                     failure = error
+                    if !Reach.isPassing(error), !(error is CancellationError) { settled(index) }
                 }
             }
             group.cancelAll()
@@ -59,12 +63,13 @@ struct HomePage: View {
     @Environment(\.metrics) private var metrics
     @Environment(\.isActivePage) private var isActive
     @State private var home = Loaded<HomeData>("home/" + PageStore.shared.account)
-
     private struct Key: Hashable { var account: String?; var revision: Int; var libraries: [String]; var sections: [HomeSection]; var days: Int; var rewatch: Bool }
     private var key: Key {
         Key(account: model.accounts.current?.id, revision: model.revision, libraries: model.libraries.map(\.id), sections: model.preferences.homeSections,
             days: model.preferences.nextUpDays, rewatch: model.preferences.nextUpRewatching)
     }
+    /// The rows that came since all of them were asked for, and when that was.
+    @State private var settled: (key: Key?, rows: Set<String>, since: Date) = (nil, [], .distantPast)
 
     var body: some View {
         PageScroll {
@@ -85,15 +90,15 @@ struct HomePage: View {
         .onAppear { Stopwatch.launch("home there, \(home.value == nil ? "empty" : "filled")") }
         .onChange(of: isActive ? home.value.map { Self.likely(shown($0)) } ?? [] : [], initial: true) { _, items in model.prefetcher.offer(items) }
         .onDisappear { model.prefetcher.offer([]) }
-        .task(id: key) {
-            await load()
+        .loads(id: key) {
+            await load(again: Reach.isAgain)
             noteCovers()
             Stopwatch.launch("home up to date")
-            prefetch()
+            if home.failure == nil { prefetch() }
             // Programs change by themselves, and titles arrive from other places.
             while !Task.isCancelled {
                 let isLive = home.value.map { !$0.onNow.isEmpty || !$0.recording.isEmpty } ?? false
-                try? await Task.sleep(for: .seconds(isLive ? 60 : 300))
+                await Reach.rest(isLive ? 60 : 300)
                 if !Task.isCancelled, !model.playback.showsPlayer { await load() }
             }
         }
@@ -211,38 +216,49 @@ struct HomePage: View {
         prefetcher.preparePlaces(metrics)
     }
 
-    private func load() async {
+    /// - Parameter again: asks only for what the server couldn't be reached for the last time, unless the rest is old by now too.
+    private func load(again: Bool = false) async {
         guard let client = model.client, let account = model.accounts.current else { return }
         let sections = Set(model.preferences.homeSections), libraries = model.visibleLibraries, preferences = model.preferences
         let excluded = Set(model.listSettings)
+        if !again || settled.key != key || settled.since.timeIntervalSinceNow < -300 { settled = (key, [], .now) }
+        let done = settled.rows
+        var came = Set<String>()
+        // The rows that are there say nothing about the server this time, so it's asked for something small as well.
+        async let isThere = done.isEmpty ? nil : try? client.publicInfo()
         await home.load("home/" + account.id) {
             let old = home.value ?? HomeData(), hasLive = libraries.contains { $0.collectionType == "livetv" }
-            var data = HomeData(), asks: [HomeData.Ask] = []
-            func ask(_ row: WritableKeyPath<HomeData, [Item]>, _ before: [Item], keeps: @escaping @Sendable (Item) -> Bool = { _ in true }, _ fetch: @escaping @Sendable () async throws -> [Item]) {
+            var data = HomeData(), asks: [HomeData.Ask] = [], names: [String] = []
+            func ask(_ name: String, with other: String? = nil, _ row: WritableKeyPath<HomeData, [Item]>, _ before: [Item], keeps: @escaping @Sendable (Item) -> Bool = { _ in true }, _ fetch: @escaping @Sendable () async throws -> [Item]) {
                 data[keyPath: row] = before
+                if done.contains(name), other.map(done.contains) ?? true { return }
                 asks.append((row, keeps, fetch))
+                names.append(name)
             }
             if sections.contains(.continueWatching) {
-                ask(\.resume, old.resume) { Self.withoutVersions(try await client.resume()) }
-                ask(\.next, old.next) { try await client.nextUp(cutoffDays: preferences.nextUpDays, rewatching: preferences.nextUpRewatching) }
+                ask("resume", \.resume, old.resume) { Self.withoutVersions(try await client.resume()) }
+                // It goes without the titles of the first row, so it's needed again for a new one of those.
+                ask("next", with: "resume", \.next, old.next) { try await client.nextUp(cutoffDays: preferences.nextUpDays, rewatching: preferences.nextUpRewatching) }
             }
-            if sections.contains(.resumeAudio) { ask(\.listen, old.listen) { try await client.resume(mediaType: "Audio") } }
-            if sections.contains(.recordings), hasLive { ask(\.recording, old.recording, keeps: { _ in false }) { try await client.recordings(inProgress: true) } }
-            if sections.contains(.liveTV), hasLive { ask(\.onNow, old.onNow, keeps: { ($0.programEnd ?? .distantPast) > .now }) { try await client.programs(["isAiring": "true"]) } }
+            if sections.contains(.resumeAudio) { ask("listen", \.listen, old.listen) { try await client.resume(mediaType: "Audio") } }
+            if sections.contains(.recordings), hasLive { ask("recording", \.recording, old.recording, keeps: { _ in false }) { try await client.recordings(inProgress: true) } }
+            if sections.contains(.liveTV), hasLive { ask("onNow", \.onNow, old.onNow, keeps: { ($0.programEnd ?? .distantPast) > .now }) { try await client.programs(["isAiring": "true"]) } }
             if sections.contains(.latest) {
                 for library in Self.shelves(libraries.filter { !excluded.contains($0.id) }) {
                     data.latest.append(.init(library: library, items: []))
-                    ask(\.latest[data.latest.count - 1].items, old.latest.first { $0.id == library.id }?.items ?? []) { try await client.latest(in: library) }
+                    ask("latest/" + library.id, \.latest[data.latest.count - 1].items, old.latest.first { $0.id == library.id }?.items ?? []) { try await client.latest(in: library) }
                 }
             }
             // Once the first row is under the bar the page holds on to what's in view, and rows that glide would move it. On the Mac that's a little further down.
             let held = Platform.isMac ? 1 : (metrics.top - metrics.bar) / 60
             @MainActor func show(_ data: HomeData) { if !Task.isCancelled, !shown(data).isEmpty { home.show(data, model.barGlass < held ? Motion.arrive : nil) } }
-            data = try await HomeData.gather(asks, onto: data, show: show)
+            data = try await HomeData.gather(asks, onto: data, settled: { came.insert(names[$0]) }, show: show)
             show(data)
             return data
         }
+        _ = await isThere
         guard !Task.isCancelled, home.failure == nil, let data = home.value else { return }
+        settled.rows.formUnion(came)
         model.settle(.watching, data.resume)
         model.settle(.next, data.next)
         model.settle(.listening, data.listen)

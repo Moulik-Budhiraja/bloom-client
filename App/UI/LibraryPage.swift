@@ -26,6 +26,8 @@ final class PagedItems {
     @ObservationIgnored private var seen = 0 ..< 0
     @ObservationIgnored private var ahead = 0
     @ObservationIgnored private var settling: Task<Void, Never>?
+    /// The page that shows it, which asks again for what the server couldn't be reached for.
+    @ObservationIgnored private var reach: Reach?
     private var size: Int { Self.size }
     static let size = 100
     private static let wholeListLimit = 2000
@@ -36,6 +38,7 @@ final class PagedItems {
     ///   - root: what the keys of the same titles in any other order begin with.
     ///   - again: fetches titles by their IDs. It's for lists the server makes up anew each time, which keep their titles for as long as there are as many.
     func reset(key: String, root: String = "", again: (([String]) async throws -> [Item])? = nil, _ fetch: @escaping (Int, Int) async throws -> ItemsResult) async {
+        reach = Reach.current ?? reach
         if self.key == key, !items.isEmpty { (self.fetch, self.again) = (fetch, again) } else {
             generation += 1
             loading = []
@@ -47,12 +50,16 @@ final class PagedItems {
             if again == nil || !isReordered, let saved: ItemsResult = PageStore.shared.value(key) { show(saved, key, again, fetch) }
         }
         let isShown = self.key == key && !items.isEmpty
-        if isShown, PageStore.shared.isFresh(key, within: 60) {
+        // When the page asks again and the beginning did come, only something further down is missing, or the letters.
+        if isShown, Reach.isAgain ? failure(of: key) == nil && !loading.contains(0) : PageStore.shared.isFresh(key, within: 60) {
             failure = nil
             return ask()
         }
-        generation += 1
-        loading = isShown ? [0] : []
+        // What's still on its way since the last try stays.
+        if isShown, Reach.isAgain { loading.insert(0) } else {
+            generation += 1
+            loading = isShown ? [0] : []
+        }
         if isShown {
             old = Set(items.keys.map { $0 / size })
             // What's missing in view doesn't wait for the first page.
@@ -60,12 +67,12 @@ final class PagedItems {
         }
         let current = generation
         do {
-            let first = try await fetch(0, size), total = max(first.totalRecordCount ?? 0, first.items.count)
+            let first = try await get { try await fetch(0, size) }, total = max(first.totalRecordCount ?? 0, first.items.count)
             guard current == generation, !Task.isCancelled else { return }
             if !isShown || again != nil && total != count { show(first, key, again, fetch) } else if again == nil {
                 var found = [0: first.items]
-                for page in pages(seen) where old.contains(page) && first.items.count ..< total ~= page * size {
-                    let next = try? await fetch(page * size, size).items
+                for page in pages(seen) where old.contains(page) && !asked.contains(where: { $0.page == page }) && first.items.count ..< total ~= page * size {
+                    let next = try? await get { try await fetch(page * size, size) }.items
                     guard current == generation, !Task.isCancelled else { return }
                     found[page] = next
                 }
@@ -83,8 +90,13 @@ final class PagedItems {
             withAnimation(Motion.arrive) { (failure, failed) = (error.localizedDescription, key) }
         }
         loading.remove(0)
+        // Without the server there's no use in asking for what's in view a second time. The page asks for all of it again.
+        if isShown, Reach.isShort, failure(of: key) != nil { return }
         ask()
     }
+
+    /// Asks the server. When it can't be reached, the page that shows the list asks again.
+    private func get(_ work: () async throws -> ItemsResult) async throws -> ItemsResult { try await (reach ?? Reach()).later(work) }
 
     /// Why this list didn't come. What went wrong with another one says nothing about it.
     func failure(of key: String?) -> String? { failed == key ? failure : nil }
@@ -168,12 +180,16 @@ final class PagedItems {
         await turn()
         for page in pages(size ..< count) where isMissing(page) || isQueue && old.contains(page) {
             guard current == generation, !Task.isCancelled else { return }
+            let isNew = isMissing(page)
             loading.insert(page)
             await load(page)
             guard current == generation else { return }
             loading.remove(page)
             // It didn't come when this was called off, and it can be in view.
             if Task.isCancelled { return ask() }
+            // Without the server there's no use in asking for the others.
+            if Reach.isShort, old.contains(page) || isMissing(page) { return }
+            if isNew, !isMissing(page) { Reach.current?.gained() }
             await turn()
         }
     }
@@ -249,7 +265,8 @@ final class PagedItems {
     /// Fetches a page that's missing or from before.
     private func load(_ page: Int) async {
         let current = generation, places = page * size ..< (page + 1) * size, isNew = isMissing(page)
-        let found = if let again, !isNew { try? await ItemsResult(items: again(places.compactMap { items[$0]?.id })) } else { try? await fetch?(places.lowerBound, size) }
+        guard let fetch else { return }
+        let found = try? await get { if let again, !isNew { try await ItemsResult(items: again(places.compactMap { items[$0]?.id })) } else { try await fetch(places.lowerBound, size) } }
         guard current == generation, !Task.isCancelled else { return }
         asked.removeAll { $0.page == page }
         guard let found, !found.items.isEmpty, let count else { return }
@@ -388,6 +405,8 @@ struct LibraryPage: View {
     @State private var tab = MusicTab.albums
     @State private var place = GridPlace()
     @State private var letters: [(letter: String, index: Int)] = []
+    /// The list whose letters are shown, and how many of them could be counted.
+    @State private var lettered = (list: "", count: 0)
     /// Which list and server changes the last complete letter counts cover.
     @State private var counted: (list: String, moves: Int, revision: Int)?
 
@@ -426,17 +445,13 @@ struct LibraryPage: View {
             options = model.preferences.libraryOptions(key ?? library.id, account: account) ?? .usual(for: library)
             showNewest()
             isReady = true
-            await loadFilters()
         }
+        .loads(id: [library.id, tab.rawValue, "\(isReady)"]) { if isReady { await loadFilters() } }
         .onChange(of: model.newestFirst) { if isReady { showNewest() } }
         .unfolds(showsFilters) { toggleFilters() }
-        .task(id: loadKey) { await load() }
+        .loads(id: loadKey) { await load() }
         .onChange(of: options) { _, new in if isReady, new != passing { model.preferences.setLibraryOptions(new, key ?? library.id, account: account) } }
-        .onChange(of: tab) { _, new in
-            guard isReady else { return }
-            model.preferences.lastTab[tabKey] = new.rawValue
-            Task { await loadFilters() }
-        }
+        .onChange(of: tab) { _, new in if isReady { model.preferences.lastTab[tabKey] = new.rawValue } }
     }
 
     private func showNewest() {
@@ -561,12 +576,12 @@ struct LibraryPage: View {
     private func needRest() async {
         guard !model.prefetcher.isMetered else { return }
         await list.needRest()
-        if !Task.isCancelled { model.prefetcher.further(list.loaded, shape, width: Artwork.pixels(metrics.poster), pages: false) }
+        if !Task.isCancelled, !Reach.isShort { model.prefetcher.further(list.loaded, shape, width: Artwork.pixels(metrics.poster), pages: false) }
     }
 
     /// Where each letter starts, found by counting what sorts before it.
     private func loadLetters(_ client: JellyfinClient) async {
-        guard showsLetters else { (letters, counted) = ([], nil); return }
+        guard showsLetters else { (letters, lettered, counted) = ([], ("", 0), nil); return }
         let saved = "letters/" + query.key(client), now = (list: saved, moves: list.moves, revision: model.revision)
         if let counted, counted.list == saved {
             // A watched update alone needs no count. One count covers later pages of the same reload.
@@ -575,8 +590,10 @@ struct LibraryPage: View {
         }
         if let known: [(letter: String, index: Int)] = PageStore.shared.value(saved) {
             withAnimation(Motion.arrive) { letters = known }
+            lettered = (saved, 27)
             if counted?.list != saved, PageStore.shared.isFresh(saved, within: 600) { return counted = now }
         }
+        if Reach.isShort { return }
         let options = options, id = library.id, types = types, fixed = fixed, own = key == nil, isArtists = isMusic && tab == .artists
         var found: [(String, Int)] = []
         await withTaskGroup(of: (String, Int)?.self) { group in
@@ -594,9 +611,9 @@ struct LibraryPage: View {
             for await item in group { if let item { found.append(item) } }
         }
         guard !Task.isCancelled, let count = list.count else { return }
-        // When one of them didn't come, the last ones are better, and all of them are counted again the next time.
-        let isWhole = found.count == 27
-        if !isWhole, PageStore.shared.has(saved) { return }
+        // When some of them didn't come, the last ones are better if there were more, and all of them are counted again the next time.
+        if lettered.list == saved, found.count < lettered.count { return }
+        lettered = (saved, found.count)
         let sorted = found.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 < $1.1 }
         // Drop letters that nothing starts with.
         let kept: [(letter: String, index: Int)] = sorted.enumerated().compactMap { place, entry in
@@ -604,7 +621,7 @@ struct LibraryPage: View {
             return next > entry.1 ? (entry.0, entry.1) : nil
         }
         withAnimation(Motion.arrive) { letters = kept }
-        guard isWhole else { return }
+        guard found.count == 27 else { return }
         PageStore.shared.set(letters, saved)
         counted = now
     }
@@ -739,21 +756,23 @@ struct SearchPage: View {
     @State private var kept: [SearchScope: (words: String, results: [Group])] = [:]
     /// Every film and show, so that the first results are there while the server is still searching.
     @State private var titles = Loaded<[Item]>(PageRequest.titles(user: PageStore.shared.user).key)
-    @State private var waitingForTitles: LibrarySearch?
+    @State private var librarySearch: LibrarySearch?
     @State private var searched: Search?
     @State private var failure: String?
     @State private var tries = 0
     @FocusState private var focused: Bool
     private var words: String { text.trimmingCharacters(in: .whitespaces) }
     /// At another address of the server it starts again, because the old one may never answer.
-    private struct Search: Equatable { let words: String; let scope: SearchScope; let isOn: Bool; let tries: Int; let address: URL? }
+    private struct Search: Hashable { let words: String; let scope: SearchScope; let isOn: Bool; let tries: Int; let address: URL? }
     private var wanted: Search { Search(words: words, scope: scope, isOn: scope == .library || model.requests.isOn, tries: tries, address: model.client?.base) }
 
-    /// The titles and the server's answers can come in either order for the first search.
+    /// Keep one answer per category through retries. An empty answer rules out even a matching local title.
     private final class LibrarySearch {
         let search: Search
-        var rows: [Group]
-        init(_ search: Search, _ rows: [Group]) { self.search = search; self.rows = rows }
+        var hasTitles = false
+        var categories: [String: [Item]] = [:]
+        var rows: [Group] { categories.map { ($0.key, $0.value) } }
+        init(_ search: Search) { self.search = search }
     }
 
     var body: some View {
@@ -777,23 +796,16 @@ struct SearchPage: View {
             if isActive { model.remembered.refresh() } else { focused = false }
         }
         .onDisappear { model.requests.look(false) }
-        .task {
+        .loads(id: 0) {
             guard let client = model.client else { return }
             await titles.load(.titles(user: client.userID), from: client)
         }
         .onChange(of: titles.value != nil) {
-            guard let titles = titles.value, let found = waitingForTitles, found.search == wanted else { return }
-            waitingForTitles = nil
-            let known = Self.matches(words, in: titles)
-            guard !known.isEmpty else { return }
-            // Even an empty answer from the server takes precedence over the list of titles.
-            let hasAnswers = !found.rows.isEmpty
-            found.rows = known + found.rows
-            withAnimation(Motion.arrive) { results = hasAnswers ? Self.arranged(found.rows, for: words) : Self.early(known, on: results, for: words) }
+            if let found = librarySearch, found.search == wanted { includeTitles(in: found) }
         }
         .task(id: "\(model.revision) \(isActive)") { if isActive { await model.requests.prepare() } }
         .task(id: isActive && scope == .everything && !model.requests.open.isEmpty) { if isActive, scope == .everything, !model.requests.open.isEmpty { await model.requests.follow() } }
-        .task(id: wanted) { await search() }
+        .loads(id: wanted) { await search() }
     }
 
     private var field: some View {
@@ -901,15 +913,26 @@ struct SearchPage: View {
         return arranged(known + page.filter { below.contains($0.title) && !isExact($0, term) }, for: term)
     }
 
+    /// Titles may arrive during a request or between attempts. Only search the list once for these words.
+    private func includeTitles(in found: LibrarySearch) {
+        guard !found.hasTitles, let titles = titles.value else { return }
+        found.hasTitles = true
+        let term = found.search.words
+        let known = Self.matches(term, in: titles).filter { found.categories[$0.title] == nil }
+        guard !known.isEmpty else { return }
+        let hasAnswers = !found.categories.isEmpty
+        for row in known { found.categories[row.title] = row.items }
+        withAnimation(Motion.arrive) { results = hasAnswers ? Self.arranged(found.rows, for: term) : Self.early(known, on: results, for: term) }
+    }
+
     private func search() async {
         let search = wanted, term = search.words
+        if searched != search { searched = nil; librarySearch = nil }
         guard !term.isEmpty, let client = model.client else { return results = [] }
         if search.scope == .everything { return await searchEverything(search) }
-        let known = Self.matches(term, in: titles.value ?? [])
-        if !known.isEmpty { withAnimation(Motion.arrive) { results = Self.early(known, on: results, for: term) } }
-        let found = LibrarySearch(search, known)
-        if titles.value == nil { waitingForTitles = found }
-        defer { if waitingForTitles === found { waitingForTitles = nil } }
+        let found = librarySearch ?? LibrarySearch(search)
+        librarySearch = found
+        includeTitles(in: found)
         try? await Task.sleep(for: .milliseconds(180))
         guard !Task.isCancelled else { return }
         let groups = [("Movies", "Movie"), ("Shows", "Series"), ("Episodes", "Episode"), ("Collections", "BoxSet"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"),
@@ -930,7 +953,7 @@ struct SearchPage: View {
             for await answer in group {
                 guard !Task.isCancelled else { break }
                 if let (title, items) = answer {
-                    if let items { found.rows.append((title, items)); answered += 1 } else { failed += 1 }
+                    if let items { found.categories[title] = items; answered += 1 } else { failed += 1 }
                     if answered + failed == groups.count + 2 { break }
                     if items == nil || answered > 1 { continue }
                 } else {
@@ -960,7 +983,7 @@ struct SearchPage: View {
             withAnimation(Motion.arrive) { failure = nil; results = found.groups; searched = search }
         } catch {
             guard !Task.isCancelled else { return }
-            withAnimation(Motion.arrive) { failure = error.localizedDescription; results = []; searched = search }
+            withAnimation(Motion.arrive) { failure = error.localizedDescription; if searched != search { results = [] }; searched = search }
         }
     }
 }
@@ -987,7 +1010,7 @@ struct RecentList: View {
             }
         }
         .animation(Motion.arrive, value: entries)
-        .task(id: "\(model.revision)" + ids.sorted().joined()) {
+        .loads(id: "\(model.revision)" + ids.sorted().joined()) {
             guard let client = model.client, !ids.isEmpty else { return }
             let ids = ids
             await items.load("recent/" + client.userID) { try await client.items(["ids": ids.joined(separator: ","), "enableTotalRecordCount": "false"]).items }

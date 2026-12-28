@@ -47,7 +47,8 @@ export function icon(name) {
 export function picture(wanted, width, name, isSeen) {
   const el = h('div', 'picture'), blur = soft(hashOf(wanted))
   if (blur) { el.appendChild(blur); el.blurs = blur }
-  const none = () => { el.isHere = true; if (blur) { el.blurs = null; reuse(blur) } if (name) el.appendChild(h('b', '', name)) }
+  // The server may only have been away, and looking for one that it hasn't got again costs nothing.
+  const none = () => { el.isHere = true; el.isLost = !!wanted; if (blur) { el.blurs = null; reuse(blur) } if (name) el.appendChild(h('b', '', name)) }
   const show = (url) => {
     if (!url) return none()
     const image = h('img')
@@ -60,6 +61,11 @@ export function picture(wanted, width, name, isSeen) {
 }
 /** Takes a card away, and stops waiting for its picture. */
 function discard(card) { giveUp(card); card.remove(); const pic = card.firstChild; if (pic.blurs) { reuse(pic.blurs); pic.blurs = null } }
+/** Draws the cards again whose picture didn't come. */
+function askForPictures(line) {
+  line.cards.forEach((el, i) => { if (el.firstChild.isLost) { discard(el); line.cards.delete(i) } })
+  line.render()
+}
 function giveUp(card) { const pic = card.firstChild; pic.isGone = true; if (pic.cancel) pic.cancel() }
 
 const near = (list, x) => list.reduce((best, el, i) => (Math.abs(middle(el) - x) < Math.abs(middle(list[best]) - x) ? i : best), 0)
@@ -265,6 +271,7 @@ export class Row {
   /** Goes back to its start, for something else to be shown in it. */
   rewind() { if (this.at || this.shift) { this.at = 0; this.shift = 0; this.wasHere = false; this.place(true); this.render() } }
   wake() { if (this.isAsleep) { this.isAsleep = false; this.render() } }
+  askForPictures() { askForPictures(this) }
   /** Draws nothing more, and stops waiting for pictures. */
   release() { this.isOver = true; this.cards.forEach(giveUp) }
   get isReady() { return this.items.length > 0 }
@@ -355,10 +362,11 @@ export class Grid {
   reset() {
     this.isOver = false
     this.at = 0
-    // Those that were given up on would stay as blurs.
-    this.cards.forEach((el, i) => { if (el.firstChild.isGone && !el.firstChild.isHere) { discard(el); this.cards.delete(i) } })
+    // Those that were given up on would stay as blurs, and those that didn't come as names.
+    this.cards.forEach((el, i) => { if ((el.firstChild.isGone && !el.firstChild.isHere) || el.firstChild.isLost) { discard(el); this.cards.delete(i) } })
     this.render()
   }
+  askForPictures() { askForPictures(this) }
   /** Draws again what a page of items brought. */
   fill(from, to) {
     const old = new Map()
@@ -484,6 +492,8 @@ export class Page {
     const line = this.preferred && this.preferred.isReady ? this.preferred : this.lines.find((l) => l.isReady && !l.isBar) || this.lines.find((l) => l.isReady)
     return !!line && this.focus(line)
   }
+  /** The server is back, so the pictures that didn't come get another try. */
+  askForPictures() { for (const line of this.lines) if (line.askForPictures) line.askForPictures() }
   /** Nothing more is drawn or fetched for it. */
   rest() { clearTimeout(this.waking); for (const line of this.lines) if (line.release) line.release() }
   /** Where a line is. Asking makes the TV lay out the page, so it's asked once. Behind other pages or a video it's nowhere, and has no height. */

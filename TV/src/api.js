@@ -13,6 +13,8 @@ export class ServerError extends Error {
   constructor(status, message) {
     super(message || (status ? `The server returned error ${status}.` : 'Can’t reach the server.'))
     this.status = status
+    /** Whether it may well answer the next time. What it says itself stands, such as that the sign-in has expired. */
+    this.isAway = [0, 502, 503, 504].includes(status)
   }
 }
 
@@ -27,6 +29,24 @@ function within(ms, promise) {
     const timer = setTimeout(() => reject(new ServerError(0)), ms)
     promise.then((v) => { clearTimeout(timer); resolve(v) }, (e) => { clearTimeout(timer); reject(e) })
   })
+}
+
+/** The words of an answer. A big one can take long on a slow line, but once nothing has come for `wait` ms the rest won't either. */
+async function wordsOf(answer, wait) {
+  if (!answer.body) return within(wait, answer.text())
+  const reader = answer.body.getReader(), decoder = new TextDecoder()
+  let words = ''
+  try {
+    for (;;) {
+      const { done, value } = await within(wait, reader.read())
+      if (done) return words + decoder.decode()
+      words += decoder.decode(value, { stream: true })
+    }
+  } catch (e) {
+    // Or it holds on to one of the few connections there are.
+    reader.cancel().catch(() => {})
+    throw e
+  }
 }
 
 /** Turns what someone typed into the addresses it could mean, best first. */
@@ -70,6 +90,8 @@ export class Client {
     this.isModern = isAtLeast(this.version, '10.9')
     this.deviceId = deviceId
     this.asked = new Map()
+    /** How many times the server has answered, if only to say no. */
+    this.answers = 0
   }
 
   get authorization() {
@@ -87,11 +109,22 @@ export class Client {
   async send(method, path, query, body, wait = 20000) {
     const headers = { Accept: 'application/json', Authorization: this.authorization }
     if (body !== undefined) headers['Content-Type'] = 'application/json'
-    let answer
-    const cache = path === '/GetUtcTime' ? 'no-store' : 'default'
-    try { answer = await within(wait, fetch(this.url(path, query), { method, headers, cache, body: body === undefined ? undefined : JSON.stringify(body) })) } catch (e) { throw new ServerError(0) }
-    if (!answer.ok) throw new ServerError(answer.status, answer.status === 401 ? 'Your sign-in has expired.' : '')
-    const text = await answer.text()
+    // The oldest TVs can't call off a request.
+    const stop = window.AbortController ? new AbortController() : null, since = Date.now()
+    let answer, text
+    const lost = () => {
+      // Or it keeps one of the few connections there are, and the next ones wait behind it.
+      if (stop) stop.abort()
+      return Object.assign(new ServerError(0), { since })
+    }
+    try { answer = await within(wait, fetch(this.url(path, query), { method, headers, cache: path === '/GetUtcTime' ? 'no-store' : 'default', body: body === undefined ? undefined : JSON.stringify(body), signal: stop ? stop.signal : undefined })) } catch (e) { throw lost() }
+    if (!answer.ok) {
+      const no = new ServerError(answer.status, answer.status === 401 ? 'Your sign-in has expired.' : '')
+      if (!no.isAway) this.answers++
+      throw no
+    }
+    try { text = await wordsOf(answer, wait) } catch (e) { throw lost() }
+    this.answers++
     if (!text) return null
     try { return JSON.parse(text) } catch (e) { return text }
   }
