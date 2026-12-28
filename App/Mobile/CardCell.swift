@@ -297,6 +297,8 @@ final class CardCell: UICollectionViewCell {
         stopWaiting()
         needsPicture = false
         guard let url = face.url else { shown = nil; put(nil); return missing(face) }
+        // The server is only reached at another address.
+        if let shown, ImageLoader.isSame(shown, url) { return self.shown = url }
         symbol?.isHidden = true
         number?.isHidden = true
         if let image = ImageLoader.cached(url) { shown = url; Stopwatch.launch("cover there at once"); return put(image) }

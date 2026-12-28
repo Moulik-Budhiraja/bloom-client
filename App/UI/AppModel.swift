@@ -215,7 +215,7 @@ final class AppModel {
                 // No page is shown that would follow the server to its other address.
                 if Downloads.shared.isAway { connectDownloads() }
                 #endif
-                // At another address all the server's pictures are asked for anew. The old one may not answer for a minute.
+                // At another address the server's pictures are asked for there already. The old one may not answer for a minute.
                 let left = client?.base == address ? nil : address
                 Task { await ImageLoader.shared.again(except: left) }
                 playback.use(client)

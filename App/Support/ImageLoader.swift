@@ -42,8 +42,10 @@ actor ImageLoader {
     private struct Job {
         var urgency: Urgency
         let order: Int
-        /// Where it comes from.
-        let source: String
+        /// The URL it's asked for at, which is another one once the server is reached at another address.
+        private(set) var place: URL
+        /// Where that comes from.
+        private(set) var source: String
         var headers: [String: String] = [:]
         /// A sheet of small pictures, which has to keep its size.
         var isSheet = false
@@ -51,6 +53,8 @@ actor ImageLoader {
         /// Fetched ahead of time. Only the disk keeps it until someone asks for the picture itself.
         var isAhead = false
         var isRunning = false
+        /// Gone once it was cut short, to go on at another address.
+        var load: Task<Void, Never>?
         /// The connection failed, so it takes no place until it's asked for again.
         var isHeld = false
         /// How often the connection failed for it, and how often it was asked for again while others came.
@@ -58,6 +62,22 @@ actor ImageLoader {
         /// When a page asked for it to open with.
         var asked: ContinuousClock.Instant?
         var isOverdue: Bool { asked.map { $0.duration(to: .now) >= ImageLoader.pagePatience } ?? false }
+
+        init(_ url: URL, _ urgency: Urgency, order: Int) {
+            self.urgency = urgency
+            self.order = order
+            place = url
+            source = Source.name(url)
+        }
+
+        /// How it went at the old address says nothing about the new one, so it starts over there.
+        mutating func go(to place: URL) {
+            guard place != self.place else { return }
+            self.place = place
+            source = Source.name(place)
+            misses = 0
+            chances = 0
+        }
 
         /// What's needed soonest goes first, and of that what never failed. An old page's covers would hold up a new page otherwise.
         func goesBefore(_ other: Job) -> Bool { (other.urgency, min(misses, 1), order) < (urgency, min(other.misses, 1), other.order) }
@@ -121,7 +141,119 @@ actor ImageLoader {
         session = URLSession(configuration: configuration)
     }
 
-    nonisolated static func cached(_ url: URL) -> CGImage? { memory.object(forKey: url as NSURL) ?? large.object(forKey: url as NSURL) }
+    // MARK: One server with a few addresses
+
+    /// The addresses of the account in use, the one it's reached at first. Only these count as one server, because a copy of it
+    /// on another computer has the same IDs and may have other pictures.
+    private static let known = OSAllocatedUnfairLock(initialState: [String]())
+    nonisolated static var addresses: [String] { known.withLock { $0 } }
+
+    nonisolated static func use(_ addresses: [URL]) {
+        let before = known.withLock { known in
+            defer { known = addresses.map { $0.absoluteString }.map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 } }
+            return known.count
+        }
+        // One that's left alone may not be where everything went. With only one all along there's nothing to move.
+        if max(before, addresses.count) > 1 { Task { await shared.follow() } }
+    }
+
+    /// A picture's URL at each of the server's addresses, the one in use first. Every copy is kept under the URL it came from and
+    /// looked for under all of these. There are none for a picture without a tag, which can change without its URL changing.
+    nonisolated static func places(_ url: URL) -> [URL] {
+        let addresses = addresses
+        guard addresses.count > 1, let query = url.query(percentEncoded: true) else { return [] }
+        // An empty tag can outlive the picture. Split before decoding so a value cannot introduce another field.
+        guard query.split(separator: "&").contains(where: { field in
+            if field.hasPrefix("tag=") { return field != "tag=" }
+            return field.hasPrefix("missing=") && field != "missing="
+        }) else { return [] }
+        let text = url.absoluteString
+        // One address can be the beginning of another.
+        guard let own = addresses.filter({ text.hasPrefix($0 + "/") }).max(by: { $0.count < $1.count }) else { return [] }
+        return addresses.compactMap { URL(string: $0 + text.dropFirst(own.count)) }
+    }
+
+    nonisolated static func isSame(_ a: URL, _ b: URL) -> Bool { a == b || places(b).contains(a) }
+
+    /// Where a picture is asked for now. With only one address left there are no places. One that has moved has its URL there all the same, as the one it began with or the one it went to.
+    private func place(_ url: URL, _ job: Job) -> URL {
+        if let place = Self.places(url).first { return place }
+        guard job.place != url else { return url }
+        let addresses = Self.addresses
+        // Both can begin with the address that's left. The longer one is from another below it.
+        return [url, job.place].filter { url in addresses.contains { url.absoluteString.hasPrefix($0 + "/") } }.min { $0.absoluteString.count < $1.absoluteString.count } ?? job.place
+    }
+
+    /// The server is reached at another address now. What's under way may never come through the old one, so it's asked for at the new one.
+    /// What couldn't be reached at the old one is too, without waiting any longer.
+    func follow() {
+        let isHidden = sight.withLock { $0 == .hidden }
+        var left = Set<String>()
+        for (url, job) in jobs {
+            let place = place(url, job)
+            guard place != job.place else { continue }
+            if job.isRunning {
+                // It goes on as soon as this has ended.
+                job.load?.cancel()
+                jobs[url]?.load = nil
+                renewPatience(url)
+                continue
+            }
+            left.insert(job.source)
+            go(url, to: place)
+            // Nothing is asked for again while nobody can see it. Its miss gets it asked for once someone can.
+            if job.isHeld, isHidden { jobs[url]?.misses = 1 } else { jobs[url]?.isHeld = false }
+        }
+        for name in left { wait(name) }
+        start()
+    }
+
+    /// Whether a picture that didn't come goes on at another address. It wasn't the picture and it wasn't the connection, so nobody is told and it doesn't count.
+    private func goesOn(_ url: URL) -> Bool {
+        guard let job = jobs[url], job.isAhead || !job.waiting.isEmpty else { return false }
+        let place = place(url, job)
+        guard job.load == nil || place != job.place else { return false }
+        running -= 1
+        jobs[url]?.isRunning = false
+        go(url, to: place)
+        wait(job.source)
+        start()
+        return true
+    }
+
+    private func go(_ url: URL, to place: URL) {
+        guard let job = jobs[url], job.place != place else { return }
+        jobs[url]?.go(to: place)
+        renewPatience(url)
+    }
+
+    /// The old address may have used up the time that a page's big picture has to itself.
+    private func renewPatience(_ url: URL) {
+        guard jobs[url]?.asked != nil else { return }
+        jobs[url]?.asked = ContinuousClock.now
+        startAfterPatience()
+    }
+
+    /// What a picture is in line as, which can be its URL from before the address changed.
+    private func name(_ url: URL) -> URL { jobs[url] != nil ? url : Self.places(url).first { jobs[$0] != nil } ?? url }
+
+    /// The file, if it's on this device already.
+    private nonisolated static func saved(_ urls: [URL], _ session: URLSession) -> Data? {
+        guard !urls.isEmpty, let cache = session.configuration.urlCache else { return nil }
+        for url in urls { if let found = cache.cachedResponse(for: URLRequest(url: url)), (found.response as? HTTPURLResponse)?.statusCode == 200 { return found.data } }
+        return nil
+    }
+
+    // MARK: Pictures
+
+    /// Each place is looked at only once, because memory can let go of a picture between two looks.
+    nonisolated static func cached(_ url: URL) -> CGImage? {
+        if let image = inMemory(url) { return image }
+        for place in places(url) { if let image = inMemory(place) { return image } }
+        return nil
+    }
+
+    private nonisolated static func inMemory(_ url: URL) -> CGImage? { memory.object(forKey: url as NSURL) ?? large.object(forKey: url as NSURL) }
 
     nonisolated static func keep(_ image: CGImage, _ url: URL) {
         let cost = image.bytesPerRow * image.height
@@ -136,6 +268,7 @@ actor ImageLoader {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard !Task.isCancelled else { return continuation.resume(returning: nil) }
+                let url = name(url)
                 var job = jobs[url] ?? newJob(url, urgency)
                 job.waiting[id] = Waiter(answer: continuation, unreached: unreached)
                 job.isHeld = false
@@ -146,18 +279,21 @@ actor ImageLoader {
                 jobs[url] = job
                 start()
             }
-        } onCancel: { Task { await self.giveUp(url, id) } }
+        } onCancel: { Task { await self.giveUp(id) } }
     }
 
     /// Decodes a picture that's on this device already, on the thread that asks.
     nonisolated static func warm(_ url: URL) {
-        guard cached(url) == nil, let data = shared.session.configuration.urlCache?.cachedResponse(for: URLRequest(url: url))?.data, let image = decode(data, maxPixels: screen) else { return }
+        guard cached(url) == nil else { return }
+        let places = places(url)
+        guard let data = saved(places.isEmpty ? [url] : places, shared.session), let image = decode(data, maxPixels: screen) else { return }
         keep(image, url)
     }
 
     /// Brings pictures onto this device without decoding them, in the order given.
     func fetch(_ urls: [URL], _ urgency: Urgency) {
-        for url in urls where !fetched.contains(url) && Self.cached(url) == nil {
+        for url in urls where !has(url) {
+            let url = name(url)
             var job = jobs[url] ?? newJob(url, urgency)
             job.isAhead = true
             job.isHeld = false
@@ -167,9 +303,14 @@ actor ImageLoader {
         start()
     }
 
+    /// Nothing is fetched ahead of time any more, because the connection costs money now. What's under way may still come, but doesn't go on at another address.
+    func dropAhead() {
+        for (url, job) in jobs where job.isAhead { if job.isRunning || !job.waiting.isEmpty { jobs[url]?.isAhead = false } else { jobs[url] = nil } }
+    }
+
     /// Moves pictures up that came onto the screen while they waited, or down again when they left it. One that's waited for somewhere else too stays up.
     func move(_ urls: [URL], _ urgency: Urgency) {
-        for url in urls { if let job = jobs[url], job.urgency < urgency || job.waiting.count == 1 { jobs[url]?.urgency = urgency } }
+        for url in urls.map({ name($0) }) { if let job = jobs[url], job.urgency < urgency || job.waiting.count == 1 { jobs[url]?.urgency = urgency } }
         start()
     }
 
@@ -180,11 +321,12 @@ actor ImageLoader {
 
     private func newJob(_ url: URL, _ urgency: Urgency) -> Job {
         orders += 1
-        return Job(urgency: urgency, order: orders, source: Source.name(url))
+        return Job(url, urgency, order: orders)
     }
 
-    private func giveUp(_ url: URL, _ id: UUID) {
-        guard var job = jobs[url], let waiter = job.waiting.removeValue(forKey: id) else { return }
+    /// The job is found by who's waiting. What it's in line as depends on the addresses, which can be another account's by now.
+    private func giveUp(_ id: UUID) {
+        guard let url = jobs.first(where: { $0.value.waiting[id] != nil })?.key, var job = jobs[url], let waiter = job.waiting.removeValue(forKey: id) else { return }
         waiter.answer.resume(returning: nil)
         if job.waiting.isEmpty, !job.isRunning, !job.isAhead { jobs[url] = nil } else {
             if job.waiting.isEmpty { job.urgency = min(job.urgency, .soon) }
@@ -207,30 +349,32 @@ actor ImageLoader {
             guard running < (job.urgency >= .now ? 12 : job.urgency == .next ? 6 : 3 + overdue), job.urgency >= .next || !isPageOpening else { return }
             jobs[url]?.isRunning = true
             running += 1
-            let headers = job.headers, session = session
-            Task.detached(priority: job.urgency >= .next ? .userInitiated : .utility) {
+            let headers = job.headers, session = session, place = place(url, job)
+            go(url, to: place)
+            jobs[url]?.load = Task.detached(priority: job.urgency >= .next ? .userInitiated : .utility) {
                 let origin = Origin()
-                let answer = await Self.ask(url, headers: headers, session: session, origin)
-                await self.arrived(url, answer, isFromSource: origin.isSource && !url.isFileURL)
+                let answer = await Self.ask(place, headers: headers, session: session, origin)
+                await self.arrived(url, answer, isFromSource: origin.isSource && !place.isFileURL)
             }
         }
     }
 
     private func arrived(_ url: URL, _ answer: Answer, isFromSource: Bool) async {
+        if case .data = answer {} else if goesOn(url) { return }
         if case .unreached = answer { return hold(url) }
         let couldntBefore = (jobs[url]?.misses ?? 0) > 0
         jobs[url]?.misses = 0
-        if isFromSource || couldntBefore { answered(Source.name(url), isBack: couldntBefore) }
+        if isFromSource || couldntBefore, let source = jobs[url]?.source { answered(source, isBack: couldntBefore) }
         guard case let .data(data) = answer else { return finish(url, nil) }
-        fetched.insert(url)
+        fetched.insert(jobs[url]?.place ?? url)
         guard let job = jobs[url], !job.waiting.isEmpty else { return finish(url, nil) }
         finish(url, await Task.detached(priority: .userInitiated) { Self.decode(data, maxPixels: job.isSheet ? nil : Self.screen) }.value)
     }
 
     private func finish(_ url: URL, _ image: CGImage?) {
         running -= 1
-        if let image { Self.keep(image, url) }
         guard let job = jobs.removeValue(forKey: url) else { return start() }
+        if let image { Self.keep(image, job.place) }
         for waiter in job.waiting.values { waiter.answer.resume(returning: image) }
         start()
     }
@@ -295,8 +439,8 @@ actor ImageLoader {
     /// Keeps a picture in the line that couldn't be reached, for those who wait for the connection.
     private func hold(_ url: URL) {
         running -= 1
-        defer { wait(Source.name(url)); start() }
-        guard var job = jobs[url] else { return }
+        guard var job = jobs[url] else { return start() }
+        defer { wait(job.source); start() }
         // When it fails time after time while others come, it's the picture.
         let isHopeless = job.chances >= 5
         for (id, waiter) in job.waiting where isHopeless || waiter.unreached == nil {
@@ -345,6 +489,7 @@ actor ImageLoader {
 
     nonisolated private static func ask(_ url: URL, headers: [String: String], session: URLSession, _ origin: Origin? = nil) async -> Answer {
         if !MissingArtwork.isMissing(url) {
+            if let saved = saved(places(url), session) { return .data(saved) }
             var request = URLRequest(url: url, timeoutInterval: url.host() == "image.tmdb.org" ? patience : 60)
             for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
             guard let (data, response) = try? await session.data(for: request, delegate: origin) else { return url.isFileURL ? .none : .unreached }
@@ -355,6 +500,8 @@ actor ImageLoader {
         let width = query?.first { ["maxWidth", "fillWidth"].contains($0.name) }?.value.flatMap(Int.init)
         var answer = Answer.none
         for wanted in MissingArtwork.wanted(url) {
+            // Another lookup would be cancelled at once too, and leave everyone else who needs it with nothing.
+            if Task.isCancelled { return .unreached }
             do {
                 guard let found = try await MissingArtwork.shared.url(wanted, width: width) else { continue }
                 let (data, response) = try await session.data(for: URLRequest(url: found, timeoutInterval: patience), delegate: origin)
@@ -394,8 +541,8 @@ actor ImageLoader {
         large.removeAllObjects()
     }
 
-    /// Whether a picture is on this device, as far as that's known without looking for it on the disk.
-    func has(_ url: URL) -> Bool { Self.cached(url) != nil || fetched.contains(url) }
+    /// Whether a picture is on this device, as far as that's known without looking for it on the disk. What takes longest comes last, because all the covers of a library are asked about at once.
+    func has(_ url: URL) -> Bool { fetched.contains(url) || Self.places(url).contains(where: fetched.contains) || Self.cached(url) != nil }
 
     private func clearDisk() {
         fetched = []

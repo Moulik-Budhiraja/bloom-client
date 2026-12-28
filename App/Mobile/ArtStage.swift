@@ -176,9 +176,10 @@ final class ArtModel {
     /// Shows whatever is here already in the page's first frame, and the rest as it comes.
     func show(_ url: URL, first: URL?, hash: String?, drawing: ArtDrawing, isCovered: Bool, isSettled: Bool, failed: @escaping (URL) -> Void) {
         settle(isSettled)
-        let isSame = self.url == url && self.drawing.map { $0.screen == drawing.screen && $0.art == drawing.art } == true
-        // The small one came after all while the whole one was waited for.
-        if isSame, isWaiting, art == nil || isPreview, first.flatMap(ImageLoader.cached) != nil { stop() }
+        let isSame = self.url.map { ImageLoader.isSame($0, url) } == true && self.drawing.map { $0.screen == drawing.screen && $0.art == drawing.art } == true
+        // The small one came after all while the whole one was waited for, or it can be had at another address now. Without a connection it isn't waited for.
+        if isSame, isWaiting, art == nil || isPreview, self.url != url || first.flatMap(ImageLoader.cached) != nil { stop() }
+        if isSame { self.url = url }
         if isSame, task != nil || !isSettled { return }
         if !isSame {
             stop()
@@ -216,8 +217,9 @@ final class ArtModel {
             guard !Task.isCancelled, let self else { return }
             isWaiting = false
             guard let whole else {
-                // The small one stays, and the whole one gets another try when the page is next in front.
-                if art == nil || isPreview { failed(url) } else { task = nil }
+                // The small one stays, and the whole one gets another try when the page is next in front, or when the server is reached at another address.
+                task = nil
+                if art == nil || isPreview { failed(url) }
                 return
             }
             Stopwatch.note("backdrop")

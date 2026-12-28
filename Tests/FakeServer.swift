@@ -33,6 +33,8 @@ final class FakeServer: @unchecked Sendable {
         case refusal(Int, String)
         /// An error with a page about it, as a proxy sends it.
         case page(Int, String)
+        /// A file that nothing keeps on the disk.
+        case unsaved(Data)
         /// JSON from a server that takes its time.
         case late(String, seconds: Double)
         /// Any other answer, after a while.
@@ -221,6 +223,7 @@ final class FakeServer: @unchecked Sendable {
         case .read: return Data()
         case .gone, .held, .after: return Data()
         case let .page(code, text): return make(code, "text/html", Data(text.utf8))
+        case let .unsaved(data): return make(200, "application/octet-stream", data, "Cache-Control: no-store\r\n")
         case let .cut(data, limit):
             let start = range.flatMap { Int($0.dropFirst(6).prefix { $0.isNumber }) } ?? 0
             guard start < limit else { return make(503, "text/html", Data()) }
