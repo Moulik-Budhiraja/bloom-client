@@ -137,9 +137,9 @@ final class PlaybackManager {
     @ObservationIgnored private var seeks = 0
     /// When what's being opened was picked. It counts through every step, because the device may go to sleep in any of them.
     @ObservationIgnored private var pickedAt = Moment()
-    /// The load during which the group was asked to play something, for when it goes on with what's open already.
-    @ObservationIgnored private var asksGroup: Int?
-    var pickedForGroup: Bool { asksGroup == loadGeneration }
+    /// Leaving can cancel a selection even while we're still looking up the episodes to send.
+    @ObservationIgnored private var groupPick: (load: Int, sent: Bool)?
+    var pickedForGroup: Bool { groupPick?.load == loadGeneration && groupPick?.sent == true }
     /// Where the stream broke off before its end, so a file that really is short is only tried again once.
     @ObservationIgnored private var brokeOffAt: Double?
     /// What the system is asked to keep awake.
@@ -515,12 +515,9 @@ final class PlaybackManager {
     func play(_ item: Item, from position: Double? = nil, source: String? = nil, audio: Int? = nil, subtitle: Int? = nil, shuffled: Bool = false) {
         guard client != nil else { return }
         Stopwatch.begin("play")
-        lookUp(item.id)
+        let generation = select(item.id)
         let isMusic = item.isAudio || ["MusicAlbum", "MusicArtist", "MusicGenre"].contains(item.type ?? "") || item.collectionType == "music"
         if !isMusic { beginPreparing(item) }
-        loadGeneration += 1
-        let generation = loadGeneration
-        loadTask?.cancel()
         let again = {
             let (paused, picked) = (self.isMeantToPause, self.pickedAt)
             self.play(item, from: position, source: source, audio: audio, subtitle: subtitle, shuffled: shuffled)
@@ -569,11 +566,9 @@ final class PlaybackManager {
     /// Plays a list as it stands, such as an album's tracks.
     func play(_ items: [Item], at start: Int = 0, from position: Double? = nil, shuffled: Bool = false) {
         guard client != nil, items.indices.contains(start) else { return }
-        lookUp(items[start].id)
-        loadGeneration += 1
-        let generation = loadGeneration
-        loadTask?.cancel()
+        let generation = select(items[start].id)
         loadTask = Task {
+            guard generation == loadGeneration else { return }
             do {
                 var list = items
                 if shuffled {
@@ -627,6 +622,27 @@ final class PlaybackManager {
     /// Whether the app was left in the middle of a video.
     @ObservationIgnored var carriesOn = false
 
+    private func cancelSelection() {
+        loadGeneration += 1
+        loadTask?.cancel()
+    }
+
+    private func select(_ id: String) -> Int {
+        cancelSelection()
+        groupPick = sync.isActive ? (loadGeneration, false) : nil
+        lookUp(id)
+        return loadGeneration
+    }
+
+    func cancelGroupSelection() {
+        guard groupPick?.load == loadGeneration, isLookingUp || startOver != nil else { return }
+        if isPreparing || !isActive { return stop() }
+        // Music can be picked while the previous item keeps playing.
+        cancelSelection()
+        lookedUp = nil
+        restoreCurrentItem()
+    }
+
     private func lookUp(_ id: String, paused: Bool = false, since picked: Moment = Moment()) {
         if let error { failedBefore = (error, retrySelection) }
         error = nil
@@ -675,8 +691,11 @@ final class PlaybackManager {
         if isPreparing || !sync.isActive, entry?.item.id != entries[first].item.id { self.source = nil }
         if sync.isActive {
             let ids = entries.map(\.item.id), place = position ?? entries[first].item.resumePosition
-            asksGroup = generation
-            try await ask { _ in if self.sync.isActive { try await self.sync.setQueue(ids, at: first, position: place) } }
+            groupPick = (generation, true)
+            try await ask { _ in
+                guard self.loadGeneration == generation, self.sync.isActive else { return }
+                try await self.sync.setQueue(ids, at: first, position: place)
+            }
             checkConnection()
             // The server says nothing when someone in the group has no access to this.
             let end = Date() + sync.queuePatience
@@ -711,12 +730,14 @@ final class PlaybackManager {
         }
         // Somebody may have picked a show that starts with the episode that's already open.
         let sameItem = entry?.item.id == wanted && item?.id == wanted && source != nil && (airPlay.isActive || player?.state.isTerminal == false)
-            && error == nil && (lookedUp == nil || asksGroup == loadGeneration)
+            && error == nil && (lookedUp == nil || pickedForGroup)
         if !sameItem { reportStop() }
         updateQueue(items, at: newIndex)
         guard sameItem else { return await load(newIndex, position: position, paused: paused) }
         // The show that was picked goes on with the episode that's open already, which has long said that it paused.
-        if asksGroup == loadGeneration {
+        if pickedForGroup {
+            // The queue can arrive before the request returns. It has already taken effect.
+            cancelSelection()
             lookedUp = nil
             applyTracksIfReady()
             isPreparing = !tracksApplied
@@ -1634,27 +1655,31 @@ final class PlaybackManager {
         }
     }
 
+    private func restoreCurrentItem() {
+        startOver = nil
+        if let failedBefore, airPlay.isActive ? airPlay.isHalted : player?.state.isTerminal == true {
+            // It's still that way with what's on, and Play asks for that again at its place.
+            error = failedBefore.text
+            retrySelection = failedBefore.again
+        } else if !airPlay.isActive {
+            // Nobody has listened to the player since this was picked.
+            switch player?.state {
+            case .ended? where reportedStart && !isMeantToPause: finished()
+            case let .failed(failure)?: recover(from: failure.localizedDescription)
+            case .playing?: reportStart()
+            default: break
+            }
+        }
+        updateAwake()
+        nowPlaying.stateChanged()
+    }
+
     private func fail(_ text: String, isAside: Bool = false) {
         let wasMovingOn = isMovingOn
         lookedUp = nil
         if isAside {
-            startOver = nil
             message = text
-            if let failedBefore, airPlay.isActive ? airPlay.isHalted : player?.state.isTerminal == true {
-                // It's still that way with what's on, and Play asks for that again at its place.
-                error = failedBefore.text
-                retrySelection = failedBefore.again
-            } else if !airPlay.isActive {
-                // Nobody has listened to the player since this was picked.
-                switch player?.state {
-                case .ended? where reportedStart && !isMeantToPause: finished()
-                case let .failed(failure)?: recover(from: failure.localizedDescription)
-                case .playing?: reportStart()
-                default: break
-                }
-            }
-            updateAwake()
-            return nowPlaying.stateChanged()
+            return restoreCurrentItem()
         }
         isElsewhere = !isRecovering && !showsStaleFrame
         isPreparing = false
@@ -2007,8 +2032,7 @@ final class PlaybackManager {
     func stop() {
         sync.stepAway()
         dropReadiness(all: true)
-        loadGeneration += 1
-        loadTask?.cancel()
+        cancelSelection()
         reportStop()
         eventTask?.cancel()
         captionTask?.cancel()

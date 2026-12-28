@@ -396,6 +396,93 @@ final class MovingTests: XCTestCase {
         XCTAssertTrue(asked(away, "/SetNewQueue").isEmpty)
     }
 
+    func testLeavingBeforeTheGroupAnswersCancelsTheFilm() async throws {
+        let reply = FakeServer.Hold()
+        defer { reply.release() }
+        let home = try address("home", held: ["/SetNewQueue": reply])
+        start(at: home)
+        join()
+        manager.play(item("movie-1"))
+        await wait(for: home, "/SetNewQueue")
+        XCTAssertTrue(manager.sync.awaitsQueue)
+        manager.sync.leave()
+        await wait(for: home, "/SyncPlay/Leave")
+        reply.release()
+        groupPicks("movie-1")
+        try await settle()
+        XCTAssertFalse(manager.sync.isActive)
+        XCTAssertFalse(manager.sync.awaitsQueue)
+        XCTAssertFalse(manager.isLookingUp)
+        XCTAssertFalse(manager.isPreparing)
+        XCTAssertFalse(manager.showsPlayer)
+        XCTAssertFalse(manager.isActive)
+        XCTAssertNil(manager.error)
+        XCTAssertTrue(asked(home, "/PlaybackInfo").isEmpty)
+        XCTAssertTrue(asked(home, "/SetIgnoreWait").isEmpty)
+        manager.play(item("movie-2"))
+        await plays("movie-2")
+        XCTAssertTrue(asked(home, "/movie-1/PlaybackInfo").isEmpty)
+    }
+
+    func testLeavingWhileLookingUpEpisodesCancelsTheShow() async throws {
+        let reply = FakeServer.Hold()
+        defer { reply.release() }
+        let home = try address("home", held: ["/Episodes": reply])
+        start(at: home)
+        join()
+        manager.play(item("show", "Series"))
+        await wait(for: home, "/Episodes")
+        manager.sync.leave()
+        reply.release()
+        try await settle()
+        XCTAssertFalse(manager.isLookingUp)
+        XCTAssertFalse(manager.isPreparing)
+        XCTAssertFalse(manager.isActive)
+        XCTAssertTrue(asked(home, "/SetNewQueue").isEmpty)
+        XCTAssertTrue(asked(home, "/PlaybackInfo").isEmpty)
+    }
+
+    func testLeavingCancelsTheNewListAndKeepsTheSongPlaying() async throws {
+        for immediately in [true, false] {
+            let home = try address("home")
+            start(at: home)
+            manager.play([item("song-1", "Audio")])
+            await plays("song-1")
+            join()
+            XCTAssertTrue(manager.sync.isActive)
+            manager.play([item("song-2", "Audio")])
+            if !immediately { await wait(for: home, "/SetNewQueue") }
+            manager.sync.leave()
+            XCTAssertFalse(manager.isLookingUp)
+            await plays("song-1", from: manager.position)
+            XCTAssertTrue(asked(home, "/song-2/PlaybackInfo").isEmpty)
+            XCTAssertEqual(asked(home, "/SetNewQueue").count, immediately ? 0 : 1)
+            manager.stop()
+        }
+    }
+
+    func testLeavingAfterTheGroupAcceptsTheOpenSongDoesNotRestartIt() async throws {
+        let reply = FakeServer.Hold()
+        defer { reply.release() }
+        let home = try address("home", held: ["/SetNewQueue": reply])
+        start(at: home)
+        let song = item("song-1", "Audio")
+        manager.play([song])
+        await plays(song.id)
+        join()
+        manager.play([song])
+        await wait(for: home, "/SetNewQueue")
+        groupPicks(song.id)
+        await wait(for: home, "/SyncPlay/Ready")
+        XCTAssertFalse(manager.isLookingUp)
+        manager.sync.leave()
+        reply.release()
+        try await settle()
+        XCTAssertEqual(manager.openedID, song.id)
+        XCTAssertEqual(asked(home, "/PlaybackInfo").count, 1)
+        XCTAssertTrue(asked(home, "/Sessions/Playing/Stopped").isEmpty)
+    }
+
     private func playFilmWithGroup(at home: FakeServer) async {
         start(at: home)
         manager.play(item("movie-1"))

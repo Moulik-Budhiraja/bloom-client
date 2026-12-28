@@ -117,6 +117,11 @@ final class SyncPlay {
         try await client?.syncPlay("Join", ["groupId": group.id])
     }
     func leave() {
+        disconnect()
+        manager?.cancelGroupSelection()
+    }
+
+    private func disconnect() {
         let client = client
         Task { try? await client?.syncPlay("Leave") }
         reset(leaving: true)
@@ -157,7 +162,7 @@ final class SyncPlay {
     /// position first, so reconnecting a surviving session doesn't pause everyone.
     func reconnect() {
         guard isActive, let id = groupID else { return }
-        if isAway { return leave() }
+        if isAway { return disconnect() }
         cancelReconnect()
         startClock()
         returning = true
@@ -184,7 +189,7 @@ final class SyncPlay {
             catch {
                 guard !Task.isCancelled, returning, joining, groupID == id, self.client === client else { return }
                 manager?.message = "Lost contact with the group."
-                leave()
+                disconnect()
             }
         }
     }
@@ -488,7 +493,7 @@ final class SyncPlay {
                 catch {
                     if !Task.isCancelled, target == requested?.place {
                         manager?.message = "Lost contact with the group."
-                        leave()
+                        disconnect()
                         return
                     }
                 }
@@ -514,7 +519,7 @@ final class SyncPlay {
             catch {
                 guard mine == turn, self.client === client else { return }
                 manager?.message = "Lost contact with the group."
-                leave()
+                disconnect()
             }
         }
     }
