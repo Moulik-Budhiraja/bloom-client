@@ -23,6 +23,9 @@ struct BloomApp: App {
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     var model: AppModel?
     let updates = Updates()
+    lazy var downloads = Downloads.shared
+    /// Tests wait for the reply without quitting the app.
+    var reply: @MainActor () -> Void = { NSApp.reply(toApplicationShouldTerminate: true) }
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { true }
 
@@ -33,23 +36,28 @@ struct BloomApp: App {
     }
 
     /// Gives the server the last position before quitting, and puts away what's still being downloaded.
-    func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.playback.isActive || Downloads.shared.isLoading else { return .terminateNow }
+    func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
+        guard model?.playback.isActive == true || downloads.isLoading else { return .terminateNow }
         Task {
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    // What there is of a download is kept too.
-                    async let kept: Void = Downloads.shared.close()
-                    if await model.playback.isActive { await model.playback.finishBeforeQuitting() }
-                    await kept
-                }
-                group.addTask { try? await Task.sleep(for: .seconds(2)) }
-                await group.next()
-                group.cancelAll()
-            }
-            app.reply(toApplicationShouldTerminate: true)
+            await finish()
+            reply()
         }
         return .terminateLater
+    }
+
+    /// Gives the server the last position and keeps what there is of the downloads, both at once and in two seconds at most.
+    func finish() async {
+        let playback = model?.playback, downloads = downloads
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                async let kept: Void = downloads.close()
+                if await playback?.isActive == true { await playback?.finishBeforeQuitting() }
+                await kept
+            }
+            group.addTask { try? await Task.sleep(for: .seconds(2)) }
+            await group.next()
+            group.cancelAll()
+        }
     }
 }
 

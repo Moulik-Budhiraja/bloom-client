@@ -70,7 +70,7 @@ final class Downloads {
     }
     /// The ones that are on their way.
     private var coming = Set<String>()
-    @ObservationIgnored private var tasks: [String: URLSessionDownloadTask] = [:]
+    @ObservationIgnored var tasks: [String: URLSessionDownloadTask] = [:]
     /// The ones that stop where they are, to go on over another address of the server.
     @ObservationIgnored private var moving = Set<String>()
     @ObservationIgnored private var waiting: [String] = []
@@ -239,7 +239,12 @@ final class Downloads {
     }
 
     private func begin(_ entry: Entry) {
-        if running[entry.id] == nil { running[entry.id] = (entry.key, 0) }
+        guard running[entry.id] == nil else { return }
+        var share = 0.0
+        if !runsInBackground, isOriginal(entry), entry.bytes > 0, let place = place(of: entry) {
+            share = min(1, Double(place.bytes) / Double(entry.bytes))
+        }
+        running[entry.id] = (entry.key, share)
     }
 
     func add(_ items: [Item], size: DownloadSize? = nil, client: JellyfinClient) {
@@ -338,10 +343,10 @@ final class Downloads {
     func close() async {
         guard !runsInBackground, !isClosing else { return }
         isClosing = true
-        for (id, task) in tasks {
-            guard let data = await task.cancelByProducingResumeData(), let entry = all.first(where: { $0.id == id }) else { continue }
-            try? data.write(to: rest(of: entry), options: .atomic)
-        }
+        retries.values.forEach { $0.cancel() }
+        // The delegate gets either the last bytes or the information needed to resume.
+        tasks.values.forEach { $0.cancel { _ in } }
+        while !tasks.isEmpty, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
     }
 
     #if os(iOS)
@@ -597,6 +602,83 @@ final class Downloads {
     /// What there is of a download that broke off, for the system to go on from.
     private func rest(of entry: Entry) -> URL { folder.appending(path: entry.fileName + ".rest") }
     private func isPartlyThere(_ entry: Entry) -> Bool { !entry.fileName.isEmpty && FileManager.default.fileExists(atPath: rest(of: entry).path) }
+    private func part(of entry: Entry) -> URL { folder.appending(path: entry.fileName + ".part") }
+
+    /// Where the system expects the file, and how much of it was there when the download stopped.
+    private func place(of entry: Entry, from data: Data? = nil) -> (file: URL, bytes: Int64)? {
+        guard !runsInBackground, let data = data ?? (try? Data(contentsOf: rest(of: entry))), let archive = try? NSKeyedUnarchiver(forReadingFrom: data),
+              let fields = archive.decodeObject(of: [NSDictionary.self, NSString.self, NSNumber.self, NSData.self, NSDate.self], forKey: "NSKeyedArchiveRootObjectKey") as? [String: Any],
+              let name = fields["NSURLSessionResumeInfoTempFileName"] as? String, name.hasPrefix("CFNetworkDownload_"), name.hasSuffix(".tmp"), !name.contains("/"),
+              let bytes = fields["NSURLSessionResumeBytesReceived"] as? Int64, bytes > 0 else { return nil }
+        return (FileManager.default.temporaryDirectory.appending(path: name), bytes)
+    }
+
+    /// The Mac clears temporary files on restart. Keep the bytes beside the instructions for resuming.
+    /// Returns the whole file if the last bytes arrived just as the app quit.
+    private func keep(_ data: Data, of entry: Entry, task: URLSessionDownloadTask?) -> URL? {
+        let part = part(of: entry)
+        guard let place = place(of: entry, from: data) else {
+            // Quitting again before anything arrives shouldn't replace a good copy.
+            if runsInBackground || !FileManager.default.fileExists(atPath: part.path) { try? data.write(to: rest(of: entry), options: .atomic) }
+            return nil
+        }
+        guard let size = try? FileManager.default.attributesOfItem(atPath: place.file.path)[.size] as? Int64, size >= place.bytes,
+              (try? data.write(to: rest(of: entry), options: .atomic)) != nil else { return nil }
+        guard rename(place.file.path, part.path) == 0 else {
+            // The system still has the file. An older copy no longer matches.
+            try? FileManager.default.removeItem(at: part)
+            return nil
+        }
+        // The server can replace a film before the catalog or the progress bar has its new size.
+        guard size == place.bytes, let task, task.countOfBytesExpectedToReceive == task.countOfBytesReceived,
+              Self.isWhole(size, response: task.response, received: task.countOfBytesReceived) else { return nil }
+        return part
+    }
+
+    /// A complete response can still be only part of a film.
+    nonisolated static func isWhole(_ size: Int64, response: URLResponse?, received: Int64) -> Bool {
+        guard let response = response as? HTTPURLResponse else { return false }
+        guard let header = response.value(forHTTPHeaderField: "Content-Length"), let length = Int64(header),
+              length > 0, length <= size else { return false }
+        switch JellyfinClient.status(of: response) {
+        case 200: return length == size && received == size
+        case 206:
+            // A resumed task can count the bytes it already had.
+            return (received == length || received == size) && lastPartLength(response, size: size) == length
+        default: return false
+        }
+    }
+
+    /// Give the system a copy only once the server is ready. Keep the original in case the request still fails.
+    private func bringBack(_ entry: Entry) -> Data? {
+        guard let data = try? Data(contentsOf: rest(of: entry)) else { return nil }
+        guard let place = place(of: entry, from: data) else {
+            try? FileManager.default.removeItem(at: rest(of: entry))
+            return data
+        }
+        let part = part(of: entry)
+        if FileManager.default.fileExists(atPath: part.path) {
+            try? FileManager.default.removeItem(at: place.file)
+            if clonefile(part.path, place.file.path, 0) != 0 { rename(part.path, place.file.path) }
+        }
+        // The system appends to the file, so its length must match the offset in the request.
+        let size = try? FileManager.default.attributesOfItem(atPath: place.file.path)[.size] as? Int64
+        if let size, size >= place.bytes, truncate(place.file.path, place.bytes) == 0 { return data }
+        forget(entry)
+        received[entry.id] = nil
+        running[entry.id] = (entry.key, 0)
+        return nil
+    }
+
+    private func forget(_ entry: Entry) {
+        guard isOriginal(entry) else { return }
+        if let data = try? Data(contentsOf: rest(of: entry)) {
+            if let place = place(of: entry, from: data) { try? FileManager.default.removeItem(at: place.file) }
+            else { session.downloadTask(withResumeData: data).cancel() }
+            try? FileManager.default.removeItem(at: rest(of: entry))
+        }
+        if !runsInBackground { try? FileManager.default.removeItem(at: part(of: entry)) }
+    }
 
     private func file(of entry: Entry, on client: JellyfinClient) -> URL { client.url("/Items/\(entry.item.id)/Download") }
 
@@ -696,9 +778,10 @@ final class Downloads {
     ///   - wait: How many seconds the system waits with them.
     ///   - ready: The one whose file the server has just been asked for.
     private func startNext(after wait: Double = 0, ready: String? = nil) {
+        guard !isClosing else { return }
         // The system does its own queueing, and must have all of them before the app goes away. While a film needs the connection, they wait here.
         let isHanded = wait > 0
-        while !isClosing, !isHeld || isHanded, runsInBackground || tasks.count + asking.count < 2 {
+        while !isHeld || isHanded, runsInBackground || tasks.count + asking.count < 2 {
             guard let place = waiting.firstIndex(where: { id in
                 guard let entry = all.first(where: { $0.id == id }), client(of: entry) != nil else { return false }
                 // It takes them in this order, so what's partly there already comes first.
@@ -708,13 +791,12 @@ final class Downloads {
             guard let entry = all.first(where: { $0.id == id }), let own = client(of: entry) else { continue }
             // One that hasn't been tried yet has no reason to wait.
             let wait = attempts[id] == nil ? 0 : wait
-            let data = try? Data(contentsOf: rest(of: entry)), task: URLSessionDownloadTask
+            if id != ready, isPartlyThere(entry) {
+                if isHanded { ask(entry, own, after: wait) } else { goOn(id, "The server can't be reached.") }
+                continue
+            }
+            let data = bringBack(entry), task: URLSessionDownloadTask
             if let data {
-                guard id == ready else {
-                    if isHanded { ask(entry, own, after: wait) } else { goOn(id, "The server can't be reached.") }
-                    continue
-                }
-                try? FileManager.default.removeItem(at: rest(of: entry))
                 task = session.downloadTask(withResumeData: Self.moved(data, to: file(of: entry, on: own), as: own.authorization))
             } else { task = session.downloadTask(with: own.request("GET", "/Items/\(entry.item.id)/Download")) }
             // Once the app is started again, only this tells one that has only just gone on from one that hasn't begun.
@@ -752,10 +834,9 @@ final class Downloads {
         attempts[entry.id] = nil
         aside.remove(entry.id)
         withoutHardware.remove(entry.id)
-        // What's there of one that broke off is a file of the system's, which only goes when a download of it is cancelled.
-        if isPartlyThere(entry), let data = try? Data(contentsOf: rest(of: entry)) { session.downloadTask(withResumeData: data).cancel() }
+        forget(entry)
         // The folder itself is what a download that hasn't been looked up yet would name.
-        for file in [entry.fileName, entry.fileName + ".rest"] + (entry.subtitles ?? [:]).values + [entry.picture].compactMap({ $0 }) where !entry.fileName.isEmpty { try? FileManager.default.removeItem(at: folder.appending(path: file)) }
+        for file in [entry.fileName] + (entry.subtitles ?? [:]).values + [entry.picture].compactMap({ $0 }) where !entry.fileName.isEmpty { try? FileManager.default.removeItem(at: folder.appending(path: file)) }
         all.removeAll { $0.id == entry.id }
         save()
         startNext()
@@ -824,14 +905,19 @@ final class Downloads {
     /// to the bytes it already had, so the file on disk must have the full length by now.
     private static func hasLastPart(_ response: URLResponse?, file: URL) -> Bool {
         guard let response = response as? HTTPURLResponse,
-              let range = response.value(forHTTPHeaderField: "Content-Range")?.lowercased(), range.hasPrefix("bytes "),
-              let size = try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64, size > 0 else { return false }
+              let size = try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64 else { return false }
+        return lastPartLength(response, size: size) != nil
+    }
+
+    /// The requested range must finish at the end of the file. A server can pad the offsets with zeros.
+    private nonisolated static func lastPartLength(_ response: HTTPURLResponse, size: Int64) -> Int64? {
+        guard size > 0, let range = response.value(forHTTPHeaderField: "Content-Range")?.lowercased(), range.hasPrefix("bytes ") else { return nil }
         let parts = range.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2, Int64(parts[1]) == size else { return false }
+        guard parts.count == 2, Int64(parts[1]) == size else { return nil }
         let ends = parts[0].split(separator: "-", omittingEmptySubsequences: false)
-        guard ends.count == 2, let start = Int64(ends[0]), start >= 0, start < size, Int64(ends[1]) == size - 1 else { return false }
-        guard let length = response.value(forHTTPHeaderField: "Content-Length") else { return true }
-        return Int64(length) == size - start
+        guard ends.count == 2, let start = Int64(ends[0]), start >= 0, start < size, Int64(ends[1]) == size - 1 else { return nil }
+        if let length = response.value(forHTTPHeaderField: "Content-Length"), Int64(length) != size - start { return nil }
+        return size - start
     }
 
     fileprivate func finished(_ id: String, file: URL) {
@@ -848,6 +934,7 @@ final class Downloads {
             all[index].isComplete = true
             all[index].failed = nil
             all[index].bytes = (try? FileManager.default.attributesOfItem(atPath: target.path)[.size] as? Int64) ?? all[index].bytes
+            forget(all[index])
         } catch { all[index].failed = error.localizedDescription }
         save()
         startNext()
@@ -874,10 +961,11 @@ final class Downloads {
     /// - Parameter isAlone: It can be the video itself, so the others don't have to wait with it.
     fileprivate func brokeOff(_ id: String, _ reason: String, rest: Data?, isTakenAway: Bool = false, isAlone: Bool = false) {
         let isMoving = moving.remove(id) != nil
-        tasks[id] = nil
+        let task = tasks.removeValue(forKey: id)
         paces[id] = nil
         guard let entry = all.first(where: { $0.id == id }), !entry.isComplete else { return startNext() }
-        if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
+        if let rest, let whole = keep(rest, of: entry, task: task) { return finished(id, file: whole) }
+        guard !isClosing else { return }
         // The system kept nothing of it, so it begins anew.
         if isOriginal(entry), !isPartlyThere(entry) { received[id] = nil; running[id] = (entry.key, 0) }
         // While a film needs the connection they all wait here, in the order they were in.
@@ -907,8 +995,31 @@ final class Downloads {
         // What had come in is gone by now if the system gives nothing back.
         guard let entry = all.first(where: { $0.id == id }), Self.isFull(error, free: free, missing: rest == nil ? entry.bytes : entry.bytes - (received[id]?.bytes ?? 0)) else { return brokeOff(id, error.localizedDescription, rest: rest) }
         // Trying again helps nobody until something is deleted, and then someone says so. The system usually keeps nothing of it.
-        if let rest { try? rest.write(to: self.rest(of: entry), options: .atomic) }
+        if let rest, let whole = keep(rest, of: entry, task: tasks[id]) { return finished(id, file: whole) }
         end(id, "There isn't enough space for its \(Format.bytes(entry.bytes)).")
+    }
+
+    /// The file was available a moment ago, but the server refused the actual download.
+    fileprivate func refused(_ id: String, _ status: Int?) {
+        guard let entry = all.first(where: { $0.id == id }) else { return }
+        let place = place(of: entry)
+        if let place {
+            // The system may have written an error page over its copy.
+            try? FileManager.default.removeItem(at: place.file)
+            if !FileManager.default.fileExists(atPath: part(of: entry).path) { forget(entry) }
+        }
+        guard let status else { return brokeOff(id, "Something else answered instead of the server.", rest: nil) }
+        let reason = "The server returned error \(status)."
+        switch status {
+        case 401: end(id, "Your sign-in has expired.", isInterrupted: true)
+        case 403: end(id, "Your account can't download.")
+        case _ where JellyfinError.server(status, "").isPassing: brokeOff(id, reason, rest: nil)
+        default:
+            // If only the range was refused, try the whole file once.
+            guard place != nil else { return end(id, reason) }
+            forget(entry)
+            brokeOff(id, reason, rest: nil)
+        }
     }
 
     /// Whether there's no room left on the device. The system says so itself, or only that it can't write.
@@ -1113,16 +1224,8 @@ final class Downloads {
                     owner?.end(id, "The server sent only part of the file.")
                     return
                 }
-                switch status {
-                case nil: owner?.brokeOff(id, "Something else answered instead of the server.", rest: nil)
-                // The second is the rest of one that broke off.
-                case 200, 206: owner?.finished(id, file: location)
-                case 403: owner?.end(id, "Your account can't download.")
-                // It goes on once someone is signed in again.
-                case 401: owner?.end(id, "Your sign-in has expired.", isInterrupted: true)
-                case let status? where JellyfinError.server(status, "").isPassing: owner?.brokeOff(id, "The server returned error \(status).", rest: nil)
-                case let status?: owner?.end(id, "The server returned error \(status).")
-                }
+                if status == 200 || status == 206 { owner?.finished(id, file: location) }
+                else { owner?.refused(id, status) }
             }
         }
 
