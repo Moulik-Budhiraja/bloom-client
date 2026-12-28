@@ -138,8 +138,8 @@ final class PlaybackManager {
     /// When what's being opened was picked. It counts through every step, because the device may go to sleep in any of them.
     @ObservationIgnored private var pickedAt = Moment()
     /// Leaving can cancel a selection even while we're still looking up the episodes to send.
-    @ObservationIgnored private var groupPick: (load: Int, sent: Bool)?
-    var pickedForGroup: Bool { groupPick?.load == loadGeneration && groupPick?.sent == true }
+    @ObservationIgnored private var groupPick: (load: Int, request: UUID?)?
+    var pickedForGroup: Bool { groupPick?.load == loadGeneration && groupPick?.request != nil }
     /// Where the stream broke off before its end, so a file that really is short is only tried again once.
     @ObservationIgnored private var brokeOffAt: Double?
     /// What the system is asked to keep awake.
@@ -623,13 +623,14 @@ final class PlaybackManager {
     @ObservationIgnored var carriesOn = false
 
     private func cancelSelection() {
+        if groupPick?.load == loadGeneration, let request = groupPick?.request { sync.endQueueRequest(request) }
         loadGeneration += 1
         loadTask?.cancel()
     }
 
     private func select(_ id: String) -> Int {
         cancelSelection()
-        groupPick = sync.isActive ? (loadGeneration, false) : nil
+        groupPick = sync.isActive ? (loadGeneration, nil) : nil
         lookUp(id)
         return loadGeneration
     }
@@ -691,17 +692,16 @@ final class PlaybackManager {
         if isPreparing || !sync.isActive, entry?.item.id != entries[first].item.id { self.source = nil }
         if sync.isActive {
             let ids = entries.map(\.item.id), place = position ?? entries[first].item.resumePosition
-            groupPick = (generation, true)
+            let request = UUID()
+            groupPick = (generation, request)
             try await ask { _ in
                 guard self.loadGeneration == generation, self.sync.isActive else { return }
-                try await self.sync.setQueue(ids, at: first, position: place)
+                try await self.sync.setQueue(ids, at: first, position: place, request: request)
             }
             checkConnection()
-            // The server says nothing when someone in the group has no access to this.
-            let end = Date() + sync.queuePatience
-            while sync.awaitsQueue, Date() < end { try await Task.sleep(for: .milliseconds(100)) }
+            let answered = try await sync.waitForQueue(request)
             guard generation == loadGeneration else { return }
-            if sync.awaitsQueue {
+            if !answered {
                 let text = "The group can't play this."
                 guard isPreparing, sync.canGoBack else { throw JellyfinError.server(0, text) }
                 message = text

@@ -51,7 +51,8 @@ final class SyncPlay {
         return requested.place
     }
     /// Something was picked for the group, and the group hasn't been given it yet.
-    @ObservationIgnored private(set) var awaitsQueue = false
+    @ObservationIgnored private var pendingQueue: UUID?
+    var awaitsQueue: Bool { pendingQueue != nil }
     /// How long that may take.
     @ObservationIgnored var queuePatience = 10.0
     @ObservationIgnored private var clock = GroupClock()
@@ -214,7 +215,7 @@ final class SyncPlay {
         groupName = nil
         participants = []
         groupID = nil
-        awaitsQueue = false
+        pendingQueue = nil
         clearSeek()
         cancelReconnect()
         awaitingSnapshot = false
@@ -261,7 +262,12 @@ final class SyncPlay {
             // Whoever starts a group brings along what they're already watching.
             if !isAway, let manager, manager.isVideo, lastQueue == nil, participants.count <= 1 {
                 let ids = manager.queue.map(\.item.id), index = manager.index, position = manager.reachedPlace
-                Task { try? await setQueue(ids, at: index, position: position) }
+                Task {
+                    guard groupID == id, !isAway, lastQueue == nil, !awaitsQueue else { return }
+                    let request = UUID()
+                    try await setQueue(ids, at: index, position: position, request: request)
+                    _ = try await waitForQueue(request)
+                }
             }
         case "UserJoined":
             // Everyone else is paused until the newcomer has opened the film as well, and that isn't called a wait either.
@@ -291,9 +297,9 @@ final class SyncPlay {
 
     private func apply(_ info: QueueInfo) {
         guard let manager, isActive else { return }
-        // A group may send its first playlist only after someone tries again.
-        // Closing the player cancels the pick, even if its request is still in flight.
-        let snapshot = awaitingSnapshot && !(awaitsQueue && manager.pickedForGroup)
+        // The first playlist can arrive after the selection timed out.
+        // Closing the player cancels the pick, even if the request is still in flight.
+        let snapshot = awaitingSnapshot && !manager.pickedForGroup
         awaitingSnapshot = false
         if let stamp = info.lastUpdate.flatMap(parseDate) {
             guard stamp >= lastQueueUpdate else { return }
@@ -311,7 +317,7 @@ final class SyncPlay {
         lastQueue = info
         manager.groupOrder(repeatMode: info.repeatMode, shuffle: info.shuffleMode)
         let fresh = (info.reason ?? "NewPlaylist") == "NewPlaylist"
-        if fresh { awaitsQueue = false }
+        if fresh { pendingQueue = nil }
         let changesItem = fresh || previous != info.playlist[info.playingItemIndex] || ["SetCurrentItem", "NextItem", "PreviousItem"].contains(info.reason ?? "")
         if changesItem {
             lastCommand = nil
@@ -455,14 +461,31 @@ final class SyncPlay {
 
     // MARK: Requests
 
-    func setQueue(_ ids: [String], at index: Int, position: Double) async throws {
+    func setQueue(_ ids: [String], at index: Int, position: Double, request: UUID = UUID()) async throws {
         struct Body: Encodable { let playingQueue: [String]; let playingItemPosition: Int; let startPositionTicks: Int64 }
         guard isActive, ids.indices.contains(index) else { return }
         // Jellyfin checks every title for every member, so keep the selected title and its neighbors.
         let start = max(0, index - 50)
         let list = Array(ids[start ..< min(index + 251, ids.count)])
-        awaitsQueue = true
-        try await client?.syncPlay("SetNewQueue", Body(playingQueue: list, playingItemPosition: index - start, startPositionTicks: Int64(position * ticksPerSecond)))
+        pendingQueue = request
+        do {
+            try await client?.syncPlay("SetNewQueue", Body(playingQueue: list, playingItemPosition: index - start, startPositionTicks: Int64(position * ticksPerSecond)))
+        } catch {
+            endQueueRequest(request)
+            throw error
+        }
+    }
+
+    /// Jellyfin can accept the request without sending a playlist if a member can't play it.
+    func waitForQueue(_ request: UUID) async throws -> Bool {
+        defer { endQueueRequest(request) }
+        let end = Date() + queuePatience
+        while pendingQueue == request, Date() < end { try await Task.sleep(for: .milliseconds(100)) }
+        return pendingQueue != request
+    }
+
+    func endQueueRequest(_ request: UUID) {
+        if pendingQueue == request { pendingQueue = nil }
     }
 
     private func send(_ action: String, _ body: (any Encodable & Sendable)? = nil) {

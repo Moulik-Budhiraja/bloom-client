@@ -514,6 +514,57 @@ final class MovingTests: XCTestCase {
         XCTAssertFalse(asked(away, "/movie-2/PlaybackInfo").isEmpty)
     }
 
+    func testTheGroupFollowsAnAddressChangeAfterARejectedSong() async throws {
+        for fails in [true, false] {
+            let home = try address("home", instead: fails ? ["/SetNewQueue": .status(502)] : [:])
+            let away = try address("away")
+            await playFilmWithGroup(at: home)
+            manager.sync.queuePatience = 0.3
+            manager.message = nil
+            manager.play([item("song-2", "Audio")])
+            let refused = await eventually { self.manager.message != nil && !self.manager.isLookingUp }
+            XCTAssertTrue(refused)
+            if !fails { XCTAssertEqual(manager.message, "The group can't play this.") }
+            XCTAssertEqual(asked(home, "/SetNewQueue").count, 1)
+            XCTAssertFalse(manager.sync.awaitsQueue)
+            manager.use(client(away))
+            guard manager.sync.isShared else { return XCTFail("A rejected song disconnected the group") }
+            let steady = await eventually { !self.manager.isBuffering && !self.manager.isPaused }
+            XCTAssertTrue(steady)
+            manager.sync.reconnect()
+            await wait(for: away, "/SyncPlay/Ready")
+            await plays("movie-1", from: manager.position)
+            XCTAssertTrue(asked(away, "/SetNewQueue").isEmpty)
+            XCTAssertTrue(asked(away, "/song-2/PlaybackInfo").isEmpty)
+            manager.stop()
+        }
+    }
+
+    func testAnEarlierFailureDoesNotClearTheNextGroupSelection() async throws {
+        let reply = FakeServer.Hold(), seen = Flag()
+        defer { reply.release() }
+        let home = try FakeServer { request in
+            if request.path.hasSuffix("/SetNewQueue"), !seen.isSet {
+                seen.isSet = true
+                return .held(.status(502), by: reply)
+            }
+            return Self.answer(request, "home")
+        }
+        start(at: home)
+        join()
+        let sync = manager.sync
+        let first = Task { try await sync.setQueue(["song-1"], at: 0, position: 0) }
+        await wait(for: home, "/SetNewQueue")
+        try await sync.setQueue(["song-2"], at: 0, position: 0)
+        XCTAssertEqual(asked(home, "/SetNewQueue").count, 2)
+        XCTAssertTrue(sync.awaitsQueue)
+        reply.release()
+        if case .success = await first.result { XCTFail("The first request should have failed") }
+        XCTAssertTrue(sync.awaitsQueue)
+        groupPicks("song-2")
+        XCTAssertFalse(sync.awaitsQueue)
+    }
+
     func testTheGroupFollowsTheAccountToAnotherAddress() async throws {
         let failure = FakeServer.Hold()
         defer { failure.release() }
@@ -1719,6 +1770,7 @@ final class MovingTests: XCTestCase {
             manager.sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
             manager.play(item("show", "Series"))
             await fails()
+            XCTAssertFalse(manager.sync.awaitsQueue)
             XCTAssertEqual(manager.error == "The group can't play this.", isIgnored)
             XCTAssertFalse(manager.isPreparing)
             await wait(for: home, "/SyncPlay/SetIgnoreWait")
