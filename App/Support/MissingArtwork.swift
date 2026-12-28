@@ -13,7 +13,7 @@ actor MissingArtwork {
     private var client: JellyfinClient?
     /// What each item turned out to have, as kinds of picture and their addresses.
     private var found: [String: [String: URL]] = [:]
-    private var running: [String: Task<[String: URL]?, Never>] = [:]
+    private var running: [String: Task<[String: URL]?, any Error>] = [:]
 
     nonisolated static func use(_ client: JellyfinClient?) { current.withLock { $0 = client } }
 
@@ -34,11 +34,12 @@ actor MissingArtwork {
 
     nonisolated static func isMissing(_ url: URL) -> Bool { url.query()?.contains("missing=") == true }
 
-    func url(_ wanted: Wanted, width: Int?) async -> URL? {
-        await pictures(wanted.id)[wanted.kind].map { Self.sized($0, width: width) }
+    /// Throws when the server couldn't be asked.
+    func url(_ wanted: Wanted, width: Int?) async throws -> URL? {
+        try await pictures(wanted.id)[wanted.kind].map { Self.sized($0, width: width) }
     }
 
-    private func pictures(_ id: String) async -> [String: URL] {
+    private func pictures(_ id: String) async throws -> [String: URL] {
         let current = Self.current.withLock { $0 }
         if current !== client {
             client = current
@@ -46,24 +47,30 @@ actor MissingArtwork {
             running = [:]
         }
         if let known = found[id] { return known }
-        if let task = running[id] { return await task.value ?? [:] }
+        if let task = running[id] { return try await task.value ?? [:] }
         guard let client else { return [:] }
-        let task = Task { () -> [String: URL]? in
+        let task = Task { () throws -> [String: URL]? in
             let key = "missing artwork/\(client.base.absoluteString)/\(id)"
             if let saved = await DiskCache.shared.read(key, as: [String: URL].self) { return saved }
-            guard let list = try? await client.remoteImages(id) else { return nil }
-            let best = Self.best(list)
+            let best: [String: URL]
+            do { best = Self.best(try await client.remoteImages(id)) } catch let error as JellyfinError {
+                switch error {
+                case .unreachable, .blocked: throw error
+                case let .server(status, _) where ImageLoader.isUnreached(status): throw error
+                default: return nil
+                }
+            }
             if !best.isEmpty { await DiskCache.shared.write(best, key) }
             return best
         }
         running[id] = task
-        let result = await task.value
+        let result = await task.result
         // The account may have changed while waiting.
         if client === self.client {
             running[id] = nil
-            if let result { found[id] = result }
+            if case let .success(best?) = result { found[id] = best }
         }
-        return result ?? [:]
+        return try result.get() ?? [:]
     }
 
     /// Posters and logos with the title on them, and backdrops without. The server lists the best rated first.

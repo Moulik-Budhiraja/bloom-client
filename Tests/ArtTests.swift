@@ -174,6 +174,31 @@ import XCTest
         XCTAssertEqual(failed, [])
     }
 
+    /// The connection may be back for the film that plays over it by then.
+    func testTheWholePictureIsNotWaitedForUnderAnotherPage() async throws { try await expectNoWaitingUnderAnotherPage(failsBefore: true) }
+    func testTheWholePictureIsNotWaitedForWhenItFailsUnderAnotherPage() async throws { try await expectNoWaitingUnderAnotherPage(failsBefore: false) }
+
+    private func expectNoWaitingUnderAnotherPage(failsBefore: Bool) async throws {
+        let isUp = OSAllocatedUnfairLock(initialState: false), small = Self.picture(96, 0.5), whole = Self.picture(960, 0.5)
+        let server = try FakeServer { request in request.path.hasSuffix("small") ? .data(small) : isUp.withLock { $0 } ? .data(whole) : .after(0.3, .cut(whole, after: 10)) }
+        func tries() -> Int { asked(server).filter { $0 == "whole" }.count }
+        show(server, isSettled: true)
+        let isAsked = await eventually(within: 5) { tries() >= 1 }
+        XCTAssertTrue(isAsked)
+        if failsBefore { try await Task.sleep(for: .milliseconds(700)) }
+        show(server, isSettled: false)
+        isUp.withLock { $0 = true }
+        let before = await settled(tries)
+        // The next try would be a second after the first failed.
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(tries(), before)
+        XCTAssertEqual(model.art?.width, self.small)
+        show(server, isSettled: true)
+        let isSharp = await isShown(self.whole)
+        XCTAssertTrue(isSharp)
+        XCTAssertEqual(failed, [])
+    }
+
     /// The blurred preview alone isn't worth keeping a page lit for.
     func testAPageWithOnlyAPreviewSaysSoOnce() async throws {
         let server = try server { _ in true }
@@ -223,11 +248,13 @@ import XCTest
     }
 
     /// Shows the art of a film in a window, as its page does, for as long as the test runs.
-    private func open(_ place: Place, holds: Bool = false, failsSmall: Bool = false) throws -> (server: FakeServer, app: AppModel, window: UIWindow) {
+    private func open(_ place: Place, holds: Bool = false, failsSmall: Bool = false, _ art: (@Sendable (_ isSmall: Bool, FakeServer.Reply) -> FakeServer.Reply)? = nil) throws -> (server: FakeServer, app: AppModel, window: UIWindow) {
         let small = Self.picture(960, 1), whole = Self.picture(1920, 1), gate = gate
         let server = try FakeServer { request in
             guard request.path.contains("/Images/") else { return .json("{}") }
-            guard request.query["maxWidth"] == "960" else { return .data(whole) }
+            let isSmall = request.query["maxWidth"] == "960"
+            if let art { return art(isSmall, .data(isSmall ? small : whole)) }
+            guard isSmall else { return .data(whole) }
             if holds { gate.wait() }
             return failsSmall ? .status(500) : .data(small)
         }
@@ -290,6 +317,50 @@ import XCTest
         let isShaded = await eventually { page.app.hasBrightArt }
         XCTAssertTrue(isShaded)
         XCTAssertTrue(isLit(page.window))
+    }
+
+    /// The server may only have been busy, so the small one is still waited for.
+    func testThePageStaysLitWhileOnlyTheSmallPictureIsTurnedDown() async throws {
+        let page = try open(Place()) { isSmall, picture in isSmall ? .status(503) : .after(0.5, picture) }
+        let isOpen = await eventually { self.isLit(page.window) }
+        XCTAssertTrue(isOpen)
+        var wasDark = false
+        let isShaded = await eventually(within: 5) { wasDark = wasDark || !self.isLit(page.window); return page.app.hasBrightArt }
+        XCTAssertTrue(isShaded)
+        let isSharp = await eventually(within: 5) { wasDark = wasDark || !self.isLit(page.window); return (self.model.art?.height ?? 0) > 540 }
+        XCTAssertTrue(isSharp)
+        XCTAssertFalse(wasDark)
+    }
+
+    /// Without either picture the page is dark. The small one is enough to light it up again.
+    func testADarkPageShowsTheSmallPictureFirstOnceTheConnectionIsBack() async throws {
+        let isUp = OSAllocatedUnfairLock(initialState: false)
+        let page = try open(Place()) { isSmall, picture in !isUp.withLock { $0 } ? .status(503) : isSmall ? picture : .after(3, picture) }
+        let isDark = await eventually { self.widths(page.server).contains("3840") && !self.isLit(page.window) }
+        XCTAssertTrue(isDark)
+        isUp.withLock { $0 = true }
+        let isThere = await eventually { self.isLit(page.window) && self.model.art?.width == 960 }
+        XCTAssertTrue(isThere)
+        let isSharp = await eventually { (self.model.art?.height ?? 0) > 540 }
+        XCTAssertTrue(isSharp)
+    }
+
+    func testADarkPageUnderAnotherAsksForNothingBig() async throws {
+        let place = Place(), isUp = OSAllocatedUnfairLock(initialState: false)
+        let page = try open(place) { _, picture in isUp.withLock { $0 } ? picture : .status(503) }
+        func big() -> Int { widths(page.server).filter { $0 == "3840" }.count }
+        let isDark = await eventually { big() > 0 && !self.isLit(page.window) }
+        XCTAssertTrue(isDark)
+        place.isActive = false
+        let before = await settled(big)
+        isUp.withLock { $0 = true }
+        let isLight = await eventually { self.isLit(page.window) }
+        XCTAssertTrue(isLight)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(big(), before)
+        place.isActive = true
+        let isSharp = await eventually(within: 5) { (self.model.art?.height ?? 0) > 540 }
+        XCTAssertTrue(isSharp)
     }
 }
 #endif

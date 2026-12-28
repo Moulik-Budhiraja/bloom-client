@@ -1,4 +1,5 @@
 #if os(iOS)
+import os
 import SwiftUI
 import XCTest
 @testable import Bloom
@@ -8,15 +9,22 @@ import XCTest
     private var window: UIWindow!
     private var model: AppModel!
     private var pages: UIView!
+    /// How often art was asked for.
+    private let asked = OSAllocatedUnfairLock(initialState: 0)
 
     /// Someone who's signed in, with nothing on the screen yet.
-    private func signIn() throws -> AppModel {
-        let server = try FakeServer { request in
-            request.path.hasSuffix("/alien") ? .json(#"{"Id":"alien","Name":"Alien","Type":"Movie"}"#) : request.path.hasSuffix("/ripley") ? .json(#"{"Id":"ripley","Name":"Ripley","Type":"Person"}"#) : .json(#"{"Items":[]}"#)
+    /// - Parameter film: One with art, which the server answers with `art`.
+    private func signIn(_ film: Item? = nil, art: @escaping @Sendable () -> FakeServer.Reply = { .status(404) }) throws -> AppModel {
+        let server = try FakeServer { [asked] request in
+            if let film, request.path.contains(film.id + "/Images/") { asked.withLock { $0 += 1 }; return art() }
+            if let film, request.path.hasSuffix(film.id) { return .json(#"{"Id":"\#(film.id)","Name":"Film","Type":"Movie","BackdropImageTags":["b"]}"#) }
+            return request.path.hasSuffix("/alien") ? .json(#"{"Id":"alien","Name":"Alien","Type":"Movie"}"#) : request.path.hasSuffix("/ripley") ? .json(#"{"Id":"ripley","Name":"Ripley","Type":"Person"}"#) : .json(#"{"Items":[]}"#)
         }
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "tests.pages"))
         defaults.removePersistentDomain(forName: "tests.pages")
         let model = AppModel(defaults: defaults)
+        // So that it doesn't find a real Seerr on this computer.
+        model.requests.port = 9
         let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"\#(UUID().uuidString)","Name":"Test"}}"#.utf8))
         model.accounts.add(result, info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"pages","Version":"12.4.0"}"#.utf8)), url: server.url, others: [])
         addTeardownBlock { @MainActor in
@@ -39,8 +47,8 @@ import XCTest
         }
     }
 
-    private func open() async throws {
-        model = try signIn()
+    private func open(_ film: Item? = nil, art: @escaping @Sendable () -> FakeServer.Reply = { .status(404) }) async throws {
+        model = try signIn(film, art: art)
         try show(UIHostingController(rootView: RootView().environment(model)))
         let isThere = await eventually(within: 10) { self.find(PagesController.self, in: self.window.rootViewController) != nil }
         XCTAssertTrue(isThere)
@@ -95,6 +103,41 @@ import XCTest
                 try await settle()
             }
         }
+    }
+
+    private let film = {
+        var film = Item(id: UUID().uuidString, name: "Film", type: "Movie")
+        film.backdropImageTags = ["b"]
+        return film
+    }()
+    private let art = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 36)).pngData { UIColor.gray.setFill(); $0.fill(CGRect(x: 0, y: 0, width: 64, height: 36)) }
+
+    /// The page has come to rest long before the small picture is there.
+    func testTheWholeArtComesAfterAnOutageToo() async throws {
+        let isUp = OSAllocatedUnfairLock(initialState: false)
+        try await open(film) { [art] in isUp.withLock { $0 } ? .data(art) : .cut(art, after: 10) }
+        model.open(film)
+        try await settle()
+        let isAsked = await eventually { asked.withLock { $0 } > 0 }
+        XCTAssertTrue(isAsked)
+        isUp.withLock { $0 = true }
+        let whole = try XCTUnwrap(model.client.flatMap { Artwork.behind(film, client: $0) })
+        let came = await eventually { ImageLoader.cached(whole) != nil }
+        XCTAssertTrue(came)
+    }
+
+    func testTheArtOfAClosedPageIsNotWaitedFor() async throws {
+        try await open(film) { [art] in .cut(art, after: 10) }
+        model.open(film)
+        try await settle()
+        let isAsked = await eventually { asked.withLock { $0 } > 0 }
+        XCTAssertTrue(isAsked)
+        model.back()
+        try await settle()
+        let before = await settled { asked.withLock { $0 } }
+        // The next tries would be 3 and 7 seconds after the first.
+        try await Task.sleep(for: .seconds(5))
+        XCTAssertEqual(asked.withLock { $0 }, before)
     }
 
     func testAPageShowsWithoutSwiftUISayingSo() async throws {

@@ -312,7 +312,14 @@ private struct PageFetching: ViewModifier {
     func body(content: Content) -> some View {
         Group {
             // The rows of a page are all made at once, and most are further down. A grid only makes what can be seen.
-            if isRow { content.onScrollVisibilityChange(threshold: 0.05) { isInView = $0 } } else { content.onAppear { isInView = true } }
+            if isRow {
+                content
+                    #if os(iOS)
+                    // A strip still displays its cells when the outer page scrolls it away.
+                    .environment(\.isActivePage, isActive && isInView)
+                    #endif
+                    .onScrollVisibilityChange(threshold: 0.05) { isInView = $0 }
+            } else { content.onAppear { isInView = true } }
         }
         .onChange(of: isActive && isInView) { _, isSeen in titles.seen(by: isSeen ? model.prefetcher : nil) }
         .onDisappear { isInView = false; titles.seen(by: nil) }

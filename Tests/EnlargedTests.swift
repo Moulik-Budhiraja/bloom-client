@@ -103,4 +103,28 @@ final class EnlargedTests: XCTestCase {
         // People and titles that aren't in the library have theirs from TMDB.
         XCTAssertEqual(Artwork.best(URL(string: "https://image.tmdb.org/t/p/w780/face.jpg")!).absoluteString, "https://image.tmdb.org/t/p/original/face.jpg")
     }
+
+    #if os(macOS)
+    private func picture(_ width: Int) throws -> (image: CGImage, data: Data) {
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: width, bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let image = try XCTUnwrap(context.makeImage()), data = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+        return (image, data)
+    }
+
+    /// The covers of a page and the one that's open large wait for the connection for as long as they're on the screen.
+    @MainActor func testPicturesOnTheScreenComeOnceTheConnectionIsBack() async throws {
+        let small = try picture(40).image, large = try picture(400).data, start = Date()
+        let server = try FakeServer { _ in start.timeIntervalSinceNow > -1.5 ? .cut(large, after: 10) : .data(large) }
+        let cover = server.url.appending(path: UUID().uuidString), best = server.url.appending(path: UUID().uuidString), model = AppModel(defaults: try XCTUnwrap(UserDefaults(suiteName: "tests.enlarged")))
+        let enlarged = Enlarged(title: "Cover", image: small, best: best, radius: 7, isFromTop: false, spot: model) { CGRect(x: 10, y: 10, width: 40, height: 40) }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 400), styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = NSHostingController(rootView: ZStack { Picture(url: cover); EnlargedView(enlarged) }.environment(model))
+        for url in [cover, best] {
+            let came = await eventually { window.contentView?.layoutSubtreeIfNeeded(); return ImageLoader.cached(url)?.width == 400 }
+            XCTAssertTrue(came, "asked \(server.requests.count) times")
+        }
+        window.contentViewController = nil
+    }
+    #endif
 }

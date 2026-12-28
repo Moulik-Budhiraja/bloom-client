@@ -6,7 +6,7 @@ struct BloomApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel(defaults: Self.isTesting ? UserDefaults(suiteName: "tests.app")! : .standard)
     /// Unit tests run inside the app, which should leave the signed-in accounts alone meanwhile.
-    private static let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    fileprivate static let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
     var body: some Scene {
         Window("Bloom", id: "main") {
@@ -25,6 +25,12 @@ struct BloomApp: App {
     let updates = Updates()
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { true }
+
+    /// Hidden, minimized, behind other windows or with the screen off.
+    func applicationDidChangeOcclusionState(_: Notification) {
+        // The tests go on behind other windows.
+        if !BloomApp.isTesting { ImageLoader.shared.away(!NSApp.occlusionState.contains(.visible)) }
+    }
 
     /// Gives the server the last position before quitting, and puts away what's still being downloaded.
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {

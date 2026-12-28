@@ -297,7 +297,7 @@ final class Prefetcher {
     func away(_ on: Bool) {
         guard isAway != on else { return }
         isAway = on
-        if on { keepTask?.cancel(); model?.playback.dropReadiness() } else { again() }
+        if on { ImageLoader.shared.away(true); keepTask?.cancel(); model?.playback.dropReadiness() } else { again() }
     }
 
     /// A film that's open but not playing takes memory, so it's let go once it's no longer likely to be played.
