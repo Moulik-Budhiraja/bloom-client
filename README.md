@@ -10,7 +10,8 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Audio and subtitle tracks, a second subtitle track, timing for both, subtitle search and subtitle files
 - Chapters, pictures along the timeline for every file, skip intro and credits, the next episode, a sleep timer and speeds from 0.25x to 4x
 - Faster skips and scrubbing. Bloom keeps video on both sides of the playhead and uses your recent skips or the motion of your finger or pointer to fetch likely destinations. It keeps less when space or memory runs low and fetches less on mobile data. To show a picture sooner, a skip can land on a nearby key frame, up to a fifth of the step or four seconds away, whichever is less.
-- Picture in picture, AirPlay, SyncPlay, and remote control in both directions
+- Picture in picture, AirPlay and SyncPlay
+- What your other devices are playing, in a bar at the bottom of every page. Open it to pause, skip, seek, change the volume, subtitles or sound, or choose "Play here" to continue on this device from the same place. "Play on" sends what you choose to another device. Both only show devices signed in to the same Jellyfin account, and Bloom ignores playback commands from other accounts.
 - Downloads that play without a connection, show their speed, and carry on while the iPhone app is closed. The Lock Screen and the Dynamic Island show how far they are. When the system or a lost connection stops one, it goes on by itself. A film that's playing from the server gets the connection first.
 - Smaller downloads from 480p to 4K, with an estimate of the space each one takes. The device makes them itself with its video hardware while the original comes in, so the server needs no transcoding. HDR stays HDR at 4K and 1440p, and smaller sizes are SDR.
 - Search in your library, or in every film and show there is when you have [Seerr](https://github.com/seerr-team/seerr) beside Jellyfin. Titles you don't have can be requested in the app, by season for shows, and it shows how far along each request is. The app finds Seerr by itself and signs in through Quick Connect.
@@ -24,7 +25,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 
 The web version has everything here except requests, several servers, more than one address, and downloads that play without a connection. Download saves the original file there. It reads MKV and MP4 films by itself and decodes the Dolby and DTS sound that browsers don't know, so most films play from the original file. The server repackages or converts the rest, such as a film whose picture the browser can't decode.
 
-The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. It doesn't offer downloads or a choice of playback speed.
+The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. It doesn't offer downloads or a choice of playback speed. You can choose the TV in "Play on" in the other apps and control it from them. When another device is playing, the TV shows its name beside Search. Select it to continue on the TV, or to pause or stop that device.
 
 The web version and the TV app don't use Seerr, so they search only your library, and their suggestions are the server's own.
 
@@ -82,7 +83,7 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 ## Code
 
 - `App/API` talks to Jellyfin and Seerr.
-- `App/Playback` has the queue, the player and what the server is told about them. `Reserve` keeps the parts of a film that are needed soon, and `Foresight` decides which those are.
+- `App/Playback` has the queue, the player, what the server is told about them, and what other devices are playing. `Reserve` keeps the parts of a film that are needed soon, and `Foresight` decides which those are.
 - `App/UI` has the pages, which the Mac, iPhone and iPad share.
 - `App/Mac` and `App/Mobile` have what only one of them needs: windows, menus and updates on the Mac, and the tab bar and touch controls on iOS.
 - `Activity` draws the downloads on the Lock Screen and in the Dynamic Island.

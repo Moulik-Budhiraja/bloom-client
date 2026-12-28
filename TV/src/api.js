@@ -114,14 +114,28 @@ export class Client {
     const user = await this.get('/Users/Me')
     return (user && user.Policy && user.Policy.SyncPlayAccess) || 'None'
   }
-  announce() {
+  announce(commands = []) {
     return this.post('/Sessions/Capabilities/Full', {
-      PlayableMediaTypes: ['Video'], SupportsPersistentIdentifier: true, SupportsMediaControl: false, SupportedCommands: [],
+      PlayableMediaTypes: ['Video'], SupportsPersistentIdentifier: true, SupportsMediaControl: true, SupportedCommands: commands,
     })
   }
   syncGroups() { return this.get('/SyncPlay/List') }
   syncPlay(action, body) { return this.post(`/SyncPlay/${action}`, body) }
   serverTime() { return this.get('/GetUtcTime', null, 3000) }
+
+  // This account's other devices
+
+  /** Administrators are given everybody's. */
+  async sessions() {
+    const plain = (id) => (id || '').replace(/-/g, '').toLowerCase()
+    return ((await this.get('/Sessions')) || []).filter((x) => plain(x.UserId) === plain(this.user) && x.DeviceId !== this.deviceId)
+  }
+  steer(id, command) { return this.send('POST', `/Sessions/${id}/Playing/${command}`) }
+  /** Whole, and in the order they were asked for. */
+  async byId(ids) {
+    const { Items } = await this.get('/Items', { userId: this.user, ids: ids.join(','), enableImageTypes: IMAGES, fields: ROW }), plain = (id) => id.replace(/-/g, ''), known = new Map(Items.map((x) => [plain(x.Id), x]))
+    return ids.map((id) => known.get(plain(id))).filter(Boolean)
+  }
 
   // Browsing
 

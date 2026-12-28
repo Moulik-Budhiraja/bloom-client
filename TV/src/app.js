@@ -2,6 +2,10 @@
 import { Client } from './api.js'
 import { SyncPlay } from './syncplay.js'
 import { play } from './player.js'
+import { Socket } from './socket.js'
+import { commands, hear } from './remote.js'
+import { Devices } from './devices.js'
+import * as volume from './volume.js'
 import * as art from './art.js'
 import { arrive, depart, quiet } from './motion.js'
 import { button, h, Message } from './ui.js'
@@ -9,7 +13,7 @@ import { refresh } from './remembered.js'
 import { prefs, usePreferences } from './preferences.js'
 import { forgetPages, read, remove, write } from './store.js'
 
-export const app = { sync: null, client: null, account: null, libraries: [], pages: [], player: null, home: null, pressedAt: 0 }
+export const app = { sync: null, socket: null, devices: null, client: null, account: null, libraries: [], pages: [], player: null, home: null, pressedAt: 0 }
 
 const root = document.getElementById('pages')
 
@@ -75,9 +79,13 @@ export function swap(page) {
 export function useAccount(account) {
   if (app.player) app.player.leave()
   if (app.sync) app.sync.destroy()
+  disconnect()
   app.account = account
   app.client = account ? new Client(account) : null
-  app.sync = account ? new SyncPlay(app.client, app, play, (text) => open(trouble(text, [button('Back', close)]))) : null
+  app.socket = account ? new Socket(app.client, commands) : null
+  app.sync = account ? new SyncPlay(app.client, app, play, (text) => open(trouble(text, [button('Back', close)])), app.socket) : null
+  app.devices = account ? new Devices(app.client) : null
+  if (account) { app.socket.onMessage = (message) => (/^SyncPlay/.test(message.type) ? app.sync.handle(message) : hear(message)); connect(1500) }
   app.libraries = account ? read(`page views ${account.user}`) || [] : []
   art.useClient(app.client)
   usePreferences(account, app.client, (keys) => {
@@ -88,6 +96,26 @@ export function useAccount(account) {
     if (app.player && keys.includes('subtitleSize')) app.player.resizeSubtitles()
   })
   if (account) refresh()
+}
+
+let connecting = 0
+/** From here on the account's other devices can play things on this TV, and the TV knows what's on elsewhere. What's on the screen goes first. */
+export function connect(wait = 0) {
+  clearTimeout(connecting)
+  const { client, socket, devices } = app
+  if (!client) return
+  connecting = setTimeout(() => {
+    if (app.client !== client || document.hidden) return
+    if (socket.active) socket.check(); else socket.start()
+    devices.follow()
+    volume.watch(() => { if (app.player) app.player.tellSoon() })
+  }, wait)
+}
+/** Behind another app Bloom can't play anything, so nobody is told that it can. A group keeps its line. */
+export function disconnect() {
+  clearTimeout(connecting)
+  if (app.devices) app.devices.rest()
+  if (app.socket && !(app.sync && app.sync.isActive)) app.socket.stop()
 }
 
 export function saveAccount(account) {

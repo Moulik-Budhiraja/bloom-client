@@ -1,5 +1,5 @@
 // Starts Bloom, and turns the remote's buttons into what pages understand.
-import { app, close, start, top, useAccount } from './app.js'
+import { app, close, connect, disconnect, start, top, useAccount } from './app.js'
 import { pause, waitWhile } from './art.js'
 import { hold } from './motion.js'
 import { read } from './store.js'
@@ -60,7 +60,7 @@ window.addEventListener('online', refreshPreferences)
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refreshPreferences()
   if (document.hidden) { if (app.player) app.player.sleep(); else drop(true) } else if (app.player) app.player.wake(); else if (top() && top().shown) top().shown(false)
-  if (!document.hidden && app.sync) app.sync.wake()
+  if (document.hidden) disconnect(); else { connect(); if (app.sync) app.sync.wake() }
 })
 
 if (window.tizen) document.documentElement.classList.add('tizen')

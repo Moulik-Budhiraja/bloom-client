@@ -35,6 +35,7 @@ h2{font-size:34px;line-height:42px;font-weight:600;letter-spacing:-.012em}
 .bar{height:152px;padding-top:44px;-webkit-align-items:flex-start;align-items:flex-start}
 .bar .strip{width:1766px}
 .bar .find{margin-left:auto;padding:0;width:60px}.bar .find .icon{margin:13px;color:var(--ink)}.bar .find.f .icon{color:var(--dark)}
+.bar .elsewhere{color:var(--ink)}.bar .elsewhere span{max-width:560px;overflow:hidden;text-overflow:ellipsis}.bar .elsewhere.f{color:var(--dark)}
 .bar .me{padding:0;margin:0 0 0 8px;width:52px;height:52px;background:#b5654a;color:#fff;font-size:24px;-webkit-justify-content:center;justify-content:center;border-radius:26px}
 .bar .me.f{box-shadow:0 0 0 5px var(--ground),0 0 0 9px var(--ink)}
 
@@ -87,6 +88,9 @@ h2{font-size:34px;line-height:42px;font-weight:600;letter-spacing:-.012em}
 .menu p{font-size:30px;line-height:42px;margin:10px 0 42px}
 .menu .buttons .clip{height:80px}.menu .buttons{margin-bottom:6px}
 .menu .button{height:80px;border-radius:40px;font-size:34px;line-height:42px;color:var(--ink)}.menu .button.f{color:var(--dark)}
+.menu.elsewhere{background:var(--ground)}
+.menu.elsewhere .art:after{content:'';position:absolute;left:0;top:0;width:1920px;height:1080px;background:-webkit-linear-gradient(left,rgba(13,14,15,.94) 34%,rgba(13,14,15,.5));background:linear-gradient(90deg,rgba(13,14,15,.94) 34%,rgba(13,14,15,.5))}
+.menu.elsewhere h1,.menu.elsewhere p{max-width:1400px;overflow:hidden;text-overflow:ellipsis}
 .menu.groups .scroll{height:auto;min-height:1080px;overflow-wrap:break-word}
 .menu.groups .button span{max-width:1630px;overflow:hidden;text-overflow:ellipsis}
 

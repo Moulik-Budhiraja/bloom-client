@@ -32,13 +32,12 @@ const matches = (id, entry) => id && entry && id.replace(/-/g, '') === entry.Ite
 const message = (error) => error && error.message || 'The server didn’t answer.'
 
 export class SyncPlay {
-  constructor(client, app, open, warn) {
+  constructor(client, app, open, warn, socket = new Socket(client)) {
     this.client = client
     this.app = app
     this.open = open
     this.warn = warn
-    this.socket = new Socket(client)
-    this.socket.onMessage = (data) => this.handle(data)
+    this.socket = socket
     this.socket.onConnect = (first) => { if (!first && this.isActive) this.reconnect() }
     this.listeners = new Set()
     this.access = null
@@ -77,7 +76,6 @@ export class SyncPlay {
     if (this.isActive) this.send('Leave')
     this.listeners.clear()
     this.reset()
-    this.socket.stop()
   }
 
   async lookUp() {
@@ -110,7 +108,6 @@ export class SyncPlay {
   leave() {
     if (this.isActive) this.send('Leave')
     this.reset()
-    this.socket.stop()
   }
   send(action, body) {
     return this.client.syncPlay(action, body).catch((error) => {

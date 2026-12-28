@@ -219,7 +219,10 @@ export class Player {
     this.subtitles.stop()
     if (!this.isReported) return Promise.resolve()
     this.isReported = false
-    return report(this.session, 'stop', { time: this.time, isPaused: false })
+    const told = report(this.session, 'stop', { time: this.time, isPaused: false })
+    // The server takes a while over this, and forgets what has begun since.
+    told.then(() => { if (app.player) app.player.tell() }, () => {})
+    return told
   }
 
   began() {
@@ -309,9 +312,10 @@ export class Player {
     this.engine.seek(to)
     this.passed = this.passed.filter((x) => x.end > to)
     this.drawTime()
-    clearTimeout(this.tellTimer)
-    this.tellTimer = setTimeout(() => this.tell(), 1500)
+    this.tellSoon(1500)
   }
+  /** Several changes in a row are told once. */
+  tellSoon(wait = 300) { clearTimeout(this.tellTimer); this.tellTimer = setTimeout(() => this.tell(), wait) }
   /** Left and right move a mark first. The video follows once the presses stop, and faster steps come with holding. */
   scrub(way, times) {
     if (this.isLive || !this.length) return
@@ -388,6 +392,13 @@ export class Player {
     if (!this.isShown) this.setFocus('prompt')
   }
 
+  /** Another device adds to what comes after this. */
+  enqueue(items, isNext) {
+    this.queue = isNext ? items.concat(this.queue) : this.queue.concat(items)
+    this.after = this.queue[0]
+    if (this.asked === 'next') this.showPrompt(null)
+    this.drawOptions()
+  }
   next() { if (this.group) return this.group.move(true); const { after, queue } = this; if (after) play(after, { queue: queue.slice(1), from: queue.length ? 0 : undefined }); else this.leave() }
   previous() { if (this.group) return this.group.move(false); if (this.now > 8 && !this.isLive) this.seek(0); else if (this.before) play(this.before) }
   ended() {
@@ -397,7 +408,7 @@ export class Player {
       if (!this.group.loading && this.group.player === this) this.next()
       return
     }
-    if (this.after && (prefs.next || this.queue.length) && !this.isLive) this.next(); else this.leave()
+    if (this.after && (prefs.next || (this.queue.length && this.after.Type !== 'Episode')) && !this.isLive) this.next(); else this.leave()
   }
 
   // What the remote does
@@ -493,8 +504,13 @@ export class Player {
     told.then(refresh, refresh)
   }
   /** Another app comes up, or Bloom does again. */
-  sleep() { if (this.engine) { this.tell(); this.engine.sleep() } }
-  wake() { if (this.engine) this.engine.wake() }
+  sleep() {
+    if (!this.engine) return
+    // It stands still until it's back, or for good when the TV is switched off.
+    if (this.isReported) report(this.session, 'progress', { time: this.now, isPaused: true })
+    this.engine.sleep()
+  }
+  wake() { if (this.engine) { this.engine.wake(); this.tellSoon() } }
 
   // Tracks and the rest of the options
 

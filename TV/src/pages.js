@@ -10,6 +10,7 @@ import { Buttons, button, Grid, h, icon, Menu, Page, Row } from './ui.js'
 import * as remembered from './remembered.js'
 import { SignInPage } from './signin.js'
 import { Groups, watchGroup } from './groups.js'
+import { openElsewhere, watchDevices } from './devices.js'
 import { credits, getReady, titleData, TitlePage } from './title.js'
 import { drop, play, ready, still } from './player.js'
 
@@ -100,6 +101,13 @@ function pointedAtPlayable(item, next) {
 
 // The bar at the top
 
+/** Keeps up with SyncPlay and the other devices. A library's bar can come back even after the page stopped showing. */
+function watch(bar) {
+  if (bar.release) return
+  const stops = [watchGroup(bar), watchDevices(bar)]
+  bar.release = () => { stops.forEach((stop) => stop()); bar.release = null }
+}
+
 function barFor(current) {
   const place = (name, key, make) => {
     const one = button(name, () => { if (current !== key) go(make) }, () => current === key)
@@ -112,13 +120,14 @@ function barFor(current) {
   const find = { el: h('div', 'button find', icon('search')), run: () => go(() => new SearchPage()) }
   const groups = app.sync && button('SyncPlay', () => open(new Groups()))
   const me = { el: h('div', 'button me', (app.account.userName || '?').slice(0, 1).toUpperCase()), run: () => open(new SettingsPage()) }
-  const bar = new Buttons([
+  const elsewhere = { el: h('div', 'button elsewhere', h('span', '')), run: openElsewhere }
+  const whole = [
     { el: h('div', 'button', 'Home'), run: () => { if (current !== 'home') close() }, isOn: () => current === 'home' },
-    ...libraries().map((x) => place(x.Name, x.Id, () => libraryPage(x))), find, groups, me,
-  ], 'bar')
+    ...libraries().map((x) => place(x.Name, x.Id, () => libraryPage(x))), find, elsewhere, groups, me,
+  ].filter(Boolean), bar = new Buttons(whole.filter((x) => x !== elsewhere), 'bar')
   bar.isBar = true
-  bar.groups = groups
-  if (current === 'home' || current === 'search') watchGroup(bar)
+  Object.assign(bar, { groups, elsewhere, whole })
+  if (current === 'home' || current === 'search') watch(bar)
   bar.refresh()
   return bar
 }
@@ -136,9 +145,9 @@ export class HomePage extends Page {
     this.bar = this.add(barFor('home'))
   }
   shown(isNew) {
-    // Back from a library goes Home. The SyncPlay menu keeps its place.
+    // Back from a library goes Home. Back from a menu stays where that was opened.
     if (this.line === this.bar) {
-      if (this.bar.list[this.bar.at] !== this.bar.groups) this.bar.at = 0
+      if (![this.bar.groups, this.bar.elsewhere].includes(this.bar.list[this.bar.at])) this.bar.at = 0
       this.bar.focus()
     }
     this.reveal(true)
@@ -473,7 +482,7 @@ export class LibraryPage extends ListPage {
   }
   shown(isNew) {
     this.addBar()
-    watchGroup(this.bar)
+    watch(this.bar)
     super.shown(isNew)
   }
   /** As new, to be opened once more. */

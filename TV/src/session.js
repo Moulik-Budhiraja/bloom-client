@@ -4,6 +4,7 @@ import { TICKS } from './api.js'
 import { prefs } from './preferences.js'
 import * as text from './text.js'
 import { abilities } from './engines.js'
+import * as volume from './volume.js'
 
 const TEXT_SUBTITLES = ['srt', 'subrip', 'ass', 'ssa', 'vtt', 'webvtt', 'mov_text', 'text', 'ttml', 'smi', 'sub']
 export const isText = (stream) => stream.IsTextSubtitleStream || TEXT_SUBTITLES.includes(String(stream.Codec).toLowerCase())
@@ -119,7 +120,7 @@ export function report(session, kind, { time, isPaused }) {
   if (!client) return Promise.resolve()
   const body = {
     ItemId: session.item.Id, MediaSourceId: session.source.Id, PlaySessionId: session.id, LiveStreamId: session.source.LiveStreamId, PositionTicks: Math.round(time * TICKS),
-    IsPaused: isPaused, IsMuted: false, CanSeek: !session.isLive, VolumeLevel: 100, AudioStreamIndex: session.audio ? session.audio.Index : null, SubtitleStreamIndex: session.subtitle ? session.subtitle.Index : -1,
+    IsPaused: isPaused, IsMuted: volume.isMuted(), CanSeek: !session.isLive, VolumeLevel: volume.level(), AudioStreamIndex: session.audio ? session.audio.Index : null, SubtitleStreamIndex: session.subtitle ? session.subtitle.Index : -1,
     PlayMethod: session.method, RepeatMode: 'RepeatNone', EventName: kind === 'progress' ? (isPaused ? 'pause' : 'timeupdate') : undefined,
   }
   const sent = client.post({ start: '/Sessions/Playing', progress: '/Sessions/Playing/Progress', stop: '/Sessions/Playing/Stopped' }[kind], body).catch(() => {})
