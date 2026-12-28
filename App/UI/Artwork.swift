@@ -149,7 +149,8 @@ struct Picture: View {
     var hash: String?
     var contentMode = ContentMode.fill
     var alignment = Alignment.center
-    var onFailure: (() -> Void)?
+    /// Told when there's no picture to show, and when there is one after all because the connection came back.
+    var onMissing: ((Bool) -> Void)?
     /// Anything slower than this is seen to be missing first, so it fades in.
     static let instant = Duration.milliseconds(25)
     @State private var loaded: (url: URL, image: CGImage)?
@@ -173,16 +174,16 @@ struct Picture: View {
             }
             .task(id: url) {
                 guard let url else { return }
-                if let image = ImageLoader.cached(url) { loaded = (url, image); return }
+                if let image = ImageLoader.cached(url) { loaded = (url, image); onMissing?(false); return }
                 let asked = ContinuousClock.now
-                let image = await ImageLoader.shared.image(url)
+                let image = await ImageLoader.shared.image(url) { onMissing?(true) }
                 guard !Task.isCancelled else { return }
-                guard let image else { onFailure?(); return }
+                guard let image else { onMissing?(true); return }
                 // One that's here within a frame or two comes along with whatever it's on.
-                if asked.duration(to: .now) < Self.instant { loaded = (url, image) } else { withAnimation(Motion.arrive) { loaded = (url, image) } }
+                if asked.duration(to: .now) < Self.instant { loaded = (url, image); onMissing?(false) } else { withAnimation(Motion.arrive) { loaded = (url, image); onMissing?(false) } }
             }
             .task(id: first) {
-                guard let first, first != url, url.map({ ImageLoader.cached($0) == nil }) ?? true, let image = await ImageLoader.shared.image(first), !Task.isCancelled else { return }
+                guard let first, first != url, url.map({ ImageLoader.cached($0) == nil }) ?? true, let image = await ImageLoader.shared.image(first, unreached: {}), !Task.isCancelled else { return }
                 Stopwatch.note("small picture")
                 if loaded == nil { withAnimation(Motion.arrive) { early = (first, image) } }
             }
@@ -230,6 +231,6 @@ struct Cover: View {
     @State private var failed: URL?
     var body: some View {
         ArtworkFallback(item: item, expectsPicture: url != nil && failed != url)
-        if let url { Picture(url: url, hash: hash, contentMode: contentMode, alignment: alignment) { failed = url }.padding(inset) }
+        if let url { Picture(url: url, hash: hash, contentMode: contentMode, alignment: alignment) { if $0 != (failed == url) { failed = $0 ? url : nil } }.padding(inset) }
     }
 }

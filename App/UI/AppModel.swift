@@ -180,7 +180,8 @@ final class AppModel {
     /// Back from the background, where the connection was cut and time passed.
     func returned() {
         accounts.wake()
-        guard client != nil else { return }
+        ImageLoader.shared.returning()
+        guard client != nil else { return ImageLoader.shared.away(false) }
         // What the server said meanwhile wasn't heard.
         counted = [:]
         socket?.stop()
@@ -200,6 +201,7 @@ final class AppModel {
                 guard !Task.isCancelled else { return }
                 // Coming back from the background looks again anyway. Only downloads go on until then, and would do that at the slower address.
                 if wait == secondLook, prefetcher.isAway, !Downloads.shared.hasMore { return networkTask = nil }
+                let address = client?.base
                 await refreshAddress()
                 guard !Task.isCancelled else { return }
                 preferences.refresh()
@@ -208,6 +210,9 @@ final class AppModel {
                 // No page is shown that would follow the server to its other address.
                 if Downloads.shared.isAway { connectDownloads() }
                 #endif
+                // At another address all the server's pictures are asked for anew. The old one may not answer for a minute.
+                let left = client?.base == address ? nil : address
+                Task { await ImageLoader.shared.again(except: left) }
                 playback.use(client)
                 prefetcher.again()
                 if isOffline { refreshLibrary() }
@@ -1051,6 +1056,7 @@ final class AppModel {
             guard let self else { return }
             // What's on the screen is from before it went away.
             if isOffline { isOffline = false; refreshLibrary() }
+            Task { await ImageLoader.shared.again() }
             Downloads.shared.connect(client)
             let wasTogether = playback.sync.isActive
             Task { [weak self, weak socket] in

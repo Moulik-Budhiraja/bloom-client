@@ -170,15 +170,18 @@ final class ArtModel {
     private var task: Task<Void, Never>?
     /// Whether the page is in front and has come to rest. That often happens while the small picture is still on its way, so the task looks here once it's in.
     private var isSettled = false
+    /// Whether the whole picture is only waiting for the connection.
+    private var isWaiting = false
 
     /// Shows whatever is here already in the page's first frame, and the rest as it comes.
     func show(_ url: URL, first: URL?, hash: String?, drawing: ArtDrawing, isCovered: Bool, isSettled: Bool, failed: @escaping (URL) -> Void) {
-        self.isSettled = isSettled
+        settle(isSettled)
         let isSame = self.url == url && self.drawing.map { $0.screen == drawing.screen && $0.art == drawing.art } == true
+        // The small one came after all while the whole one was waited for.
+        if isSame, isWaiting, art == nil || isPreview, first.flatMap(ImageLoader.cached) != nil { stop() }
         if isSame, task != nil || !isSettled { return }
         if !isSame {
-            task?.cancel()
-            task = nil
+            stop()
             self.url = url
             self.drawing = drawing
             steps = []
@@ -190,22 +193,29 @@ final class ArtModel {
         guard task == nil else { return }
         let scale = UIScreen.main.scale
         task = Task { [weak self] in
-            if self?.art == nil || self?.isPreview == true, let first, let image = await ImageLoader.shared.image(first), !Task.isCancelled {
+            if self?.art == nil || self?.isPreview == true, ImageLoader.cached(url) == nil, let first, let image = await ImageLoader.shared.image(first), !Task.isCancelled {
                 Stopwatch.note("small picture")
                 self?.begin(image, isPreview: false)
                 self?.changed(fades: true)
             }
-            guard let self, !Task.isCancelled else { return }
-            if let image = art, !isPreview {
+            guard !Task.isCancelled else { return }
+            if let image = self?.art, self?.isPreview == false {
                 let made = await Task.detached(priority: .userInitiated) { ArtDrawing.steps.map { drawing.step($0, image, stretched: false) } }.value
                 guard !Task.isCancelled else { return }
-                steps = made
-                changed(fades: false)
+                self?.steps = made
+                self?.changed(fades: false)
             }
-            guard self.isSettled else { return task = nil }
-            if isCovered, !steps.isEmpty { return }
-            guard let whole = await ImageLoader.shared.image(url), !Task.isCancelled else {
-                guard !Task.isCancelled else { return }
+            guard self?.isSettled == true else { self?.task = nil; return }
+            if isCovered, self?.steps.isEmpty == false { return }
+            let whole = await ImageLoader.shared.image(url) { [weak self] in
+                guard let self else { return }
+                isWaiting = true
+                // Another page may have come over this one meanwhile.
+                settle(self.isSettled)
+            }
+            guard !Task.isCancelled, let self else { return }
+            isWaiting = false
+            guard let whole else {
                 // The small one stays, and the whole one gets another try when the page is next in front.
                 if art == nil || isPreview { failed(url) } else { task = nil }
                 return
@@ -221,6 +231,22 @@ final class ArtModel {
             changed(fades: true)
         }
     }
+
+    /// Says whether the page is in front and has come to rest. By the time the connection is back, a film or another title that's over it needs that, so the whole picture isn't waited for then.
+    /// It's asked for again when the page is next in front.
+    func settle(_ on: Bool) {
+        isSettled = on
+        if !on, isWaiting { stop() }
+    }
+
+    private func stop() {
+        task?.cancel()
+        task = nil
+        isWaiting = false
+    }
+
+    /// Without a connection the art would be waited for long after the page is gone.
+    deinit { task?.cancel() }
 
     private func begin(_ image: CGImage, isPreview: Bool) {
         art = image

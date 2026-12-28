@@ -13,6 +13,9 @@ import XCTest
         var delay: Double { get { lock.withLock { seconds } } set { lock.withLock { seconds = newValue } } }
         /// And everything else on its page.
         var rest: Double { get { lock.withLock { more } } set { lock.withLock { more = newValue } } }
+        private var code = 500
+        /// What it says to the ones that fail.
+        var status: Int { get { lock.withLock { code } } set { lock.withLock { code = newValue } } }
     }
 
     private var model: AppModel!
@@ -33,7 +36,7 @@ import XCTest
         let picture = file as Data, trouble = trouble, tag = user
         server = try FakeServer { request in
             let place = request.path + "?" + (request.query["maxWidth"] ?? "")
-            if trouble.failing.contains(where: place.contains) { return trouble.delay > 0 ? .late("", seconds: trouble.delay) : .status(500) }
+            if trouble.failing.contains(where: place.contains) { return trouble.delay > 0 ? .late("", seconds: trouble.delay) : .status(trouble.status) }
             if request.path.contains("/Images/") { return .data(picture) }
             guard let id = request.path.split(separator: "/").last.map(String.init), id.hasPrefix("film-") else { return .late(#"{"Items":[]}"#, seconds: trouble.rest) }
             return .late(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie","BackdropImageTags":["\#(tag)"],"ImageTags":{"Primary":"\#(tag)","Logo":"\#(tag)"}}"#, seconds: trouble.delay)
@@ -408,11 +411,15 @@ import XCTest
             XCTAssertLessThan(backdrops(2).count, 5)
         }
         #if os(macOS)
-        // The whole one shows when it's the small one that can't be had.
+        // The whole one shows when it's the small one that can't be had, or not yet.
         trouble.failing = ["?960"]
-        try await show(Stage(), Art(film: film(3))) {
-            try await ends(model.hasBrightArt, true)
-            XCTAssertGreaterThan(light, 0.9)
+        for (number, status) in [(3, 500), (4, 503)] {
+            trouble.status = status
+            try await show(Stage(), Art(film: film(number))) {
+                try await ends(model.hasBrightArt, true)
+                XCTAssertGreaterThan(light, 0.9)
+            }
+            model.hasBrightArt = false
         }
         #endif
     }

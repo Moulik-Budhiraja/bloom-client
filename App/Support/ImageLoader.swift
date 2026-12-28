@@ -1,4 +1,5 @@
 import ImageIO
+import os
 import SwiftUI
 
 /// Loads, downsamples and caches artwork off the main thread, what's on the screen before what might be next.
@@ -37,13 +38,55 @@ actor ImageLoader {
     private struct Job {
         var urgency: Urgency
         let order: Int
+        /// Where it comes from.
+        let source: String
         var headers: [String: String] = [:]
         /// A sheet of small pictures, which has to keep its size.
         var isSheet = false
-        var waiting: [UUID: CheckedContinuation<CGImage?, Never>] = [:]
+        var waiting: [UUID: Waiter] = [:]
         /// Fetched ahead of time. Only the disk keeps it until someone asks for the picture itself.
         var isAhead = false
         var isRunning = false
+        /// The connection failed, so it takes no place until it's asked for again.
+        var isHeld = false
+        /// How often the connection failed for it, and how often it was asked for again while others came.
+        var misses = 0, chances = 0
+
+        /// What's needed soonest goes first, and of that what never failed. An old page's covers would hold up a new page otherwise.
+        func goesBefore(_ other: Job) -> Bool { (other.urgency, min(misses, 1), order) < (urgency, min(other.misses, 1), other.order) }
+    }
+
+    private struct Waiter {
+        let answer: CheckedContinuation<CGImage?, Never>
+        /// Told each time the connection fails. Whoever doesn't ask to be told gets nothing then, and doesn't wait.
+        let unreached: (@MainActor @Sendable () -> Void)?
+    }
+
+    /// What asking for a picture came to.
+    private enum Answer: Sendable {
+        case data(Data), none
+        /// Nothing is known about the picture, because the server couldn't be reached.
+        case unreached
+    }
+
+    /// Where pictures come from: the server, and the internet for titles it doesn't have. That one can be reached says nothing about the other.
+    private struct Source {
+        /// How long pictures that couldn't be reached wait before the next try, in seconds. It doubles for as long as nothing comes through.
+        var pause = 1.0
+        var pauseTask: Task<Void, Never>?
+        /// From when on an answer may have a few others asked for again, and from when on all of them.
+        var nextFew = ContinuousClock.now, nextAll = ContinuousClock.now
+
+        /// What the server has no picture of takes both, the server to look for one and the internet to get it.
+        static func name(_ url: URL) -> String { MissingArtwork.isMissing(url) ? "missing" : "\(url.host() ?? ""):\(url.port ?? 0)" }
+    }
+
+    /// Notices whether the answer came over the connection. A picture kept on the disk says nothing about it.
+    private final class Origin: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private(set) var isSource = false
+        func urlSession(_: URLSession, task _: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            isSource = isSource || metrics.transactionMetrics.contains { $0.resourceFetchType == .networkLoad }
+        }
     }
 
     private let session: URLSession
@@ -53,6 +96,11 @@ actor ImageLoader {
     private var fetched = Set<URL>()
     /// Set while a video plays, which needs the connection for itself.
     private var isResting = false
+    /// Whether someone can see the app. That's known right away, because going and coming back in quick succession could get here the other way round.
+    private enum Sight { case seen, hidden, returning }
+    private nonisolated let sight = OSAllocatedUnfairLock(initialState: Sight.seen)
+    private var isAway: Bool { sight.withLock { $0 != .seen } }
+    private var sources: [String: Source] = [:]
 
     init(configuration: URLSessionConfiguration? = nil) {
         if let configuration { session = URLSession(configuration: configuration); return }
@@ -74,14 +122,16 @@ actor ImageLoader {
     }
 
     /// The picture, decoded. Giving up on it before its turn takes it out of the line.
-    func image(_ url: URL, _ urgency: Urgency = .now, headers: [String: String] = [:], isSheet: Bool = false) async -> CGImage? {
+    /// - Parameter unreached: Waits for the connection to come back when it fails, and is told that it did. Without it there's no picture then.
+    func image(_ url: URL, _ urgency: Urgency = .now, headers: [String: String] = [:], isSheet: Bool = false, unreached: (@MainActor @Sendable () -> Void)? = nil) async -> CGImage? {
         if let image = Self.cached(url) { return image }
         let id = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard !Task.isCancelled else { return continuation.resume(returning: nil) }
-                var job = jobs[url] ?? newJob(urgency)
-                job.waiting[id] = continuation
+                var job = jobs[url] ?? newJob(url, urgency)
+                job.waiting[id] = Waiter(answer: continuation, unreached: unreached)
+                job.isHeld = false
                 job.urgency = max(job.urgency, urgency)
                 if !job.isRunning { job.headers = headers }
                 if isSheet { job.isSheet = true }
@@ -100,8 +150,9 @@ actor ImageLoader {
     /// Brings pictures onto this device without decoding them, in the order given.
     func fetch(_ urls: [URL], _ urgency: Urgency) {
         for url in urls where !fetched.contains(url) && Self.cached(url) == nil {
-            var job = jobs[url] ?? newJob(urgency)
+            var job = jobs[url] ?? newJob(url, urgency)
             job.isAhead = true
+            job.isHeld = false
             job.urgency = max(job.urgency, urgency)
             jobs[url] = job
         }
@@ -113,37 +164,44 @@ actor ImageLoader {
         start()
     }
 
-    private func newJob(_ urgency: Urgency) -> Job {
+    private func newJob(_ url: URL, _ urgency: Urgency) -> Job {
         orders += 1
-        return Job(urgency: urgency, order: orders)
+        return Job(urgency: urgency, order: orders, source: Source.name(url))
     }
 
     private func giveUp(_ url: URL, _ id: UUID) {
-        guard var job = jobs[url], let continuation = job.waiting.removeValue(forKey: id) else { return }
-        continuation.resume(returning: nil)
+        guard var job = jobs[url], let waiter = job.waiting.removeValue(forKey: id) else { return }
+        waiter.answer.resume(returning: nil)
         if job.waiting.isEmpty, !job.isRunning, !job.isAhead { jobs[url] = nil } else {
             if job.waiting.isEmpty { job.urgency = min(job.urgency, .soon) }
             jobs[url] = job
         }
+        if job.misses > 0 { wait(job.source) }
     }
 
     /// What's on the screen may use every connection. Everything else goes a few at a time, and only once nothing on the screen is waiting.
     private func start() {
-        while let (url, job) = jobs.filter({ !$0.value.isRunning }).min(by: { ($1.value.urgency, $0.value.order) < ($0.value.urgency, $1.value.order) }) {
+        while let (url, job) = jobs.lazy.filter({ !$0.value.isRunning && !$0.value.isHeld }).min(by: { $0.value.goesBefore($1.value) }) {
             guard running < (job.urgency == .now ? 12 : job.urgency == .next ? 6 : 3), job.urgency >= .next || !isResting else { return }
             jobs[url]?.isRunning = true
             running += 1
             let headers = job.headers, session = session
             Task.detached(priority: job.urgency >= .next ? .userInitiated : .utility) {
-                let data = await Self.data(url, headers: headers, session: session)
-                await self.arrived(url, data)
+                let origin = Origin()
+                let answer = await Self.ask(url, headers: headers, session: session, origin)
+                await self.arrived(url, answer, isFromSource: origin.isSource && !url.isFileURL)
             }
         }
     }
 
-    private func arrived(_ url: URL, _ data: Data?) async {
-        if data != nil { fetched.insert(url) }
-        guard let data, let job = jobs[url], !job.waiting.isEmpty else { return finish(url, nil) }
+    private func arrived(_ url: URL, _ answer: Answer, isFromSource: Bool) async {
+        if case .unreached = answer { return hold(url) }
+        let couldntBefore = (jobs[url]?.misses ?? 0) > 0
+        jobs[url]?.misses = 0
+        if isFromSource || couldntBefore { answered(Source.name(url), isBack: couldntBefore) }
+        guard case let .data(data) = answer else { return finish(url, nil) }
+        fetched.insert(url)
+        guard let job = jobs[url], !job.waiting.isEmpty else { return finish(url, nil) }
         finish(url, await Task.detached(priority: .userInitiated) { Self.decode(data, maxPixels: job.isSheet ? nil : Self.screen) }.value)
     }
 
@@ -151,28 +209,139 @@ actor ImageLoader {
         running -= 1
         if let image { Self.keep(image, url) }
         guard let job = jobs.removeValue(forKey: url) else { return start() }
-        for continuation in job.waiting.values { continuation.resume(returning: image) }
+        for waiter in job.waiting.values { waiter.answer.resume(returning: image) }
         start()
     }
 
-    /// The file itself, straight away and without a place in the line.
-    func data(_ url: URL, headers: [String: String] = [:]) async -> Data? { await Self.data(url, headers: headers, session: session) }
+    // MARK: When the connection fails
 
-    nonisolated private static func data(_ url: URL, headers: [String: String], session: URLSession) async -> Data? {
+    /// The others from there may be reached now too. A few are tried, and all of them when this one couldn't be reached before either.
+    private func answered(_ name: String, isBack: Bool) {
+        endPause(name)
+        // As long as some come that didn't before, the rest may only lack room. Some servers take so many requests at a time.
+        if isBack { for (url, job) in jobs where job.source == name && job.chances > 0 { jobs[url]?.chances = 0 } }
+        // Answers close together count as one, and the next try is a second away then. Such a server would only turn the others down again.
+        let source = sources[name] ?? Source()
+        if !isAway, .now >= (isBack ? source.nextAll : source.nextFew), jobs.values.contains(where: { $0.isHeld && $0.source == name }) { release(name, all: isBack, isThere: true) }
+        wait(name)
+    }
+
+    /// Asks again for a few from each place. The first that comes brings the others from there.
+    /// - Parameter gone: An address that isn't used any more, and may not answer for a minute.
+    func again(except gone: URL? = nil) {
+        sight.withLock { if $0 == .returning { $0 = .seen } }
+        guard !isAway else { return }
+        for name in Set(jobs.values.lazy.filter { $0.misses > 0 }.map(\.source)) where name != gone.map(Source.name) {
+            endPause(name)
+            release(name)
+        }
+    }
+
+    /// Nothing is asked for again while nobody can see it.
+    nonisolated func away(_ on: Bool) {
+        sight.withLock { $0 = on ? .hidden : .seen }
+        Task { await awayChanged() }
+    }
+
+    /// Someone can see the app again, but the server may have another address by now. `again` is called once that's known.
+    nonisolated func returning() { sight.withLock { $0 = .returning } }
+
+    private func awayChanged() { if isAway { for name in sources.keys { endPause(name) } } else { again() } }
+
+    private func endPause(_ name: String) {
+        sources[name]?.pauseTask?.cancel()
+        sources[name]?.pauseTask = nil
+        sources[name]?.pause = 1
+    }
+
+    /// - Parameter isThere: Something from there just came, so it's down to the picture if it fails now.
+    private func release(_ name: String, all: Bool = false, isThere: Bool = false) {
+        // The ones that were tried least go first, so that one that never comes doesn't stand in for all of them.
+        let held = jobs.filter { $0.value.isHeld && $0.value.source == name }.sorted { ($0.value.misses, $0.value.order) < ($1.value.misses, $1.value.order) }
+        // Where nothing answers, each try takes up its place for a minute.
+        let underWay = jobs.values.count { $0.isRunning && $0.misses > 0 && $0.source == name }
+        for (url, _) in all ? held : Array(held.prefix(max(0, min(3, 6 - underWay)))) {
+            jobs[url]?.isHeld = false
+            if isThere { jobs[url]?.chances += 1 }
+        }
+        let next = ContinuousClock.now + .seconds(1)
+        sources[name, default: Source()].nextFew = next
+        if all { sources[name]?.nextAll = next }
+        start()
+    }
+
+    /// Keeps a picture in the line that couldn't be reached, for those who wait for the connection.
+    private func hold(_ url: URL) {
+        running -= 1
+        defer { wait(Source.name(url)); start() }
+        guard var job = jobs[url] else { return }
+        // When it fails time after time while others come, it's the picture.
+        let isHopeless = job.chances >= 5
+        for (id, waiter) in job.waiting where isHopeless || waiter.unreached == nil {
+            job.waiting[id] = nil
+            waiter.answer.resume(returning: nil)
+        }
+        guard !job.waiting.isEmpty else { return jobs[url] = nil }
+        let told = job.waiting.values.compactMap(\.unreached)
+        Task { @MainActor in for tell in told { tell() } }
+        job.isRunning = false
+        job.isAhead = false
+        job.isHeld = true
+        job.misses += 1
+        jobs[url] = job
+    }
+
+    /// There's one pause for all from the same place, and none once nobody waits for them any more.
+    private func wait(_ name: String) {
+        guard jobs.values.contains(where: { $0.misses > 0 && $0.source == name }) else { return endPause(name) }
+        var source = sources[name] ?? Source()
+        guard source.pauseTask == nil, !isAway, jobs.values.contains(where: { $0.isHeld && $0.source == name }) else { return }
+        let seconds = source.pause
+        source.pause = min(300, seconds * 2)
+        source.pauseTask = Task {
+            try? await Task.sleep(for: .seconds(seconds), tolerance: .seconds(seconds / 10))
+            guard !Task.isCancelled else { return }
+            sources[name]?.pauseTask = nil
+            release(name)
+        }
+        sources[name] = source
+    }
+
+    // MARK: The files
+
+    /// The file itself, straight away and without a place in the line.
+    func data(_ url: URL, headers: [String: String] = [:]) async -> Data? {
+        guard case let .data(data) = await Self.ask(url, headers: headers, session: session) else { return nil }
+        return data
+    }
+
+    /// The server may take long to make a picture. The internet has it ready, and a network that lets nothing through to there would take up all places for a minute.
+    private static let patience = 15.0
+
+    /// A server that's starting says 503, and a proxy in front of one that's down says 502 or 504. With a 500 it's the picture that the server can't make.
+    nonisolated static func isUnreached(_ status: Int) -> Bool { status > 500 || status == 429 }
+
+    nonisolated private static func ask(_ url: URL, headers: [String: String], session: URLSession, _ origin: Origin? = nil) async -> Answer {
         if !MissingArtwork.isMissing(url) {
-            var request = URLRequest(url: url)
+            var request = URLRequest(url: url, timeoutInterval: url.host() == "image.tmdb.org" ? patience : 60)
             for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-            guard let (data, response) = try? await session.data(for: request) else { return nil }
-            guard let status = (response as? HTTPURLResponse)?.statusCode, status != 200 else { return data }
+            guard let (data, response) = try? await session.data(for: request, delegate: origin) else { return url.isFileURL ? .none : .unreached }
+            guard let status = (response as? HTTPURLResponse)?.statusCode, status != 200 else { return .data(data) }
+            if isUnreached(status) { return .unreached }
         }
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
         let width = query?.first { ["maxWidth", "fillWidth"].contains($0.name) }?.value.flatMap(Int.init)
+        var answer = Answer.none
         for wanted in MissingArtwork.wanted(url) {
-            guard let found = await MissingArtwork.shared.url(wanted, width: width), let (data, response) = try? await session.data(from: found),
-                  (response as? HTTPURLResponse)?.statusCode == 200 else { continue }
-            return data
+            do {
+                guard let found = try await MissingArtwork.shared.url(wanted, width: width) else { continue }
+                let (data, response) = try await session.data(for: URLRequest(url: found, timeoutInterval: patience), delegate: origin)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 200 { return .data(data) }
+                if isUnreached(status) { answer = .unreached }
+            } catch { answer = .unreached }
         }
-        return nil
+        return answer
     }
 
     nonisolated static func decode(_ data: Data, maxPixels: Int?) -> CGImage? {

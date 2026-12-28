@@ -73,6 +73,8 @@ struct Backdrop: View {
     @State private var isBright = false
     /// Art the server named but couldn't give, so the page is as dark as one that has none.
     @State private var missing: URL?
+    /// The same until the connection is back, when neither the small one nor the whole one is there.
+    @State private var unreached: URL?
 
     /// What sits on top of the art, in points: the back arrow and, on iOS, the clock and the battery.
     private var spots: [CGRect] {
@@ -99,16 +101,12 @@ struct Backdrop: View {
     private struct Seen: Equatable { let url: URL; let frame: CGSize; let isFullScreen, isAtRest: Bool }
 
     var body: some View {
-        // On the Mac the page goes by the small one, so it stays when the whole one can't be had, and by the whole one when only the small one can't. On iOS `art` sees to that.
-        if let client = model.client, let whole = Artwork.behind(item, client: client), case let url = Platform.isMac && missing == nil ? Artwork.behindAtFirst(item, client: client) ?? whole : whole, url != missing {
-            picture(whole, client)
+        if let client = model.client, let url = Artwork.behind(item, client: client), url != missing, url != unreached {
+            picture(url, client)
             .clipped()
             .task(id: Seen(url: url, frame: frame, isFullScreen: model.isFullScreen, isAtRest: isAtRest)) {
-                // A small one says just as well how bright it is, and is here sooner. The whole one says it when there's no small one, and on iOS `art` says when neither comes.
-                var image: CGImage?
-                if !Platform.isMac, let small = Artwork.behindAtFirst(item, client: client) { image = await ImageLoader.shared.image(small) }
-                if image == nil, isAtRest, !Task.isCancelled { image = await ImageLoader.shared.image(url) }
-                guard let image else { if Platform.isMac, !Task.isCancelled { missing = url }; return }
+                // Without either of them the page is dark. On iOS `art` says so.
+                guard let image = await seen(url, client) else { if Platform.isMac, !Task.isCancelled { missing = url }; return }
                 Stopwatch.note("backdrop")
                 let parts = spots.map { Self.part(at: $0, filling: frame, with: CGSize(width: image.width, height: image.height)) }
                 // On the Mac the arrow turns black. On iOS a soft shade goes under everything, which can come sooner.
@@ -120,8 +118,31 @@ struct Backdrop: View {
             .onChange(of: isClear) { _, clear in if isActive { model.hasBrightArt = isBright && clear } }
             .onChange(of: isActive) { _, active in if active { model.hasBrightArt = isBright && isClear } }
         } else {
-            Theme.background
+            Theme.background.task(id: isAtRest) {
+                #if os(iOS)
+                art.settle(isAtRest)
+                #endif
+                guard let unreached, let client = model.client else { return }
+                let urls = [Artwork.behindAtFirst(item, client: client), isAtRest ? unreached : nil].compactMap { $0 }
+                // Whichever of them comes first.
+                let isBack = await withTaskGroup(of: Bool.self) { group in
+                    for url in urls { group.addTask { await ImageLoader.shared.image(url, unreached: {}) != nil } }
+                    let isBack = await group.contains(true)
+                    group.cancelAll()
+                    return isBack
+                }
+                if isBack, !Task.isCancelled { withAnimation(Motion.arrive) { self.unreached = nil } }
+            }
         }
+    }
+
+    /// A small one says just as well how bright it is, and is here sooner. The whole one says it when that can't be had, once the page is in front.
+    private func seen(_ url: URL, _ client: JellyfinClient) async -> CGImage? {
+        let small = Artwork.behindAtFirst(item, client: client)
+        if let small, let image = await ImageLoader.shared.image(small) { return image }
+        guard isAtRest, !Task.isCancelled else { return nil }
+        // Only now is there nothing to look at, unless the small one came after all.
+        return await ImageLoader.shared.image(url) { if ImageLoader.cached(url) == nil, small.flatMap(ImageLoader.cached) == nil { unreached = url } }
     }
 
     #if os(macOS)
@@ -138,7 +159,7 @@ struct Backdrop: View {
     /// On an upright screen the art keeps to the top, where more of it fits, and carries on below as frost.
     private func picture(_ url: URL, _ client: JellyfinClient) -> some View {
         let _ = art.show(url, first: Artwork.behindAtFirst(item, client: client), hash: Artwork.hash(item, .wide),
-                         drawing: ArtDrawing(screen: CGSize(width: metrics.width, height: metrics.height), art: frame, isTall: metrics.isTall), isCovered: isCovered, isSettled: isAtRest) { missing = $0 }
+                         drawing: ArtDrawing(screen: CGSize(width: metrics.width, height: metrics.height), art: frame, isTall: metrics.isTall), isCovered: isCovered, isSettled: isAtRest) { [missing = $missing] in missing.wrappedValue = $0 }
         return ArtView(model: art, frost: frost, isCovered: isCovered)
     }
     #endif
@@ -224,6 +245,7 @@ struct DetailPage: View {
 
     private var item: Item { data.value?.item ?? initial }
     private var hasOnlyCover: Bool { model.client.map { Artwork.hasOnlyCover(item, client: $0) } ?? false }
+    private var coverURL: URL? { hasOnlyCover ? model.client.flatMap { Artwork.poster(item, client: $0, width: 900) } : nil }
     /// With no picture to look at, the title starts at the top.
     private var hasNothing: Bool { model.client.map { Artwork.hasNothing(item, client: $0) } ?? false }
     private var isShow: Bool { item.type == "Series" }
@@ -273,8 +295,8 @@ struct DetailPage: View {
         }
         // A request is only followed while someone looks at it.
         .task(id: isActive && standing?.isOnItsWay == true) { if isActive, standing?.isOnItsWay == true { await model.requests.follow() } }
-        .task(id: hasOnlyCover) {
-            guard hasOnlyCover, let client = model.client, let url = Artwork.poster(item, client: client, width: 900), let image = await ImageLoader.shared.image(url) else { return }
+        .task(id: coverURL) {
+            guard let coverURL, let image = await ImageLoader.shared.image(coverURL, unreached: {}) else { return }
             withAnimation(.easeOut(duration: 0.25)) { cover = image }
         }
         .onDisappear { model.themes.stop(); model.prefetcher.close(playTarget) }
@@ -588,7 +610,11 @@ struct TitleArt: View {
         }
         .task(id: url) {
             guard let url else { return }
-            if let image = await ImageLoader.shared.image(url) { Stopwatch.note("logo"); withAnimation(Motion.arrive) { logo = image } } else if !Task.isCancelled { withAnimation(Motion.arrive) { failed = true } }
+            // Without a connection the title is there as text until the logo comes.
+            let image = await ImageLoader.shared.image(url) { if logo == nil { withAnimation(Motion.arrive) { failed = true } } }
+            guard !Task.isCancelled else { return }
+            if image != nil { Stopwatch.note("logo") }
+            withAnimation(Motion.arrive) { logo = image; failed = image == nil }
         }
     }
 

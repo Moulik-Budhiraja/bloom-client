@@ -104,7 +104,7 @@ struct EnlargedView: View {
         .onAppear { withAnimation(Self.motion) { isOpen = true } }
         .onChange(of: enlarged.isLeaving) { _, isLeaving in if isLeaving { goBack() } else { withAnimation(Self.motion) { isOpen = true } } }
         .task {
-            guard let best = enlarged.best, let whole = await ImageLoader.shared.image(best), whole.width > image.width else { return }
+            guard let best = enlarged.best, let whole = await ImageLoader.shared.image(best, unreached: {}), whole.width > image.width else { return }
             image = whole
         }
     }

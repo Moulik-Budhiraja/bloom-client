@@ -135,6 +135,9 @@ final class CardCell: UICollectionViewCell {
 
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
 
+    /// Without a connection the picture would be waited for long after the page is gone.
+    deinit { fetch?.cancel() }
+
     // MARK: What it shows
 
     func show(_ face: CardFace?, _ size: CardSize, isOnArt: Bool, fades: Bool = false) {
@@ -290,10 +293,15 @@ final class CardCell: UICollectionViewCell {
         put(face.isFitted ? nil : face.hash.flatMap { BlurHash.image($0) })
         fetch = Task { [weak self] in
             let asked = ContinuousClock.now
-            let image = await ImageLoader.shared.image(url)
+            let image = await ImageLoader.shared.image(url) { [weak self] in
+                // Without a connection the blurred preview stays until the picture comes. Only a card that has none says what it is meanwhile.
+                if let self, self.face?.url == url, shown == nil, picture.contents == nil { missing(face) }
+            }
             guard !Task.isCancelled, let self, self.face?.url == url else { return }
             guard let image else { return self.missing(face) }
             shown = url
+            symbol?.isHidden = true
+            number?.isHidden = true
             Stopwatch.launch("cover came later")
             // One that's here within a frame or two comes along with whatever it's on.
             if asked.duration(to: .now) > Picture.instant { (logo ?? picture).fadeOver() }
