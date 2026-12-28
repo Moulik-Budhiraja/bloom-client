@@ -110,6 +110,7 @@ final class Devices {
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var soonTask: Task<Void, Never>?
     @ObservationIgnored private var volumeTask: Task<Void, Never>?
+    @ObservationIgnored private var handover: Task<Void, Never>?
     @ObservationIgnored private var lostAt: Date?
     @ObservationIgnored private var sentAt = Date.distantPast
     /// Whether somebody is using another app. Then nobody sees what's asked for.
@@ -319,7 +320,8 @@ final class Devices {
     /// Goes on with it on this device, from the same place, and stops it over there.
     func playHere(_ player: RemotePlayer) {
         guard let model, let client = model.client, let item = player.item else { return }
-        Task {
+        handover?.cancel()
+        handover = Task {
             let ids = item.isAudio ? (player.session.nowPlayingQueue ?? []).compactMap(\.id) : []
             var list: [Item] = []
             if ids.count > 1 {
@@ -328,9 +330,12 @@ final class Devices {
                 list = some.compactMap { id in found.first { $0.id == id } }
             }
             let whole = list.first { $0.id == item.id } == nil ? try? await client.item(item.id) : nil
-            guard client === model.client else { return }
+            guard client === model.client, !Task.isCancelled else { return }
+            let now = playing.first { $0.id == player.id } ?? player
+            // It went on to the next one meanwhile, so that's the one to take over.
+            guard now.item?.id == item.id else { return playHere(now) }
             guard whole != nil || !list.isEmpty else { return model.show("The server didn't answer.") }
-            let time = (playing.first { $0.id == player.id } ?? player).position()
+            let time = now.position()
             if target?.id == player.id { target = nil }
             if player.canControl { stop(player) } else { hidden[player.id] = .now; gone(player) }
             model.leave(.elsewhere)

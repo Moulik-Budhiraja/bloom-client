@@ -204,6 +204,19 @@ test('a device that was switched off goes, though the server still has it playin
   devices.take([session('1', 'iPhone', { at: 110 }), held], start + 60000)
   assert.deepEqual(devices.list.map((x) => x.name), ['iPad', 'iPhone'])
 })
+test('Play here takes over what is on by then', async (t) => {
+  const kept = setup(t), { devices } = app
+  devices.isOn = true
+  devices.take([session('1', 'iPhone', { item: 'One', at: 7000 })])
+  open(new Elsewhere())
+  top().key('ok')
+  devices.take([session('1', 'iPhone', { item: 'Two', at: 12 })])
+  await wait(25)
+  assert.deepEqual([app.player.item.Id, Math.round(app.player.now)], ['two', 12])
+  assert.deepEqual(kept.told('/Sessions/1'), ['/Sessions/1/Playing/Stop'])
+  app.player.isGone = true
+  clearInterval(app.player.timer)
+})
 test('music can be steered but not taken over, and an app without a line only be taken over', async (t) => {
   setup(t)
   app.devices.take([session('1', 'iPhone', { item: 'Song', type: 'Audio', media: 'Audio', Artists: ['Someone'] })])

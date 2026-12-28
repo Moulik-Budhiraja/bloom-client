@@ -173,16 +173,19 @@ function toggleMute(player: RemotePlayer) { player.mute(!player.isMuted); comman
 function pickAudio(player: RemotePlayer, index: number) { player.pickAudio(index); command(player, 'SetAudioStreamIndex', { Index: String(index) }) }
 function pickSubtitle(player: RemotePlayer, index: number) { player.pickSubtitle(index); command(player, 'SetSubtitleStreamIndex', { Index: String(index) }) }
 
+let handovers = 0
 /** Goes on with it in this browser, from the same place, and stops it over there. */
 async function playHere(player: RemotePlayer) {
-  const owner = client.peek(), item = player.item
+  const owner = client.peek(), item = player.item, mine = ++handovers
   if (!owner || !item) return
   // The film starts after an answer of the server, when this touch is long forgotten.
   playback.unlock()
   const ids = isAudio(item) ? (player.session.NowPlayingQueue ?? []).map((one) => one.Id) : [], known = new Map<string, Item>()
   if (ids.length > 1) { const around = Math.max(0, ids.indexOf(item.Id) - 20); await owner.byId([...new Set(ids.slice(around, around + 100))], known).catch(() => {}) }
   const list = ids.flatMap((id) => known.get(id) ?? []), at = list.findIndex((one) => one.Id === item.Id), whole = at < 0 ? await owner.item(item.Id).catch(() => null) : null
-  if (owner !== client.peek()) return
+  if (owner !== client.peek() || mine !== handovers) return
+  // It went on to the next one meanwhile, so that's the one to take over.
+  if (player.item && player.item.Id !== item.Id) return playHere(player)
   if (at < 0 && !whole) return show("The server didn't answer.")
   const from = player.position()
   if (target.peek()?.Id === player.id) target.value = null

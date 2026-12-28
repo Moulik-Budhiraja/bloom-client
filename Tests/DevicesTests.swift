@@ -20,7 +20,7 @@ import XCTest
         server = try FakeServer { request in
             switch request.path {
             case "/Sessions": .json(house.sessions)
-            case "/Items/dune": .json(#"{"Id":"dune","Name":"Dune","Type":"Movie","RunTimeTicks":72000000000}"#)
+            case "/Items/dune", "/Items/sicario": .json(#"{"Id":"\#(request.path.dropFirst(7))","Name":"Film","Type":"Movie","RunTimeTicks":72000000000}"#)
             case let path where path.hasPrefix("/Sessions/"): .status(204)
             default: .json("{}")
             }
@@ -253,6 +253,19 @@ import XCTest
         XCTAssertEqual(server.requests(to: "/Sessions/2/Playing/Seek").first?.query["seekPositionTicks"], "600000000")
         // A drag is one change of volume.
         XCTAssertEqual(server.requests(to: "/Sessions/2/Command").compactMap { ($0.json["Arguments"] as? [String: String])?["Volume"] }, ["40"])
+    }
+
+    func testPlayHereTakesOverWhatIsOnByThen() async throws {
+        let model = try model(), devices = model.devices
+        devices.take(try sessions(json("1", "TV", at: 7000)))
+        devices.playHere(try XCTUnwrap(devices.playing.first))
+        // It ends before the server has said what it is.
+        devices.take(try sessions(json("1", "TV", item: "sicario", at: 12)))
+        let asked = await eventually { !self.server.requests(to: "/Items/sicario/PlaybackInfo").isEmpty }
+        XCTAssertTrue(asked)
+        XCTAssertEqual(Double(server.requests(to: "/Items/sicario/PlaybackInfo").first?.json["StartTimeTicks"] as? Int64 ?? 0) / 10_000_000, 12, accuracy: 5)
+        XCTAssertTrue(server.requests(to: "/Items/dune/PlaybackInfo").isEmpty)
+        XCTAssertEqual(server.requests(to: "/Sessions/1/Playing/Stop").count, 1)
     }
 
     func testPlayHereTakesItOver() async throws {

@@ -186,11 +186,13 @@ export class Elsewhere extends Page {
   }
   /** Goes on with it on this TV from the same place, and stops it over there. */
   async playHere() {
-    const { device, devices } = this, { client } = devices
+    const { device, devices } = this, { client } = devices, id = device.item.Id
     if (this.isStarting) return
     this.isStarting = true
-    const item = await client.item(device.item.Id).catch(() => null)
+    const item = await client.item(id).catch(() => null)
     this.isStarting = false
+    // It went on to the next one meanwhile, so that's the one to take over.
+    if (this.current && this.device === device && device.item.Id !== id) { this.playHere(); return }
     if (!item || app.client !== client || !this.current) { if (this.current) this.status.textContent = 'Couldn’t reach the server.'; return }
     const from = device.position()
     // The menu goes, so that Back after the video leads to the page it was opened from.

@@ -15,8 +15,8 @@ const one = (Id: string, DeviceName: string, { user = 'ada', item = 'dune' as st
   NowPlayingItem: item ? { Id: item, Name: item, Type: type, RunTimeTicks: 72_000_000_000 } : undefined, PlayState: { PositionTicks: at * 1e7, CanSeek: true, IsPaused: paused, VolumeLevel: volume },
 })
 let sessions: RemoteSession[] = []
-const asked = serve((request) => (request.path === '/Sessions' ? sessions : request.path.endsWith('/Items/dune') ? { Id: 'dune', Name: 'Dune', Type: 'Movie', RunTimeTicks: 72_000_000_000 } : new Response(null, { status: 204 })))
-const told = (path: string) => asked.filter((request) => request.path === path)
+const requests = serve((request) => (request.path === '/Sessions' ? sessions : /\/Items\/(dune|sicario)$/.test(request.path) ? { Id: request.path.split('/').at(-1), Name: 'Film', Type: 'Movie', RunTimeTicks: 72_000_000_000 } : new Response(null, { status: 204 })))
+const told = (path: string) => requests.filter((request) => request.path === path)
 
 startRouter()
 startApp()
@@ -148,6 +148,20 @@ test('commands go to the device that is shown, and a drag is one change of volum
   assert.equal(told('/Sessions/2/Playing/Seek')[0].query.get('seekPositionTicks'), '600000000')
   assert.equal(told('/Sessions/2/Command').length, 1)
   devices.forget()
+})
+test('Play here takes over what is on by then', async () => {
+  devices.take([one('5', 'TV', { item: 'dune', at: 7000 })])
+  const [player] = devices.playing.value, taking = devices.playHere(player)
+  // It ends while the server is still asked about it.
+  devices.take([one('5', 'TV', { item: 'sicario', at: 12 })])
+  await taking
+  await wait(30)
+  const [first, ...more] = requests.slice(-20).filter((request) => request.path.endsWith('/PlaybackInfo'))
+  assert.deepEqual([first.path, Math.round(first.body.StartTimeTicks / 1e7), more.length], ['/Items/sicario/PlaybackInfo', 12, 0])
+  assert.equal(told('/Sessions/5/Playing/Stop').length, 1)
+  playback.stop()
+  devices.forget()
+  requests.length = 0
 })
 test('Play here takes it over from the same place', async () => {
   sessions = [one('1', 'TV', { at: 1800 })]
