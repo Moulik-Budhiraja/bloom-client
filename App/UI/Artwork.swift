@@ -159,8 +159,8 @@ struct Picture: View {
     @State private var early: (url: URL, image: CGImage)?
 
     var body: some View {
-        let whole = url.flatMap { target in loaded?.url == target ? loaded?.image : ImageLoader.cached(target) }
-        let image = whole ?? first.flatMap { target in early?.url == target ? early?.image : ImageLoader.cached(target) }
+        let whole = url.flatMap { Self.held(loaded, $0) ?? ImageLoader.cached($0) }
+        let image = whole ?? first.flatMap { Self.held(early, $0) ?? ImageLoader.cached($0) }
         Color.clear
             .overlay(alignment: alignment) {
                 ZStack {
@@ -176,7 +176,7 @@ struct Picture: View {
             }
             .task(id: isActive ? url : nil) {
                 guard isActive, let url, loaded?.url != url else { return }
-                if let image = ImageLoader.cached(url) { loaded = (url, image); onMissing?(false); return }
+                if let image = Self.held(loaded, url) ?? ImageLoader.cached(url) { loaded = (url, image); onMissing?(false); return }
                 let asked = ContinuousClock.now, id = UUID()
                 row?.waiting[id] = url
                 defer { row?.waiting[id] = nil }
@@ -197,6 +197,9 @@ struct Picture: View {
             // A long list keeps every card it ever showed, and shouldn't keep their pictures too.
             .onDisappear { loaded = nil; early = nil }
     }
+
+    /// What's on the screen stays there when the server is reached at another address, even if it's no longer in memory otherwise.
+    private static func held(_ picture: (url: URL, image: CGImage)?, _ url: URL) -> CGImage? { picture.flatMap { ImageLoader.isSame($0.url, url) ? $0.image : nil } }
 }
 
 /// The covers a row still waits for. While nobody can see the row they come after what's on the screen.

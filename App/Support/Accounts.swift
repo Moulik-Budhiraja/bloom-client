@@ -18,6 +18,7 @@ struct Account: Codable, Hashable, Identifiable, Sendable {
     var listSettings: [String]?
 
     var id: String { serverID + "/" + userID }
+    var addresses: [URL] { [serverURL] + (otherURLs ?? []) }
 }
 
 /// The people signed in on this device, and which one is active.
@@ -29,6 +30,7 @@ final class Accounts {
         didSet {
             connection += 1
             MissingArtwork.use(client)
+            ImageLoader.use(current?.addresses ?? [])
             PageStore.shared.account = current?.id ?? ""
         }
     }
@@ -132,7 +134,11 @@ final class Accounts {
     func update(_ account: Account) {
         guard let index = all.firstIndex(where: { $0.id == account.id }) else { return }
         all[index] = account
-        if current?.id == account.id { current = account }
+        if current?.id == account.id {
+            current = account
+            // At a new address it waits for the client that goes there.
+            if client?.base == account.serverURL { ImageLoader.use(account.addresses) }
+        }
         if locked?.id == account.id { locked = account }
         save()
     }

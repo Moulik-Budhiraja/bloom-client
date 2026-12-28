@@ -50,8 +50,11 @@ actor MissingArtwork {
         if let task = running[id] { return try await task.value ?? [:] }
         guard let client else { return [:] }
         let task = Task { () throws -> [String: URL]? in
-            let key = "missing artwork/\(client.base.absoluteString)/\(id)"
-            if let saved = await DiskCache.shared.read(key, as: [String: URL].self) { return saved }
+            let own = client.base.absoluteString, others = ImageLoader.addresses
+            // What was found through another of the server's addresses is just as good.
+            for address in [own] + (others.contains(own) ? others.filter { $0 != own } : []) {
+                if let saved = await DiskCache.shared.read("missing artwork/\(address)/\(id)", as: [String: URL].self) { return saved }
+            }
             let best: [String: URL]
             do { best = Self.best(try await client.remoteImages(id)) } catch let error as JellyfinError {
                 switch error {
@@ -60,11 +63,12 @@ actor MissingArtwork {
                 default: return nil
                 }
             }
-            if !best.isEmpty { await DiskCache.shared.write(best, key) }
+            if !best.isEmpty { await DiskCache.shared.write(best, "missing artwork/\(own)/\(id)") }
             return best
         }
         running[id] = task
-        let result = await task.result
+        // It's given up when the server is reached at another address meanwhile.
+        let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
         // The account may have changed while waiting.
         if client === self.client {
             running[id] = nil

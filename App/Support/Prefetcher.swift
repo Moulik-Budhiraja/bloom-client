@@ -31,7 +31,10 @@ final class Prefetcher {
     private var likely: Item? { opened ?? offered }
     private var keepTask: Task<Void, Never>?
     /// On a mobile connection only what's on the screen is looked up, and nothing big is fetched.
-    var isMetered = false
+    var isMetered = false {
+        // All the covers of a library may still be in line.
+        didSet { if isMetered, !oldValue { Task { await ImageLoader.shared.dropAhead() } } }
+    }
     private var isSaving: Bool { isMetered || ProcessInfo.processInfo.isLowPowerModeEnabled }
     private var isResting = false
     private var client: JellyfinClient? { model?.client }
