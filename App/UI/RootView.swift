@@ -161,7 +161,11 @@ struct RootView: View {
         .animation(Motion.turn, value: model.trailer)
     }
 
-    private var isCovered: Bool { model.playback.showsPlayer || model.photo != nil || model.book != nil || model.trailer != nil || model.enlarged?.isLeaving == false }
+    private var isCovered: Bool { model.pagesAreCovered }
+}
+
+extension AppModel {
+    var pagesAreCovered: Bool { playback.showsPlayer || photo != nil || book != nil || trailer != nil || enlarged?.isLeaving == false }
 }
 
 #if os(iOS)
