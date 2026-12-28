@@ -110,7 +110,10 @@ final class SeerrClient: Sendable {
         case 202: if let message = Self.message(data) { throw SeerrError.refused(message) } else { return data }
         case 200 ..< 300: return data
         case 401, 403: throw path.hasPrefix("/auth/") ? SeerrError.signedOut : .refused(Self.message(data) ?? "Your account isn't allowed to do that.")
-        default: throw SeerrError.refused(Self.message(data) ?? "Seerr returned error \(code).")
+        default:
+            // That's what something in between says while Seerr is away.
+            if (502 ... 504).contains(code) { Reach.note(SeerrError.unreachable) }
+            throw SeerrError.refused(Self.message(data) ?? "Seerr returned error \(code).")
         }
     }
 
@@ -120,7 +123,9 @@ final class SeerrClient: Sendable {
         return text.hasSuffix(".") ? text : text + "."
     }
 
-    func get<Value: Decodable>(_ path: String, _ query: [String: String] = [:], as _: Value.Type = Value.self) async throws -> Value { try Self.decode(await data("GET", path, query)) }
+    func get<Value: Decodable>(_ path: String, _ query: [String: String] = [:], as _: Value.Type = Value.self) async throws -> Value {
+        do { return try Self.decode(await data("GET", path, query)) } catch { Reach.note(error); throw error }
+    }
 
     func post<Value: Decodable>(_ path: String, _ body: (any Encodable & Sendable)? = nil, as _: Value.Type = Value.self) async throws -> Value {
         try Self.decode(await data("POST", path, body: body.map { try JSONEncoder().encode($0) }))

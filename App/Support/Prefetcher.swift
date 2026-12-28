@@ -90,7 +90,8 @@ final class Prefetcher {
             done[step.id] = .now
             running += 1
             Task {
-                await step.work()
+                // What goes wrong here has nothing to do with the page that's open.
+                await Reach().follow(step.work)
                 running -= 1
                 pump()
             }
@@ -181,7 +182,7 @@ final class Prefetcher {
         if let saved: Value = await DiskCache.shared.read(request.key) { PageStore.shared.set(saved, request.key, date: .distantPast); return true }
         // One that was given up halfway has only a part of what's on the page.
         guard let fresh = try? await request.fetch(client), !Task.isCancelled, self.client === client else { return false }
-        PageStore.shared.set(fresh, request.key)
+        PageStore.shared.set(fresh, request.key, date: Reach.isShort ? .distantPast : .now)
         await DiskCache.shared.write(fresh, request.key)
         return true
     }
@@ -202,7 +203,7 @@ final class Prefetcher {
             // Passing over it on the way to something else isn't interest.
             try? await Task.sleep(for: .milliseconds(60))
             guard !Task.isCancelled, let self else { return }
-            await self.preparePage(item, .next)
+            await Reach().follow { await self.preparePage(item, .next) }
             guard !Task.isCancelled else { return }
             async let picture: Void = self.decode(item)
             let target = self.playTarget(item)

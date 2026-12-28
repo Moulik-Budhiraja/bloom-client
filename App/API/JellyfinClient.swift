@@ -193,7 +193,14 @@ final class JellyfinClient: Sendable {
 
     @discardableResult
     func data(_ method: String = "GET", _ path: String, _ query: Query = [:], body: Data? = nil) async throws -> Data {
-        let request = request(method, path, query, body: body)
+        do {
+            let data = try await answer(to: request(method, path, query, body: body))
+            Reach.note(nil)
+            return data
+        } catch { Reach.note(error); throw error }
+    }
+
+    private func answer(to request: URLRequest) async throws -> Data {
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await session.data(for: request)

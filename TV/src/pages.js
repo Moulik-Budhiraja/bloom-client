@@ -1,5 +1,5 @@
 // The pages to browse: home, libraries, people, search and settings.
-import { app, changed, close, gather, idle, load, open, prepare, serverName, signOut, start, swap, top, trouble } from './app.js'
+import { app, changed, close, gather, idle, load, open, prepare, retry, serverName, SHORT, signOut, start, startOver, swap, top, trouble } from './app.js'
 import * as art from './art.js'
 import { ServerError } from './api.js'
 import { arrive } from './motion.js'
@@ -70,7 +70,7 @@ export function pointedAt(item, next) {
   cancelReady()
   if (!item) return
   const isTitle = (one) => one && ['Movie', 'Series', 'Video'].includes(one.Type)
-  const getData = async (one) => (isTitle(one) ? prepare(`title ${one.Id}`, (early) => titleData(one, early)) : null)
+  const getData = async (one) => (isTitle(one) ? prepare(`title ${one.Id}`, (early, old) => titleData(one, early, old)) : null)
   const getPictures = (one, isFirst) => {
     if (!isTitle(one)) return
     if (prefs.showsLogos) art.prefetch(art.find(art.logo(one, 760), 500, isFirst))
@@ -116,17 +116,19 @@ function barFor(current) {
   const place = (name, key, make) => {
     const one = button(name, () => { if (current !== key) go(make) }, () => current === key)
     // The page behind the word is there by the time it's pressed.
+    one.key = `library ${key}`
     one.focused = () => { if (key !== 'home') prepareLibrary(key) }
     return one
   }
   // Home always stays under the others, for Back to go to.
   const go = (make) => (current === 'home' ? open : swap)(make())
-  const find = { el: h('div', 'button find', icon('search')), run: () => go(() => new SearchPage()) }
+  const find = { key: 'search', el: h('div', 'button find', icon('search')), run: () => go(() => new SearchPage()) }
   const groups = app.sync && button('SyncPlay', () => open(new Groups()))
-  const me = { el: h('div', 'button me', (app.account.userName || '?').slice(0, 1).toUpperCase()), run: () => open(new SettingsPage()) }
-  const elsewhere = { el: h('div', 'button elsewhere', h('span', '')), run: openElsewhere }
+  if (groups) groups.key = 'group'
+  const me = { key: 'settings', el: h('div', 'button me', (app.account.userName || '?').slice(0, 1).toUpperCase()), run: () => open(new SettingsPage()) }
+  const elsewhere = { key: 'devices', el: h('div', 'button elsewhere', h('span', '')), run: openElsewhere }
   const whole = [
-    { el: h('div', 'button', 'Home'), run: () => { if (current !== 'home') close() }, isOn: () => current === 'home' },
+    { key: 'home', el: h('div', 'button', 'Home'), run: () => { if (current !== 'home') close() }, isOn: () => current === 'home' },
     ...libraries().map((x) => place(x.Name, x.Id, () => libraryPage(x))), find, elsewhere, groups, me,
   ].filter(Boolean), bar = new Buttons(whole.filter((x) => x !== elsewhere), 'bar')
   bar.isBar = true
@@ -135,13 +137,15 @@ function barFor(current) {
   bar.refresh()
   return bar
 }
-/** Another bar in the place of the one that's there, for when it has other libraries. The page is under the settings then, so nothing on it may move. */
+/** When the libraries change, keep the same library or action selected wherever it moved. */
 function renewBar(page, key) {
-  const { bar } = page, hadFocus = page.line === bar, fromEnd = bar.list.length - bar.at
+  const { bar } = page, hadFocus = page.line === bar, selected = bar.list[bar.at]
   page.bar = page.add(barFor(key), bar)
   watch(page.bar)
-  page.bar.at = Math.max(0, page.bar.list.length - fromEnd)
+  const at = page.bar.list.findIndex((x) => selected && x.key === selected.key)
+  if (at >= 0) page.bar.at = at
   if (hadFocus) { page.at = page.lines.indexOf(page.bar); page.bar.focus() }
+  else if (page.at < 0) page.focus(page.bar)
   page.drop(bar)
 }
 const isAboutLibraries = (keys) => keys.some((x) => x.startsWith('hiddenLibraries.'))
@@ -176,50 +180,70 @@ export class HomePage extends Page {
   preferencesChanged(keys) {
     if (isAboutLibraries(keys)) renewBar(this, 'home')
     if (!isAboutLibraries(keys) && !keys.some((x) => ['homeSections', 'nextUpDays', 'nextUpRewatching'].includes(x))) return
+    // A different set of rows gets its own attempts. Answers for the old choices are no longer useful.
+    startOver(this)
+    this.homeSettings = {}
+    this.isLoading = false
+    changed()
     if (this.data) this.show(this.data, true)
     // Someone who's going through the choices makes a few of these in a row.
     clearTimeout(this.soon)
-    this.soon = setTimeout(() => { changed(); this.load(true) }, 600)
+    this.soon = setTimeout(() => this.load(true), 600)
   }
   back() { if (this.line === this.bar) return false; const first = this.lines.find((l) => l.isReady && !l.isBar); return this.line === first ? this.focus(this.bar) : this.focus(first) }
 
-  /** `isStale` is for after something was changed: what's on its way then may be from before that. */
-  async load(isStale) {
-    if (this.isLoading) { if (isStale) this.isStale = true; return }
+  /** `isStale` is for after something was changed: what's on its way then may be from before that. `again` asks only for what the server couldn't be reached for the last time, unless the rest is old by now too. */
+  async load(isStale, again) {
+    if (this.isLoading) { if (isStale || (this.isPart && !again)) this.isStale = true; return }
+    const settings = this.homeSettings, current = () => settings === this.homeSettings && app.pages.includes(this)
     this.isLoading = true
     this.isStale = false
+    if (!again || Date.now() - this.since > 300000) { this.came = new Set(); this.since = Date.now() }
+    this.isPart = this.came.size > 0
     try {
       const names = () => JSON.stringify(app.libraries.map((x) => x.Id + x.Name))
       const views = load('views', () => app.client.views(), (list) => {
         const before = names()
         app.libraries = list
         if (names() !== before || !this.hasBar) this.newBar()
-      }, { keeps: true })
+      }, { keeps: true, current })
       // On a first start they're worth a moment. After that what's being watched is asked for without them.
       if (!app.libraries.length) await Promise.race([views, new Promise((resolve) => setTimeout(resolve, 1000))])
-      if (!app.pages.includes(this)) return
-      const home = load('home', (early) => homeData(this.data, early, views), (data, isCopy) => this.show(data, isCopy), { keeps: true, merges: true })
+      if (!current()) return
+      const home = load('home', (early) => homeData(this.data, early, views, this.came, current), (data, isCopy) => this.show(data, isCopy), { keeps: true, merges: true, current })
       home.catch(() => {})
       await views
-      await home
+      const data = await home
+      if (!current()) return
       this.prepareOthers()
+      retry(this, data && data.isShort && SHORT, () => this.load(false, true))
     } catch (e) {
+      if (!current()) return
       if (e instanceof ServerError && e.status === 401) { await signOut(); start(new SignInPage()) }
       // With a copy of the page there's still something to look at.
       else if (!Object.keys(this.rows).length && app.pages.length === 1) {
-        start(trouble(e.status ? e.message : `${serverName()} isn’t answering`, [button('Try again', () => start(new HomePage())), button('Change server', async () => { await signOut(); start(new SignInPage()) })]))
-      }
+        const page = trouble(e.status ? e.message : `${serverName()} isn’t answering`, [button('Try again', () => start(new HomePage())), button('Change server', async () => { await signOut(); start(new SignInPage()) })])
+        start(page)
+        // Home needs the libraries and something to show, or it would only bring the message back.
+        const look = async () => {
+          try {
+            const views = load('views', () => app.client.views(), (list) => { app.libraries = list }, { keeps: true })
+            await views
+            await load('home', (early) => homeData(null, early, views), () => {}, { keeps: true })
+          } catch (x) { if (x.isAway) return retry(page, x, look) }
+          if (top() === page) start(new HomePage())
+        }
+        retry(page, e, look)
+        // When the TV wakes up.
+        page.shown = look
+      } else retry(this, e, () => this.load(false, true))
     }
     this.isLoading = false
     if (this.isStale && app.client && app.pages.includes(this)) return this.load()
   }
   newBar() {
     this.hasBar = true
-    const hadFocus = this.line === this.bar, bar = barFor('home')
-    this.add(bar, this.bar)
-    this.drop(this.bar)
-    this.bar = bar
-    if (hadFocus || this.at < 0) this.focus(bar)
+    renewBar(this, 'home')
   }
   show(data, isCopy) {
     const wanted = [], shown = (row) => data[row].filter((x) => isShown(x, row))
@@ -307,11 +331,16 @@ export class HomePage extends Page {
   }
 }
 
-/** What couldn't be fetched stays as it was in `old`. `early` hears of what's in while there's more to come. The libraries that only `views` knows are asked about once it's there. */
-async function homeData(old, early, views) {
+/** What couldn't be fetched stays as it was in `old`. `early` hears of what's in while there's more to come. The libraries that only `views` knows are asked about once it's there. The rows that are in `came` stay without being asked for, and those that come this time are added to it. */
+async function homeData(old, early, views, came = new Set(), current = () => true) {
   const { client } = app, before = old || { resume: [], next: [], shelves: [] }, order = { movies: 0, tvshows: 1, homevideos: 3, musicvideos: 5 }, wants = (section) => prefs.homeSections.includes(section)
-  const asked = wants('continueWatching') ? { resume: client.resume(), next: client.nextUp(null, { days: prefs.nextUpDays, rewatches: prefs.nextUpRewatching }) } : {}, rows = { resume: before.resume, next: before.next, recordings: before.recordings }
+  const asked = {}, isPart = came.size > 0, rows = { resume: before.resume, next: before.next, recordings: before.recordings }
   for (const x of before.shelves) rows[x.id] = x.items
+  if (wants('continueWatching')) {
+    if (!came.has('resume')) asked.resume = client.resume()
+    // A new first row may change which episodes belong in the next one.
+    if (!came.has('resume') || !came.has('next')) asked.next = client.nextUp(null, { days: prefs.nextUpDays, rewatches: prefs.nextUpRewatching })
+  }
   const live = () => libraries().some((x) => x.CollectionType === 'livetv')
   const sources = () => libraries().filter((x) => !['livetv', 'boxsets', 'playlists', 'folders'].includes(x.CollectionType))
     .map((x, i) => ({ id: x.Id, name: x.Name, get: () => client.latest(x), rank: (order[x.CollectionType] == null ? 2 : order[x.CollectionType]) * 1000 + i })).sort((a, b) => a.rank - b.rank)
@@ -319,8 +348,8 @@ async function homeData(old, early, views) {
   // What's off is kept as it was, for when it's on again.
   const askMore = () => {
     const now = {}
-    for (const x of sources()) if (!asked[x.id] && wants(x.id === 'live' ? 'liveTV' : 'latest')) now[x.id] = asked[x.id] = x.get()
-    if (!asked.recordings && live() && wants('recordings')) now.recordings = asked.recordings = client.recordings()
+    for (const x of sources()) if (!asked[x.id] && !came.has(x.id) && wants(x.id === 'live' ? 'liveTV' : 'latest')) now[x.id] = asked[x.id] = x.get()
+    if (!asked.recordings && !came.has('recordings') && live() && wants('recordings')) now.recordings = asked.recordings = client.recordings()
     return now
   }
   const made = () => {
@@ -329,12 +358,16 @@ async function homeData(old, early, views) {
   }
   const has = (data) => data.shelves.length || (data.recordings || []).length || ['resume', 'next'].some((row) => data[row].some((x) => isShown(x, row)))
   askMore()
-  const failed = await gather(asked, rows, () => { const data = made(); if (has(data)) early(data) }, views.then(askMore, () => ({})))
+  const failed = await gather(asked, rows, () => { const data = made(); if (has(data)) early(data) }, views.then(() => current() ? askMore() : {}, () => ({})))
   // The channels are still the same, but there's something else on them by now.
   if (failed.live && rows.live) rows.live = rows.live.map((x) => Object.assign({}, x, { CurrentProgram: undefined }))
   const data = made(), names = Object.keys(failed), expired = names.find((x) => failed[x].status === 401 && (x === 'resume' || x === 'next'))
-  if (expired || (names.length && (names.length === Object.keys(asked).length || !has(data)))) throw failed[expired || names[0]]
-  return data
+  // The rows that are there say nothing about the server this time, but the libraries do.
+  const isAway = names.length && names.length === Object.keys(asked).length && !(isPart && await views.then(() => true, (e) => !e.isAway))
+  if (expired || isAway || (names.length && !has(data))) throw failed[expired || names.find((x) => failed[x].isAway) || names[0]]
+  for (const x of Object.keys(asked)) if (!failed[x] || !failed[x].isAway) came.add(x)
+  // Those that the server couldn't be asked for come by themselves once it's back.
+  return names.some((x) => failed[x].isAway) ? Object.assign(data, { isShort: true }) : data
 }
 
 const titleKey = (item) => (item.Type === 'Episode' ? (item.IndexNumber == null ? item.Id : [item.SeriesId || item.SeriesName, item.ParentIndexNumber, item.IndexNumber].join('/')) : [item.Type, item.Name, item.ProductionYear].join('/'))
@@ -369,7 +402,7 @@ export class ListPage extends Page {
     if (isNew && this.grid && this.line === this.grid) this.grid.focus()
     clearTimeout(this.soon)
     if (isNew && this.grid) this.getRest()
-    if (isNew) this.load(); else if (this.grid) this.soon = setTimeout(() => this.again(), 600)
+    if (isNew || !this.grid) this.load(); else this.soon = setTimeout(() => this.again(), 600)
   }
   hidden() {
     cancelReady()
@@ -383,43 +416,80 @@ export class ListPage extends Page {
     const query = this.query, name = this.key_ || JSON.stringify(query)
     const fetcher = () => app.client.items(Object.assign({ startIndex: 0, limit: PAGE }, query))
     try {
-      await load(`list ${name}`, fetcher, (first, isCopy) => { if (query === this.query && app.pages.includes(this)) this.show(first, isCopy) }, { keeps: !!this.key_, freshFor: 20000 })
+      const found = await load(`list ${name}`, fetcher, (first, isCopy) => { if (query === this.query && app.pages.includes(this)) this.show(first, isCopy) }, { keeps: !!this.key_, freshFor: 20000 })
+      if (query !== this.query) return
+      // It can be what was there already.
+      if (found === this.shownList) this.shown_ = query
+      retry(this)
+      this.fillGaps()
     } catch (e) {
-      if (!this.grid && query === this.query) this.say(e.message)
+      if (query !== this.query) return
+      const isKnown = this.shown_ === query
+      // An empty list is still that. What's said now has to go again, also when the same list comes.
+      if (!this.grid && !isKnown) { this.shownList = null; this.say(e.message) }
+      // A random order is a new one each time, and someone may be looking at this one.
+      if (!this.grid || !isKnown || query.sortBy !== 'Random') retry(this, e, () => this.load())
     }
   }
+  /** The server is there, so what didn't come further down can be asked for again. */
+  fillGaps() { if (this.grid) for (const page of this.grid.lost.splice(0)) this.grid.need(page * PAGE) }
   say(words) {
+    if (this.note && this.said === words) return
+    this.said = words
     if (this.note) this.note.remove()
     this.note = this.scroll.appendChild(arrive(h('h2', 'quiet', words)))
   }
   show(first, isCopy) {
-    if (first === this.shownList) return
+    if (first === this.shownList) {
+      // Whatever was picked, it's the same list, and what's new comes into it. A random order is a new one each time it's picked.
+      if (this.query.sortBy !== 'Random') this.shown_ = this.query
+      return
+    }
     this.shownList = first
     if (this.note) { this.note.remove(); this.note = null }
     const count = Math.max(first.TotalRecordCount || 0, first.Items.length)
     if (this.grid && count && this.shown_ === this.query && this.grid.shape === (this.shape || shapeOf(first.Items[0]))) return this.renew(first.Items, count)
+    const isOther = this.shown_ !== this.query, hadFocus = this.grid && this.line === this.grid
     this.shown_ = this.query
     if (this.grid) this.drop(this.grid)
     this.grid = null
+    // Another one starts from the top. It can come long after it was picked, when someone has gone down the one before.
+    if (isOther) this.keptAt = 0
     if (!count) return this.say('Nothing here')
     const query = this.query, shape = this.shape || shapeOf(first.Items[0])
     const grid = new Grid({
       shape, draw: (item) => cardFor(item)(item), open: show, focused: (item, next) => { if (app.pages.includes(this)) { pointedAt(item, next); this.lookAhead() } },
       need: (i) => {
-        const page = Math.floor(i / PAGE), { asked } = grid
+        const page = Math.floor(i / PAGE), { asked, lost } = grid
         if (asked[page]) return
         asked[page] = app.client.items(Object.assign({}, query, { startIndex: page * PAGE, limit: PAGE })).then((more) => {
           more.Items.forEach((item, n) => { grid.items[page * PAGE + n] = item })
           grid.fill(page * PAGE, (page + 1) * PAGE)
-        }, () => { asked[page] = null })
+          retry(this, null, null, grid)
+          if (lost.length) this.fillGaps()
+        }, (e) => {
+          asked[page] = null
+          const at = lost.indexOf(page)
+          if (!e.isAway) {
+            // The server is there and won't give this one, which is no reason for the others to wait.
+            if (at < 0) return
+            lost.splice(at, 1)
+            retry(this, null, null, grid)
+            return this.fillGaps()
+          }
+          if (at < 0) lost.push(page)
+          // The first one finds out when the server is back. Going on down asks for it too, which says nothing about how long to wait.
+          if (page === lost[0] && grid === this.grid && !grid.retrying) retry(this, e, () => grid.need(i), grid)
+        })
       },
     })
     grid.asked = {}
+    grid.lost = []
     grid.at = this.keptAt || 0
     this.grid = this.add(grid)
     grid.set(first.Items.slice(), count)
     if (!isCopy) arrive(grid.el)
-    if (this.at < 0) this.focus(grid)
+    if (hadFocus || this.at < 0) this.focus(grid)
     this.getRest()
   }
   /** The rest of a list of a usual length, so that going down never catches up with it. */
@@ -553,7 +623,7 @@ export class LibraryPage extends ListPage {
   }
   async load() {
     if (this.library && this.library.CollectionType === 'livetv') {
-      try { const list = await app.client.channels(); this.show({ Items: list, TotalRecordCount: list.length }) } catch (e) { if (!this.grid) this.say(e.message) }
+      try { const list = await app.client.channels(); this.show({ Items: list, TotalRecordCount: list.length }); retry(this) } catch (e) { if (!this.grid) this.say(e.message); retry(this, e, () => this.load()) }
       return
     }
     return super.load()
@@ -561,7 +631,7 @@ export class LibraryPage extends ListPage {
   // How it's sorted and what's left out: three words, each of which opens its choices in the same line.
   showChoices(which) {
     const types = TYPES[this.library.CollectionType], { sort, keep, genre } = this.picked
-    let list
+    let list, ask
     if (!types) return
     if (!which) {
       list = [button(SORTS[sort][0], () => this.showChoices('sort')), button(KEEPS[keep][0], () => this.showChoices('keep')), button(genre ? genre.Name : 'Any genre', () => this.showChoices('genre'))]
@@ -570,13 +640,13 @@ export class LibraryPage extends ListPage {
     else {
       const any = button('Any genre', () => this.pick({ genre: null }), () => !genre)
       list = [any]
-      load(`genres ${this.library.Id}`, () => app.client.genres(this.library.Id, types), (genres) => {
+      ask = () => load(`genres ${this.library.Id}`, () => app.client.genres(this.library.Id, types), (genres) => {
         if (this.opened !== 'genre') return
         this.choices.set([any].concat(genres.map((x) => button(x.Name, () => this.pick({ genre: x }), () => genre && genre.Id === x.Id))))
         this.choices.refresh()
         const on = this.choices.list.findIndex((b) => b.isOn())
         if (this.choices.hasFocus && on > 0) { this.choices.at = on; this.choices.focus() }
-      }, { freshFor: 600000 }).catch(() => {})
+      }, { freshFor: 600000 }).then(() => retry(this, null, null, this.choices), (e) => retry(this, e, () => { if (this.opened === 'genre') ask() }, this.choices))
     }
     const last = this.opened
     this.opened = which || null
@@ -589,6 +659,8 @@ export class LibraryPage extends ListPage {
     this.choices.el.classList.toggle('open', !!which)
     if (last !== undefined) arrive(this.choices.strip, 220)
     this.choices.refresh()
+    // Those that are known already come at once, and go where the words are by now.
+    if (ask) ask()
   }
   pick(change) {
     Object.assign(this.picked, change)
@@ -603,6 +675,7 @@ export class LibraryPage extends ListPage {
     this.showChoices()
     this.keptAt = 0
     if (this.grid) this.grid.at = 0
+    startOver(this)
     this.load()
   }
   show(first, isCopy) {
@@ -655,6 +728,9 @@ export class SearchPage extends Page {
     super('search')
     this.rows = {}
     this.words = ''
+    /** Two parts of it that are asked for apart from what's searched for. */
+    this.hints = {}
+    this.past = {}
     this.input = new SearchInput('Search', (words) => this.changed(words), () => { this.input.el.blur(); if (this.words && this.lines.some((x) => x instanceof Row)) remembered.searched(this.words); this.key('down') })
   }
   shown() {
@@ -665,10 +741,14 @@ export class SearchPage extends Page {
       this.input.isEager = !recents().length
       this.focus(this.input)
       remembered.refresh().then(() => { if (!this.words && app.pages.includes(this)) this.showRecent() })
-      // The server makes them up anew each time. Those on the screen stay, and the new ones are for the next time.
-      load('suggestions', () => app.client.suggestions(), (list) => { if (this.suggested && this.suggested.length) return; this.suggested = list; if (!this.words) this.showRecent() }, { keeps: true, freshFor: 3600000 }).catch(() => {})
-    }
-    if (!this.words) this.showRecent()
+      this.suggest()
+    } else if (this.hints.misses) this.suggest()
+    if (!this.words) this.showRecent(); else if (this.misses) this.find(this.words)
+  }
+  /** The server makes them up anew each time. Those on the screen stay, and the new ones are for the next time. */
+  suggest() {
+    load('suggestions', () => app.client.suggestions(), (list) => { if (this.suggested && this.suggested.length) return; this.suggested = list; if (!this.words) this.showRecent() }, { keeps: true, freshFor: 3600000 })
+      .then(() => retry(this, null, null, this.hints), (e) => { if (!this.suggested) retry(this, e, () => this.suggest(), this.hints) })
   }
   /** What was opened from here or searched for before, for as long as nothing has been typed. */
   showRecent() {
@@ -681,7 +761,7 @@ export class SearchPage extends Page {
     load('recent', () => app.client.items({ ids: ids.join(), enableTotalRecordCount: false }).then((x) => x.Items), (list) => {
       list.forEach((x) => known.set(x.Id, x))
       if (!this.words && app.pages.includes(this)) this.showRecent()
-    }, { keeps: true }).catch(() => { this.askedFor = null })
+    }, { keeps: true }).then(() => retry(this, null, null, this.past), (e) => { this.askedFor = null; retry(this, e, () => { if (!this.words) this.showRecent() }, this.past) })
   }
   /** Words are a line of their own, over the titles. */
   showWords(list) {
@@ -718,18 +798,23 @@ export class SearchPage extends Page {
     this.timer = setTimeout(() => this.find(words.trim()), 220)
   }
   async find(words) {
+    let problem = null
+    const isAgain = this.shownFor === words
+    if (words !== this.words) startOver(this)
     this.words = words
     if (!words) return this.showRecent()
-    const { client } = app, quiet = (p) => p.then((x) => x.Items || x, () => null)
+    const { client } = app, quiet = (p) => p.then((x) => x.Items || x, (e) => { if (e.isAway) problem = e; return null })
     const items = (types, limit = 24) => quiet(client.items({ searchTerm: words, recursive: true, includeItemTypes: types, limit, enableTotalRecordCount: false }))
     const found = {}, asked = { Movies: items('Movie'), Shows: items('Series'), Episodes: items('Episode', 12), People: quiet(client.people(words)), Collections: items('BoxSet'), Videos: items('MusicVideo,Video', 12) }
     const rows = () => [['Movies', 'poster', posterCard], ['Shows', 'poster', posterCard], ['Episodes', 'wide', watchCard], ['People', 'person', personItem], ['Collections', 'poster', posterCard], ['Videos', 'wide', wideCard]]
-      // What a row has stays until there's an answer for it.
-      .map(([title, shape, draw]) => [title, title in found ? found[title] : this.rows[title] && this.rows[title].items, shape, draw]).filter((x) => x[1] && x[1].length)
+      // What a row has stays until there's an answer for it, and when the search is made again also where there's none this time.
+      .map(([title, shape, draw]) => [title, found[title] || ((isAgain || !(title in found)) && this.rows[title] && this.rows[title].items), shape, draw]).filter((x) => x[1] && x[1].length)
     await gather(asked, found, () => { const list = rows(); if (words === this.words && list.length) { this.showWords([]); this.show(list) } })
     if (words !== this.words) return
     this.showWords([])
-    if (Object.keys(asked).every((x) => !found[x])) return this.show([], `${serverName()} isn’t answering`)
+    const isAway = Object.keys(asked).every((x) => !found[x])
+    retry(this, isAway ? problem : problem && SHORT, () => { if (words === this.words) this.find(words) })
+    if (isAway) { if (!isAgain) this.show([], `${serverName()} isn’t answering`); return }
     this.show(rows(), 'Nothing found')
   }
   show(list, words) {

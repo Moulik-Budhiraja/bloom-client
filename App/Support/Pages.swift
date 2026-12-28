@@ -94,7 +94,7 @@ final class Loaded<Value: Codable & Equatable & Sendable> {
                 failure = nil
                 if fresh != value, !(stays && value != nil) { value = fresh }
             }
-            PageStore.shared.set(fresh, key)
+            PageStore.shared.set(fresh, key, date: Reach.isShort ? .distantPast : .now)
             await DiskCache.shared.write(fresh, key)
         } catch is CancellationError {
         } catch { if !Task.isCancelled { withAnimation(Motion.arrive) { failure = error.localizedDescription } } }
@@ -144,14 +144,16 @@ extension PageRequest where Value == DetailData {
             async let similar = ["Episode", "Movie", "Series"].contains(kind.type ?? "") ? [] : try? client.similar(to: kind)
             async let sets = kind.type == "Movie" || kind.type == "Series" ? try? client.collections(containing: id) : []
             async let seasons = show == nil ? [] : try? client.seasons(of: show!, missing: missing)
-            async let next = kind.type == "Series" ? DetailPage.upNext(client, series: id, previous: previous?.upNext) : nil
+            async let next = kind.type == "Series" ? DetailPage.upNext(client, series: id, before: previous) : nil
             let item = try await title
             async let extras = (item.specialFeatureCount ?? 0) > 0 ? try? client.extras(id) : []
             async let trailers = (item.localTrailerCount ?? 0) > 0 ? try? client.trailers(id) : []
             var result = previous ?? DetailData(item: item)
             result.item = item
             result.seasons = await seasons ?? result.seasons
-            result.upNext = await next
+            let episode = await next
+            result.upNext = episode?.episode
+            result.isGuess = episode?.isGuess == true ? true : nil
             if let show, let season = result.openingSeason, let episodes = try? await client.episodes(of: show, season: season.id, missing: missing) { result.episodes = [season.id: episodes] }
             // The rest is waited for a little, so that it all comes at once.
             let most = result
@@ -173,16 +175,20 @@ extension PageRequest where Value == DetailData {
 extension PageRequest where Value == DetailData {
     /// The page of a title that only Seerr knows.
     static func listed(_ title: TitleID, _ requests: Requests, user: String) -> Self {
-        .init(key: "detail/" + user + Item.listedID(title.kind, title.id)) { _ in
+        let key = "detail/" + user + Item.listedID(title.kind, title.id)
+        return .init(key: key) { _ in
             guard let seerr = await requests.client else { throw SeerrError.unreachable }
             let details = try await seerr.details(title)
             var known = details.listed(isShow: title.isShow)
             known.mediaInfo = details.mediaInfo
             var result = DetailData(item: Item(details, isShow: title.isShow))
             if title.isShow { result.item.childCount = details.seasons(withSpecials: false).count } else { result.release = details.homeRelease() }
-            if let set = details.collection, let id = set.id, let name = set.name, let parts = try? await seerr.parts(of: id), parts.count > 1 {
-                result.set = TitleRow(title: name, items: parts.compactMap { Item($0) })
-                await requests.learn(parts)
+            if let set = details.collection, let id = set.id, let name = set.name {
+                let parts = try? await seerr.parts(of: id)
+                if let parts, parts.count > 1 {
+                    result.set = TitleRow(title: name, items: parts.compactMap { Item($0) })
+                    await requests.learn(parts)
+                } else if parts == nil { result.set = await PageStore.shared.value(key, as: DetailData.self)?.set }
             }
             await requests.learn([known])
             return result
@@ -210,13 +216,16 @@ extension PageRequest where Value == CollectionPage.Contents {
 
 extension PageRequest where Value == PersonPage.Work {
     static func person(_ id: String, user: String) -> Self {
-        .init(key: "person/" + user + id) { client in
-            @Sendable func work(_ type: String) async -> [Item] {
-                (try? await client.items(["personIds": id, "recursive": "true", "includeItemTypes": type, "sortBy": "PremiereDate,ProductionYear", "sortOrder": "Descending", "limit": "100"]).items) ?? []
+        let key = "person/" + user + id
+        return .init(key: key) { client in
+            // What the server can't be asked for stays as it was.
+            let before: Value? = await PageStore.shared.value(key)
+            @Sendable func work(_ type: String, _ old: [Item]?) async -> [Item] {
+                (try? await client.items(["personIds": id, "recursive": "true", "includeItemTypes": type, "sortBy": "PremiereDate,ProductionYear", "sortOrder": "Descending", "limit": "100"]).items) ?? old ?? []
             }
-            async let movies = work("Movie")
-            async let shows = work("Series")
-            async let episodes = work("Episode")
+            async let movies = work("Movie", before?.movies)
+            async let shows = work("Series", before?.shows)
+            async let episodes = work("Episode", before?.episodes)
             return try await Value(item: client.item(id), movies: movies, shows: shows, episodes: episodes)
         }
     }
@@ -238,12 +247,14 @@ extension PageRequest where Value == PersonPage.Work {
 
 extension PageRequest where Value == ArtistPage.Music {
     static func artist(_ initial: Item, user: String) -> Self {
-        .init(key: "artist/" + user + initial.id) { client in
+        let key = "artist/" + user + initial.id
+        return .init(key: key) { client in
+            let before: Value? = await PageStore.shared.value(key)
             async let item = client.item(initial.id)
             async let albums = client.items(["albumArtistIds": initial.id, "recursive": "true", "includeItemTypes": "MusicAlbum", "sortBy": "PremiereDate,ProductionYear,SortName", "sortOrder": "Descending"]).items
             async let songs = client.items(["artistIds": initial.id, "recursive": "true", "includeItemTypes": "Audio", "sortBy": "PlayCount,SortName", "sortOrder": "Descending,Ascending", "limit": "5"]).items
             async let similar = try? client.similar(to: initial)
-            return try await Value(item: item, albums: albums, songs: songs, similar: similar ?? [])
+            return try await Value(item: item, albums: albums, songs: songs, similar: similar ?? before?.similar ?? [])
         }
     }
 }
@@ -261,8 +272,8 @@ extension PageRequest where Value == [Item] {
 }
 
 extension Loaded {
-    /// Shows the last copy and gets a new one, unless it was fetched just now.
+    /// Shows the last copy and gets a new one, unless it was fetched just now. A page that asks again lacks something, so that copy won't do.
     func load(_ request: PageRequest<Value>, from client: JellyfinClient) async {
-        await load(request.key, unlessYoungerThan: 60) { try await request.fetch(client) }
+        await load(request.key, unlessYoungerThan: Reach.isAgain ? 0 : 60) { try await request.fetch(client) }
     }
 }

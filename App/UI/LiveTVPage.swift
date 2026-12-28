@@ -59,7 +59,7 @@ private struct OnNow: View {
                 }
             }
         }
-        .task(id: model.revision) {
+        .loads(id: model.revision) {
             // Programs change while the page is open.
             while let client = model.client, !Task.isCancelled {
                 await rows.load("live/" + client.userID) {
@@ -67,16 +67,18 @@ private struct OnNow: View {
                         ("Playing now", ["isAiring": "true"]), ("Movies", ["isMovie": "true", "hasAired": "false"]), ("Shows", ["isSeries": "true", "hasAired": "false", "isNews": "false", "isKids": "false", "isSports": "false"]),
                         ("Sports", ["isSports": "true", "hasAired": "false"]), ("Kids", ["isKids": "true", "hasAired": "false"]), ("News", ["isNews": "true", "hasAired": "false"]),
                     ]
-                    let channels = try await client.channels()
+                    let channels = try await client.channels(), old = rows.value ?? []
+                    // What can't be had stays, except for what's over by now.
+                    @Sendable func before(_ row: String) -> [Item] { (old.first { $0.id == row }?.items ?? []).filter { ($0.programEnd ?? .distantFuture) > .now } }
                     return await withTaskGroup(of: (Int, HomeData.Shelf).self) { group in
                         group.addTask { (1, .init(library: Item(id: "channels", name: "Channels"), items: channels)) }
-                        for (index, kind) in kinds.enumerated() { group.addTask { (index * 2, .init(library: Item(id: kind.0, name: kind.0), items: (try? await client.programs(kind.1)) ?? [])) } }
+                        for (index, kind) in kinds.enumerated() { group.addTask { (index * 2, .init(library: Item(id: kind.0, name: kind.0), items: (try? await client.programs(kind.1)) ?? before(kind.0))) } }
                         var found: [(Int, HomeData.Shelf)] = []
                         for await entry in group where !entry.1.items.isEmpty { found.append(entry) }
                         return found.sorted { $0.0 < $1.0 }.map(\.1)
                     }
                 }
-                try? await Task.sleep(for: .seconds(60))
+                await Reach.rest(60)
             }
         }
     }
@@ -149,7 +151,7 @@ struct GuideView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) { if let selected { ProgramLine(program: selected) { withAnimation(.easeOut(duration: 0.2)) { self.selected = nil } } } }
         }
         .unfolds(selected != nil) { withAnimation(.easeOut(duration: 0.2)) { selected = nil } }
-        .task(id: "\(start)\(model.revision)") { await load() }
+        .loads(id: "\(start)\(model.revision)") { await load() }
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(20))
@@ -181,10 +183,10 @@ struct GuideView: View {
         guard let client = model.client else { return }
         do {
             let all = try await client.channels()
-            withAnimation(Motion.arrive) { channels = all; isLoaded = true; failure = nil }
+            withAnimation(Motion.arrive) { channels = all; isLoaded = true }
             let found = try await client.programs(channels: channels.map(\.id), from: start, to: start.addingTimeInterval(Self.hours * 3600))
             guard !Task.isCancelled else { return }
-            withAnimation(Motion.arrive) { programs = Dictionary(grouping: found) { $0.channelId ?? "" } }
+            withAnimation(Motion.arrive) { programs = Dictionary(grouping: found) { $0.channelId ?? "" }; failure = nil }
         } catch is CancellationError {
         } catch { withAnimation(Motion.arrive) { failure = error.localizedDescription } }
     }
@@ -456,15 +458,14 @@ private struct Scheduled: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     @State private var timers: [RecordingTimer]?
-    @State private var series: [RecordingTimer] = []
+    @State private var series: [RecordingTimer]?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 34) {
-            if let timers {
-                if timers.isEmpty, series.isEmpty { EmptyMessage(text: "Nothing is set to record. Choose a program in the guide to record it.") }
-                if !timers.isEmpty { block("Coming up", timers, opens: true) { timer in timer.startDate.flatMap(parseDate).map { $0.formatted(.dateTime.weekday(.wide).day().month().hour().minute()) } ?? "" } cancel: { timer in if let id = timer.id { try await model.client?.cancelTimer(id) } } }
-                if !series.isEmpty { block("Series", series) { $0.recordNewOnly == true ? "New episodes" : "Every episode" } cancel: { timer in if let id = timer.id { try await model.client?.cancelSeriesTimer(id) } } }
-            }
+            // Only the server can say that there's nothing.
+            if timers?.isEmpty == true, series?.isEmpty == true { EmptyMessage(text: "Nothing is set to record. Choose a program in the guide to record it.") }
+            if let timers, !timers.isEmpty { block("Coming up", timers, opens: true) { timer in timer.startDate.flatMap(parseDate).map { $0.formatted(.dateTime.weekday(.wide).day().month().hour().minute()) } ?? "" } cancel: { timer in if let id = timer.id { try await model.client?.cancelTimer(id) } } }
+            if let series, !series.isEmpty { block("Series", series) { $0.recordNewOnly == true ? "New episodes" : "Every episode" } cancel: { timer in if let id = timer.id { try await model.client?.cancelSeriesTimer(id) } } }
         }
         .padding(.horizontal, metrics.margin)
         .task(id: model.revision) {
@@ -479,8 +480,9 @@ private struct Scheduled: View {
         guard let client = model.client else { return }
         async let one = try? client.timers()
         async let many = try? client.seriesTimers()
-        let single = (await one ?? []).sorted { ($0.startDate ?? "") < ($1.startDate ?? "") }, repeated = await many ?? []
-        withAnimation(Motion.arrive) { timers = single; series = repeated }
+        let single = await one?.sorted { ($0.startDate ?? "") < ($1.startDate ?? "") }, repeated = await many
+        // What didn't come stays as it was.
+        withAnimation(Motion.arrive) { timers = single ?? timers; series = repeated ?? series }
     }
 
     private func block(_ title: String, _ list: [RecordingTimer], opens: Bool = false, when: @escaping (RecordingTimer) -> String, cancel: @escaping (RecordingTimer) async throws -> Void) -> some View {

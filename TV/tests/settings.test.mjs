@@ -41,7 +41,12 @@ async function begin(t, { settings = {}, configuration = {}, answers = {} } = {}
   write(`page views ${account.user}`, LIBRARIES)
   useAccount(account)
   await refreshPreferences()
-  t.after(() => { start(new Page()); useAccount(null) })
+  t.after(async () => {
+    start(new Page())
+    useAccount(null)
+    // The mock replies immediately. Let the remaining writes finish before the next test replaces fetch.
+    await new Promise(setImmediate)
+  })
   return it
 }
 const until = async (is, what) => { for (let i = 0; i < 400 && !is(); i++) await wait(5); assert.ok(is(), what) }

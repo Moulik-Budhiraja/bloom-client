@@ -155,20 +155,21 @@ function fetchOnce(name, fetcher, early) {
   job.early.push(early)
   return job.done
 }
-/** Gives `show` the copy there is, and then what the server says if it's different. Keeps small things over launches. `fetcher` can hand over a part that's here early. With `merges` there's all of the copy in that part too, so it can take the copy's place. */
-export async function load(key, fetcher, show, { keeps = false, freshFor = 0, merges = false } = {}) {
+/** Gives `show` the copy there is, and then what the server says if it's different. Keeps small things over launches. `fetcher` can hand over a part that's here early, and gets the copy for what the server can't be asked for. It says `isShort` then. With `merges` there's all of the copy in that part too, so it can take the copy's place. */
+export async function load(key, fetcher, show, { keeps = false, freshFor = 0, merges = false, current = () => true } = {}) {
   const user = app.account.user, name = `page ${key} ${user}`, copy = keeps ? read(name) : (fresh.get(name) || {}).value
   if (copy) show(copy, true)
   const known = fresh.get(name)
   if (copy && known && Date.now() - known.at < freshFor) return copy
   // What there is gets drawn before the server is asked for more.
   if (copy) await new Promise((resolve) => setTimeout(resolve, 40))
-  if (!app.account || app.account.user !== user) return copy
-  const value = await fetchOnce(name, fetcher, (part) => { if ((!copy || merges) && app.account && app.account.user === user) show(part, false) })
-  if (!app.account || app.account.user !== user) return value
+  const stillWanted = () => app.account && app.account.user === user && current()
+  if (!stillWanted()) return copy
+  const value = await fetchOnce(name, (early) => fetcher(early, copy), (part) => { if ((!copy || merges) && stillWanted()) show(part, false) })
+  if (!stillWanted()) return value
   const words = JSON.stringify(value), isSame = !!copy && JSON.stringify(copy) === words
   // What's shown already stays the same thing, so that a page can tell without looking.
-  fresh.set(name, { at: Date.now(), value: isSame ? copy : value })
+  fresh.set(name, { at: value && value.isShort ? 0 : Date.now(), value: isSame ? copy : value })
   if (fresh.size > 80) fresh.delete(fresh.keys().next().value)
   if (isSame) return copy
   if (keeps) write(name, value, words)
@@ -195,6 +196,42 @@ export function prepare(key, fetcher, options) {
 }
 /** Something was watched or marked, so what was fetched before is old. */
 export function changed() { if (app.client) app.client.forget(); coming.clear(); fresh.forEach((entry) => { entry.at = 0 }) }
+
+/** For when a page is there and only a part of it is missing. */
+export const SHORT = { isAway: true, isShort: true }
+/** Someone wants something else now, which hasn't been tried yet. `own` is the page, or a part that's asked for apart from it. */
+export function startOver(own) {
+  clearTimeout(own.retrying)
+  own.retrying = own.misses = own.patches = 0
+  own.probe = null
+}
+export const canRetry = (page) => top() === page && app.client && !app.player && !document.hidden
+/** For after a page has loaded, or `error` came instead. When the server couldn't be reached, the page in front asks again by itself: after a second, then after two, up to thirty. `own` is a part that's asked for apart from the page. */
+export async function retry(page, error, work, own = page) {
+  const misses = own.misses = error && error.isAway ? (own.misses || 0) + 1 : 0, { client } = app
+  clearTimeout(own.retrying)
+  own.retrying = 0
+  own.probe = null
+  if (!misses || !client) {
+    own.patches = 0
+    // The pictures that were asked for meanwhile didn't come either. A copy that will do says nothing about the server.
+    if (client && client.answers > page.lostAt) { page.lostAt = undefined; page.askForPictures() }
+    return
+  }
+  // Whatever the server answers after this means that it's back.
+  page.lostAt = client.answers
+  let isThere = error.isShort
+  // Something took longer than anyone waits. The server may be away, or only be slow with this.
+  if (Date.now() - error.since > 15000) {
+    const probe = own.probe = client.info(3000)
+    isThere = await probe.then(() => true, (e) => !e.isAway)
+    if (own.probe !== probe) return
+    own.probe = null
+  }
+  own.patches = isThere ? (own.patches || 0) + 1 : 0
+  // With the server there twice, what's missing may never come. One that's shown again later loads anyway.
+  if (own.patches < 2) own.retrying = setTimeout(() => { own.retrying = 0; if (canRetry(page)) work() }, Math.min(30000, 500 * 2 ** misses))
+}
 
 /** Says what went wrong in the middle of the screen. */
 export function trouble(text, list) { return new Message(text, list) }

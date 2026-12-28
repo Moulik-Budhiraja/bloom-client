@@ -1,5 +1,5 @@
 // A film's or show's own page: its art behind everything, and the details further down over the same art out of focus.
-import { app, changed, load, top } from './app.js'
+import { app, canRetry, changed, load, retry, SHORT, startOver, top } from './app.js'
 import * as art from './art.js'
 import { trim } from './api.js'
 import { soft } from './blur.js'
@@ -14,30 +14,37 @@ import { drop, play, ready } from './player.js'
 /** The server goes by the account's setting for those that are missing, and this TV may have its own. */
 const episodesOf = (id, season) => (prefs.DisplayMissingEpisodes && isLocal('DisplayMissingEpisodes') ? app.client.episodesWithMissing(id, season) : app.client.episodes(id, season, prefs.DisplayMissingEpisodes))
 
-/** Everything a title's page shows. `early` gets what the first screen needs before the rest is here. */
-export async function titleData(item, early = () => {}) {
-  const { client } = app, quiet = (p, none) => p.catch(() => none), isShow = item.Type === 'Series'
-  const others = Promise.all([quiet(client.similar(item.Id), []), quiet(client.extras(item.Id), [])])
+/** Everything a title's page shows. `early` gets what the first screen needs before the rest is here. What the server can't be asked for stays as it was in `old`. */
+export async function titleData(item, early = () => {}, old) {
+  let isShort = false, isGuess = false
+  const { client } = app, last = Object.assign({ seasons: [], similar: [], extras: [], episodes: [] }, old), lastNext = last.upNext ? [last.upNext] : [], isShow = item.Type === 'Series'
+  const quiet = (p, before) => p.catch((e) => { if (!e.isAway) return []; isShort = true; return before })
+  // Without an answer to one of these, the episode to carry on with is only a guess.
+  const guessing = (p) => quiet(p.catch((e) => { isGuess = isGuess || e.isAway; throw e }), lastNext)
+  const others = Promise.all([quiet(client.similar(item.Id), last.similar), quiet(client.extras(item.Id), last.extras)])
   const [all, seasons, half, next] = await Promise.all([
     client.item(item.Id),
-    isShow ? quiet(client.seasons(item.Id, prefs.DisplayMissingEpisodes), []) : [],
-    isShow ? quiet(client.items({ parentId: item.Id, recursive: true, includeItemTypes: 'Episode', isMissing: false, limit: 1, filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' }).then((x) => x.Items), []) : [],
-    isShow ? quiet(client.nextUp(item.Id), []) : [],
+    isShow ? quiet(client.seasons(item.Id, prefs.DisplayMissingEpisodes), last.seasons) : [],
+    isShow ? guessing(client.items({ parentId: item.Id, recursive: true, includeItemTypes: 'Episode', isMissing: false, limit: 1, filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' }).then((x) => x.Items)) : [],
+    isShow ? guessing(client.nextUp(item.Id)) : [],
   ])
   let upNext = half[0] || next[0] || null
+  // One that's half watched comes before any other, and what was known the last time is as good as it was then.
+  if (half !== lastNext && half[0] || lastNext.length && !last.isGuess) isGuess = false
   if (isShow && !upNext) {
-    const list = await quiet(client.items({ parentId: item.Id, recursive: true, includeItemTypes: 'Episode', isMissing: false, limit: 40, sortBy: 'ParentIndexNumber,IndexNumber' }).then((x) => x.Items), [])
+    const list = await quiet(client.items({ parentId: item.Id, recursive: true, includeItemTypes: 'Episode', isMissing: false, limit: 40, sortBy: 'ParentIndexNumber,IndexNumber' }).then((x) => x.Items), lastNext)
+    if (list === lastNext && lastNext.length) isGuess = !!last.isGuess
     upNext = list.find((x) => x.ParentIndexNumber !== 0) || list[0] || null
   }
   const season = seasons.find((x) => upNext && x.Id === upNext.SeasonId) || seasons.find((x) => x.IndexNumber !== 0) || seasons[0]
   const show = trim(all)
   // Without its episodes there's enough for the first screen.
-  if (season) early({ item: show, seasons, upNext, season: season.Id, episodes: null, similar: [], extras: [] })
-  const episodes = season ? await quiet(episodesOf(item.Id, season.Id), []) : []
-  const data = { item: show, seasons, upNext, season: season ? season.Id : null, episodes, similar: [], extras: [] }
+  if (season) early({ item: show, seasons, upNext, isGuess, season: season.Id, episodes: null, similar: [], extras: [] })
+  const episodes = season ? await quiet(episodesOf(item.Id, season.Id), last.season === season.Id && last.episodes ? last.episodes : []) : []
+  const data = { item: show, seasons, upNext, isGuess, season: season ? season.Id : null, episodes, similar: [], extras: [] }
   early(data)
   const [similar, extras] = await others
-  return Object.assign({}, data, { similar, extras })
+  return Object.assign({}, data, { similar, extras }, isShort ? { isShort } : {})
 }
 
 /** Asks the server how something would be played, so that Play has one thing less to wait for. */
@@ -101,18 +108,25 @@ export class Behind {
     if (!wanted || key === this.key) return
     this.key = key
     this.sharp = null
+    /** What didn't come, to be asked for again. */
+    this.lost = new Set()
     const blur = soft(art.hashOf(wanted), 32), isMine = () => key === this.key
+    const ask = (width, use) => {
+      const go = () => Promise.resolve(art.find(art.backdrop(item, width), width)).then((url) => { if (!isMine()) return; if (url) use(url, lost); else lost() }), lost = () => { if (isMine()) this.lost.add(go) }
+      go()
+    }
     if (blur) this.put(blur)
     else {
-      Promise.resolve(art.find(art.backdrop(item, 300), 300)).then((url) => {
-        if (!url || !isMine()) return
+      ask(300, (url, lost) => {
         const image = new Image()
         image.onload = () => { if (isMine()) this.put(blurred(image)) }
+        image.onerror = lost
         image.src = url
       })
     }
-    if (!this.isCovered) Promise.resolve(art.find(wanted, 1920)).then((url) => { if (url && isMine()) this.whole(url, art.backdrop(item)) })
+    if (!this.isCovered) ask(1920, (url, lost) => this.whole(url, art.backdrop(item), lost))
   }
+  askForPictures() { const { lost } = this; this.lost = new Set(); if (lost) lost.forEach((ask) => ask()) }
   /** The blur, and over the art its lower part under a shade for the words. */
   put(blur) {
     const old = Array.from(this.el.children).filter((x) => x !== this.sharp), come = old.length || Date.now() - this.madeAt > 50 ? arrive : (el) => el
@@ -125,7 +139,8 @@ export class Behind {
     old.forEach((x) => depart(x))
     this.amount(this.level)
   }
-  whole(url, original) {
+  whole(url, original, lost) {
+    if (this.sharp) return
     const show = (from) => {
       const image = new Image()
       image.onload = () => {
@@ -140,6 +155,7 @@ export class Behind {
           if (base) setTimeout(() => base.remove(), 440)
         }), Math.max(0, this.madeAt + 200 - Date.now()))
       }
+      image.onerror = () => { if (!this.sharp) lost() }
       image.src = from
     }
     show(url)
@@ -196,11 +212,11 @@ export class TitlePage extends Page {
   }
   shown(isNew) {
     if (isNew) this.openedAt = Date.now()
-    load(`title ${this.item.Id}`, (early) => titleData(this.item, early), (data) => { if (app.pages.includes(this)) this.show(data) }).catch((e) => { if (!this.data) put(this.facts, h('span', '', e.message)) })
+    this.load()
     this.getTargetReady()
     this.hum()
   }
-  hidden() { drop(); stopTheme() }
+  hidden() { clearTimeout(this.seasonTimer); drop(); stopTheme() }
   /** The TV has one player, and what it opens ahead would cut off the music. */
   getTargetReady() { if (this.target) ready(this.target, !prefs.showBackdropMusic) }
   hum() { playTheme(this.item.Id, () => app.client.theme(this.item.Id)) }
@@ -209,37 +225,62 @@ export class TitlePage extends Page {
     if (top() !== this) return
     if (keys.includes('DisplayMissingEpisodes')) { this.filled = null; this.shown() } else if (keys.includes('showBackdropMusic')) this.hum()
   }
+  load() {
+    // An answer from a moment ago says nothing about whether the server is there now.
+    const again = () => { app.client.forget(); this.load() }
+    load(`title ${this.item.Id}`, (early, old) => titleData(this.item, early, old), (data) => { if (app.pages.includes(this)) this.show(data) }).then((data) => retry(this, data && data.isShort && SHORT, again), (e) => {
+      if (!this.data) { this.known = null; put(this.facts, h('span', '', e.message)) }
+      retry(this, e, again)
+    })
+  }
   closed() { clearTimeout(this.later) }
-  key(key) { if (key === 'down') this.showRest(); return super.key(key) }
-  reveal() { if (this.line === this.actions) this.scrollTo(0); else super.reveal() }
+  key(key) { if (key === 'down') this.showRest(); this.isDue = false; return super.key(key) }
+  reveal(isAtOnce) { if (this.line === this.actions) this.scrollTo(0, isAtOnce); else super.reveal(isAtOnce) }
   scrolled(y) { const way = Math.min(1, y / 650); this.behind.amount(way * way * (3 - 2 * way)) }
   /** Back from the details goes to the top first. */
   back() { return this.y > 0 && this.focus(this.actions) }
 
+  /** Its art and its logo too. */
+  askForPictures() {
+    super.askForPictures()
+    this.behind.askForPictures()
+    if (this.isLogoLost) { this.logoKey = null; this.drawName() }
+  }
+
   // The first screen
 
-  drawFront() {
+  drawName() {
     const { item } = this, logo = prefs.showsLogos ? art.logo(item, 760) : null, wanted = JSON.stringify([logo, item.Name])
     if (this.logoKey !== wanted || !this.hasName) {
       this.logoKey = wanted
       this.hasName = true
-      const words = () => put(this.name, arrive(h('h1', item.Name.length > 26 ? 'long' : '', item.Name)))
+      this.isLogoLost = false
+      const words = () => {
+        if (this.logoKey !== wanted) return
+        this.isLogoLost = !!logo
+        // While a logo is asked for again the name stays.
+        if (this.written !== item.Name) put(this.name, arrive(h('h1', item.Name.length > 26 ? 'long' : '', item.Name)))
+        this.written = item.Name
+      }
       const url = art.find(logo, 500)
       const show = (found) => {
         if (this.logoKey !== wanted) return
         if (!found) return words()
         const image = h('img', 'logo')
         // A logo without a size of its own, as some drawings have, fills the space there is.
-        image.onload = () => { const w = image.naturalWidth || 760, ht = image.naturalHeight || 290, fit = Math.min(760 / w, 290 / ht, w < 500 ? 1.6 : 3); image.style.width = `${Math.round(w * fit)}px`; image.style.height = `${Math.round(ht * fit)}px`; decoded(image, () => { if (this.logoKey === wanted) put(this.name, arrive(image)) }) }
+        image.onload = () => { const w = image.naturalWidth || 760, ht = image.naturalHeight || 290, fit = Math.min(760 / w, 290 / ht, w < 500 ? 1.6 : 3); image.style.width = `${Math.round(w * fit)}px`; image.style.height = `${Math.round(ht * fit)}px`; decoded(image, () => { if (this.logoKey === wanted) { this.written = null; put(this.name, arrive(image)) } }) }
         image.onerror = words
         image.src = found
       }
       if (url && url.then) url.then(show); else show(url)
     }
-    const isShow = item.Type === 'Series', seasons = this.data ? this.data.seasons.length : 0
+  }
+  drawFront() {
+    this.drawName()
+    const { item } = this, isShow = item.Type === 'Series', seasons = this.data ? this.data.seasons.length : 0
     const facts = [text.year(item), isShow && seasons > 1 ? `${seasons} seasons` : '', !isShow && text.seconds(item) ? text.runtime(text.seconds(item)) : '', item.OfficialRating].filter(Boolean).map(String), before = this.known || []
-    // Only what's new comes in.
-    if (facts.join() !== before.join()) put(this.facts, facts.map((x) => { const el = h('span', '', x); return before.includes(x) ? el : arrive(el) }))
+    // Only what's new comes in, or all of it after a message.
+    if (!this.known || facts.join() !== before.join()) put(this.facts, facts.map((x) => { const el = h('span', '', x); return before.includes(x) ? el : arrive(el) }))
     this.known = facts
     this.drawActions()
   }
@@ -291,9 +332,10 @@ export class TitlePage extends Page {
     this.behind.finish()
     const isFirst = !this.isWhole
     this.isWhole = true
-    const { item } = data, row = (key, options) => {
+    // What didn't come the first time goes in before the row called `next`.
+    const { item } = data, row = (key, options, next) => {
       if (this[key]) return this[key].set(options.items)
-      if (options.items.length) this[key] = this.add(new Row(Object.assign({ focused: pointedAt, sleeps: true }, options)))
+      if (options.items.length) this[key] = this.add(new Row(Object.assign({ focused: pointedAt, sleeps: true }, options)), this[next])
     }
     if (isFirst) {
       const tagline = item.Taglines && item.Taglines[0]
@@ -305,40 +347,52 @@ export class TitlePage extends Page {
     const others = () => {
       // The page may be gone by then, or know more.
       if (!app.pages.includes(this) || data !== this.data) return
-      row('extras', { title: 'Extras', items: data.extras, shape: 'wide', draw: (x) => ({ picture: art.wide(x, wideWidth()), title: x.Name, line: text.seconds(x) ? text.runtime(text.seconds(x)) : '' }), open: play, focused: null })
+      row('extras', { title: 'Extras', items: data.extras, shape: 'wide', draw: (x) => ({ picture: art.wide(x, wideWidth()), title: x.Name, line: text.seconds(x) ? text.runtime(text.seconds(x)) : '' }), open: play, focused: null }, 'similar')
       if (data.similar.length) row('similar', { title: 'More like this', items: data.similar, shape: shapeOf(data.similar[0]), draw: (x) => cardFor(x)(x), open: show })
       this.wakeNear()
     }
     // A few at a time, so that a button pressed in between is heard.
     if (isFirst) setTimeout(others, 120); else others()
-    if (isFirst && this.place.season && this.row) this.focus(this.row); else this.wakeNear()
+    // When the season it opens at was lost, focus goes there once that's here, unless a button was pressed by then.
+    if (this.place.season && this.row && (isFirst || this.isDue)) this.isDue = !this.focus(this.row) && this.season === data.season; else this.wakeNear()
+    // What didn't come the first time may have pushed the line with focus down.
+    this.reveal(true)
   }
   showSeasons(data) {
-    const wanted = this.season || this.place.season || data.season
+    // Until it's known which episode comes next the season is only a guess. It gives way after that, unless someone is there.
+    const isGuess = !data.upNext || data.isGuess, isThere = !!this.row && [this.seasons, this.row].includes(this.line), stays = this.season && (!this.isGuessed || isGuess || isThere)
+    const wanted = stays ? this.season : this.place.season || data.season
+    if (!stays) this.isGuessed = isGuess && !this.place.season
     this.season = data.seasons.some((x) => x.Id === wanted) ? wanted : data.season
     if (!this.seasons) {
-      this.seasons = this.add(new Buttons([], 'seasons'))
+      const next = this.cast || this.extras || this.similar
+      this.seasons = this.add(new Buttons([], 'seasons'), next)
       this.row = this.add(new Row({
         items: [], shape: 'wide', hasText: true, sleeps: true, open: (x) => { if (!isMissing(x)) play(x) }, hold: (x) => { if (!isMissing(x)) this.markEpisode(x) }, focused: (x) => { if (!isMissing(x)) getReady(x) },
         draw: (x) => ({ picture: art.wide(x, 530), title: `${x.IndexNumber == null ? '' : `${x.IndexNumber}. `}${x.Name}`, line: text.place(x) ? text.left(text.seconds(x) - text.place(x)) : text.seconds(x) ? text.runtime(text.seconds(x)) : '', text: isMissing(x) ? 'Not on the server' : x.Overview || ' ', progress: text.progress(x), isPlayed: text.isPlayed(x), isDim: isMissing(x) }),
-      }))
+      }), next)
     }
-    const pressSeason = (x) => { this.season = x.Id; this.seasons.refresh(); this.showEpisodes() }
+    const pressSeason = (x) => { this.season = x.Id; this.isGuessed = false; this.seasons.refresh(); startOver(this.row); this.showEpisodes() }
     this.seasons.set(data.seasons.map((x) => ({ el: h('div', 'button', x.Name), run: () => { pressSeason(x); this.key('down') }, isOn: () => this.season === x.Id, focused: () => { if (this.season !== x.Id) pressSeason(x) } })))
     this.seasons.refresh()
     if (this.season === data.season) this.fillEpisodes(data.episodes)
     else this.showEpisodes()
   }
   showEpisodes() {
-    const { season } = this
+    const { season } = this, current = () => season === this.season && canRetry(this)
     clearTimeout(this.seasonTimer)
-    this.seasonTimer = setTimeout(() => {
-      load(`episodes ${season}`, () => episodesOf(this.item.Id, season), (list) => { if (season === this.season) this.fillEpisodes(list) }).catch(() => {})
+    this.seasonTimer = setTimeout(async () => {
+      // The page may have gone away since the retry, or while its copy was on screen.
+      if (!current()) return
+      let error
+      try { await load(`episodes ${season}`, () => episodesOf(this.item.Id, season), (list) => this.fillEpisodes(list), { current }) } catch (e) { error = e }
+      if (current()) retry(this, error, () => this.showEpisodes(), this.row)
     }, 120)
   }
   fillEpisodes(list) {
     const isOther = this.filled !== this.season
-    this.filled = this.season
+    // Without any there's nothing yet that it could begin at.
+    this.filled = list.length ? this.season : null
     if (isOther) { this.row.at = 0; this.row.shift = 0; this.row.wasHere = false }
     this.row.set(list)
     // A season opens at the episode to carry on with.

@@ -10,6 +10,8 @@ import XCTest
         /// The pages in the order they were asked for, and the ones nobody waits for any more.
         private(set) var asked: [Int] = [], givenUp: [Int] = []
         private var waiting: [(page: Int, answer: CheckedContinuation<Bool, any Error>)] = []
+        /// Nobody can reach it.
+        var isAway = false
         var isOpen = false { didSet { if isOpen { for page in pending { answer(page) } } } }
         init(_ count: Int) { self.count = count }
 
@@ -23,6 +25,7 @@ import XCTest
         func fetch(_ start: Int, _ limit: Int) async throws -> ItemsResult {
             let page = start / limit
             asked.append(page)
+            if isAway { throw JellyfinError.unreachable }
             if !isOpen {
                 let isIn = try await withTaskCancellationHandler {
                     try await withCheckedThrowingContinuation { waiting.append((page, $0)) }
@@ -224,21 +227,32 @@ import XCTest
         XCTAssertNotNil(list.items[700])
     }
 
+    /// While someone looks at it, the page of the library asks for it again after a pause, and each pause is longer than the one before.
     func testAPageThatFailedIsAskedForAgainWhenItsLookedAt() async throws {
-        let library = Library(20000), list = await open(library)
+        let key = "failed in view", library = Library(20000), list = await open(library, key), reach = Reach()
+        await load(list, library, reach, key)
         list.look(at: 5030 ..< 5058)
         for attempt in 1 ... 3 {
             _ = await eventually { library.pending == [50] }
             library.answer(50, isIn: false)
+            _ = await eventually { reach.misses == attempt }
+            XCTAssertEqual(reach.misses, attempt, "that's how long the pause is")
             try await rest()
-            XCTAssertEqual(library.asked.filter { $0 == 50 }.count, attempt, "it was asked for again by itself")
-            // A row further is enough.
-            list.look(at: 5030 + 7 * attempt ..< 5058 + 7 * attempt)
+            XCTAssertEqual(library.asked.filter { $0 == 50 }.count, attempt, "it didn't wait for the pause")
+            // A song that ended has made every copy old by then, which is no reason to start again.
+            PageStore.shared.expire()
+            await load(list, library, reach, key)
         }
+        _ = await eventually { library.pending == [50] }
+        library.answer(50, isIn: false)
+        _ = await eventually { reach.misses == 4 }
+        // Whoever scrolls a row further doesn't wait.
+        list.look(at: 5037 ..< 5065)
         _ = await eventually { library.pending == [50] }
         library.answer(50)
         _ = await eventually { list.items[5051] != nil }
         XCTAssertNotNil(list.items[5051])
+        XCTAssertEqual(library.asked.filter { $0 == 0 }.count, 1, "the beginning was there all along")
     }
 
     func testAListOfTwoThousandComesInWholeAfterWhatsLookedAt() async throws {
@@ -362,6 +376,63 @@ import XCTest
         list.look(at: 5110 ..< 5138)
         _ = await eventually { list.items[5200] != nil }
         XCTAssertEqual(library.asked, [0, 50, 51, 0, 50, 51, 52])
+    }
+
+    // MARK: When the server couldn't be reached
+
+    /// What the page of a library does when it loads, and when it asks again.
+    private func load(_ list: PagedItems, _ library: Library, _ reach: Reach, _ key: String) async {
+        await reach.follow {
+            await list.reset(key: key) { try await library.fetch($0, $1) }
+            await list.needRest()
+        }
+    }
+
+    /// The beginning and what's in view are asked for at once, and only one of them may hang.
+    func testWhatsOnItsWayStaysWhenThePageAsksAgain() async throws {
+        let key = "on its way", library = Library(20000), list = await open(library, key), reach = Reach()
+        list.look(at: 5030 ..< 5058)
+        _ = await eventually { library.pending == [50] }
+        PageStore.shared.expire()
+        async let first: Void = load(list, library, reach, key)
+        _ = await eventually { library.givenUp == [50] && library.pending.sorted() == [0, 50] }
+        library.answer(0, isIn: false)
+        await first
+        XCTAssertNotNil(list.failure)
+        XCTAssertEqual(reach.misses, 1)
+        async let second: Void = load(list, library, reach, key)
+        _ = await eventually { library.pending == [50, 0] }
+        XCTAssertEqual(library.pending, [50, 0])
+        library.answer(50)
+        _ = await eventually { list.items[5030] != nil }
+        XCTAssertNotNil(list.items[5030])
+        library.answer(0)
+        await second
+        XCTAssertNil(list.failure)
+        XCTAssertEqual(reach.misses, 0)
+        try await rest()
+        XCTAssertEqual(library.asked.filter { $0 == 50 }.count, 2)
+        XCTAssertEqual(library.givenUp, [50], "only the change itself starts again")
+    }
+
+    func testOnlyAFewAreOnTheirWayOnceTheServerIsBack() async throws {
+        let key = "server is back", library = Library(2000), list = await open(library, key), reach = Reach()
+        library.isAway = true
+        list.look(at: 80 ..< 330)
+        _ = await eventually { library.asked.count == 4 }
+        await load(list, library, reach, key)
+        XCTAssertEqual(reach.misses, 1)
+        XCTAssertEqual(library.asked, [0, 1, 2, 3, 1, 2, 3, 1], "there's no use in asking for the others")
+        library.isAway = false
+        let all = Task { await load(list, library, reach, key) }
+        _ = await eventually { library.pending == [1, 2, 3] }
+        library.answer(1)
+        try await rest()
+        XCTAssertEqual(library.pending, [2, 3], "the others went on before what's looked at was in")
+        library.isOpen = true
+        await all.value
+        XCTAssertEqual(list.items.count, 2000)
+        XCTAssertEqual(reach.misses, 0)
     }
 
     // MARK: What the page says is in view

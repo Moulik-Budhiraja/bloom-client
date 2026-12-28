@@ -41,7 +41,7 @@ struct CollectionPage: View {
             let item = items[index]
             return Card(item: item, shape: .poster, extra: model.canEditCollections ? [ItemAction(title: "Remove from this collection") { remove(item) }] : [])
         }
-        .task(id: model.revision) {
+        .loads(id: model.revision) {
             guard let client = model.client else { return }
             await data.load(.collection(initial.id, user: client.userID), from: client)
         }
@@ -113,7 +113,7 @@ struct PersonPage: View {
         _data = State(initialValue: Loaded(PageRequest.person(initial.id, user: PageStore.shared.user).key))
     }
 
-    private struct Known: Equatable { let number: Int?; let isOn: Bool }
+    private struct Known: Hashable { let number: Int?; let isOn: Bool }
     struct Work: Codable, Equatable, Sendable { var item: Item; var movies: [Item]; var shows: [Item]; var episodes: [Item] }
 
     var body: some View {
@@ -153,7 +153,7 @@ struct PersonPage: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task(id: Known(number: data.value?.item.providerIds?["Tmdb"].flatMap(Int.init), isOn: model.requests.isOn)) {
+        .loads(id: Known(number: data.value?.item.providerIds?["Tmdb"].flatMap(Int.init), isOn: model.requests.isOn)) {
             guard !initial.isListed, let number = data.value?.item.providerIds?["Tmdb"].flatMap(Int.init), let seerr = model.requests.client else { return }
             await model.requests.loadLibrary()
             await others.load("work/\(number)", unlessYoungerThan: 86400) {
@@ -162,7 +162,7 @@ struct PersonPage: View {
                 return Array(Requests.known(for: work).filter { model.requests.resolve($0).isListed }.prefix(60))
             }
         }
-        .task(id: model.revision) {
+        .loads(id: model.revision) {
             guard let client = model.client else { return }
             if let listing = initial.listing { return await data.load(.listedPerson(listing.id, model.requests, user: client.userID), from: client) }
             await data.load(.person(initial.id, user: client.userID), from: client)
@@ -224,7 +224,7 @@ struct FavoritesPage: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task(id: model.revision) { await load() }
+        .loads(id: model.revision) { await load() }
     }
 
     private func card(_ item: Item, among items: [Item], _ shape: Artwork.Shape, _ width: CGFloat) -> Card {
@@ -236,15 +236,15 @@ struct FavoritesPage: View {
         guard let client = model.client else { return }
         await data.load("favorites/" + client.userID) {
             let kinds = [("Movies", "Movie"), ("Shows", "Series"), ("Episodes", "Episode"), ("Collections", "BoxSet"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"), ("Artists", "Artists"),
-                         ("Songs", "Audio"), ("Playlists", "Playlist"), ("Books", "Book,AudioBook"), ("Photos", "Photo"), ("Channels", "Channels"), ("People", "People")]
+                         ("Songs", "Audio"), ("Playlists", "Playlist"), ("Books", "Book,AudioBook"), ("Photos", "Photo"), ("Channels", "Channels"), ("People", "People")], old = data.value ?? []
             return try await withThrowingTaskGroup(of: (Int, HomeData.Shelf).self) { group in
                 for (index, kind) in kinds.enumerated() {
                     group.addTask {
-                        let items: [Item]
+                        let items: [Item], before = old.first { $0.id == kind.1 }?.items ?? []
                         switch kind.1 {
-                        case "Artists": items = (try? await client.artists(parent: nil, albumArtistsOnly: false, query: ["isFavorite": "true"]).items) ?? []
-                        case "Channels": items = (try? await client.channels(favorites: true)) ?? []
-                        case "People": items = (try? await client.get("/Persons", ["userId": client.userID, "isFavorite": "true"], as: ItemsResult.self).items) ?? []
+                        case "Artists": items = (try? await client.artists(parent: nil, albumArtistsOnly: false, query: ["isFavorite": "true"]).items) ?? before
+                        case "Channels": items = (try? await client.channels(favorites: true)) ?? before
+                        case "People": items = (try? await client.get("/Persons", ["userId": client.userID, "isFavorite": "true"], as: ItemsResult.self).items) ?? before
                         default: items = try await client.items(["filters": "IsFavorite", "recursive": "true", "includeItemTypes": kind.1, "sortBy": "SortName", "limit": "200"]).items
                         }
                         return (index, HomeData.Shelf(library: Item(id: kind.1, name: kind.0), items: items))

@@ -4,6 +4,8 @@ struct DetailData: Codable, Equatable, Sendable {
     var item: Item
     /// For a show, the episode that Play would start.
     var upNext: Item?
+    /// Whether that's only the best there was, because the server couldn't be asked which one it is. Copies from before this was kept don't have it.
+    var isGuess: Bool?
     var seasons: [Item] = []
     var similar: [Item] = []
     var extras: [Item] = []
@@ -21,6 +23,8 @@ struct DetailData: Codable, Equatable, Sendable {
         let wanted = item.type == "Episode" ? item.seasonId : upNext?.seasonId
         return seasons.first { $0.id == wanted } ?? seasons.first { $0.indexNumber != 0 } ?? seasons.first
     }
+    /// Whether it's a show and nobody knows which episode comes next.
+    var lacksNext: Bool { item.type == "Series" && (upNext == nil || isGuess == true) }
 }
 
 /// How far a title's page has scrolled into the details, from 0 to 1. It's an object so that only what follows it is drawn again as it moves.
@@ -230,6 +234,8 @@ struct DetailPage: View {
     private let parts = 9
     #endif
     @State private var season: Item?
+    /// Whether that season is only open because the episode to carry on with didn't come. Someone who opens one themselves stays there.
+    @State private var isGuessed: Bool
     @State private var episodes: [String: [Item]] = [:]
     @State private var showsDetails = false
     @State private var cover: (url: URL, image: CGImage)?
@@ -244,6 +250,7 @@ struct DetailPage: View {
         let data = Loaded<DetailData>(PageRequest.detail(initial.id, user: PageStore.shared.user).key)
         _data = State(initialValue: data)
         _season = State(initialValue: data.value?.openingSeason)
+        _isGuessed = State(initialValue: data.value?.lacksNext ?? false)
         _episodes = State(initialValue: data.value?.episodes ?? [:])
     }
 
@@ -255,7 +262,7 @@ struct DetailPage: View {
     private var isShow: Bool { item.type == "Series" }
     private var standing: Standing? { model.requests.standing(item) }
     /// Give the library time to supply the number before asking again with the one on the page.
-    private struct Alike: Equatable { let id: String; let type: String?; let number: TitleID?; let isOn, isReached, isReady: Bool }
+    private struct Alike: Hashable { let id: String; let type: String?; let number: TitleID?; let isOn, isReached, isReady: Bool }
 
     var body: some View {
         ZStack {
@@ -289,10 +296,11 @@ struct DetailPage: View {
         }
         #endif
         .onAppear { Stopwatch.note("page there, \(data.value == nil ? "empty" : "filled")") }
-        .task(id: model.revision) { await load(); Stopwatch.note("page up to date") }
-        .task(id: season?.id) { await loadEpisodes() }
+        .loads(id: model.revision) { await load(); Stopwatch.note("page up to date") }
+        .loads(id: season?.id) { await loadEpisodes() }
         .task(id: item.id) { await playTheme() }
-        .task(id: Alike(id: item.id, type: item.type, number: needsNumber ? item.titleID : nil, isOn: model.requests.isOn, isReached: model.requests.isReached, isReady: parts > 2)) {
+        // What Seerr couldn't be asked for is asked for again. Until it's there, what the library has on its own comes out the same each time.
+        .loads(id: Alike(id: item.id, type: item.type, number: needsNumber ? item.titleID : nil, isOn: model.requests.isOn, isReached: model.requests.isReached, isReady: parts > 2)) {
             guard parts > 2, ["Movie", "Series"].contains(item.type ?? "") else { return }
             if related.isEmpty { related = model.requests.knownRelated(to: item) }
             let title = item
@@ -528,7 +536,7 @@ struct DetailPage: View {
             FadingLine {
                 HStack(spacing: 0) {
                     ForEach(seasons) { entry in
-                        TextOption(title: entry.title, isOn: season?.id == entry.id, size: metrics.heading, dim: 0.5) { withAnimation(Motion.arrive) { season = entry } }
+                        TextOption(title: entry.title, isOn: season?.id == entry.id, size: metrics.heading, dim: 0.5) { withAnimation(Motion.arrive) { season = entry; isGuessed = false } }
                     }
                 }
             }
@@ -569,8 +577,8 @@ struct DetailPage: View {
         chooseSeason()
         await data.load(request, from: client)
         guard !Task.isCancelled else { return }
-        if season != nil, season?.id != data.value?.openingSeason?.id { await loadEpisodes(again: true) }
         chooseSeason()
+        if season != nil, season?.id != data.value?.openingSeason?.id { await loadEpisodes(again: true) }
     }
 
     /// Opens the season to carry on with, along with the episodes that came with the page.
@@ -578,22 +586,33 @@ struct DetailPage: View {
         guard let value = data.value else { return }
         withAnimation(Motion.arrive) {
             for (id, list) in value.episodes ?? [:] where episodes[id] != list { episodes[id] = list }
-            if season == nil || !value.seasons.contains(where: { $0.id == season?.id }) { season = value.openingSeason }
+            if season == nil || !value.seasons.contains(where: { $0.id == season?.id }) || isGuessed && !value.lacksNext { (season, isGuessed) = (value.openingSeason, value.lacksNext) }
         }
     }
 
     /// The episode to carry on with: one that's half watched, then the next one, then the first.
-    static func upNext(_ client: JellyfinClient, series: String, previous: Item?) async -> Item? {
+    /// - Parameter before: the page as it was the last time. Its episode is better than the next best while the server is away.
+    static func upNext(_ client: JellyfinClient, series: String, before: DetailData?) async -> (episode: Item?, isGuess: Bool) {
         let base: Query = ["parentId": series, "recursive": "true", "includeItemTypes": "Episode", "limit": "1", "fields": "Overview", "isMissing": "false"]
-        async let next = try? client.nextUp(series: series, limit: 1)
-        let resumable = try? await client.items(base.merging(["filters": "IsResumable", "sortBy": "DatePlayed", "sortOrder": "Descending"]) { $1 }).items
-        if let half = resumable?.first { return half }
-        let upcoming = await next
-        if let episode = upcoming?.first { return episode }
+        async let next = client.nextUp(series: series, limit: 1).first
+        let last: (episode: Item?, isGuess: Bool)? = before?.upNext == nil ? nil : (before?.upNext, before?.isGuess == true)
+        var isGuess = false, failed = false
+        do {
+            if let half = try await client.items(base.merging(["filters": "IsResumable", "sortBy": "DatePlayed", "sortOrder": "Descending"]) { $1 }).items.first { return (half, false) }
+        } catch {
+            failed = true
+            if Reach.isPassing(error) { if let last { return last }; isGuess = true }
+        }
+        do {
+            if let next = try await next { return (next, isGuess) }
+        } catch {
+            failed = true
+            if Reach.isPassing(error) { if let last { return last }; isGuess = true }
+        }
         let regular = try? await client.items(base.merging(["sortBy": "ParentIndexNumber,IndexNumber", "limit": "40"]) { $1 }).items
-        if let first = regular?.first(where: { $0.parentIndexNumber != 0 }) ?? regular?.first { return first }
-        // Three empty replies mean the episode is gone. A failed request leaves that uncertain.
-        return resumable == nil || upcoming == nil || regular == nil ? previous : nil
+        if let first = regular?.first(where: { $0.parentIndexNumber != 0 }) ?? regular?.first { return (first, isGuess) }
+        if failed || regular == nil, let last { return last }
+        return (nil, false)
     }
 
     private func loadEpisodes(again: Bool = false) async {

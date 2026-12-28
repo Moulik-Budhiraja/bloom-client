@@ -296,7 +296,7 @@ struct RequestsPage: View {
             .padding(.horizontal, metrics.margin)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .task(id: isActive && requests.isOn) {
+        .loads(id: isActive && requests.isOn) {
             guard isActive else { return }
             await requests.loadLibrary()
             await requests.follow(all: true)

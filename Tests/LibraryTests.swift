@@ -558,10 +558,14 @@ import XCTest
     }
 
     /// Anything can happen to a list, and looking at it always ends with what the server has.
-    func testAnythingThatHappensEndsWithWhatTheServerHas() async {
+    func testAnythingThatHappensEndsWithWhatTheServerHas() async { await anything() }
+    /// Also when the server is away right after it happened, and the page asks again while someone goes on looking.
+    func testADropoutEndsWithWhatTheServerHas() async { await anything(thenDropsOut: true) }
+
+    private func anything(thenDropsOut: Bool = false, _ name: String = #function) async {
         var dice = Dice(state: 7)
         for round in 0 ..< 12 {
-            let key = "\(#function)\(round)", shelf = Shelf(Int.random(in: 150 ... 900, using: &dice))
+            let key = "\(name)\(round)", shelf = Shelf(Int.random(in: 150 ... 900, using: &dice))
             func somewhere() -> Range<Int> { let start = Int.random(in: 0 ..< max(1, shelf.films.count - 30), using: &dice); return start ..< start + 30 }
             let list = await open(shelf, key, at: somewhere())
             for step in 0 ..< 4 {
@@ -574,7 +578,16 @@ import XCTest
                     }
                 }
                 PageStore.shared.expire()
-                await reset(list, shelf, key)
+                if thenDropsOut {
+                    let reach = Reach()
+                    shelf.failing = Set(0 ... shelf.films.count / 100)
+                    await reach.follow { await reset(list, shelf, key) }
+                    XCTAssertEqual(reach.misses, 1)
+                    list.look(at: somewhere())
+                    if Bool.random(using: &dice) { try? await Task.sleep(for: .milliseconds(60)) }
+                    shelf.failing = []
+                    await reach.follow { await reset(list, shelf, key) }
+                } else { await reset(list, shelf, key) }
                 let places = somewhere()
                 list.look(at: places)
                 let end = min(places.upperBound, shelf.films.count), pages = places.lowerBound / 100 * 100 ..< min(shelf.films.count, (end - 1) / 100 * 100 + 100)
