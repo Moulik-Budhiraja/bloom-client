@@ -173,18 +173,22 @@ final class ServerTests: XCTestCase {
             }
         }
         let client = JellyfinClient(base: server.url, version: "10.8.10")
-        let both = await client.segments("both"), old = await client.segments("old"), none = await client.segments("none")
+        let both = try await client.segments("both"), old = try await client.segments("old"), none = try await client.segments("none")
         XCTAssertEqual(both.map(\.type), ["Intro"])
         XCTAssertEqual(both.first?.start, 10.5)
         XCTAssertEqual(old.first?.end, 35)
         XCTAssertTrue(none.isEmpty)
+        // A server that can't be reached hasn't said that there are none.
+        for version in ["10.8.10", "12.4.0"] {
+            do { _ = try await JellyfinClient(base: URL(string: "http://127.0.0.1:1")!, version: version).segments("both"); XCTFail("expected an error") } catch { XCTAssertEqual(error as? JellyfinError, .unreachable) }
+        }
     }
 
     func testIntrosFromTheServer() async throws {
         let server = try FakeServer { request in
             request.path == "/MediaSegments/1" ? .json(#"{"Items":[{"Id":"a","Type":"Recap","StartTicks":0,"EndTicks":300000000}],"TotalRecordCount":1}"#) : .status(404)
         }
-        let found = await JellyfinClient(base: server.url, version: "12.4.0").segments("1")
+        let found = try await JellyfinClient(base: server.url, version: "12.4.0").segments("1")
         XCTAssertEqual(found.map(\.end), [30])
         XCTAssertEqual(server.requests.count, 1)
     }

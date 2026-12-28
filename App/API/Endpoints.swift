@@ -321,20 +321,24 @@ extension JellyfinClient {
 
     // MARK: Playback data
 
-    func segments(_ id: String) async -> [Segment] {
+    func segments(_ id: String) async throws -> [Segment] {
         if version >= ServerVersion("10.10") {
-            if let result: SegmentsResult = try? await get("/MediaSegments/\(id)") { return result.items }
-            return []
+            let result: SegmentsResult = try await get("/MediaSegments/\(id)")
+            return result.items
+        }
+        /// Nothing when the server doesn't know what that is, because it doesn't have the plugin.
+        func ask<Answer: Decodable>(_ path: String) async throws -> Answer? {
+            do { return try await get(path, as: Answer.self) } catch JellyfinError.server(404, _) { return nil }
         }
         func segment(_ found: IntroTimestamps?, _ type: String) -> Segment? {
             guard let found, found.valid == true, let start = found.introStart, let end = found.introEnd, end > start else { return nil }
             return Segment(id: type, type: type, startTicks: Int64(start * ticksPerSecond), endTicks: Int64(end * ticksPerSecond))
         }
-        if let both: SkipperSegments = try? await get("/Episode/\(id)/IntroSkipperSegments") {
+        if let both: SkipperSegments = try await ask("/Episode/\(id)/IntroSkipperSegments") {
             return [segment(both.introduction, "Intro"), segment(both.credits, "Outro")].compactMap { $0 }
         }
         // The plugin's first versions only knew intros.
-        return [segment(try? await get("/Episode/\(id)/IntroTimestamps/v1"), "Intro")].compactMap { $0 }
+        return [segment(try await ask("/Episode/\(id)/IntroTimestamps/v1"), "Intro")].compactMap { $0 }
     }
 
     func lyrics(_ id: String) async throws -> Lyrics {

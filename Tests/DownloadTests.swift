@@ -9,9 +9,9 @@ final class DownloadTests: XCTestCase {
     override func setUp() async throws { folder = FileManager.default.temporaryDirectory.appending(path: "bloom-tests-" + UUID().uuidString) }
     override func tearDown() async throws { try? FileManager.default.removeItem(at: folder) }
 
-    private func server(lastPlayed: String? = nil) throws -> FakeServer {
+    private func server(lastPlayed: String? = nil, file: Data = Data(repeating: 7, count: 5000)) throws -> FakeServer {
         try FakeServer { request in
-            if request.path.hasSuffix("/Download") { return .data(Data(repeating: 7, count: 5000)) }
+            if request.path.hasSuffix("/Download") { return .data(file) }
             if request.path.hasPrefix("/Sessions") { return .json("") }
             if request.path.contains("/Images/") { return .status(404) }
             guard let id = request.path.split(separator: "/").last else { return .status(404) }
@@ -58,6 +58,30 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(downloads.companions(of: item).map(\.id), ["e1", "e2", "e3"])
         XCTAssertTrue(downloads.companions(of: Item(id: "other", type: "Episode")).isEmpty)
     }
+
+    func testADownloadedEpisodeGoesOnWithTheOnesAfterIt() async throws {
+        let server = try server(file: silence(seconds: 30)), downloads = Downloads(folder: folder), before = Downloads.shared, name = "tests.downloads"
+        let nobody = JellyfinClient(base: URL(string: "http://127.0.0.1:9")!, token: "t", userID: "11111111", version: "12.4.0")
+        downloads.add([Item(id: "e3"), Item(id: "e1"), Item(id: "e2")], client: client(server, "11111111"))
+        let done = await ready(downloads, ["e1", "e2", "e3"])
+        XCTAssertTrue(done)
+        Downloads.shared = downloads
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        let preferences = Preferences(defaults: defaults), manager = PlaybackManager(preferences: preferences)
+        defer { manager.stop(); Downloads.shared = before }
+        preferences.muted = true
+        manager.use(nobody)
+        manager.play(try XCTUnwrap(downloads.entry(for: "e2")?.item))
+        let plays = await eventually { self.isOn(manager, "e2") }
+        XCTAssertTrue(plays, manager.error ?? "no error")
+        XCTAssertEqual(manager.queue.map(\.item.id), ["e1", "e2", "e3"])
+        manager.next()
+        let goesOn = await eventually { self.isOn(manager, "e3") }
+        XCTAssertTrue(goesOn, manager.error ?? "no error")
+    }
+
+    private func isOn(_ manager: PlaybackManager, _ id: String) -> Bool { manager.openedID == id && !manager.isPreparing && manager.position > 0.3 && manager.error == nil }
 
     func testThePlaceIsSentOnceTheServerIsBack() async throws {
         let server = try server(lastPlayed: "2020-01-01T00:00:00Z"), downloads = Downloads(folder: folder), client = client(server, "11111111")

@@ -115,7 +115,7 @@ struct MobileSetup: ViewModifier {
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in ImageLoader.forget(); model.playback.dropReadiness(all: true) }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
-                guard let kind = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init), model.playback.isActive else { return }
+                guard let kind = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init), model.playback.isActive || model.playback.isPreparing else { return }
                 if kind == .began { resumes = !model.playback.isPaused; model.playback.pause(); return }
                 let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map(AVAudioSession.InterruptionOptions.init) ?? []
                 if resumes, options.contains(.shouldResume) { model.playback.resume() }
@@ -129,7 +129,7 @@ struct MobileSetup: ViewModifier {
     /// Music carries on, and so does a video in picture in picture or on another screen. Any other video waits.
     private func wentAway() async {
         let playback = model.playback
-        guard playback.isVideo, !playback.airPlay.isActive else { return }
+        guard playback.isVideo || playback.isPreparing && playback.showsPlayer, !playback.airPlay.isActive else { return }
         try? await Task.sleep(for: .milliseconds(700))
         if wasAway, !playback.isInPictureInPicture, !playback.isEnteringPictureInPicture { playback.pause() }
     }

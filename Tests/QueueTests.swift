@@ -51,6 +51,21 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(index, 1)
     }
 
+    /// Without the server's lists an episode, a film in parts and what's on a channel still play, and a folder can't.
+    func testWhatPlaysWhenTheServerDoesNotSay() async throws {
+        let server = try FakeServer { _ in .status(500) }
+        let queue = QueueBuilder(client: JellyfinClient(base: server.url, userID: "u"))
+        var show = episode("e1", 1, 1), film = Item(id: "film", type: "Movie"), programme = Item(id: "news", type: "Program")
+        show.seriesId = "show"
+        film.partCount = 2
+        programme.channelId = "one"
+        let cases: [(Item, String?)] = [(show, "e1"), (film, "film"), (programme, "one"), (Item(id: "one", type: "TvChannel"), "one"), (Item(id: "show", type: "Series"), nil), (Item(id: "album", type: "MusicAlbum"), nil)]
+        for (item, plays) in cases {
+            do { _ = try await queue.build(for: item); XCTFail("expected an error") } catch { XCTAssertEqual(error as? JellyfinError, .server(500, "")) }
+            XCTAssertEqual(QueueBuilder.alone(item)?.0.map(\.id), plays.map { [$0] })
+        }
+    }
+
     @MainActor func testTracksCarryOverToTheNextEpisode() throws {
         let streams = try JSONDecoder.jellyfin.decode([MediaStream].self, from: Data(#"""
         [{"Index":2,"Type":"Subtitle","Language":"eng","IsForced":true},{"Index":3,"Type":"Subtitle","Language":"eng"},
