@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class AirPlayTests: XCTestCase {
     /// As with a real one, that ends as soon as there's nothing to show.
-    private final class Receiver: AVPlayer {
+    final class Receiver: AVPlayer {
         private let lock = NSLock()
         nonisolated(unsafe) private var isChosen = false, isShowing = false
         nonisolated override var isExternalPlaybackActive: Bool { lock.withLock { isShowing } }

@@ -255,7 +255,7 @@ final class SyncPlay {
             watchBuffering()
             // Whoever starts a group brings along what they're already watching.
             if !isAway, let manager, manager.isVideo, lastQueue == nil, participants.count <= 1 {
-                let ids = manager.queue.map(\.item.id), index = manager.index, position = manager.position
+                let ids = manager.queue.map(\.item.id), index = manager.index, position = manager.reachedPlace
                 Task { await setQueue(ids, at: index, position: position) }
             }
         case "UserJoined":

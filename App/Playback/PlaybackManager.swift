@@ -97,7 +97,11 @@ final class PlaybackManager {
     @ObservationIgnored private var reportedStart = false
     @ObservationIgnored private var lastReport = Date.distantPast
     @ObservationIgnored private var lastPosition = 0.0
+    /// The saved place that something went on from, how often the place had been changed by then, whether it may still start a little before that, and where it was last seen.
+    @ObservationIgnored private var resumed = (place: 0.0, seeks: 0, early: false, seen: 0.0)
     @ObservationIgnored private var tracksApplied = false
+    /// Which of the film's own subtitle tracks the player was last told to show.
+    @ObservationIgnored private var shownSubtitle: Int?
     @ObservationIgnored private var skipped = Set<String>()
     @ObservationIgnored private var fallback = Fallback.none
     /// One failure arrives as several events; only the first may move on to the next fallback.
@@ -116,7 +120,8 @@ final class PlaybackManager {
     /// What the system is asked to keep awake.
     @ObservationIgnored private(set) var activity: (options: ProcessInfo.ActivityOptions, token: NSObjectProtocol)?
     @ObservationIgnored private var userTracks: UserTracks?
-    @ObservationIgnored private var isAtHome = true
+    /// Whether the server is on this network.
+    @ObservationIgnored var isAtHome = true
     /// On a mobile connection, or one that's meant to be used sparingly.
     @ObservationIgnored var isMetered = false { didSet { reserve?.reach = reach } }
     /// The parts of the film that are kept here, and what they're of. Nothing when it isn't read straight from its file on the server.
@@ -201,7 +206,7 @@ final class PlaybackManager {
         return position
     }
     /// Where to go on. After a failure the player's own place can be anywhere, and what never opened has none yet.
-    var resumePlace: Double { error == nil ? position : openedID == item?.id ? lastPosition : again?.place ?? item?.resumePosition ?? 0 }
+    var resumePlace: Double { error == nil ? reachedPlace : openedID == item?.id ? lastPosition : again?.place ?? item?.resumePosition ?? 0 }
     /// What couldn't be opened, to be asked for once more in the same way.
     private struct Again { let place: Double, ask: @MainActor () -> Void }
     @ObservationIgnored private var again: Again?
@@ -281,9 +286,12 @@ final class PlaybackManager {
 
     private func findSegment(at time: Double) -> Segment? {
         segments.first { segment in
-            time >= segment.start && time < segment.end - 1 && preferences.segmentActions[segment.type ?? ""] == .ask
+            time >= segment.start && time < segment.end - 1 && preferences.segmentActions[segment.type ?? ""] == .ask && !wasOver(segment)
         }
     }
+
+    /// Whether an intro was over at the saved place already, which a film can start a little before.
+    private func wasOver(_ segment: Segment) -> Bool { seeks == resumed.seeks && segment.end <= resumed.place }
 
     private func isUpNext(at time: Double) -> Bool {
         guard isVideo, !dismissedUpNext, preferences.playNext, let next = nextEntry, next.item.type == "Episode", duration > 300 else { return false }
@@ -296,7 +304,7 @@ final class PlaybackManager {
     private func beat() {
         settle()
         let time = position
-        if !airPlay.isActive, !showsStaleFrame { reserve?.note(place: aim?.time ?? time, speed: speed, isPlaying: !isPaused, isArriving: aim != nil || !hasPicture) }
+        if !airPlay.isActive, !showsStaleFrame { reserve?.note(place: aim?.time ?? time, speed: speed, isPlaying: !isPaused, isArriving: aim != nil || !hasPicture || resumed.early) }
         if time != lastBeat { lastBeat = time; beats &+= 1 }
         followSong(at: time)
         let segment = findSegment(at: time), upNext = isUpNext(at: time)
@@ -306,7 +314,22 @@ final class PlaybackManager {
             if upNext, let next = nextEntry?.item { getReady(for: next, opens: !isInPictureInPicture, afterThis: true) }
         }
         // The clock stands at the right place well before there's anything to see.
-        if !hasStarted, isVideo && !airPlay.isActive ? hasPicture : time > 0 { hasStarted = true; Stopwatch.note("first picture") }
+        if !hasStarted, isVideo && !airPlay.isActive ? hasPicture : time > 0 {
+            hasStarted = true
+            Stopwatch.note("first picture")
+            // When the player has to open the film again by itself, as for another window, it goes on at the exact place.
+            player?.setProperty("hr-seek", to: "default")
+        }
+        // The player says where the picture really is a moment after it's there.
+        if hasStarted, resumed.early, abs(time - resumed.place) > 0.05 {
+            resumed.early = false
+            // Some films have key frames a minute apart, and nobody wants to see that much again. A group waits until everyone is at the same place.
+            if seeks == resumed.seeks, resumed.place - time > (sync.isActive ? 0.3 : 15) {
+                applySeek(resumed.place)
+                // Nobody has moved the film by that, so a newer place from the server still counts.
+                seeks -= 1
+            }
+        }
     }
 
     /// The picture for what's playing: the one saved with a download when the server can't be reached.
@@ -431,7 +454,7 @@ final class PlaybackManager {
         opening = 0
         showsPlayer = true
         if isInPictureInPicture { player?.pictureInPicture.stop() }
-        if openedID != nil, openedID != item.id { lastPosition = position; player?.pause() }
+        if openedID != nil, openedID != item.id { notePlace(); player?.pause() }
         if entry?.item.id != item.id, item.isVideo || item.isChannel { self.item = item }
         checkConnection()
     }
@@ -484,7 +507,8 @@ final class PlaybackManager {
         updateQueue(items, at: newIndex)
         guard sameItem else { return await load(newIndex, position: position, paused: paused) }
         if paused { applyPause() }
-        if abs(syncPosition - position) > 0.025 { applySeek(position) }
+        // One that's still opening gives the place it was asked for, and may start a little before that.
+        if resumed.early || abs(syncPosition - position) > 0.025 { applySeek(position) }
     }
 
     /// Changes what comes before and after without touching what's playing.
@@ -523,6 +547,7 @@ final class PlaybackManager {
             currentSegment = nil
             showsUpNext = false
             hasStarted = false
+            resumed.place = 0
             segments = []
             previews = nil
             lyrics = nil
@@ -615,8 +640,11 @@ final class PlaybackManager {
             chooseTracks(in: chosen, audio: audio, subtitle: subtitle)
             reportedStart = false
             // The same film goes on where somebody went meanwhile. Only a receiver shows another one's place already.
-            if seeks != seeksBefore, !changesItem || airPlay.isActive { start = lastPosition }
+            let isElsewhere = seeks != seeksBefore && (!changesItem || airPlay.isActive), isSaved = requested == nil && !isElsewhere
+            if isElsewhere { start = lastPosition }
             lastPosition = start
+            let isEarly = isSaved && start > 0 && changesItem && target.isVideo && method == .direct && !url.isFileURL && startsEarly && !airPlay.isActive
+            resumed = (isSaved ? start : 0, seeks, isEarly, 0)
             aim = nil
             lastLook = -Double.infinity
             wentAt = -Double.infinity
@@ -638,8 +666,9 @@ final class PlaybackManager {
                 let configuration = configuration(for: chosen, client: client)
                 // It's already open at the right place, and shows its first picture.
                 // The small window can't change players.
-                let opened = download == nil && !isInPictureInPicture ? ready?.takePlayer(configuration, source: chosen.id, at: start) : nil
+                let opened = download == nil && !isInPictureInPicture ? ready?.takePlayer(configuration, source: chosen.id, at: start, allowingEarly: isEarly) : nil
                 if let opened { adopt(opened, source: chosen) }
+                shownSubtitle = opened == nil ? subtitleIndex : ready?.subtitle
                 let player = opened ?? preparedPlayer(for: chosen, client: client)
                 keepReserve(for: target, source: chosen, url: url, method: method, start: start, from: opened == nil ? nil : ready)
                 openedID = target.id
@@ -656,6 +685,7 @@ final class PlaybackManager {
                     if player.state == .paused || player.state == .ready { isPreparing = false }
                     if !paused { player.play() }
                 } else {
+                    player.setProperty("hr-seek", to: resumed.early ? "no" : "default")
                     // When a converted stream can't be opened, mpv would otherwise read its playlist as a list of files and try each in turn.
                     player.setProperty("demuxer", to: url.pathExtension == "m3u8" ? "+lavf" : "")
                     player.load(reserve?.source(for: .film, name: "film" + chosen.fileExtension) ?? .init(url: url), playAutomatically: !paused, startTime: .seconds(start))
@@ -687,6 +717,10 @@ final class PlaybackManager {
         }
     }
 
+    /// Whether a film that was left in the middle goes on from the key frame before that place. The exact place can only be shown once everything
+    /// in between has been fetched as well, up to ten seconds of film. At home that takes no time.
+    private var startsEarly: Bool { !isAtHome || isMetered }
+
     /// Whether the server knows of a newer place than the one in the list that was played from, because it was watched elsewhere since.
     private func hasMoved(_ listed: Item, to current: Item) -> Bool {
         guard let known = listed.userData else { return true }
@@ -706,15 +740,18 @@ final class PlaybackManager {
         }
     }
 
+    /// The clock for late playback details.
+    @ObservationIgnored var detailTime: () -> Date = { Date() }
+
     /// Chapters and the rest, once they're in. A place that turns out to be old by then is put right.
     private func addDetails(from full: Task<Item?, Never>, to target: Item, generation: Int, moves: Bool) {
-        let asked = Date(), before = seeks
+        let asked = detailTime(), before = seeks
         Task {
             guard let detail = await full.value, generation == loadGeneration else { return }
             item = detail
             nowPlaying.itemChanged()
             // Whoever has moved the film meanwhile knows better.
-            if moves, seeks == before, Date().timeIntervalSince(asked) < 5, hasMoved(target, to: detail) { applySeek(max(0, detail.resumePosition - Double(preferences.resumeRewind))) }
+            if moves, seeks == before, detailTime().timeIntervalSince(asked) < 5, hasMoved(target, to: detail) { applySeek(max(0, detail.resumePosition - Double(preferences.resumeRewind))) }
         }
     }
 
@@ -802,7 +839,7 @@ final class PlaybackManager {
         reserved = reserve == nil ? nil : film
         reserve?.reach = reach
         noteText()
-        reserve?.go(to: start)
+        reserve?.go(to: start, isEarly: resumed.early)
     }
 
     /// With subtitles from the file on, the player reads from a little earlier.
@@ -938,9 +975,14 @@ final class PlaybackManager {
         var reserve: Reserve?
         /// The version that's open, and where.
         var source: String?, start = 0.0
+        /// The network may have changed by the time someone presses play.
+        var startsAtKeyFrame = false
+        /// The subtitles that the player was told to show.
+        var subtitle: Int?
         init(_ item: Item, _ settings: Settings) { self.item = item; self.settings = settings }
 
-        func takePlayer(_ configuration: MPVPlayerConfiguration, source: String?, at start: Double) -> MPVPlayer? {
+        func takePlayer(_ configuration: MPVPlayerConfiguration, source: String?, at start: Double, allowingEarly: Bool) -> MPVPlayer? {
+            guard !startsAtKeyFrame || allowingEarly else { return nil }
             guard let player, player.configuration == configuration, self.source == source, abs(self.start - start) < 0.5, player.state.error == nil else { return nil }
             self.player = nil
             return player
@@ -1045,18 +1087,23 @@ final class PlaybackManager {
             player.setProperty("ao", to: "null")
             #endif
             ready.reserve = newReserve(for: item, source: source, url: url, method: method, start: answer.start, reach: .start)
+            ready.startsAtKeyFrame = answer.start > 0 && startsEarly
+            if ready.startsAtKeyFrame { ready.reserve?.go(to: answer.start, isEarly: true) }
             setCache(of: player, isAhead: true, hasReserve: ready.reserve != nil)
             let few = ready.reserve == nil ? Self.firstBytes(of: source) : nil
             if let few { player.setProperty("demuxer-max-bytes", to: "\(few)") }
             player.setVolume(preferences.volume)
             player.setMuted(preferences.muted)
+            player.setProperty("hr-seek", to: ready.startsAtKeyFrame ? "no" : "default")
             player.prepareWithoutView()
             player.load(ready.reserve?.source(for: .film, name: "film" + source.fileExtension) ?? .init(url: url), playAutomatically: false, startTime: .seconds(answer.start))
             ready.player = player
             Stopwatch.note("ahead: opening")
-            name(Self.tracks(in: source, audio: nil, subtitle: nil, like: afterThis ? userTracks : nil), of: source, to: player)
+            let tracks = Self.tracks(in: source, audio: nil, subtitle: nil, like: afterThis ? userTracks : nil)
+            name(tracks, of: source, to: player)
             ready.source = source.id
             ready.start = answer.start
+            ready.subtitle = tracks.subtitle
             if let few {
                 try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled else { return }
@@ -1353,6 +1400,9 @@ final class PlaybackManager {
         if sync.isActive, step != nil { reserve?.look(at: nil) }
         // Music that the server converts can't go everywhere, so that only shows where it really is.
         if isVideo, player != nil { aim = Aim(time: place, since: now) }
+        // The player may still be told to start at a key frame.
+        if !hasStarted { player?.setProperty("hr-seek", to: "default") }
+        resumed.early = false
         // A little past the key frame, so that rounding never makes it the one before. Before the first picture only an exact place is gone to at once.
         player?.seek(to: .seconds(place + (beyond ?? 0)), precision: exact && (beyond == nil || !hasPicture) ? .exact : .keyframes)
         beat()
@@ -1558,7 +1608,7 @@ final class PlaybackManager {
     func reload(source newSource: String? = nil) {
         guard isActive else { return }
         // After a failure the player's own place can be anywhere, and until something new has opened it still has the last one's.
-        let place: Double? = airPlay.isActive ? position : openedID != item?.id ? nil : error == nil && position > 0 ? position : lastPosition
+        let place: Double? = airPlay.isActive ? reachedPlace : openedID != item?.id ? nil : error == nil && position > 0 ? reachedPlace : lastPosition
         reopen(at: place, source: newSource, paused: isPaused && error == nil)
     }
 
@@ -1932,8 +1982,20 @@ final class PlaybackManager {
         // When something else couldn't be opened, the player still has the place from long before.
         if error != nil, isPaused { return }
         let time = position
-        if time > 0, airPlay.isActive || player?.state != .ended { lastPosition = time }
+        // It's nought once something else has been picked. Whoever then picks a third thing hasn't gone back to the start of the first.
+        guard time > 0, airPlay.isActive || player?.state != .ended else { return }
+        if hasStarted, !resumed.early {
+            // The small window has buttons of its own that go back.
+            if time < resumed.seen - 1 { resumed.place = 0 }
+            resumed.seen = time
+        }
+        lastPosition = reachedPlace
+        if time > resumed.place + 1 { resumed.place = 0 }
     }
+
+    /// Where someone has got to. A film that starts a little early hasn't lost the place it was left at. Otherwise it would go back
+    /// every time it's opened and closed again.
+    var reachedPlace: Double { seeks == resumed.seeks && !showsStaleFrame ? max(position, resumed.place) : position }
 
     private func tick() {
         updateAwake()
@@ -1955,7 +2017,7 @@ final class PlaybackManager {
         if !isPaused, Date().timeIntervalSince(lastReport) >= 10 { report() }
         guard !isPaused, !sync.isActive else { return }
         for segment in segments where time >= segment.start && time < segment.end - 1 && !skipped.contains(segment.id ?? "") {
-            guard preferences.segmentActions[segment.type ?? ""] == .skip else { continue }
+            guard preferences.segmentActions[segment.type ?? ""] == .skip, !wasOver(segment) else { continue }
             leave(segment)
             break
         }
@@ -2063,6 +2125,8 @@ final class PlaybackManager {
     private func applySubtitle(_ index: Int?, role: MPVSubtitleRole) {
         guard let player, let source else { return }
         noteText()
+        let isShown = role == .primary && index == shownSubtitle
+        if role == .primary { shownSubtitle = nil }
         guard let index, let stream = source.subtitles.first(where: { $0.index == index }) else {
             player.selectSubtitle(nil, for: role)
             if role == .primary { captions = TextSubtitleSnapshot() }
@@ -2070,6 +2134,9 @@ final class PlaybackManager {
         }
         if method == .direct, stream.isExternal != true, let id = trackID(for: index, type: .subtitle) {
             player.selectSubtitle(id, for: role)
+            if role == .primary { shownSubtitle = index }
+            // One that's only switched on now has mpv read from ten seconds further back, and a film that may start early would start there. So it's told the place once more.
+            if !isShown, resumed.early, seeks == resumed.seeks, !hasPicture { player.setProperty("time-pos", to: "\(resumed.place)") }
             return
         }
         if stream.deliveryMethod == "Encode" { return }
