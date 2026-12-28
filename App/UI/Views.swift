@@ -369,6 +369,7 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
             .padding(.vertical, -8)
             .scrollIndicators(.never)
             .scrollClipDisabled()
+            .modifier(CoversInView())
             .scrollPosition($position)
             .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x + $0.contentInsets.leading } action: { _, new in
                 reach.offset = new
