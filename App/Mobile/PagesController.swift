@@ -192,7 +192,7 @@ final class PagesController: UIViewController {
             place.usesTabs = model.usesTabs
             if let wanted {
                 place.metrics = wanted.metrics
-                place.isActive = !wanted.isCovered
+                place.isActive = page.id == model.page.id && !wanted.isCovered
             }
             let host = UIHostingController(rootView: HostedPage(page: page, isRoot: model.isRoot(page), place: place, model: model, controls: controls))
             // The pages make room for the clock by themselves.

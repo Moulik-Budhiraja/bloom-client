@@ -38,6 +38,9 @@ import XCTest
             let place = request.path + "?" + (request.query["maxWidth"] ?? "")
             if trouble.failing.contains(where: place.contains) { return trouble.delay > 0 ? .late("", seconds: trouble.delay) : .status(trouble.status) }
             if request.path.contains("/Images/") { return .data(picture) }
+            if request.path.hasSuffix("/poster-only") {
+                return .json(#"{"Id":"poster-only","Name":"Film","Type":"Movie","ImageTags":{"Primary":"\#(tag)","Logo":"\#(tag)"}}"#)
+            }
             guard let id = request.path.split(separator: "/").last.map(String.init), id.hasPrefix("film-") else { return .late(#"{"Items":[]}"#, seconds: trouble.rest) }
             return .late(#"{"Id":"\#(id)","Name":"\#(id)","Type":"Movie","BackdropImageTags":["\#(tag)"],"ImageTags":{"Primary":"\#(tag)","Logo":"\#(tag)"}}"#, seconds: trouble.delay)
         }
@@ -332,6 +335,164 @@ import XCTest
             try await ends(pages.contains(0), true)
         }
     }
+
+    // MARK: Pictures on a page kept underneath another
+
+    private func attempts(_ url: URL) -> Int {
+        let width = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "maxWidth" }?.value
+        return server.requests.count { $0.path == url.path && $0.query["maxWidth"] == width }
+    }
+
+    /// The same view stays mounted. A second page still needs one of its pictures during playback.
+    private func checkRetained(_ stage: Stage, _ view: some View, waiting: [URL]) async throws {
+        let shared = small(99)
+        let pages = ZStack {
+            view
+            Picture(url: shared).frame(width: 20, height: 20)
+            Picture(url: shared).frame(width: 20, height: 20).environment(\.isActivePage, true)
+        }
+        ahead.rest(true)
+        trouble.status = 503
+        trouble.failing = ["Images/"]
+        try await show(stage, pages) {
+            let asked = await eventually { (waiting + [shared]).allSatisfy { self.attempts($0) > 0 } }
+            XCTAssertTrue(asked)
+            stage.isActive = false
+            try await quiet()
+            let before = waiting.map { attempts($0) }
+            trouble.failing = []
+            await ImageLoader.shared.again()
+            try await ends(ImageLoader.cached(shared)?.width, 40)
+            XCTAssertEqual(waiting.map { attempts($0) }, before)
+            for url in waiting { XCTAssertNil(ImageLoader.cached(url)) }
+            stage.isActive = true
+            try await ends(waiting.allSatisfy { ImageLoader.cached($0) != nil }, true)
+            XCTAssertEqual(waiting.map { attempts($0) }, before.map { $0 + 1 })
+        }
+    }
+
+    func testPicturesAndPreviewsWaitOnlyForTheFrontPage() async throws {
+        let full = small(1), preview = small(2)
+        let pictures = VStack { Picture(url: full); Picture(url: nil, first: preview) }
+        try await checkRetained(Stage(), pictures, waiting: [full, preview])
+    }
+
+    func testAPageWithOnlyAPosterStopsWaitingForItAndItsLogo() async throws {
+        var item = Item(id: "poster-only", name: "Film", type: "Movie")
+        item.imageTags = ["Primary": user, "Logo": user]
+        let client = try XCTUnwrap(model.client)
+        let cover = try XCTUnwrap(Artwork.poster(item, client: client, width: 900))
+        let logo = try XCTUnwrap(Artwork.logo(item, client: client))
+        try await checkRetained(Stage(), DetailPage(initial: item), waiting: [cover, logo])
+    }
+
+    #if os(macOS)
+    func testTheWholeBackdropWaitsForThePageToComeBack() async throws {
+        let whole = try XCTUnwrap(Artwork.behind(film(1), client: model.client!))
+        try await checkRetained(Stage(), Art(film: film(1)), waiting: [whole])
+    }
+    #else
+    func testTheSameCardsResumeInAllThreeLists() async throws {
+        let stage = Stage()
+        func card(_ n: Int) -> Card { Card(item: film(n), shape: .poster, width: 100) }
+        let lists = VStack {
+            ScrollView { CardStrip(ids: [1], width: 100) { _ in card(1) } }.frame(height: 240)
+            CardBlock(ids: [2], minimum: 100) { _ in card(2) }
+            CardPage(count: 1, ids: nil, minimum: 100, shape: .poster, goTo: nil, looked: nil, header: EmptyView()) { _ in card(3) }
+        }
+        let urls = try (1...3).map { try XCTUnwrap(card($0).url(model, Metrics())) }
+        try await checkRetained(stage, lists, waiting: urls)
+    }
+
+    func testACardChangedUnderAnotherPageAsksOnlyForItsNewCover() async throws {
+        let stage = Stage()
+        stage.films = [film(1)]
+        ahead.rest(true)
+        trouble.status = 503
+        trouble.failing = ["Images/"]
+        func count(_ n: Int) -> Int { server.requests.count { $0.path.contains("film-\(n)/Images/Primary") } }
+        try await show(stage, Grid(stage: stage)) {
+            try await ends(count(1) > 0, true)
+            stage.isActive = false
+            try await ends(ahead.onScreen, [:])
+            let before = count(1)
+            stage.films = [film(2)]
+            try await quiet()
+            XCTAssertEqual(count(2), 0)
+            trouble.failing = []
+            stage.isActive = true
+            try await ends(count(2), 1)
+            XCTAssertEqual(count(1), before)
+        }
+    }
+
+    func testARowScrolledOutOfViewDoesntRetryItsCovers() async throws {
+        let stage = Stage()
+        ahead.rest(true)
+        trouble.status = 503
+        trouble.failing = ["film-0/Images/Primary"]
+        let url = try XCTUnwrap(Card(item: film(0), shape: .poster, width: 100).url(model, Metrics()))
+        try await show(stage, Rows(stage: stage, film: film)) {
+            try await ends(attempts(url) > 0, true)
+            stage.position.scrollTo(edge: .bottom)
+            try await ends(ahead.onScreen["film-0"], nil)
+            let before = attempts(url)
+            trouble.failing = []
+            await ImageLoader.shared.again()
+            try await quiet()
+            XCTAssertEqual(attempts(url), before)
+            stage.position.scrollTo(edge: .top)
+            try await ends(ImageLoader.cached(url)?.width, 40)
+        }
+    }
+
+    func testACardWaitsOnlyWhileDisplayedAndKeepsWhatCame() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene), controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        let list = CardList(model, SeenTitles()), metrics = Metrics()
+        let view = UICollectionView(frame: .zero, collectionViewLayout: UICollectionViewFlowLayout())
+        let path = IndexPath(item: 0, section: 0)
+        let cards = [1, 2].map { Card(item: film($0), shape: .poster, width: 100) }
+        let first = try XCTUnwrap(cards[0].url(model, metrics)), next = try XCTUnwrap(cards[1].url(model, metrics))
+        let size = CardSize(cards[0], width: 100, model, metrics)
+        let cell = CardCell(frame: CGRect(x: 0, y: 0, width: size.width, height: size.height))
+        controller.view.addSubview(cell)
+        func display(_ index: Int) {
+            list.update(count: 1, ids: nil, size: size, metrics: metrics, isOnArt: false, fades: false) { _ in cards[index] }
+            list.collectionView(view, willDisplay: cell, forItemAt: path)
+        }
+        trouble.status = 503
+        trouble.failing = ["Images/"]
+        display(0)
+        try await ends(attempts(first) > 0, true)
+        list.collectionView(view, didEndDisplaying: cell, forItemAt: path)
+        let before = await settled { self.attempts(first) }
+        trouble.failing = []
+        await ImageLoader.shared.again()
+        try await quiet()
+        XCTAssertEqual(attempts(first), before)
+        display(0)
+        try await ends(ImageLoader.cached(first)?.width, 40)
+
+        // A cell leaving the window can also come straight back without being reused.
+        let shown = attempts(first)
+        cell.removeFromSuperview()
+        ImageLoader.forget()
+        controller.view.addSubview(cell)
+        try await quiet()
+        XCTAssertEqual(attempts(first), shown)
+        list.collectionView(view, didEndDisplaying: cell, forItemAt: path)
+        cell.prepareForReuse()
+        cell.show(CardFace(cards[1], model, metrics), size, isOnArt: false)
+        try await quiet()
+        XCTAssertEqual(attempts(next), 0)
+        display(1)
+        try await ends(ImageLoader.cached(next)?.width, 40)
+    }
+    #endif
 
     /// A library's cards are known by their place. One that's sorted another way has the same films in other places.
     func testFilmsThatMoveToOtherPlacesStillCount() async throws {

@@ -107,6 +107,11 @@ final class CardCell: UICollectionViewCell {
     /// Holds a place for a title that's still on its way.
     private var isEmpty = false
     private var fetch: Task<Void, Never>?
+    private var needsPicture = false
+    /// A page can stay in the window behind another page or the player.
+    var isInView = false {
+        didSet { if isInView != oldValue { waitForPicture() } }
+    }
     private(set) var touch = CGPoint.zero
     var hovered: ((Bool) -> Void)?
     var pressed: (() -> Void)?
@@ -192,7 +197,8 @@ final class CardCell: UICollectionViewCell {
     /// A place whose title is still on its way.
     private func empty(_ size: CardSize) {
         isEmpty = true
-        fetch?.cancel()
+        stopWaiting()
+        needsPicture = false
         shown = nil
         picture.contents = nil
         logo?.contents = nil
@@ -260,7 +266,11 @@ final class CardCell: UICollectionViewCell {
     }
 
     /// The system drops endless animations of what leaves the screen.
-    override func didMoveToWindow() { super.didMoveToWindow(); if window != nil { spin() } }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { spin() }
+        waitForPicture()
+    }
 
     private func show(selection face: CardFace) {
         if let isSelected = face.isSelected {
@@ -284,20 +294,36 @@ final class CardCell: UICollectionViewCell {
     // MARK: The picture
 
     private func load(_ face: CardFace) {
-        fetch?.cancel()
+        stopWaiting()
+        needsPicture = false
         guard let url = face.url else { shown = nil; put(nil); return missing(face) }
         symbol?.isHidden = true
         number?.isHidden = true
         if let image = ImageLoader.cached(url) { shown = url; Stopwatch.launch("cover there at once"); return put(image) }
         shown = nil
         put(face.isFitted ? nil : face.hash.flatMap { BlurHash.image($0) })
+        needsPicture = true
+        waitForPicture()
+    }
+
+    private func stopWaiting() {
+        fetch?.cancel()
+        fetch = nil
+    }
+
+    /// Display can resume without a change to the face. Keep the preview until the picture arrives.
+    private func waitForPicture() {
+        guard isInView, window != nil else { return stopWaiting() }
+        guard needsPicture, fetch == nil, let face, let url = face.url else { return }
         fetch = Task { [weak self] in
             let asked = ContinuousClock.now
             let image = await ImageLoader.shared.image(url) { [weak self] in
                 // Without a connection the blurred preview stays until the picture comes. Only a card that has none says what it is meanwhile.
-                if let self, self.face?.url == url, shown == nil, picture.contents == nil { missing(face) }
+                if let self, fetch != nil, self.face?.url == url, shown == nil, picture.contents == nil { missing(face) }
             }
             guard !Task.isCancelled, let self, self.face?.url == url else { return }
+            fetch = nil
+            needsPicture = false
             guard let image else { return self.missing(face) }
             shown = url
             symbol?.isHidden = true
@@ -393,7 +419,8 @@ final class CardCell: UICollectionViewCell {
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        fetch?.cancel()
+        isInView = false
+        needsPicture = false
         face = nil
         isEmpty = false
         shown = nil

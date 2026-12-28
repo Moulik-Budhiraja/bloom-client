@@ -17,6 +17,9 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
     private let section: Int
     private let registration = UICollectionView.CellRegistration<CardCell, Item> { _, _, _ in }
     private var ahead: [URL: Task<Void, Never>] = [:]
+    /// Hiding a page doesn't end display of the cells in its collections.
+    private var displayed: [Int: CardCell] = [:]
+    private var isActive = true
     private weak var view: UICollectionView?
     /// Draws whatever is above the cards.
     var header: ((UICollectionView, IndexPath) -> UICollectionViewCell)?
@@ -43,7 +46,7 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
     }
 
     /// Takes in what the list holds now. Only a list that has become a different one is built again.
-    func update(count: Int, ids: [AnyHashable]?, size: CardSize, metrics: Metrics, isOnArt: Bool, fades: Bool, card: @escaping (Int) -> Card?) {
+    func update(count: Int, ids: [AnyHashable]?, size: CardSize, metrics: Metrics, isOnArt: Bool, fades: Bool, isActive: Bool = true, card: @escaping (Int) -> Card?) {
         let isNew = self.count != count || self.ids != ids || self.size != size
         self.count = count
         self.ids = ids
@@ -51,6 +54,12 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
         self.metrics = metrics
         self.isOnArt = isOnArt
         self.card = card
+        self.isActive = isActive
+        if !isActive || isNew {
+            for task in ahead.values { task.cancel() }
+            ahead.removeAll()
+            for cell in displayed.values { cell.isInView = false }
+        }
         guard let view else { return }
         guard isNew else { return refresh(fades) }
         // What's on the screen turns into what comes next, instead of being swapped for it.
@@ -60,11 +69,12 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
     }
 
     private func refresh(_ fades: Bool) {
-        guard let view, let size else { return }
-        for path in view.indexPathsForVisibleItems where path.section == section {
-            guard let cell = view.cellForItem(at: path) as? CardCell else { continue }
-            cell.show(face(path.item), size, isOnArt: isOnArt, fades: fades)
-            titles.set(item(path.item), at: path.item)
+        guard let size else { return }
+        for (index, cell) in displayed {
+            // The title may have changed while the page was covered.
+            cell.show(face(index), size, isOnArt: isOnArt, fades: fades)
+            cell.isInView = isActive
+            titles.set(item(index), at: index)
         }
     }
 
@@ -88,13 +98,21 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
     }
 
     func collectionView(_: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt path: IndexPath) {
-        guard path.section == section else { return }
+        guard path.section == section, let cell = cell as? CardCell else { return }
         titles.set(item(path.item), at: path.item)
         // It may have been made ahead of time and changed since.
-        if let size { (cell as? CardCell)?.show(face(path.item), size, isOnArt: isOnArt) }
+        if let size { cell.show(face(path.item), size, isOnArt: isOnArt) }
+        displayed[path.item] = cell
+        cell.isInView = isActive
         look()
     }
-    func collectionView(_: UICollectionView, didEndDisplaying _: UICollectionViewCell, forItemAt path: IndexPath) { if path.section == section { titles.set(nil, at: path.item) } }
+    func collectionView(_: UICollectionView, didEndDisplaying cell: UICollectionViewCell, forItemAt path: IndexPath) {
+        guard path.section == section, let cell = cell as? CardCell else { return }
+        cell.isInView = false
+        guard displayed[path.item] === cell else { return }
+        displayed[path.item] = nil
+        titles.set(nil, at: path.item)
+    }
 
     /// Cards come one by one, so this waits until all of them are there.
     private func look() {
@@ -110,11 +128,12 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
     // MARK: What's about to come into view
 
     func collectionView(_: UICollectionView, prefetchItemsAt paths: [IndexPath]) {
+        guard isActive else { return }
         for path in paths where path.section == section && path.item < count {
             guard let url = card(path.item)?.url(model, metrics), ImageLoader.cached(url) == nil, ahead[url] == nil else { continue }
             ahead[url] = Task { [weak self] in
                 _ = await ImageLoader.shared.image(url, .soon)
-                self?.ahead[url] = nil
+                if !Task.isCancelled { self?.ahead[url] = nil }
             }
         }
     }
@@ -227,7 +246,7 @@ struct CardStrip: View {
             view.line.minimumLineSpacing = metrics.gap
             let inset = UIEdgeInsets(top: 0, left: metrics.margin, bottom: 0, right: metrics.margin)
             if view.contentInset != inset { view.contentInset = inset; view.contentOffset.x = -inset.left }
-            known.list.update(count: ids.count, ids: ids, size: size, metrics: metrics, isOnArt: isOnArt, fades: context.transaction.animation != nil, card: cell)
+            known.list.update(count: ids.count, ids: ids, size: size, metrics: metrics, isOnArt: isOnArt, fades: context.transaction.animation != nil, isActive: context.environment.isActivePage, card: cell)
             if start != known.start || start != nil && known.ids.isEmpty { view.start = start }
             known.start = start
             known.ids = ids
@@ -315,7 +334,7 @@ struct CardBlock: View {
             grid.itemSize = CGSize(width: size.width, height: size.height)
             grid.minimumInteritemSpacing = gap
             grid.minimumLineSpacing = metrics.gridSpacing
-            context.coordinator.update(count: ids.count, ids: ids, size: size, metrics: metrics, isOnArt: false, fades: context.transaction.animation != nil, card: cell)
+            context.coordinator.update(count: ids.count, ids: ids, size: size, metrics: metrics, isOnArt: false, fades: context.transaction.animation != nil, isActive: context.environment.isActivePage, card: cell)
         }
     }
 }
@@ -403,7 +422,7 @@ struct CardPage<Header: View>: View {
             if before == nil || before?.size != size || before?.columns != columns || before?.metrics != metrics { view.setCollectionViewLayout(layout, animated: false) }
             if view.contentInset.bottom != foot { view.contentInset.bottom = foot }
             known.list.looked = page.looked
-            known.list.update(count: page.count, ids: page.ids, size: size, metrics: metrics, isOnArt: false, fades: context.transaction.animation != nil, card: page.cell)
+            known.list.update(count: page.count, ids: page.ids, size: size, metrics: metrics, isOnArt: false, fades: context.transaction.animation != nil, isActive: isActive, card: page.cell)
             if let cell = known.header {
                 cell.show(top(context.environment), fades: context.transaction.animation != nil)
                 if context.transaction.animation != nil { UIView.animate(springDuration: 0.34, bounce: 0, options: .allowUserInteraction) { view.layoutIfNeeded() } }

@@ -143,6 +143,7 @@ enum Artwork {
 
 /// A picture that appears at once when it's in memory and fades in over its blurred preview when it isn't.
 struct Picture: View {
+    @Environment(\.isActivePage) private var isActive
     let url: URL?
     /// A smaller version to look at until the whole one is in.
     var first: URL?
@@ -172,8 +173,8 @@ struct Picture: View {
                     }
                 }
             }
-            .task(id: url) {
-                guard let url else { return }
+            .task(id: isActive ? url : nil) {
+                guard isActive, let url, loaded?.url != url else { return }
                 if let image = ImageLoader.cached(url) { loaded = (url, image); onMissing?(false); return }
                 let asked = ContinuousClock.now
                 let image = await ImageLoader.shared.image(url) { onMissing?(true) }
@@ -182,10 +183,11 @@ struct Picture: View {
                 // One that's here within a frame or two comes along with whatever it's on.
                 if asked.duration(to: .now) < Self.instant { loaded = (url, image); onMissing?(false) } else { withAnimation(Motion.arrive) { loaded = (url, image); onMissing?(false) } }
             }
-            .task(id: first) {
-                guard let first, first != url, url.map({ ImageLoader.cached($0) == nil }) ?? true, let image = await ImageLoader.shared.image(first, unreached: {}), !Task.isCancelled else { return }
+            .task(id: isActive && whole == nil ? first : nil) {
+                guard isActive, whole == nil, let first, first != url, early?.url != first,
+                      let image = await ImageLoader.shared.image(first, unreached: {}), !Task.isCancelled else { return }
                 Stopwatch.note("small picture")
-                if loaded == nil { withAnimation(Motion.arrive) { early = (first, image) } }
+                if loaded?.url != url || url == nil { withAnimation(Motion.arrive) { early = (first, image) } }
             }
             // A long list keeps every card it ever showed, and shouldn't keep their pictures too.
             .onDisappear { loaded = nil; early = nil }
