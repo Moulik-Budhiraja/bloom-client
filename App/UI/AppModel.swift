@@ -205,6 +205,8 @@ final class AppModel {
     private func networkChanged() {
         networkTask?.cancel()
         networkTask = Task {
+            playback.addressChecks += 1
+            defer { playback.addressChecks -= 1 }
             for wait in [1, secondLook] {
                 try? await Task.sleep(for: .seconds(wait))
                 guard !Task.isCancelled else { return }

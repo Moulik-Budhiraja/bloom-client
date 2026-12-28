@@ -4,11 +4,12 @@ import Foundation
 struct QueueBuilder: Sendable {
     let client: JellyfinClient
 
+    /// Fails when the server doesn't say what goes with an item. There may be another address to ask before it plays alone.
     func build(for item: Item, shuffled: Bool = false) async throws -> ([Item], Int) {
         switch item.type {
         case "Episode":
             guard !shuffled, let series = item.seriesId else { return ([item], 0) }
-            let episodes = (try? await client.episodes(of: series))?.filter { !$0.isMissing } ?? []
+            let episodes = try await client.episodes(of: series).filter { !$0.isMissing }
             guard let index = episodes.firstIndex(where: { $0.id == item.id }) else { return ([item], 0) }
             // Specials come first in the list, and shouldn't follow the last regular episode or be reached from the first.
             if item.parentIndexNumber != 0 {
@@ -29,7 +30,7 @@ struct QueueBuilder: Sendable {
             return Self.withoutCopies(episodes, start: episodes.firstIndex { $0.resumePosition > 0 } ?? episodes.firstIndex { !$0.isPlayed } ?? 0)
         case "TvChannel", "LiveTvChannel":
             // The other channels come along so that next and previous change channel.
-            let channels = (try? await client.channels()) ?? []
+            let channels = try await client.channels()
             guard let index = channels.firstIndex(where: { $0.id == item.id }) else { return ([item], 0) }
             return (channels, index)
         default:
@@ -38,12 +39,18 @@ struct QueueBuilder: Sendable {
                 return (shuffled ? items.shuffled() : items, 0)
             }
             if item.type == "Movie" || item.type == "Video", (item.partCount ?? 1) > 1 {
-                return ([item] + ((try? await client.additionalParts(item.id)) ?? []), 0)
+                return ([item] + (try await client.additionalParts(item.id)), 0)
             }
-            if item.isProgram, let channel = item.channelId { return try await build(for: Item(id: channel, name: item.channelName, type: "TvChannel")) }
+            if let channel = Self.channel(of: item) { return try await build(for: channel) }
             return ([item], 0)
         }
     }
+
+    /// What plays when nobody can say what goes with it. Nothing for a folder, because only the server knows what's inside.
+    static func alone(_ item: Item) -> ([Item], Int)? { item.isFolder == true || item.isPlayableFolder ? nil : ([channel(of: item) ?? item], 0) }
+
+    /// The channel a programme is on.
+    private static func channel(of item: Item) -> Item? { item.isProgram ? item.channelId.map { Item(id: $0, name: item.channelName, type: "TvChannel") } : nil }
 
     /// A library can hold the same episode twice, say in 1080p and 4K. Plays each one once, staying with the copy that was started.
     static func withoutCopies(_ episodes: [Item], start: Int) -> ([Item], Int) {

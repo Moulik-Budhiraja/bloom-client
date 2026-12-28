@@ -7,7 +7,8 @@ import UIKit
 /// Films, episodes and music kept on this device.
 @MainActor @Observable
 final class Downloads {
-    static let shared = Downloads()
+    /// Tests put one in its place that has a folder of its own.
+    static var shared = Downloads()
 
     struct Entry: Codable, Identifiable, Equatable, Sendable {
         var item: Item
@@ -374,7 +375,7 @@ final class Downloads {
         preparing = Task {
             #if os(iOS)
             // Looking up a whole season takes a few seconds, which the app may not be on the screen for.
-            let time = Moment()
+            let time = DownloadBackgroundTask()
             defer { time.end() }
             #endif
             while !Task.isCancelled, self.client === client, let entry = entries.first(where: needsLookUp) {
@@ -414,7 +415,7 @@ final class Downloads {
         guard gathering == nil else { gathersAgain = true; return }
         gathering = Task {
             #if os(iOS)
-            let time = Moment()
+            let time = DownloadBackgroundTask()
             defer { time.end() }
             #endif
             var tried = Set<String>()
@@ -1251,7 +1252,7 @@ final class Downloads {
 /// A little time to finish something after the app was left. The system closes an app that doesn't give it back before it's over,
 /// and with it everything else that was still going on.
 @MainActor
-private final class Moment {
+private final class DownloadBackgroundTask {
     private var id = UIBackgroundTaskIdentifier.invalid
     init() { id = UIApplication.shared.beginBackgroundTask(withName: "Downloads") { [weak self] in MainActor.assumeIsolated { self?.end() } } }
     func end() { if id != .invalid { UIApplication.shared.endBackgroundTask(id); id = .invalid } }

@@ -22,7 +22,7 @@ final class SyncPlay {
         didSet {
             guard oldValue !== client else { return }
             defer { leftGroupID = nil }
-            // A queue change still waiting for a reply belongs to the old connection.
+            // An unanswered queue change must fall back to local playback without being sent twice.
             guard isShared, !awaitsQueue, let client, let token = client.token, !token.isEmpty,
                   oldValue?.token == token, oldValue?.userID == client.userID else {
                 reset()
@@ -50,9 +50,10 @@ final class SyncPlay {
         guard let requested, Reserve.now - requested.at < 3 else { return nil }
         return requested.place
     }
-    @ObservationIgnored private var awaitsQueue = false
-    @ObservationIgnored private var offers = 0
-    @ObservationIgnored private var queues = 0
+    /// Something was picked for the group, and the group hasn't been given it yet.
+    @ObservationIgnored private(set) var awaitsQueue = false
+    /// How long that may take.
+    @ObservationIgnored var queuePatience = 10.0
     @ObservationIgnored private var clock = GroupClock()
     @ObservationIgnored private var queueTask: Task<Void, Never>?
     @ObservationIgnored private var opening = false
@@ -208,7 +209,6 @@ final class SyncPlay {
         groupName = nil
         participants = []
         groupID = nil
-        offers += 1
         awaitsQueue = false
         clearSeek()
         cancelReconnect()
@@ -256,7 +256,7 @@ final class SyncPlay {
             // Whoever starts a group brings along what they're already watching.
             if !isAway, let manager, manager.isVideo, lastQueue == nil, participants.count <= 1 {
                 let ids = manager.queue.map(\.item.id), index = manager.index, position = manager.reachedPlace
-                Task { await setQueue(ids, at: index, position: position) }
+                Task { try? await setQueue(ids, at: index, position: position) }
             }
         case "UserJoined":
             // Everyone else is paused until the newcomer has opened the film as well, and that isn't called a wait either.
@@ -286,7 +286,9 @@ final class SyncPlay {
 
     private func apply(_ info: QueueInfo) {
         guard let manager, isActive else { return }
-        let snapshot = awaitingSnapshot
+        // A group may send its first playlist only after someone tries again.
+        // Closing the player cancels the pick, even if its request is still in flight.
+        let snapshot = awaitingSnapshot && !(awaitsQueue && manager.pickedForGroup)
         awaitingSnapshot = false
         if let stamp = info.lastUpdate.flatMap(parseDate) {
             guard stamp >= lastQueueUpdate else { return }
@@ -304,7 +306,7 @@ final class SyncPlay {
         lastQueue = info
         manager.groupOrder(repeatMode: info.repeatMode, shuffle: info.shuffleMode)
         let fresh = (info.reason ?? "NewPlaylist") == "NewPlaylist"
-        if fresh { queues += 1; awaitsQueue = false }
+        if fresh { awaitsQueue = false }
         let changesItem = fresh || previous != info.playlist[info.playingItemIndex] || ["SetCurrentItem", "NextItem", "PreviousItem"].contains(info.reason ?? "")
         if changesItem {
             lastCommand = nil
@@ -448,25 +450,14 @@ final class SyncPlay {
 
     // MARK: Requests
 
-    @discardableResult
-    func setQueue(_ ids: [String], at index: Int, position: Double) async -> Bool {
+    func setQueue(_ ids: [String], at index: Int, position: Double) async throws {
         struct Body: Encodable { let playingQueue: [String]; let playingItemPosition: Int; let startPositionTicks: Int64 }
-        guard isActive, ids.indices.contains(index) else { return false }
-        offers += 1
-        let mine = offers, before = queues, start = max(0, index - 50)
-        awaitsQueue = true
-        defer { if mine == offers { awaitsQueue = false } }
+        guard isActive, ids.indices.contains(index) else { return }
+        // Jellyfin checks every title for every member, so keep the selected title and its neighbors.
+        let start = max(0, index - 50)
         let list = Array(ids[start ..< min(index + 251, ids.count)])
-        // Jellyfin checks every member's access to each title. A rejected list
-        // can still get a successful HTTP response, but never comes back over the socket.
-        do {
-            try await client?.syncPlay("SetNewQueue", Body(playingQueue: list, playingItemPosition: index - start, startPositionTicks: Int64(position * ticksPerSecond)))
-            for _ in 0 ..< 50 {
-                guard isActive, queues == before, mine == offers else { break }
-                try await Task.sleep(for: .milliseconds(100))
-            }
-        } catch { }
-        return queues != before || mine != offers && isActive
+        awaitsQueue = true
+        try await client?.syncPlay("SetNewQueue", Body(playingQueue: list, playingItemPosition: index - start, startPositionTicks: Int64(position * ticksPerSecond)))
     }
 
     private func send(_ action: String, _ body: (any Encodable & Sendable)? = nil) {

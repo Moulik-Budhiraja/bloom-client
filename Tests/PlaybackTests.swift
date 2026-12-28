@@ -11,7 +11,8 @@ final class PlaybackTests: XCTestCase {
     /// Items are named by their length in seconds: "song-3" is a three-second file. Ones starting with "broken" have no file, and "converted" ones
     /// have to be converted, which takes the server a while.
     /// - Parameter later: How long it thinks about how something can be played when it's asked again, and about the rest of a series.
-    private func server(sourceTicks: Int64? = nil, later: Double = 0) throws -> FakeServer {
+    /// - Parameter hold: Keeps that back for the ones with "held" in their name.
+    private func server(sourceTicks: Int64? = nil, later: Double = 0, _ hold: FakeServer.Hold = .init()) throws -> FakeServer {
         let asked = OSAllocatedUnfairLock(initialState: 0)
         return try FakeServer { request in
             let words = request.path.split(separator: "/").map(String.init)
@@ -24,10 +25,14 @@ final class PlaybackTests: XCTestCase {
                 let converts = (request.json["EnableDirectPlay"] as? Bool) == false || id.contains("converted")
                 let ticks = sourceTicks ?? Int64(seconds) * 10_000_000
                 let isAgain = asked.withLock { $0 += 1; return $0 > 1 }
-                return .late(#"{"MediaSources":[{"Id":"\#(id)","Container":"wav","RunTimeTicks":\#(ticks),"SupportsDirectPlay":\#(!converts),"SupportsTranscoding":true,"TranscodingUrl":"/videos/\#(id)/master.m3u8","MediaStreams":[]}],"PlaySessionId":"s"}"#, seconds: isAgain ? later : 0)
+                let subtitles = !id.contains("subtitled") ? "" : ["eng", "spa"].enumerated().map { #"{"Index":\#($0 + 1),"Type":"Subtitle","Codec":"subrip","Language":"\#($1)","IsExternal":true,"DeliveryUrl":"/Videos/\#(id)/\#($1).srt"}"# }.joined(separator: ",")
+                let answer = #"{"MediaSources":[{"Id":"\#(id)","Container":"wav","RunTimeTicks":\#(ticks),"SupportsDirectPlay":\#(!converts),"SupportsTranscoding":true,"TranscodingUrl":"/videos/\#(id)/master.m3u8","MediaStreams":[\#(subtitles)]}],"PlaySessionId":"s"}"#
+                return id.contains("held") ? .held(.json(answer), by: hold) : .late(answer, seconds: isAgain ? later : 0)
             }
+            if request.path.hasSuffix(".srt") { return .data(Data("1\n00:00:00,000 --> 00:00:30,000\nHello\n".utf8)) }
             if request.path.contains("/stream") { 
                 if id.hasPrefix("broken") { return .status(404) }
+                if id.contains("silent") { return .late("", seconds: 60) }
                 return id.contains("cut") ? .cut(silence(seconds: 120), after: 16000 * seconds) : .data(silence(seconds: seconds))
             }
             if request.path.contains("/master.m3u8") { return id.contains("converted") ? .after(3, .status(500)) : .status(500) }
@@ -702,6 +707,54 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing/Stopped")), ["episode-1-320"])
     }
 
+    /// Next in the middle of an episode: the player says that the last one has paused while the new one is still being looked up.
+    func testChosenSubtitlesCarryOverToTheNextEpisode() async throws {
+        let hold = FakeServer.Hold(), server = try server(hold)
+        start(server)
+        manager.play([item("episode-subtitled-30"), item("episodeb-held-subtitled-30")])
+        _ = await eventually { self.manager.position > 0.5 }
+        var shown: String? { manager.player?.subtitleTracks.first(where: \.isSelected)?.language }
+        manager.selectSubtitle(2)
+        let isChosen = await eventually { shown == "spa" }
+        XCTAssertTrue(isChosen)
+        manager.next()
+        try await Task.sleep(for: .milliseconds(500))
+        hold.release()
+        let moved = await eventually { self.manager.openedID == "episodeb-held-subtitled-30" && self.manager.position > 0.3 }
+        XCTAssertTrue(moved)
+        XCTAssertEqual(manager.subtitleIndex, 2)
+        let stays = await eventually { shown == "spa" }
+        XCTAssertTrue(stays, "\(shown ?? "nothing") is shown")
+    }
+
+    /// How long the server may take counts from when this one was opened. The one before can have been on for an hour.
+    func testLookingUpTheNextOneMayTakeAMoment() async throws {
+        let hold = FakeServer.Hold(), server = try server(hold)
+        start(server)
+        // The next song would have been looked up while this one plays.
+        manager.play([item("episode-2"), item("episodeb-held-30")])
+        let asked = await eventually { !server.requests(to: "/Items/episodeb-held-30/PlaybackInfo").isEmpty }
+        XCTAssertTrue(asked)
+        manager.patience = 1
+        try await Task.sleep(for: .seconds(1.2))
+        manager.patience = 60
+        hold.release()
+        let moved = await eventually { self.manager.openedID == "episodeb-held-30" && self.manager.position > 0.3 }
+        XCTAssertTrue(moved)
+        XCTAssertEqual(server.requests(to: "/Items/episodeb-held-30/PlaybackInfo").count, 1)
+    }
+
+    func testAnEpisodeThatNeverComesIsNotWaitedForForever() async throws {
+        let server = try server()
+        start(server)
+        manager.play([item("episode-30"), item("episodeb-silent-30")])
+        _ = await eventually { self.manager.position > 0.5 }
+        manager.patience = 1
+        manager.next()
+        let again = await eventually { server.requests(to: "/Items/episodeb-silent-30/PlaybackInfo").count >= 2 }
+        XCTAssertTrue(again)
+    }
+
     func testAnotherVersionsLengthIsUsed() async throws {
         let server = try server(sourceTicks: 120_000_000)
         start(server)
@@ -732,7 +785,8 @@ final class PlaybackTests: XCTestCase {
         manager.play([item("episodecut-2"), item("episodeb-2")])
         let stopped = await eventually(within: 60) { self.manager.error != nil }
         XCTAssertTrue(stopped)
-        XCTAssertEqual(manager.position, 120, accuracy: 1, "The player should be claiming to be at the end")
+        XCTAssertEqual(manager.player?.currentPosition.seconds ?? 0, 120, accuracy: 1, "The player should be claiming to be at the end")
+        XCTAssertLessThan(manager.position, 5)
         XCTAssertEqual(manager.index, 0)
         XCTAssertEqual(server.requests(to: "/Items/episodecut-2/PlaybackInfo").count, 2)
         manager.stop()
@@ -913,13 +967,19 @@ final class PlaybackTests: XCTestCase {
         XCTAssertTrue(away.requests(to: "/SyncPlay/Leave").isEmpty)
 
         // Do not send an unanswered queue change to both addresses.
-        let offer = Task { await sync.setQueue(["song-5"], at: 0, position: 0) }
-        let sent = await eventually { !away.requests(to: "/SyncPlay/SetNewQueue").isEmpty }
-        XCTAssertTrue(sent)
+        let songs = (0 ..< 500).map { "song-\($0)" }
+        try await sync.setQueue(songs, at: songs.endIndex, position: 0)
+        XCTAssertFalse(sync.awaitsQueue)
+        XCTAssertTrue(away.requests(to: "/SyncPlay/SetNewQueue").isEmpty)
+        try await sync.setQueue(songs, at: 120, position: 0)
+        let request = try XCTUnwrap(away.requests(to: "/SyncPlay/SetNewQueue").first)
+        XCTAssertEqual(request.json.first { $0.key.lowercased() == "playingqueue" }?.value as? [String], Array(songs[70 ... 370]))
+        XCTAssertEqual(request.json.first { $0.key.lowercased() == "playingitemposition" }?.value as? Int, 50)
+        XCTAssertTrue(sync.awaitsQueue)
         manager.use(JellyfinClient(base: home.url, token: "t", userID: "user", version: "12.4.0"))
         XCTAssertFalse(sync.isActive)
-        let accepted = await offer.value
-        XCTAssertFalse(accepted)
+        XCTAssertFalse(sync.awaitsQueue)
+        XCTAssertEqual(away.requests(to: "/SyncPlay/SetNewQueue").count, 1)
         XCTAssertTrue(home.requests(to: "/SyncPlay/SetNewQueue").isEmpty)
     }
 
@@ -1261,6 +1321,26 @@ final class PlaybackTests: XCTestCase {
         XCTAssertTrue(manager.isPaused)
         XCTAssertEqual(manager.effectiveSpeed, 1.5)
         XCTAssertEqual(server.requests(to: "/SyncPlay/Pause").count, 1)
+    }
+
+    /// The group starts everyone at once. What it says while the next one is looked up is still about the last one.
+    func testAGroupsNextOneWaitsForEveryone() async throws {
+        let hold = FakeServer.Hold(), server = try server(hold)
+        start(server)
+        manager.sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"{"GroupId":"g","Type":"GroupJoined","Data":{"GroupName":"Friday","Participants":["a","b"]}}"#.utf8)))
+        manager.sync.handle(.init(type: "SyncPlayGroupUpdate", data: Data(#"""
+        {"GroupId":"g","Type":"PlayQueue","Data":{"Reason":"NewPlaylist","LastUpdate":"2026-01-01T00:00:00Z","Playlist":[{"ItemId":"song-held-30","PlaylistItemId":"p1"}],"PlayingItemIndex":0,"StartPositionTicks":0}}
+        """#.utf8)))
+        let asked = await eventually { !server.requests(to: "/Items/song-held-30/PlaybackInfo").isEmpty }
+        XCTAssertTrue(asked)
+        manager.sync.handle(.init(type: "SyncPlayCommand", data: Data(#"{"GroupId":"g","PlaylistItemId":"p1","PositionTicks":0,"Command":"Unpause"}"#.utf8)))
+        let heard = await eventually { !self.manager.isPaused }
+        XCTAssertTrue(heard)
+        hold.release()
+        let opened = await eventually { self.manager.openedID == "song-held-30" && !self.manager.isPreparing }
+        XCTAssertTrue(opened)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertTrue(manager.isPaused)
     }
 }
 

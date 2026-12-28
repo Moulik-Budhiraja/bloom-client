@@ -238,7 +238,7 @@ final class Devices {
     func play(_ item: Item, from position: Double?, shuffled: Bool) {
         guard let client = model?.client else { return }
         Task {
-            guard let (items, start) = try? await QueueBuilder(client: client).build(for: item, shuffled: shuffled), !items.isEmpty else { return }
+            guard let (items, start) = (try? await QueueBuilder(client: client).build(for: item, shuffled: shuffled)) ?? QueueBuilder.alone(item), !items.isEmpty else { return }
             let ticks = position.map { Int64($0 * ticksPerSecond) } ?? items[start].userData?.playbackPositionTicks ?? 0
             await send(items, at: start, ticks: ticks)
         }

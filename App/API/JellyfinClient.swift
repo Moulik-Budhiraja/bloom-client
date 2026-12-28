@@ -19,6 +19,9 @@ enum JellyfinError: LocalizedError, Equatable {
         }
     }
 
+    /// Nobody answered, which says nothing about what was asked.
+    var isSilence: Bool { self == .unreachable || self == .blocked }
+
     var errorDescription: String? {
         switch self {
         case .unreachable: "Can't reach the server."

@@ -18,6 +18,13 @@ enum SleepTimer: Equatable {
     case endOfItem
 }
 
+/// A moment that knows how many seconds ago it was, and how many of them the device was asleep.
+struct Moment {
+    private let start = ContinuousClock.now, startAwake = SuspendingClock.now
+    var age: Double { start.duration(to: .now) / .seconds(1) }
+    var slept: Double { age - startAwake.duration(to: .now) / .seconds(1) }
+}
+
 enum VideoFit: String, CaseIterable {
     case fit, fill, stretch
     var title: String { switch self { case .fit: "Fit"; case .fill: "Fill"; case .stretch: "Stretch" } }
@@ -38,7 +45,20 @@ final class PlaybackManager {
     /// What was on the screen of a video that was just closed, for as long as that takes to fade away.
     private(set) var leaving: Leaving?
     struct Leaving { let player: MPVPlayer, position, duration: Double, chapters: [Chapter], isPaused: Bool }
-    private(set) var error: String?
+    private(set) var error: String? { didSet { retrySelection = nil; startOver = nil; isUnopened = false } }
+    /// What failed has never been open. For a show or a list the item doesn't tell.
+    @ObservationIgnored private(set) var isUnopened = false
+    /// A receiver can be chosen again before this device has ever played the film.
+    private struct Retry {
+        let place: Double?
+        let ask: () -> Void
+        var receiverOnly = false
+    }
+    @ObservationIgnored private var retrySelection: Retry?
+    /// The same for what failed because the server couldn't be reached. That also starts once it's found.
+    @ObservationIgnored private var startOver: (() -> Void)?
+    /// What had already gone wrong with what's on when something else was picked.
+    @ObservationIgnored private var failedBefore: (text: String, again: Retry?)?
     /// True from choosing something until its first frame.
     private(set) var isPreparing = false
     /// What the player really has open, which lags behind `item` while the next one is being fetched.
@@ -47,8 +67,8 @@ final class PlaybackManager {
     @ObservationIgnored private var isOffline = false
     /// It's a smaller copy that was made here, whose subtitles are files beside it.
     @ObservationIgnored private var isConverted = false
-    /// True while the player still holds the frame and clock of what was on before.
-    var showsStaleFrame: Bool { !airPlay.isActive && openedID != item?.id }
+    /// A show or a list has no item that would tell, so what's looked up counts too.
+    var showsStaleFrame: Bool { !airPlay.isActive && (openedID != item?.id || isPreparing && isMovingOn) }
     private(set) var segments: [Segment] = []
     private(set) var previews: PreviewImages? {
         didSet { oldValue?.expect(nil) }
@@ -109,12 +129,17 @@ final class PlaybackManager {
     /// What the server is being asked about, until that opens. The player still has what was on before.
     private var lookedUp: String?
     /// Whether what's being looked up opens paused. Someone may pause or go on before there's anything to pause.
-    private var isMeantToPause = false
+    private var isMeantToPause = false { didSet { if isMeantToPause != oldValue { nowPlaying.stateChanged() } } }
     /// It's something else than what the player has.
     private var isMovingOn: Bool { lookedUp != nil && lookedUp != openedID }
     @ObservationIgnored private var loadGeneration = 0
     /// How often the place was changed, by anyone.
     @ObservationIgnored private var seeks = 0
+    /// When what's being opened was picked. It counts through every step, because the device may go to sleep in any of them.
+    @ObservationIgnored private var pickedAt = Moment()
+    /// The load during which the group was asked to play something, for when it goes on with what's open already.
+    @ObservationIgnored private var asksGroup: Int?
+    var pickedForGroup: Bool { asksGroup == loadGeneration }
     /// Where the stream broke off before its end, so a file that really is short is only tried again once.
     @ObservationIgnored private var brokeOffAt: Double?
     /// What the system is asked to keep awake.
@@ -122,6 +147,18 @@ final class PlaybackManager {
     @ObservationIgnored private var userTracks: UserTracks?
     /// Whether the server is on this network.
     @ObservationIgnored var isAtHome = true
+    /// Finds that out after the server was found at another address.
+    @ObservationIgnored private var newPlace: Task<Void, Never>?
+    /// What the server is being asked right now, to put it to another address.
+    @ObservationIgnored private var questions: [UUID: () -> Void] = [:]
+    /// Where the stream was last opened, and by which load. Nothing when it comes from the reserve, which moves by itself.
+    @ObservationIgnored private var opening: (at: JellyfinClient, load: Int)?
+    /// How many checks of the server's address are under way. It may be about to be found at another one.
+    @ObservationIgnored var addressChecks = 0
+    /// The address that answers when the one in use fails.
+    @ObservationIgnored private var standIn: JellyfinClient?
+    /// Where streams come from. The one in use, whoever answered, because the app may just have left the other.
+    var streamClient: JellyfinClient? { standIn ?? client }
     /// On a mobile connection, or one that's meant to be used sparingly.
     @ObservationIgnored var isMetered = false { didSet { reserve?.reach = reach } }
     /// The parts of the film that are kept here, and what they're of. Nothing when it isn't read straight from its file on the server.
@@ -157,16 +194,135 @@ final class PlaybackManager {
         // The same account at another address keeps playing: a download needs no server, and a stream may still be buffered.
         if self.client?.token != client?.token { stop() }
         // This also comes a moment after the app starts and whenever the network changes, mostly with nothing new.
-        if self.client?.token != client?.token || self.client?.base != client?.base || self.client?.userID != client?.userID { dropReadiness() }
+        if self.client?.token != client?.token || self.client?.base != client?.base || self.client?.userID != client?.userID { dropReadiness(); standIn = nil }
         // The next song is asked for again in any case. It would still wait on the network that was left, and stand still once it plays.
         forget { $0.item.isAudio }
         following = nil
+        let moves = self.client?.token == client?.token && self.client?.base != client?.base
         self.client = client
         sync.client = client
         // The rest of the film comes from the new address. Over AirPlay something else may be on than what's open here.
-        if let client, let reserve, let item, let source, openedID == item.id, reserved == film(item, source), case let (url, .direct)? = try? streamURL(client, item: item, source: source, session: playSession) { reserve.move(to: url, headers: Self.headers(client)) }
-        Task { isAtHome = await client?.isOnLocalNetwork() ?? true }
+        if let client, let reserve, let item, let source, openedID == item.id, reserved == film(item, source), case let (url, .direct)? = try? streamURL(client, item: item, source: source, session: playSession) {
+            reserve.move(to: url, headers: Self.headers(client))
+            // So do its subtitles, also when this address had failed when the film was opened.
+            standIn = nil
+        }
+        let place = Task {
+            let isNear = await client?.isOnLocalNetwork() ?? true
+            if self.client === client { isAtHome = isNear }
+        }
+        if moves { newPlace = place; moved() } else if startOver != nil, let client {
+            // It may be back where it was. The error waits until that's known.
+            addressChecks += 1
+            Task {
+                defer { addressChecks -= 1 }
+                if (try? await client.publicInfo()) != nil, self.client === client { startsOver() }
+            }
+        }
     }
+
+    // MARK: Moving to another address
+
+    /// Asks the server something that playback waits for. When the server is found at another address meanwhile, that one is asked too, because the
+    /// old one may never answer. It may just as well be about to, so the first answer counts, and it's an error once nobody is left who could give one.
+    /// - Parameter first: who is asked before the address in use, because the stream comes from there.
+    /// - Parameter unused: gets an answer that came too late, and who gave it.
+    func ask<Answer: Sendable>(_ question: @escaping @MainActor (JellyfinClient) async throws -> Answer, first: JellyfinClient? = nil, unused: (@MainActor (JellyfinClient, Answer) -> Void)? = nil) async throws -> Answer {
+        let (_, result) = try await askAtAddress(question, first: first, unused: unused)
+        return result
+    }
+
+    /// A channel has to be closed at the address that opened it, even if the app has moved again.
+    func askAtAddress<Answer: Sendable>(_ question: @escaping @MainActor (JellyfinClient) async throws -> Answer, first: JellyfinClient? = nil, unused: (@MainActor (JellyfinClient, Answer) -> Void)? = nil) async throws -> (JellyfinClient, Answer) {
+        guard client != nil, !Task.isCancelled else { throw CancellationError() }
+        let id = UUID(), generation = loadGeneration
+        let (answers, answer) = AsyncStream.makeStream(of: (JellyfinClient, Result<Answer, any Error>).self)
+        var asked: [Task<Void, Never>] = [], last: URL?, isAnswered = false
+        // Cancellation can end the wait after an answer arrives but before the loop takes it.
+        var unclaimed: (JellyfinClient, Answer)?
+        /// Puts it to the address in use, unless that's where it was put before, something else is playing by now, or it was picked long ago and hasn't begun.
+        func put() {
+            guard let client = last == nil ? first ?? client : client, client.base != last, generation == loadGeneration, last == nil || reportedStart || !isLongAgo else { return }
+            last = client.base
+            asked.append(Task {
+                do {
+                    let found = try await question(client)
+                    if isAnswered { unused?(client, found); return }
+                    isAnswered = true
+                    if unused != nil { unclaimed = (client, found) }
+                    answer.yield((client, .success(found)))
+                } catch { answer.yield((client, .failure(error))) }
+            })
+        }
+        put()
+        questions[id] = put
+        defer {
+            questions[id] = nil
+            isAnswered = true
+            if let (client, found) = unclaimed { unused?(client, found) }
+            if unused == nil { for task in asked { task.cancel() } }
+        }
+        var failures = 0, failed: URL?, refusal: JellyfinError?
+        for await (client, result) in answers {
+            switch result {
+            case let .success(found):
+                // Stop can arrive in the same turn as the answer. Leave its channel for defer to close.
+                if unused != nil { try Task.checkCancellation() }
+                unclaimed = nil
+                // Once something else is being opened, this says nothing about where that comes from.
+                if generation == loadGeneration { if client.base == self.client?.base { standIn = nil } else if failed == self.client?.base { standIn = client } }
+                return (client, found)
+            case let .failure(error):
+                failures += 1
+                failed = client.base
+                // What a server said is worth more than that nobody is there at another address.
+                if refusal == nil, let error = error as? JellyfinError, !error.isSilence { refusal = error }
+                if failures == asked.count { throw refusal ?? error }
+            }
+        }
+        throw CancellationError()
+    }
+
+    /// Carries on at the new address with what's still waiting for the old one. What already plays is left alone.
+    private func moved() {
+        for put in questions.values { put() }
+        // The old address may have failed at once, when there was no other to ask.
+        if startsOver() { return }
+        guard let client, let opening, opening.load == loadGeneration, opening.at.base != client.base, isWaitingForStream else { return }
+        Task {
+            // The player would wait a minute for an address that's gone. One that's still there will send something any moment, and starting over would only take longer.
+            let isThere = (try? await within(seconds: grace) { try await opening.at.publicInfo() }) != nil
+            // The app may have gone back to it meanwhile.
+            guard !isThere, self.client?.base != opening.at.base, self.opening != nil, opening.load == loadGeneration, isWaitingForStream else { return }
+            self.opening = nil
+            if let source { await close(source, at: self.client) }
+            guard opening.load == loadGeneration else { return }
+            reopen(paused: isPaused, unlessItPlays: true)
+        }
+    }
+
+    /// The server answers, so what failed because it didn't is asked for again.
+    @discardableResult private func startsOver() -> Bool {
+        guard let again = startOver, !isLongAgo else { return false }
+        startOver = nil
+        again()
+        return true
+    }
+
+    /// An open channel keeps a tuner busy, and there may be only one.
+    func close(_ source: MediaSource, at opener: JellyfinClient?) async {
+        guard source.requiresClosing == true, let live = source.liveStreamId, let opener else { return }
+        var place = opener
+        if let client, client.token == opener.token, client.base != opener.base {
+            // The address that opened it may be gone, and a channel can be waiting for this. It's the same server at the one in use.
+            let isThere = (try? await within(seconds: grace) { try await opener.publicInfo() }) != nil
+            if !isThere { place = client }
+        }
+        try? await place.post("/LiveStreams/Close", ["liveStreamId": live])
+    }
+
+    /// The player has a stream to open and nothing has come from it yet.
+    private var isWaitingForStream: Bool { isPreparing && !tracksApplied && error == nil && !airPlay.isActive }
 
     // MARK: Derived
 
@@ -190,14 +346,25 @@ final class PlaybackManager {
     var offersPlay: Bool { isPaused && !sync.isStarting }
     /// How long the server may take to send something.
     @ObservationIgnored var patience = 60.0
-    var isPaused: Bool { airPlay.isActive ? airPlay.isPaused : isMovingOn ? isMeantToPause : player?.isPaused ?? leaving?.isPaused ?? true }
+    /// How long the old address has after a move, to show that it's still there.
+    @ObservationIgnored var grace = 1.0
+    /// How long after it was picked something that failed may still start by itself. A song's error only shows for a moment.
+    /// While it's awaited it doesn't matter how long that takes, unless the device was asleep.
+    @ObservationIgnored var startsOverWithin = (video: 60.0, song: 10.0, asleep: 60.0)
+    private var isLongAgo: Bool { error == nil ? pickedAt.slept >= startsOverWithin.asleep : pickedAt.age >= (showsPlayer ? startsOverWithin.video : startsOverWithin.song) }
+    var isPaused: Bool {
+        if airPlay.isActive { return airPlay.isPaused }
+        // A player that was stopped calls that a pause, whatever comes next. One that has failed or ended doesn't, but nothing goes on there after an error.
+        if isMovingOn || isPreparing && player?.state == .stopped { return isMeantToPause }
+        return error != nil && player?.state.isTerminal == true || player?.isPaused ?? leaving?.isPaused ?? true
+    }
     /// Always exact, but views reading it only update a few times a second. The player itself reports every frame.
     var position: Double {
         _ = beats
         if airPlay.isActive { return airPlay.position }
         if showsStaleFrame { return 0 }
-        // A player that has stopped gives the length as its place, and what opens next goes on from where it broke off.
-        if isPreparing, player?.state == .ended { return lastPosition }
+        // A player that has stopped gives the length or nothing as its place. What opens next goes on from where it broke off, and whoever skips counts from there too.
+        if isPreparing || error != nil || failedBefore != nil, player?.state.isTerminal == true { return lastPosition }
         return (sync.isActive ? nil : aim?.time) ?? player?.currentPosition.seconds ?? leaving?.position ?? 0
     }
     /// AirPlay refreshes its labels twice a second. Drift needs the current frame.
@@ -205,13 +372,16 @@ final class PlaybackManager {
         if airPlay.isActive, airPlay.player.currentTime().isNumeric { return airPlay.player.currentTime().seconds }
         return position
     }
-    /// Where to go on. After a failure the player's own place can be anywhere, and what never opened has none yet.
-    var resumePlace: Double { error == nil ? reachedPlace : openedID == item?.id ? lastPosition : again?.place ?? item?.resumePosition ?? 0 }
-    /// What couldn't be opened, to be asked for once more in the same way.
-    private struct Again { let place: Double, ask: @MainActor () -> Void }
-    @ObservationIgnored private var again: Again?
+    /// Where to go on. After a failure the player's own place can be anywhere, and what never opened or is still looked up has none yet.
+    var resumePlace: Double {
+        if error == nil, !showsStaleFrame { return reachedPlace }
+        if openedID == item?.id { return lastPosition }
+        return retrySelection?.place ?? item?.resumePosition ?? 0
+    }
     /// Something is asked for and hasn't been opened yet.
     var isLookingUp: Bool { lookedUp != nil }
+    /// The list still belongs to the last selection until the new one arrives.
+    var isChoosingQueue: Bool { isPreparing && !sync.isActive && lookedUp != nil && lookedUp != entry?.item.id }
     var bufferedEnd: Double {
         _ = beats
         let here = position
@@ -236,7 +406,7 @@ final class PlaybackManager {
     /// Where the receiver was when it was last looked at. Nothing while there's none.
     @ObservationIgnored private var lastThere: Double?
     /// For how many seconds something has been on its way.
-    @ObservationIgnored private var opening = 0.0
+    @ObservationIgnored private var openingSeconds = 0.0
     /// When somebody last went to another place.
     @ObservationIgnored private var wentAt = -Double.infinity
     /// What the rules for them said last, whatever else asked for the connection.
@@ -257,7 +427,7 @@ final class PlaybackManager {
         return player?.duration.seconds ?? leaving?.duration ?? 0
     }
     var isBuffering: Bool {
-        if airPlay.isActive { return airPlay.isBuffering }
+        if airPlay.isActive { return airPlay.isBuffering || sync.isShared && airPlay.isReopeningChannel }
         guard let state = player?.state else { return isPreparing }
         return isPreparing || state == .loading || state == .buffering || state == .seeking
     }
@@ -307,7 +477,8 @@ final class PlaybackManager {
         if !airPlay.isActive, !showsStaleFrame { reserve?.note(place: aim?.time ?? time, speed: speed, isPlaying: !isPaused, isArriving: aim != nil || !hasPicture || resumed.early) }
         if time != lastBeat { lastBeat = time; beats &+= 1 }
         followSong(at: time)
-        let segment = findSegment(at: time), upNext = isUpNext(at: time)
+        // Nothing is offered over an error.
+        let segment = showsStaleFrame || error != nil ? nil : findSegment(at: time), upNext = error == nil && isUpNext(at: time)
         if segment != currentSegment { currentSegment = segment }
         if upNext != showsUpNext {
             showsUpNext = upNext
@@ -342,50 +513,65 @@ final class PlaybackManager {
 
     /// Plays an item. Folders play their contents, and an episode queues the rest of its series.
     func play(_ item: Item, from position: Double? = nil, source: String? = nil, audio: Int? = nil, subtitle: Int? = nil, shuffled: Bool = false) {
-        guard let client else { return }
+        guard client != nil else { return }
         Stopwatch.begin("play")
-        error = nil
         lookUp(item.id)
-        if !item.isAudio, !["MusicAlbum", "MusicArtist", "MusicGenre"].contains(item.type ?? ""), item.collectionType != "music" { beginPreparing(item) }
+        let isMusic = item.isAudio || ["MusicAlbum", "MusicArtist", "MusicGenre"].contains(item.type ?? "") || item.collectionType == "music"
+        if !isMusic { beginPreparing(item) }
         loadGeneration += 1
         let generation = loadGeneration
-        let again = Again(place: position ?? item.resumePosition) { [weak self] in self?.play(item, from: position, source: source, audio: audio, subtitle: subtitle, shuffled: shuffled) }
         loadTask?.cancel()
+        let again = {
+            let (paused, picked) = (self.isMeantToPause, self.pickedAt)
+            self.play(item, from: position, source: source, audio: audio, subtitle: subtitle, shuffled: shuffled)
+            (self.isMeantToPause, self.pickedAt) = (paused, picked)
+        }
         loadTask = Task {
             do {
                 Stopwatch.note("known: \(readiness(for: item) != nil), player: \(String(describing: readiness(for: item)?.player?.state))")
-                let known = shuffled ? nil : await readiness(for: item)?.queue?.value
-                var (items, start) = if let known { known } else { try await buildQueue(client, for: item, shuffled: shuffled) }
+                var (items, start) = try await buildQueue(for: item, shuffled: shuffled)
                 guard generation == loadGeneration, !Task.isCancelled else { return }
-                guard !items.isEmpty else { return fail("There's nothing to play here.", again) }
+                guard !items.isEmpty else { throw JellyfinError.server(0, "There's nothing to play here.") }
                 if shuffled { start = 0 }
-                try await begin(items, at: start, position: position, source: source, audio: audio, subtitle: subtitle, shuffled: shuffled)
+                try await begin(items, at: start, position: position, source: source, audio: audio, subtitle: subtitle, shuffled: shuffled, again: again)
             } catch is CancellationError {
-            } catch { if generation == loadGeneration { fail(error.localizedDescription, again) } }
+            } catch {
+                guard generation == loadGeneration else { return }
+                // Music is looked up while something else is on, which isn't touched when nothing comes of it.
+                let isAside = isMusic && isActive && !isPreparing && !showsStaleFrame
+                // A group goes on without this device, or this would be picked again whenever someone there presses Play. On a receiver the last one stops as it did here.
+                if !isAside { sync.stepAway(); airPlay.halt() }
+                fail(error, at: position, again: again, isAside: isAside)
+            }
         }
     }
 
-    /// Something downloaded plays without the server, followed by whatever else of the show or album is on this device.
-    private func buildQueue(_ client: JellyfinClient, for item: Item, shuffled: Bool) async throws -> ([Item], Int) {
+    /// Something downloaded plays without the server, followed by whatever else of the show or album is on this device. An episode or a channel plays without the rest.
+    private func buildQueue(for item: Item, shuffled: Bool) async throws -> ([Item], Int) {
         let downloaded = Downloads.shared.companions(of: item)
-        guard !downloaded.isEmpty else { return try await QueueBuilder(client: client).build(for: item, shuffled: shuffled) }
-        do {
-            return try await within(seconds: 4) {
-                if item.type == "Episode", !shuffled, let series = item.seriesId { _ = try await client.item(series) }
+        // What was asked ahead of time counts as this address's answer, also when that's an error. It's only asked again if that was broken off.
+        let known = shuffled ? nil : readiness(for: item)?.queue, base = client?.base
+        let build: @MainActor @Sendable () async throws -> ([Item], Int) = {
+            try await self.ask { client in
+                if let known, client.base == base { do { return try await known.value } catch is CancellationError {} }
                 return try await QueueBuilder(client: client).build(for: item, shuffled: shuffled)
             }
+        }
+        do {
+            return downloaded.isEmpty ? try await build() : try await within(seconds: 4, build)
         } catch let error where !(error is CancellationError) {
-            return (downloaded, downloaded.firstIndex { $0.id == item.id } ?? 0)
+            if !downloaded.isEmpty { return (downloaded, downloaded.firstIndex { $0.id == item.id } ?? 0) }
+            guard let alone = QueueBuilder.alone(item) else { throw error }
+            return alone
         }
     }
 
     /// Plays a list as it stands, such as an album's tracks.
     func play(_ items: [Item], at start: Int = 0, from position: Double? = nil, shuffled: Bool = false) {
         guard client != nil, items.indices.contains(start) else { return }
-        error = nil
         lookUp(items[start].id)
         loadGeneration += 1
-        let again = Again(place: position ?? items[start].resumePosition) { [weak self] in self?.play(items, at: start, from: position, shuffled: shuffled) }
+        let generation = loadGeneration
         loadTask?.cancel()
         loadTask = Task {
             do {
@@ -395,7 +581,7 @@ final class PlaybackManager {
                 }
                 try await begin(list, at: shuffled ? 0 : start, position: position, shuffled: shuffled, original: shuffled ? items : nil)
             } catch is CancellationError {
-            } catch { fail(error.localizedDescription, again) }
+            } catch { if generation == loadGeneration { fail(error.localizedDescription, isAside: isActive && !isPreparing && !showsStaleFrame) } }
         }
     }
 
@@ -441,26 +627,33 @@ final class PlaybackManager {
     /// Whether the app was left in the middle of a video.
     @ObservationIgnored var carriesOn = false
 
-    private func lookUp(_ id: String) {
+    private func lookUp(_ id: String, paused: Bool = false, since picked: Moment = Moment()) {
+        if let error { failedBefore = (error, retrySelection) }
+        error = nil
         lookedUp = id
-        again = nil
-        isMeantToPause = false
+        isMeantToPause = paused
+        pickedAt = picked
         // How long the last one took says nothing about this one.
         openedAt = nil
     }
 
     private func beginPreparing(_ item: Item) {
+        // Where the last one was left. That no longer shows once this one is being prepared.
+        if openedID != nil, openedID != item.id {
+            notePlace()
+            player?.pause()
+            (currentSegment, showsUpNext) = (nil, false)
+        }
         isPreparing = true
-        opening = 0
+        openingSeconds = 0
         showsPlayer = true
         if isInPictureInPicture { player?.pictureInPicture.stop() }
-        if openedID != nil, openedID != item.id { notePlace(); player?.pause() }
         if entry?.item.id != item.id, item.isVideo || item.isChannel { self.item = item }
         checkConnection()
     }
 
     private func begin(_ items: [Item], at start: Int, position: Double?, source: String? = nil, audio: Int? = nil, subtitle: Int? = nil,
-                       shuffled: Bool = false, original: [Item]? = nil) async throws {
+                       shuffled: Bool = false, original: [Item]? = nil, again: (() -> Void)? = nil) async throws {
         // Closing a session also ends a live stream or a transcode. Keep it until the group accepts the change.
         if isPreparing || !sync.isActive { reportStop() }
         let generation = loadGeneration
@@ -469,43 +662,65 @@ final class PlaybackManager {
         var left = Dictionary(grouping: entries.reversed(), by: \.item.id)
         let order = original.map { $0.compactMap { left[$0.id]?.popLast() } } ?? entries
         var first = start
-        if preferences.cinemaMode, let client, entries[start].item.type == "Movie", (position ?? entries[start].item.resumePosition) == 0 {
-            let known = await readiness(for: entries[start].item)?.intros?.value
-            let intros = if let known { known } else { (try? await client.intros(entries[start].item.id)) ?? [] }
-            guard generation == loadGeneration, !Task.isCancelled else { return }
+        if preferences.cinemaMode, client != nil, entries[start].item.type == "Movie", (position ?? entries[start].item.resumePosition) == 0 {
+            let known = await readiness(for: entries[start].item)?.intros?.value, id = entries[start].item.id
+            let intros = if let known { known } else { (try? await ask { try await $0.intros(id) }) ?? [] }
+            // Closed or replaced while it waited.
+            try Task.checkCancellation()
+            guard generation == loadGeneration else { return }
             entries.insert(contentsOf: intros.map { QueueEntry(item: $0, isIntro: true) }, at: start)
             first = start
         }
         // A receiver may have shown another one, and this one's file isn't among that one's. In a group music leaves what's on alone.
         if isPreparing || !sync.isActive, entry?.item.id != entries[first].item.id { self.source = nil }
         if sync.isActive {
-            // It comes back from the group. Music leaves what's on here alone until then, so that just goes on.
-            if !isPreparing { lookedUp = nil }
-            let isTaken = await sync.setQueue(entries.map(\.item.id), at: first, position: position ?? entries[first].item.resumePosition)
+            let ids = entries.map(\.item.id), place = position ?? entries[first].item.resumePosition
+            asksGroup = generation
+            try await ask { _ in if self.sync.isActive { try await self.sync.setQueue(ids, at: first, position: place) } }
             checkConnection()
-            guard !isTaken, generation == loadGeneration, !Task.isCancelled else { return }
-            let text = "The group can't play this."
-            guard isPreparing else { message = text; return }
-            guard sync.canGoBack else { throw JellyfinError.server(0, text) }
-            message = text
-            await sync.goBack()
-            return
+            // The server says nothing when someone in the group has no access to this.
+            let end = Date() + sync.queuePatience
+            while sync.awaitsQueue, Date() < end { try await Task.sleep(for: .milliseconds(100)) }
+            guard generation == loadGeneration else { return }
+            if sync.awaitsQueue {
+                let text = "The group can't play this."
+                guard isPreparing, sync.canGoBack else { throw JellyfinError.server(0, text) }
+                message = text
+                return await sync.goBack()
+            }
+            // Moving to another address ends the group on this device, and then this plays here alone.
+            if sync.isActive { return }
         }
         originalOrder = order
         isShuffled = shuffled
         queue = entries
         autoplayed = 0
         userTracks = nil
-        await load(first, position: position, source: source, audio: audio, subtitle: subtitle, paused: isMeantToPause)
+        await load(first, position: position, source: source, audio: audio, subtitle: subtitle, paused: isMeantToPause, since: pickedAt, again: again)
     }
 
     /// Replaces the queue without changing what's playing, for SyncPlay.
     func replaceQueue(_ items: [Item], at newIndex: Int, position: Double, paused: Bool) async {
-        // While something else is looked up, what was on before has already made way for it. And what failed isn't open.
-        let sameItem = entry?.item.id == items[safe: newIndex]?.id && player != nil && lookedUp == nil && error == nil
+        let wanted = items[safe: newIndex]?.id
+        // The group still has this channel open here. Only the receiver needs another tuner.
+        if sync.isShared, isLive, entry?.item.id == wanted, item?.id == wanted, openedID == wanted,
+           player?.state.isTerminal == false, let retrySelection, retrySelection.receiverOnly {
+            updateQueue(items, at: newIndex)
+            isMeantToPause = paused
+            return retrySelection.ask()
+        }
+        // Somebody may have picked a show that starts with the episode that's already open.
+        let sameItem = entry?.item.id == wanted && item?.id == wanted && source != nil && (airPlay.isActive || player?.state.isTerminal == false)
+            && error == nil && (lookedUp == nil || asksGroup == loadGeneration)
         if !sameItem { reportStop() }
         updateQueue(items, at: newIndex)
         guard sameItem else { return await load(newIndex, position: position, paused: paused) }
+        // The show that was picked goes on with the episode that's open already, which has long said that it paused.
+        if asksGroup == loadGeneration {
+            lookedUp = nil
+            applyTracksIfReady()
+            isPreparing = !tracksApplied
+        }
         if paused { applyPause() }
         // One that's still opening gives the place it was asked for, and may start a little before that.
         if resumed.early || abs(syncPosition - position) > 0.025 { applySeek(position) }
@@ -519,23 +734,29 @@ final class PlaybackManager {
     }
 
     /// Opens the item at an index in the queue.
+    /// - Parameter picked: when it was asked for, if it has been on its way since.
+    /// - Parameter unlessItPlays: leaves what's open alone if it has begun by the time this could be opened.
+    /// - Parameter again: asks for all of it once more if this fails, when more than this item was asked for.
     func load(_ newIndex: Int, position requested: Double? = nil, source sourceID: String? = nil, audio: Int? = nil, subtitle: Int? = nil,
-              paused: Bool = false, keepsFallback: Bool = false) async {
-        guard let client, queue.indices.contains(newIndex) else { lookedUp = nil; return }
+              paused: Bool = false, since picked: Moment = Moment(), keepsFallback: Bool = false, unlessItPlays: Bool = false, again: (() -> Void)? = nil) async {
+        guard client != nil, queue.indices.contains(newIndex) else { lookedUp = nil; return }
         loadGeneration += 1
         let generation = loadGeneration
         let target = queue[newIndex].item
         // A receiver plays things that never open here, so what's open and what's on can be two.
         let changesItem = newIndex != index || openedID != target.id || item?.id != target.id || source == nil, seeksBefore = seeks
         index = newIndex
+        let before = (audio: audioIndex, subtitle: subtitleIndex)
         isPreparing = true
-        opening = 0
-        lookUp(target.id)
-        isMeantToPause = paused
-        if !changesItem, player?.state == .ended, let requested { lastPosition = requested }
-        error = nil
+        openingSeconds = 0
+        lookUp(target.id, paused: paused, since: picked)
+        // What's open may still begin, and then what the player says is about this.
+        if unlessItPlays { lookedUp = nil }
+        if !changesItem, player?.state.isTerminal == true, let requested { lastPosition = requested }
+        failedBefore = nil
         asksStillWatching = false
         tracksApplied = false
+        var left: (source: MediaSource, at: JellyfinClient)?
         captions = TextSubtitleSnapshot()
         if !keepsFallback { fallback = .none }
         if changesItem {
@@ -560,6 +781,9 @@ final class PlaybackManager {
             subtitleDelay = 0
             // The receiver still shows what was on before, and where that is says nothing about this one.
             airPlay.expect(at: requested ?? target.resumePosition, paused: paused)
+            // A channel that only the receiver had is opened again without anybody having closed it.
+            if let opening, let source, source.requiresClosing == true { left = (source, opening.at) }
+            opening = nil
             item = target
             source = nil
         } else if airPlay.isHalted {
@@ -574,12 +798,24 @@ final class PlaybackManager {
         checkConnection()
 
         do {
+            if let left {
+                // There may be only one tuner, so this one has to be free first.
+                await Task { await close(left.source, at: left.at) }.value
+                guard generation == loadGeneration else { return }
+            }
+            // The device has slept since. The next day nobody expects this to start by itself, but it may open paused.
+            let tooLate = JellyfinError.server(0, "This was picked a while ago.")
+            if isLongAgo, !paused { throw tooLate }
             // What was looked up ahead of time still holds, as long as nothing in particular is asked for.
             let ready = sourceID == nil && audio == nil && subtitle == nil && bitrateLimit == nil && fallback == .none && changesItem ? readiness(for: target) : nil
             let answer = await ready?.answer?.value
             guard generation == loadGeneration else { return }
             // Lists carry partial items, so fetch the full one while asking how to play it.
-            let full = answer == nil ? Task { try? await client.item(target.id) } : ready?.full ?? Task { nil }
+            let known = answer == nil ? nil : ready?.full
+            let full: Task<Item?, Never> = Task {
+                if let detail = await known?.value { return detail }
+                return generation == loadGeneration ? try? await ask { try await $0.item(target.id) } : nil
+            }
             var start = requested ?? target.resumePosition
             if requested == nil, start > 0 { start = max(0, start - Double(preferences.resumeRewind)) }
             if target.isChannel { start = 0 }
@@ -594,7 +830,7 @@ final class PlaybackManager {
             } else if let download {
                 do {
                     let (source, start) = (wanted, start)
-                    info = try await within(seconds: 3) { try await self.playbackInfo(client, item: target, source: source, start: start, audio: audio, subtitle: subtitle) }
+                    info = try await within(seconds: 3) { try await self.askHowToPlay(target, source: source, start: start, audio: audio, subtitle: subtitle) }
                 } catch let error where !(error is CancellationError) {
                     full.cancel()
                     isOffline = true
@@ -603,34 +839,68 @@ final class PlaybackManager {
                     if requested == nil { start = max(0, saved - Double(preferences.resumeRewind)) }
                 }
             } else {
-                info = try await playbackInfo(client, item: target, source: wanted, start: start, audio: audio, subtitle: subtitle)
+                info = try await askHowToPlay(target, source: wanted, start: start, audio: audio, subtitle: subtitle)
             }
             if info.errorCode == "NoCompatibleStream", target.isChannel {
                 // A server that has just started answers this until it has read its tuner's channels.
                 try await Task.sleep(for: .seconds(1))
-                info = try await playbackInfo(client, item: target, source: nil, start: start, audio: audio, subtitle: subtitle)
+                info = try await askHowToPlay(target, source: nil, start: start, audio: audio, subtitle: subtitle)
             }
-            guard generation == loadGeneration else { return }
+            /// A channel that someone has left by now was opened all the same.
+            func isWanted() -> Bool {
+                if generation != loadGeneration, let left = info.mediaSources?.first { let client = streamClient; Task { await close(left, at: client) } }
+                return generation == loadGeneration
+            }
+            guard isWanted() else { return }
             if let code = info.errorCode { throw JellyfinError.server(0, Self.describe(code)) }
             guard let chosen = download.flatMap({ $0.size == nil ? nil : $0.kept }) ?? info.mediaSources?.first(where: { $0.id == wanted }) ?? info.mediaSources?.first else {
                 throw JellyfinError.server(0, "This item has no playable file.")
             }
-            let (url, method) = if download != nil, let file = Downloads.shared.file(for: target.id) { (file, PlayMethod.direct) }
-                else { try streamURL(client, item: target, source: chosen, session: info.playSessionId) }
             if isOffline, let detail = download?.item {
                 item = detail
             } else if let detail = await Self.value(of: full, within: 0.25) {
-                guard generation == loadGeneration else { return }
+                guard isWanted() else { return }
                 item = detail
                 if requested == nil, !target.isChannel, hasMoved(target, to: detail) { start = max(0, detail.resumePosition - Double(preferences.resumeRewind)) }
             } else {
                 // A server that takes its time over the details doesn't hold up the film.
                 addDetails(from: full, to: target, generation: generation, moves: requested == nil && !target.isChannel)
             }
-            guard generation == loadGeneration else { return }
+            guard isWanted(), let client = streamClient else { return }
+            // What was open has begun after all. A channel's first stream was closed, though.
+            if unlessItPlays, tracksApplied, chosen.requiresClosing != true { return carryOn(with: target, full: full) }
+            // Asking for a channel again took a second tuner. The player here keeps its first while a receiver shows the channel, and otherwise goes over to the new one.
+            let first = opening != nil && source?.requiresClosing == true ? source : nil, opener = opening?.at, keepsFirst = first != nil && airPlay.isActive
+            if keepsFirst, first?.liveStreamId != chosen.liveStreamId {
+                // There may be too few for the receiver to get another before this one is free.
+                await Task { await close(chosen, at: client) }.value
+                guard generation == loadGeneration else { return }
+                // Left meanwhile, so it's needed here after all.
+                guard airPlay.isActive else { return reload(source: chosen.id) }
+            }
+            // A group starts everyone at once, whatever it said about the last one.
+            let paused = changesItem && sync.isActive ? paused : isMeantToPause
+            // It may have slept until the answer came. A channel is open by then, and has to be free for whoever tries again.
+            if isLongAgo, !paused {
+                if !keepsFirst { await close(chosen, at: client) }
+                throw tooLate
+            }
+            // Someone may have picked other tracks while it was being looked up.
+            if !changesItem, audioIndex != before.audio || subtitleIndex != before.subtitle {
+                if !keepsFirst { await close(chosen, at: client) }
+                guard generation == loadGeneration else { return }
+                return reload(source: chosen.id)
+            }
+            let (url, method) = if download != nil, let file = Downloads.shared.file(for: target.id) { (file, PlayMethod.direct) }
+                else { try streamURL(client, item: target, source: chosen, session: info.playSessionId) }
 
+            if let first, !keepsFirst, first.liveStreamId != chosen.liveStreamId { Task { await close(first, at: opener) } }
             if source?.id != chosen.id { previews = nil }
             source = chosen
+            if keepsFirst {
+                source?.liveStreamId = first?.liveStreamId
+                source?.requiresClosing = true
+            }
             self.isOffline = isOffline
             isConverted = download?.size != nil
             isStreaming = !url.isFileURL
@@ -651,19 +921,28 @@ final class PlaybackManager {
             owed = 0
             lastSkip = 0
             clock = .now
-            // A group starts everyone at once, whatever it said about the last one.
-            let paused = changesItem && sync.isActive ? paused : isMeantToPause
             lookedUp = nil
 
             let last = reserve
             if airPlay.isActive {
                 // The player here stays open where it was, and still reads from its reserve.
+                // Asking for the stream here can already have taken a tuner. Stop must free it even while the receiver waits.
+                // One that's kept still belongs to whoever opened it.
+                if !keepsFirst { opening = chosen.requiresClosing == true ? (client, generation) : nil }
                 let opens = await airPlay.load(item: item ?? target, at: start, paused: paused)
-                guard generation == loadGeneration else { return }
-                guard opens else { throw JellyfinError.server(0, "This can't be opened over AirPlay.") }
+                if !opens || generation != loadGeneration {
+                    if opening?.load == generation {
+                        opening = nil
+                        await Task { await self.close(chosen, at: client) }.value
+                    }
+                    guard generation == loadGeneration else { return }
+                    throw isLongAgo && !isMeantToPause ? tooLate : JellyfinError.server(0, "This can't be opened over AirPlay.")
+                }
                 isPreparing = false
             } else {
                 let configuration = configuration(for: chosen, client: client)
+                // What this replaces may have begun after all while it was looked up.
+                (isPreparing, tracksApplied) = (true, false)
                 // It's already open at the right place, and shows its first picture.
                 // The small window can't change players.
                 let opened = download == nil && !isInPictureInPicture ? ready?.takePlayer(configuration, source: chosen.id, at: start, allowingEarly: isEarly) : nil
@@ -675,6 +954,7 @@ final class PlaybackManager {
                 applySound()
                 isRecovering = false
                 openedAt = .now
+                opening = download == nil && reserve == nil ? (client, generation) : nil
                 Stopwatch.note(opened == nil ? "opening" : "was open")
                 setCache(of: player, isAhead: false, hasReserve: reserve != nil)
                 if opened != nil {
@@ -704,16 +984,19 @@ final class PlaybackManager {
             startTicking()
             keepAwake()
             nowPlaying.itemChanged()
-            loadExtras(client, target: target, full: full, generation: generation)
+            loadExtras(target, full: full, generation: generation)
         } catch is CancellationError {
         } catch {
             guard generation == loadGeneration else { return }
+            if unlessItPlays, tracksApplied { return carryOn(with: target) }
             airPlay.halt()
-            fail(error.localizedDescription, changesItem ? Again(place: requested ?? target.resumePosition) { [weak self] in
-                guard let self else { return }
-                // The group is somewhere else by now.
-                Task { if self.sync.canGoBack { await self.sync.goBack() } else { await self.load(self.index, position: requested, source: sourceID, audio: audio, subtitle: subtitle) } }
-            } : nil)
+            fail(error, at: requested, again: again ?? {
+                // Someone may have gone elsewhere or picked other tracks since, also while the error was there.
+                let place = self.seeks == seeksBefore ? requested : self.lastPosition
+                let tracks: (Int?, Int?) = changesItem || (self.audioIndex, self.subtitleIndex) == before ? (audio, subtitle) : (self.audioIndex, self.subtitleIndex ?? -1)
+                Task { await self.load(self.index, position: place, source: sourceID, audio: tracks.0, subtitle: tracks.1,
+                                      paused: self.isMeantToPause, since: self.pickedAt, keepsFallback: keepsFallback) }
+            }, unlessItPlays: unlessItPlays)
         }
     }
 
@@ -755,22 +1038,29 @@ final class PlaybackManager {
         }
     }
 
-    private func loadExtras(_ client: JellyfinClient, target: Item, full: Task<Item?, Never>, generation: Int) {
+    /// The address that was left was only slow, and what was open there has begun. So nothing is opened again.
+    private func carryOn(with target: Item, full: Task<Item?, Never> = Task { nil }) {
+        (retrySelection, startOver) = (nil, nil)
+        openedAt = .now
+        loadExtras(target, full: full, generation: loadGeneration)
+    }
+
+    private func loadExtras(_ target: Item, full: Task<Item?, Never>, generation: Int) {
         Task {
             if target.isVideo {
-                let found = await client.segments(target.id)
-                if generation == loadGeneration { segments = found }
+                let found = try? await ask({ try await $0.segments(target.id) }, first: standIn)
+                if let found, generation == loadGeneration { segments = found }
             }
         }
         Task {
             if target.isAudio {
-                let found = try? await client.lyrics(target.id)
-                if generation == loadGeneration { lyrics = found }
+                let found = try? await ask({ try await $0.lyrics(target.id) }, first: standIn)
+                if let found, generation == loadGeneration { lyrics = found }
             } else {
                 // The film itself comes first: nothing else is read until it's playing.
                 for _ in 0 ..< 100 where !hasStarted && generation == loadGeneration { try? await Task.sleep(for: .milliseconds(100)) }
                 _ = await full.value
-                guard generation == loadGeneration, let item, let source else { return }
+                guard generation == loadGeneration, let client = streamClient, let item, let source else { return }
                 let images = await PreviewImages.make(client: client, item: item, source: source, file: previewFile(client, item: target, source: source))
                 guard generation == loadGeneration else { return }
                 previews = images
@@ -870,6 +1160,8 @@ final class PlaybackManager {
 
     func playbackInfo(_ client: JellyfinClient, item: Item, source: String?, start: Double, audio: Int?, subtitle: Int?,
                       profile: DeviceProfile? = nil) async throws -> PlaybackInfo {
+        // The quality for home isn't the one for away.
+        await newPlace?.value
         let automatic = item.isAudio ? preferences.musicBitrate : (isAtHome ? preferences.homeBitrate : preferences.awayBitrate)
         let limit = bitrateLimit ?? automatic
         var request = PlaybackInfoRequest(
@@ -885,6 +1177,14 @@ final class PlaybackManager {
             request.allowVideoStreamCopy = false
         }
         return try await client.post("/Items/\(item.id)/PlaybackInfo", ["userId": client.userID], body: request, as: PlaybackInfo.self)
+    }
+
+    private func askHowToPlay(_ item: Item, source: String?, start: Double, audio: Int?, subtitle: Int?) async throws -> PlaybackInfo {
+        // Asking opens a channel. One that was opened through two addresses is closed again for one of them.
+        let closeOther: @MainActor (JellyfinClient, PlaybackInfo) -> Void = { client, info in
+            if let source = info.mediaSources?.first { Task { await self.close(source, at: client) } }
+        }
+        return try await ask({ try await self.playbackInfo($0, item: item, source: source, start: start, audio: audio, subtitle: subtitle) }, unused: item.isChannel ? closeOther : nil)
     }
 
     private func streamURL(_ client: JellyfinClient, item: Item, source: MediaSource, session: String?) throws -> (URL, PlayMethod) {
@@ -965,7 +1265,7 @@ final class PlaybackManager {
         let item: Item
         let settings: Settings
         let made = Date()
-        var queue: Task<([Item], Int)?, Never>?
+        var queue: Task<([Item], Int), any Error>?
         var intros: Task<[Item]?, Never>?
         /// The item with its chapters and streams, which some servers take a second over.
         var full: Task<Item?, Never>?
@@ -1048,7 +1348,7 @@ final class PlaybackManager {
             if ahead.count >= Self.mostKnown, let oldest = ahead.first(where: { $0.opening == nil }) { forget { $0 === oldest } }
             ready = Readiness(item, preferences.settings)
             ahead.append(ready)
-            ready.queue = Task { try? await buildQueue(client, for: item, shuffled: false) }
+            ready.queue = Task { try await QueueBuilder(client: client).build(for: item) }
             if preferences.cinemaMode, item.type == "Movie", item.resumePosition == 0 { ready.intros = Task { try? await client.intros(item.id) } }
             let full = Task { try? await client.item(item.id) }
             ready.full = full
@@ -1267,10 +1567,12 @@ final class PlaybackManager {
         NSLog("Bloom: playback failed (%@, stage %d)", reason, fallback.rawValue)
         guard entry != nil, !isAudio || fallback != .transcode else { return fail(reason) }
         let position = max(lastPosition, self.position), paused = isPaused
+        // It's still what was picked then, unless some of it has played.
+        let picked = reportedStart ? Moment() : pickedAt
         if reserve?.isBroken == true {
             // That may be all that's wrong. The player reads the file by itself then, once more in the same way, and in the same window.
             shunned = reserved
-            Task { await load(index, position: position, source: source?.id, audio: audioIndex, subtitle: subtitleIndex, paused: paused, keepsFallback: true) }
+            Task { await load(index, position: position, source: source?.id, audio: audioIndex, subtitle: subtitleIndex, paused: paused, since: picked, keepsFallback: true) }
             return
         } else {
             switch fallback {
@@ -1282,7 +1584,7 @@ final class PlaybackManager {
             }
         }
         guard isInPictureInPicture || isEnteringPictureInPicture else {
-            Task { await load(index, position: position, source: source?.id, audio: audioIndex, subtitle: subtitleIndex, paused: paused, keepsFallback: true) }
+            Task { await load(index, position: position, source: source?.id, audio: audioIndex, subtitle: subtitleIndex, paused: paused, since: picked, keepsFallback: true) }
             return
         }
         // The small window belongs to the output that just failed, and has to close before the next one takes over or it stays
@@ -1301,28 +1603,69 @@ final class PlaybackManager {
     /// The film goes on at a receiver, and whatever went wrong here is over with that. Says where.
     func handOver() -> Double {
         let place = resumePlace
-        error = nil
+        // A failure that nobody was told of yet still has to show, or start again once the server is found.
+        if error != nil { error = nil }
         isRecovering = false
         return place
     }
 
-    private func fail(_ text: String, _ again: Again? = nil) {
-        // An album that can't be looked up never took the place of what's on, and that has nothing to try again.
-        if again != nil, !isPreparing, airPlay.isActive ? !airPlay.isHalted : openedID != nil && openedID == item?.id {
-            lookedUp = nil
+    /// - Parameter again: asks for it once more, just as it was picked.
+    /// - Parameter isAside: something else is on, and nothing has been done to it yet.
+    /// - Parameter unlessItPlays: what's open may begin after all, and then nothing failed.
+    private func fail(_ error: any Error, at place: Double?, again: @escaping () -> Void, isAside: Bool = false, unlessItPlays: Bool = false) {
+        let retry = Retry(place: place, ask: again)
+        guard (error as? JellyfinError)?.isSilence == true else {
+            fail(error.localizedDescription, isAside: isAside)
+            if !isAside { retrySelection = retry }
+            return
+        }
+        startOver = again
+        if !isAside { retrySelection = retry }
+        let generation = loadGeneration, end = Date() + 5
+        Task {
+            // Nobody needs to see this when the server is found in a moment.
+            while addressChecks > 0, startOver != nil, generation == loadGeneration, Date() < end, !(unlessItPlays && tracksApplied) { try? await Task.sleep(for: .milliseconds(100)) }
+            guard startOver != nil, generation == loadGeneration else { return }
+            if unlessItPlays, tracksApplied, let entry { return carryOn(with: entry.item) }
+            // A receiver may have been chosen since.
+            if !isAside { airPlay.halt() }
+            fail(error.localizedDescription, isAside: isAside)
+            if !isAside { (retrySelection, startOver) = (retry, again) }
+        }
+    }
+
+    private func fail(_ text: String, isAside: Bool = false) {
+        let wasMovingOn = isMovingOn
+        lookedUp = nil
+        if isAside {
+            startOver = nil
             message = text
-            return updateAwake()
+            if let failedBefore, airPlay.isActive ? airPlay.isHalted : player?.state.isTerminal == true {
+                // It's still that way with what's on, and Play asks for that again at its place.
+                error = failedBefore.text
+                retrySelection = failedBefore.again
+            } else if !airPlay.isActive {
+                // Nobody has listened to the player since this was picked.
+                switch player?.state {
+                case .ended? where reportedStart && !isMeantToPause: finished()
+                case let .failed(failure)?: recover(from: failure.localizedDescription)
+                case .playing?: reportStart()
+                default: break
+                }
+            }
+            updateAwake()
+            return nowPlaying.stateChanged()
         }
         isElsewhere = !isRecovering && !showsStaleFrame
         isPreparing = false
-        lookedUp = nil
-        self.again = again
         error = text
+        isUnopened = wasMovingOn
         if case .failed? = player?.state { player?.pictureInPicture.stop() }
-        // Also while a receiver has the picture, or this would play once that's gone.
-        if openedID != item?.id {
+        // Neither may the last one play on, nor this one begin after all.
+        let neverOpened = openedID != item?.id
+        if neverOpened || !reportedStart && !airPlay.isActive {
             player?.stop()
-            openedID = nil
+            if neverOpened { openedID = nil }
             reserve?.close()
             reserve = nil
             reserved = nil
@@ -1330,6 +1673,7 @@ final class PlaybackManager {
         if !showsPlayer { message = text }
         updateAwake()
         checkConnection()
+        nowPlaying.stateChanged()
     }
 
     // MARK: Controls
@@ -1358,15 +1702,15 @@ final class PlaybackManager {
     }
 
     func applyPlay() {
+        // A change of quality can fail while the film plays on in the small window.
+        if error != nil, airPlay.isActive || showsPlayer || player?.state.isTerminal != false { return tryAgain() }
         isMeantToPause = false
-        if airPlay.isActive, !airPlay.isHalted { return airPlay.play() }
-        // What was on before stays as it is while something else is on its way.
-        let isOver = player?.state == .ended || player?.state == .stopped
-        guard player != nil || airPlay.isActive || error != nil, lookedUp == nil || !isMovingOn && !isOver else { return }
-        // What failed isn't over, and is tried again. Without a player nothing has ever been open.
-        if airPlay.isActive || error != nil && (isOver || showsPlayer || player == nil || player?.state.error != nil) {
-            if sync.canGoBack { Task { await sync.goBack() } } else { tryAgain() }
-        } else if isOver { Task { await load(index, position: 0) } } else { player?.play() }
+        if airPlay.isActive { return airPlay.play() }
+        // What was on before stays as it is while something else is on its way. Only music is looked up while that goes on.
+        guard let player, lookedUp == nil || !(isMovingOn && isPreparing) && player.state != .ended && player.state != .stopped else { return }
+        // What's on its way opens playing anyway, at its place.
+        if isPreparing, player.state.isTerminal { return }
+        if player.state == .ended || player.state == .stopped { Task { await load(index, position: 0) } } else { player.play() }
     }
 
     /// - Parameter slack: How many seconds beside the place are close enough, for one that was only pointed at.
@@ -1477,7 +1821,7 @@ final class PlaybackManager {
         makeWay()
         var aims = glide.aims(at: lastLook, duration: duration)
         // A group goes exactly where it's told.
-        if sync.isShared { for index in aims.indices { aims[index].slack = 0 } }
+        if sync.isActive { for index in aims.indices { aims[index].slack = 0 } }
         reserve?.look(at: aims)
         previews?.expect(aims.first?.time)
     }
@@ -1606,25 +1950,55 @@ final class PlaybackManager {
 
     /// Opens the stream again at the same place, after a change that needs a new one.
     func reload(source newSource: String? = nil) {
-        guard isActive else { return }
-        // After a failure the player's own place can be anywhere, and until something new has opened it still has the last one's.
-        let place: Double? = airPlay.isActive ? reachedPlace : openedID != item?.id ? nil : error == nil && position > 0 ? reachedPlace : lastPosition
-        reopen(at: place, source: newSource, paused: isPaused && error == nil)
+        pickedAt = Moment()
+        // Everything that was asked for at first still counts. It may have been a whole show, of which nothing is known yet.
+        if newSource == nil, let retrySelection {
+            if !sync.isShared || !retrySelection.receiverOnly { isMeantToPause = false }
+            return retrySelection.ask()
+        }
+        // While something else is looked up, that's opened with the new choice anyway.
+        guard isActive, lookedUp == nil || lookedUp == entry?.item.id else { return }
+        reopen(newSource, paused: isPaused && error == nil)
     }
 
-    /// After a failure. What was asked for may never have got as far as the queue.
+    /// The others may have gone on since the failure.
     func tryAgain() {
-        // A group has gone on since.
-        if let again { again.ask() } else if sync.canGoBack { Task { await sync.goBack() } } else { reload() }
+        if sync.canGoBack { Task { await sync.goBack() } } else { reload() }
     }
 
-    /// Opens what's on again somewhere, with the tracks that were picked in it.
-    func reopen(at place: Double?, source newSource: String? = nil, paused: Bool) {
+    /// Choosing or leaving a receiver starts a new wait. Finding the server again does not.
+    func switchPlayer(at position: Double, paused: Bool) {
+        pickedAt = Moment()
+        reopen(at: position, paused: paused)
+    }
+
+    /// Only the receiver was to open what's on, and got nothing. What's open here stays, so trying again asks for the receiver alone, or goes on here once that's gone.
+    func failThere(since picked: Moment, again: @escaping (Bool) -> Void) {
+        pickedAt = picked
+        let isTooLate = isLongAgo && !airPlay.isPaused
+        airPlay.halt()
+        fail(isTooLate ? "This was picked a while ago." : "This can't be opened over AirPlay.")
+        retrySelection = Retry(place: nil, ask: {
+            self.error = nil
+            if self.airPlay.isActive { again(self.isMeantToPause) }
+            else if self.isMeantToPause { self.applyPause() }
+            else { self.applyPlay() }
+        }, receiverOnly: true)
+    }
+
+    private func reopen(_ newSource: String? = nil, at wanted: Double? = nil, paused: Bool, unlessItPlays: Bool = false) {
+        // After a failure the player's own place can be anywhere, and until something new has opened it still has the last one's.
+        let place = wanted ?? (airPlay.isActive ? reachedPlace : openedID != item?.id ? nil : error == nil && position > 0 ? reachedPlace : lastPosition)
         // Until its file is known, they're still those of the last one.
         let keepTracks = source != nil && (newSource == nil || newSource == source?.id)
         Task {
             await load(index, position: place, source: newSource ?? source?.id, audio: keepTracks ? audioIndex : nil,
-                       subtitle: keepTracks ? subtitleIndex ?? -1 : nil, paused: paused, keepsFallback: true)
+                       subtitle: keepTracks ? subtitleIndex ?? -1 : nil, paused: paused, since: pickedAt, keepsFallback: true, unlessItPlays: unlessItPlays) {
+                // Only the receiver saw this film. Its place is newer than the one the server remembers.
+                // If a player has it open, use wherever it got to instead.
+                let onReceiver = !self.airPlay.isActive && self.openedID != self.item?.id ? wanted : nil
+                self.reopen(newSource, at: onReceiver, paused: self.isMeantToPause, unlessItPlays: unlessItPlays)
+            }
         }
     }
 
@@ -1662,8 +2036,7 @@ final class PlaybackManager {
         aim = nil
         isPreparing = false
         lookedUp = nil
-        again = nil
-        error = nil
+        (error, failedBefore) = (nil, nil)
         showsPlayer = false
         showsLyrics = false
         bitrateLimit = nil
@@ -1923,7 +2296,7 @@ final class PlaybackManager {
 
     /// A video that comes from the server is being opened. A group may never answer whoever asked it for one, so that doesn't count for good.
     private var isOnItsWay: Bool {
-        guard isPreparing, error == nil, opening < 180 else { return false }
+        guard isPreparing, error == nil, openingSeconds < 180 else { return false }
         if isVideo, isStreaming || airPlay.isActive { return true }
         // Nothing else was on, so nobody would look again if a group stayed silent.
         guard !sync.isActive, let item, item.isVideo || item.isChannel else { return false }
@@ -2004,7 +2377,7 @@ final class PlaybackManager {
             self.openedAt = nil
             recover(from: "The server didn't send anything to play.")
         }
-        opening = isPreparing ? opening + 0.5 : 0
+        openingSeconds = isPreparing ? openingSeconds + 0.5 : 0
         checkConnection()
         guard isActive, !isPreparing, !airPlay.isActive || error == nil else { return }
         let time = position
@@ -2149,7 +2522,8 @@ final class PlaybackManager {
         let track = MPVExternalTrack(url: url, type: .subtitle, clientID: key, title: stream.title, language: stream.language,
                                      selection: role == .primary ? .selected : .secondarySubtitle)
         Task {
-            do { _ = try await player.loadExternalTrack(track) } catch {
+            do { _ = try await player.loadExternalTrack(track) } catch is CancellationError {
+            } catch {
                 NSLog("Bloom: subtitle failed: %@", error.localizedDescription)
                 message = "Those subtitles couldn't be loaded."
             }
@@ -2157,7 +2531,7 @@ final class PlaybackManager {
     }
 
     func subtitleURL(_ stream: MediaStream, source: MediaSource) -> URL? {
-        guard let client, let id = entry?.item.id, let index = stream.index else { return nil }
+        guard let client = streamClient, let id = entry?.item.id, let index = stream.index else { return nil }
         if isOffline || isConverted, let file = Downloads.shared.subtitle(index, for: id) { return file }
         if isOffline { return nil }
         if let path = stream.deliveryUrl, !path.isEmpty { return client.resolve(path) }
@@ -2227,7 +2601,8 @@ final class PlaybackManager {
         var report = Report(itemId: entry.item.id, mediaSourceId: source.id, playSessionId: playSession, liveStreamId: source.liveStreamId,
                             positionTicks: Int64(lastPosition * ticksPerSecond), playlistItemId: "playlistItem\(index)")
         if full {
-            report.isPaused = isPaused
+            // The last one was paused for the one that's being looked up.
+            report.isPaused = isPaused || showsStaleFrame
             report.isMuted = isMuted
             report.canSeek = !isLive
             report.volumeLevel = Int(volume)
@@ -2267,9 +2642,15 @@ final class PlaybackManager {
 
     /// Saves the resume point. Safe to call more than once.
     func reportStop() {
-        guard reportedStart, let client, let report = makeReport(full: false) else { return }
+        let opener = opening?.at
+        opening = nil
+        guard reportedStart, let client, let report = makeReport(full: false) else {
+            // A channel that's left before its picture came was opened all the same.
+            if let opener, let source { Task { await close(source, at: opener) } }
+            return
+        }
         reportedStart = false
-        let transcoding = method != .direct, session = playSession, live = source?.liveStreamId, closes = source?.requiresClosing == true
+        let transcoding = method != .direct, session = playSession, tuner = source
         stopped = (report.itemId, .now)
         let id = report.itemId, place = lastPosition, isFinished = duration > 0 && lastPosition > duration * 0.9
         let last = item?.id == id ? item : entry?.item
@@ -2285,7 +2666,7 @@ final class PlaybackManager {
             if transcoding, let session {
                 _ = try? await client.data("DELETE", "/Videos/ActiveEncodings", ["deviceId": client.deviceID, "playSessionId": session])
             }
-            if closes, let live { try? await client.post("/LiveStreams/Close", ["liveStreamId": live]) }
+            if let tuner { await close(tuner, at: opener ?? client) }
             onLibraryChange?(known)
         }
     }
