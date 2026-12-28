@@ -623,6 +623,47 @@ final class ForesightTests: XCTestCase {
         XCTAssertEqual(plan.wishes(in: film, at: 100)[1].reason, .landing)
     }
 
+    func testASpikeComesBeforePredictedSkips() {
+        // Five seconds at 17.2 Mbps, then ten at 54 Mbps, over a 25 Mbps connection.
+        let scene = FilmIndex(times: [0, 100, 105, 115, 120], offsets: [0, 215_000_000, 225_750_000, 293_250_000, 304_000_000], size: 2_196_000_000, duration: 1000)
+        var plan = mind(at: 100)
+        plan.rate = 3_125_000
+        func beforeGuesses() -> Int64 {
+            plan.wishes(in: scene, at: 100).prefix { $0.reason == .place }.last?.range.upperBound ?? 0
+        }
+        XCTAssertGreaterThanOrEqual(beforeGuesses(), scene.byte(at: 115))
+        plan.rate = 10_000_000
+        XCTAssertLessThan(beforeGuesses(), scene.byte(at: 115))
+        plan.rate = 3_125_000
+        plan.presses = [.init(step: 30, at: 100)]
+        XCTAssertLessThan(beforeGuesses(), scene.byte(at: 115))
+        plan.presses = []
+        plan.isArriving = true
+        XCTAssertLessThan(beforeGuesses(), scene.byte(at: 115))
+    }
+
+    func testLongerRequestsOnlyWhileWatching() {
+        var plan = mind()
+        plan.rate = 3_125_000
+        plan.delay = 0.4
+        func bytes() -> Int64 { plan.forwardBytes(at: 100, limit: 8 << 20) }
+        XCTAssertEqual(bytes(), 2_500_000)
+        XCTAssertEqual(plan.forwardBytes(at: 100, limit: 1 << 20), 1 << 20)
+        plan.delay = 2
+        XCTAssertEqual(bytes(), 3_125_000)
+        plan.isPlaying = false
+        XCTAssertEqual(bytes(), 0)
+        plan.isPlaying = true
+        plan.isArriving = true
+        XCTAssertEqual(bytes(), 0)
+        plan.isArriving = false
+        plan.reach = .start
+        XCTAssertEqual(bytes(), 0)
+        plan.reach = .sparing
+        plan.presses = [.init(step: 10, at: 100)]
+        XCTAssertEqual(bytes(), 0)
+    }
+
     func testAHandOnTheLineGoesBeforeSkips() {
         var mind = mind([30])
         mind.glances = [.init(time: 5000, around: 4, slack: 3)]

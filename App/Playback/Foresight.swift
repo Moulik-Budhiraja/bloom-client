@@ -204,6 +204,16 @@ struct Foresight: Sendable {
         return skipping ? enough - 0.3 * speed : enough + speed * (1 + min(8, 8 * load))
     }
 
+    /// The stretch of the film kept close to the playhead, in seconds of video.
+    var nextStretch: Double { 15 * speed }
+
+    /// During uninterrupted playback, one request can cover two round trips to the server.
+    /// Keep the smaller requests while finding a picture or jumping around.
+    func forwardBytes(at now: TimeInterval, limit: Int64) -> Int64 {
+        guard isPlaying, !isArriving, reach != .start, !isSkipping(at: now) else { return 0 }
+        return min(limit, Int64(rate * min(1, 2 * delay)))
+    }
+
     /// Everything worth having, in the order in which it should come. Parts of it are there already, and some come up twice.
     func wishes(in film: FilmIndex, at now: TimeInterval) -> [Wish] {
         var list: [Wish] = [], total: Int64 = 0
@@ -259,6 +269,14 @@ struct Foresight: Sendable {
             add(part(glance.time, enough + 3 * speed, slack), .glance)
         }
 
+        // If the next stretch takes longer to fetch than to play, fill it before guessing where someone might skip.
+        if isPlaying, !isArriving, !skips, film.isExact {
+            let until = min(film.duration, here + nextStretch)
+            if Double(film.byte(at: until) - film.byte(at: here)) * speed > rate * (until - here) {
+                stay(until - here)
+            }
+        }
+
         // The film goes on until the next press, and the place that's landed on with it.
         let lead = isPlaying ? speed * (skips ? pace(at: now) : 1) : 0
         let likely = reach == .all || skips ? landings(at: now) : []
@@ -280,7 +298,7 @@ struct Foresight: Sendable {
         }
 
         let most = Double(room) * 0.6 / film.bytesPerSecond, ahead = min(reach == .all ? horizon : 60, most) * max(1, min(2, speed))
-        stay(min(ahead, 15 * speed))
+        stay(min(ahead, nextStretch))
         if held < film.byte(at: here + ahead) { add(max(held, film.start(of: here)) ..< film.byte(at: here + ahead), .ahead) }
         // Usually it's there because it was just played. After a jump it isn't.
         let back = film.start(of: max(0, here - max(30, 3 * stepBack))), begin = film.start(of: here)

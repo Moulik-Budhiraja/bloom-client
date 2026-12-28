@@ -546,6 +546,7 @@ final class Reserve: @unchecked Sendable {
         let biggest = min(8 << 20, max(256 << 10, mind.room / 16)), piece = min(biggest, max(256 << 10, Int64(rate * 0.2)))
         // What the player is about to show comes in fewer, or it would wait for the server twice.
         let long = max(piece, min(biggest, Int64(rate * 0.5)))
+        let forward = !isLooking && film?.isExact == true ? mind.forwardBytes(at: now, limit: biggest) : 0
         var wanted: [(range: Range<Int64>, reason: Int)] = [], asides: [Range<Int64>] = [], guesses: Set<Range<Int64>> = []
         var firstPart: Range<Int64>?
         // Less than this isn't worth a round trip. A film that may never be played, or a line that's paid for by the byte, makes do with less.
@@ -669,8 +670,13 @@ final class Reserve: @unchecked Sendable {
                         }
                     }
                     let longest = reason > 2 || isExtra ? piece : firstPart != nil ? size : long
-                    // What's wanted grows bit by bit while the film goes on.
-                    let next = at ..< (isAside || gap.upperBound - at >= little ? min(gap.upperBound, at + longest) : coming.start(after: at, before: min(size, at + little)))
+                    // The player asks for a little more on every read. Combine those reads while
+                    // the film plays so that a slow round trip doesn't leave the connection idle.
+                    let watching = !isExtra && !isAside && forward > piece && (0 ..< mind.nextStretch).contains(ahead(at))
+                    let minimum = watching ? max(little, min(forward, max(0, (plannedEnd ?? at) - at))) : little
+                    let readingAhead = !isExtra && reason == Foresight.Reason.ahead.rawValue + 2
+                    let maximum = max(longest, readingAhead ? forward : minimum)
+                    let next = at ..< (isAside || gap.upperBound - at >= minimum ? min(gap.upperBound, at + maximum) : coming.start(after: at, before: min(size, at + minimum)))
                     start(next, reason, isExtra: isExtra)
                     coming.insert(next)
                     if !isExtra { underway += Int64(next.count) }
