@@ -118,6 +118,8 @@ final class Reserve: @unchecked Sendable {
     private var wentAt = 0.0
     /// That was only on the way to somewhere else, with the picture following a hand.
     private var isPassing = false
+    /// The player begins at the key frame before the place, and doesn't say yet where that is.
+    private var isEarly = false
     /// A hand is on the timeline, whether or not it's clear where that's going.
     private var isLooking = false
     /// The player was told that there's nothing more, as the server was away for too long.
@@ -288,7 +290,12 @@ final class Reserve: @unchecked Sendable {
     // MARK: What's going on
 
     private func learn(_ index: FilmIndex) {
-        gate.withLock { film = index; arrange() }
+        gate.withLock { film = index; startEarly(); arrange() }
+    }
+
+    /// Everything up to the place itself would only come after what's shown first.
+    private func startEarly() {
+        if isEarly, let first = film?.keyFrame(before: mind.place) { mind.place = first }
     }
 
     var index: FilmIndex? { gate.withLock { film } }
@@ -305,7 +312,8 @@ final class Reserve: @unchecked Sendable {
         let isDue = gate.withLock {
             guard !isClosed else { return false }
             if isPlaying, !mind.isPlaying { notBefore = 0 }
-            mind.place = place
+            if !isArriving { isEarly = false }
+            if !isEarly { mind.place = place }
             mind.speed = max(0.25, speed)
             mind.isPlaying = isPlaying
             mind.isArriving = isArriving
@@ -330,8 +338,10 @@ final class Reserve: @unchecked Sendable {
     }
 
     /// Somebody went somewhere, by skipping or otherwise.
-    /// - Parameter passing: Whether the hand is still moving, and the picture follows it as well as it can. The player is a little behind then, and what it reads is what's shown next.
-    func go(to place: Double, step: Double? = nil, owed: Double = 0, passing: Bool = false) {
+    /// - Parameters:
+    ///   - passing: Whether the hand is still moving, and the picture follows it as well as it can. The player is a little behind then, and what it reads is what's shown next.
+    ///   - isEarly: Whether the player begins at the key frame before that place.
+    func go(to place: Double, step: Double? = nil, owed: Double = 0, passing: Bool = false, isEarly: Bool = false) {
         gate.withLock {
             guard !isClosed else { return }
             let now = Self.now
@@ -341,6 +351,8 @@ final class Reserve: @unchecked Sendable {
             if !passing, step == nil { isLooking = false; mind.glances = [] }
             notBefore = 0
             mind.go(to: place, owed: owed)
+            self.isEarly = isEarly
+            startEarly()
             if let step { mind.presses.append(.init(step: step, at: now)); if mind.presses.count > 12 { mind.presses.removeFirst() } } else { mind.presses = [] }
             isFilling = true
             arrange()

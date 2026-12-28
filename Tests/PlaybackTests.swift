@@ -8,7 +8,8 @@ import XCTest
 final class PlaybackTests: XCTestCase {
     private var manager: PlaybackManager!
 
-    /// Items are named by their length in seconds: "song-3" is a three-second file. Ones starting with "broken" have no file.
+    /// Items are named by their length in seconds: "song-3" is a three-second file. Ones starting with "broken" have no file, and "converted" ones
+    /// have to be converted, which takes the server a while.
     /// - Parameter later: How long it thinks about how something can be played when it's asked again, and about the rest of a series.
     private func server(sourceTicks: Int64? = nil, later: Double = 0) throws -> FakeServer {
         let asked = OSAllocatedUnfairLock(initialState: 0)
@@ -20,7 +21,7 @@ final class PlaybackTests: XCTestCase {
             let kind = id.hasPrefix("song") ? "Audio" : id.hasPrefix("episode") ? "Episode" : "Movie"
             let item = #"{"Id":"\#(id)","Name":"\#(id)","Type":"\#(kind)","RunTimeTicks":\#(seconds * 10_000_000)\#(id.contains("moved") ? #","UserData":{"PlaybackPositionTicks":200000000,"LastPlayedDate":"2026-02-02T00:00:00Z"}"# : "")}"#
             if request.path.hasSuffix("/PlaybackInfo") {
-                let converts = (request.json["EnableDirectPlay"] as? Bool) == false
+                let converts = (request.json["EnableDirectPlay"] as? Bool) == false || id.contains("converted")
                 let ticks = sourceTicks ?? Int64(seconds) * 10_000_000
                 let isAgain = asked.withLock { $0 += 1; return $0 > 1 }
                 return .late(#"{"MediaSources":[{"Id":"\#(id)","Container":"wav","RunTimeTicks":\#(ticks),"SupportsDirectPlay":\#(!converts),"SupportsTranscoding":true,"TranscodingUrl":"/videos/\#(id)/master.m3u8","MediaStreams":[]}],"PlaySessionId":"s"}"#, seconds: isAgain ? later : 0)
@@ -29,7 +30,7 @@ final class PlaybackTests: XCTestCase {
                 if id.hasPrefix("broken") { return .status(404) }
                 return id.contains("cut") ? .cut(silence(seconds: 120), after: 16000 * seconds) : .data(silence(seconds: seconds))
             }
-            if request.path.contains("/master.m3u8") { return .status(500) }
+            if request.path.contains("/master.m3u8") { return id.contains("converted") ? .after(3, .status(500)) : .status(500) }
             if words.count <= 4, words.contains("Items") { return id.contains("late") ? .late(item, seconds: 3) : .json(item) }
             return .status(404)
         }
@@ -302,6 +303,41 @@ final class PlaybackTests: XCTestCase {
         XCTAssertTrue(changed)
         XCTAssertEqual(ids(server.requests(to: "/Sessions/Playing/Stopped")), ["song-30"])
         XCTAssertEqual(manager.entry?.item.id, "songb-30")
+    }
+
+    /// The second one is still being looked up or converted when a third is picked, or when somebody has had enough. All that the server hears about the first is
+    /// where it was left, and about the second it hears nothing.
+    func testTheFirstKeepsItsPlaceWhateverComesNext() async throws {
+        for (second, waitsFor) in [("episode-30", "/Shows/series"), ("movie-30", "/Items/movie-30/PlaybackInfo"), ("movie-converted-30", "/movie-converted-30/master.m3u8")] {
+            for third in ["movie-20", nil] {
+                let name = "\(second), then \(third ?? "nothing")", server = try server(later: 1)
+                start(server)
+                manager.play(item("movie-90"), from: 40)
+                let plays = await eventually { self.manager.position > 40.3 }
+                XCTAssertTrue(plays, name)
+                var next = item(second)
+                if second.hasPrefix("episode") { next.seriesId = "series" }
+                manager.play(next)
+                let waits = await eventually { server.requests.contains { $0.path.contains(waitsFor) } }
+                XCTAssertTrue(waits, name)
+                // By now the first one has said that it's paused.
+                try await Task.sleep(for: .milliseconds(200))
+                if let third {
+                    manager.play(item(third))
+                    let opens = await eventually { self.manager.openedID == third && self.manager.position > 0.3 }
+                    XCTAssertTrue(opens, name)
+                } else { manager.stop() }
+                func places(_ id: String, _ path: String) -> [Double] {
+                    server.requests.filter { $0.path.hasPrefix(path) && $0.json["ItemId"] as? String == id }.compactMap { $0.json["PositionTicks"] as? Double }.map { $0 / ticksPerSecond }
+                }
+                let isClosed = await eventually { !places("movie-90", "/Sessions/Playing/Stopped").isEmpty }
+                XCTAssertTrue(isClosed, name)
+                XCTAssertEqual(places("movie-90", "/Sessions/Playing/Stopped").count, 1, name)
+                XCTAssertTrue(places("movie-90", "/Sessions/Playing").allSatisfy { $0 > 39 }, "\(name): \(places("movie-90", "/Sessions/Playing"))")
+                XCTAssertEqual(places(second, "/Sessions/Playing"), [], name)
+                manager.stop()
+            }
+        }
     }
 
     /// The page can still show what was saved the last time, while the film has been watched on another device since.

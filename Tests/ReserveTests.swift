@@ -1036,6 +1036,26 @@ final class ReserveTests: XCTestCase {
         _ = await picture.value
     }
 
+    /// Away from home the player begins at the key frame before the place, and doesn't say where that is until it's there. With subtitles on it would read from
+    /// one key frame earlier for the place itself.
+    @MainActor func testTheKeyFrameBeforeAPlace() async throws {
+        let film = Self.heavy, hold = FakeServer.Hold(), (reserve, server) = try start(Mood { _ in .held(.part(film), by: hold) }, at: 63, reach: .start, size: film.count, duration: 160)
+        reserve.texts = [0]
+        reserve.go(to: 63, isEarly: true)
+        hold.release()
+        let isThere = await eventually { reserve.note(place: 63, speed: 1, isPlaying: true, isArriving: true); return reserve.end(from: 60) > 64 }
+        XCTAssertTrue(isThere)
+        XCTAssertEqual(reserve.outlook.place, 60, accuracy: 0.01)
+        let before = Int(try XCTUnwrap(reserve.index).start(of: 56))
+        XCTAssertFalse(ranges(server).contains { $0.contains(before) }, "\(ranges(server))")
+        reserve.note(place: 60.2, speed: 1, isPlaying: true, isArriving: false)
+        XCTAssertEqual(reserve.outlook.place, 60.2)
+        // Whoever goes somewhere else wants to be right there.
+        reserve.go(to: 103)
+        reserve.note(place: 103, speed: 1, isPlaying: true, isArriving: true)
+        XCTAssertEqual(reserve.outlook.place, 103)
+    }
+
     /// The end of what's on its way to one place can be the start of another. Whoever goes on to that doesn't wait for everything before it.
     @MainActor func testAPlaceRightAfterTheLastOne() async throws {
         let film = Self.heavy, mood = Mood { _ in .part(film, pace: 1_500_000) }, (reserve, server) = try start(mood, reach: .start, size: film.count, duration: 160)
