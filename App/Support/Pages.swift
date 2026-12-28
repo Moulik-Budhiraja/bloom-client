@@ -144,14 +144,14 @@ extension PageRequest where Value == DetailData {
             async let similar = ["Episode", "Movie", "Series"].contains(kind.type ?? "") ? [] : try? client.similar(to: kind)
             async let sets = kind.type == "Movie" || kind.type == "Series" ? try? client.collections(containing: id) : []
             async let seasons = show == nil ? [] : try? client.seasons(of: show!, missing: missing)
-            async let next = kind.type == "Series" ? DetailPage.upNext(client, series: id) : nil
+            async let next = kind.type == "Series" ? DetailPage.upNext(client, series: id, previous: previous?.upNext) : nil
             let item = try await title
             async let extras = (item.specialFeatureCount ?? 0) > 0 ? try? client.extras(id) : []
             async let trailers = (item.localTrailerCount ?? 0) > 0 ? try? client.trailers(id) : []
             var result = previous ?? DetailData(item: item)
             result.item = item
             result.seasons = await seasons ?? result.seasons
-            result.upNext = await next ?? result.upNext
+            result.upNext = await next
             if let show, let season = result.openingSeason, let episodes = try? await client.episodes(of: show, season: season.id, missing: missing) { result.episodes = [season.id: episodes] }
             // The rest is waited for a little, so that it all comes at once.
             let most = result

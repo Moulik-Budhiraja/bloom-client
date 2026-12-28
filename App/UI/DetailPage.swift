@@ -583,13 +583,17 @@ struct DetailPage: View {
     }
 
     /// The episode to carry on with: one that's half watched, then the next one, then the first.
-    static func upNext(_ client: JellyfinClient, series: String) async -> Item? {
+    static func upNext(_ client: JellyfinClient, series: String, previous: Item?) async -> Item? {
         let base: Query = ["parentId": series, "recursive": "true", "includeItemTypes": "Episode", "limit": "1", "fields": "Overview", "isMissing": "false"]
-        async let next = try? client.nextUp(series: series, limit: 1).first
-        if let half = try? await client.items(base.merging(["filters": "IsResumable", "sortBy": "DatePlayed", "sortOrder": "Descending"]) { $1 }).items.first { return half }
-        if let next = await next { return next }
+        async let next = try? client.nextUp(series: series, limit: 1)
+        let resumable = try? await client.items(base.merging(["filters": "IsResumable", "sortBy": "DatePlayed", "sortOrder": "Descending"]) { $1 }).items
+        if let half = resumable?.first { return half }
+        let upcoming = await next
+        if let episode = upcoming?.first { return episode }
         let regular = try? await client.items(base.merging(["sortBy": "ParentIndexNumber,IndexNumber", "limit": "40"]) { $1 }).items
-        return regular?.first { $0.parentIndexNumber != 0 } ?? regular?.first
+        if let first = regular?.first(where: { $0.parentIndexNumber != 0 }) ?? regular?.first { return first }
+        // Three empty replies mean the episode is gone. A failed request leaves that uncertain.
+        return resumable == nil || upcoming == nil || regular == nil ? previous : nil
     }
 
     private func loadEpisodes(again: Bool = false) async {

@@ -172,6 +172,43 @@ import XCTest
         XCTAssertEqual(page.episodes, shown.episodes)
     }
 
+    func testAnEmptyShowClearsTheSavedEpisode() async throws {
+        let full = try server(), page = Loaded<DetailData>(), request = PageRequest.detail("show", user: user, known: show)
+        await page.load(request, from: client(full))
+        XCTAssertEqual(page.value?.upNext?.id, "e5")
+        PageStore.shared.expire(request.key)
+        let empty = FakeServer.Reply.json(#"{"Items":[]}"#)
+        let refreshed = try server(["NextUp": empty, "Episodes": empty])
+        await page.load(request, from: client(refreshed))
+        XCTAssertNil(page.failure)
+        XCTAssertNil(page.value?.upNext)
+        XCTAssertEqual(page.value?.openingSeason?.id, "s1")
+        XCTAssertEqual(PageStore.shared.value(request.key, as: DetailData.self), page.value)
+        PageStore.shared.clear()
+        let reopened = Loaded<DetailData>()
+        await reopened.recall(request.key)
+        XCTAssertEqual(reopened.value, page.value)
+    }
+
+    func testOneFailedEpisodeLookupKeepsTheLastEpisodeWhenTheOthersAreEmpty() async throws {
+        let full = try server(), shown = try await PageRequest.detail("show", user: user, known: show).fetch(client(full))
+        for lookup in ["half", "NextUp", "first"] {
+            var replies = ["NextUp": FakeServer.Reply.json(#"{"Items":[]}"#)]
+            replies[lookup] = .status(500)
+            let partial = try server(replies)
+            let page = try await PageRequest.detail("show", user: user, known: show, shown: shown).fetch(client(partial))
+            XCTAssertEqual(page.upNext?.id, "e5", lookup)
+        }
+    }
+
+    func testTheFirstAvailableEpisodeReplacesTheSavedEpisode() async throws {
+        let full = try server(), shown = try await PageRequest.detail("show", user: user, known: show).fetch(client(full))
+        let changed = try server(["NextUp": .json(#"{"Items":[]}"#), "first": .json(#"{"Items":[{"Id":"special","ParentIndexNumber":0},{"Id":"e1","ParentIndexNumber":1,"SeasonId":"s1"}]}"#)])
+        let page = try await PageRequest.detail("show", user: user, known: show, shown: shown).fetch(client(changed))
+        XCTAssertEqual(page.upNext?.id, "e1")
+        XCTAssertEqual(page.openingSeason?.id, "s1")
+    }
+
     /// The app with someone signed in, who's to be signed out again.
     private func signedIn(_ server: FakeServer, monitorsNetwork: Bool = true) async throws -> AppModel {
         let defaults = UserDefaults(suiteName: "tests.title")!
