@@ -205,6 +205,7 @@ struct PageView: View {
             case .favorites: FavoritesPage()
             case .downloads: DownloadsPage()
             case .requests: RequestsPage()
+            case .wrapped: WrappedPage()
             case .settings: SettingsPage()
             case let .library(item): LibraryPage(library: item)
             case let .detail(item): DetailPage(initial: item)

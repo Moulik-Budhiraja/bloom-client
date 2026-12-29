@@ -111,7 +111,7 @@ test('the remote gets to every setting, and everything a line offers does what i
     Subtitles: ['Subtitles', 'Preferred language', 'Remember what you pick', 'Size', 'Height', 'Font', 'Color', 'Bold', 'Outline', 'Text strength', 'Background', 'Burn in when converting'],
     Look: ['Posters', 'Text', 'Names underneath', 'Mark what’s watched', 'Titles'],
     Home: ['Continue watching and next up', 'Recording now', 'Recently added', 'On now', 'Forget shows after', 'Include shows you’re rewatching', 'Films', 'Shows', 'Live', 'Show missing episodes'],
-    Account: ['Password', 'Quick Connect', ''],
+    Account: ['Wrapped', 'Password', 'Quick Connect', ''],
   })
 })
 

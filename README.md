@@ -18,6 +18,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Suggestions based on what you've watched, from your library and from what isn't in it. "More like this" on a title has both, and a plus on the cover marks what you don't have.
 - Recent searches, and a way to take something out of Continue watching or Next up without marking it as watched. Both are kept with your account on the server, so every device shows the same.
 - Settings that follow your Jellyfin account. Choose the cloud beside a setting to change it on just this device. Choose the device icon to go back to the shared value or use yours everywhere. On the TV, switch between “All devices” and “This TV” at the end of the row.
+- Wrapped in the account menu, or in Settings under Account on the TV. Pick a year to see your movies, episodes, combined runtime, top shows, longest movies, busiest month and top genre. Jellyfin gives each watched item one last play date, so watching it again in a later year moves it to that year.
 - Several servers and accounts, Quick Connect, and a passcode for an account
 - More than one address for a server, such as one at home and one from outside. The app measures them when it opens and when the network changes, and uses the quickest one that takes your sign-in.
 - On the iPhone and iPad, a swipe to the right anywhere on a page goes back. Photos, trailers, books and the playing song close when they're pulled down.
