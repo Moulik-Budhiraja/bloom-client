@@ -548,16 +548,23 @@ final class ServerTests: XCTestCase {
     }
 
     @MainActor func testTwoThatAreAlikeDoNotTakeTurnsWhileAnotherIsSilent() async throws {
-        // The one that's used is a little slower than the other.
-        let silent = URL(string: "http://192.0.2.1:8096")!, used = try server(first: 0, 0, then: 0.1, id: serverID), other = try server(first: 0, 0, then: 0.08, id: serverID)
-        let accounts = Accounts(defaults: try account(silent, [used.url, other.url], in: "tests.turns"))
-        await accounts.refresh()
+        // Both addresses answer and take the sign-in. Give them fixed times so scheduling can't change which is preferred.
+        let hold = FakeServer.Hold()
+        defer { hold.release() }
+        let silent = try FakeServer { _ in .held(.gone, by: hold) }
+        let used = try server("Used", takes: "mine"), other = try server("Other", takes: "mine")
+        let probe: Discovery.Probe = { client in
+            (try await client.publicInfo(), client.base == used.url ? 0.1 : 0.08)
+        }
+        let accounts = Accounts(defaults: try account(silent.url, [used.url, other.url], in: "tests.turns"))
+        await accounts.refresh(probe: probe)
         XCTAssertEqual(accounts.current?.serverURL, used.url)
-        XCTAssertEqual(accounts.leftInDoubt, silent)
+        XCTAssertEqual(accounts.leftInDoubt, silent.url)
         let connection = accounts.connection
-        await accounts.refresh()
+        await accounts.refresh(probe: probe)
         XCTAssertEqual(accounts.current?.serverURL, used.url)
         XCTAssertEqual(accounts.connection, connection)
+        XCTAssertEqual(other.requests(to: "/Users/Me").count, 2)
         accounts.signOut(try XCTUnwrap(accounts.current))
     }
 

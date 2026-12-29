@@ -131,6 +131,13 @@ enum Discovery {
     }
 
     typealias Measurement = (index: Int, info: PublicInfo, seconds: Double)
+    typealias Probe = @Sendable (JellyfinClient) async throws -> (info: PublicInfo, seconds: Double)
+
+    static let timed: Probe = { client in
+        let start = ContinuousClock.now
+        let info = try await client.publicInfo()
+        return (info, start.duration(to: .now) / .seconds(1))
+    }
 
     /// Prefer the earliest address among those close to the fastest, even if the first never answered.
     static func preferred(_ answers: [Measurement]) -> Measurement? {
@@ -144,7 +151,7 @@ enum Discovery {
     ///
     /// When the first one says nothing while another takes the sign-in, it's most likely out of reach, and there's nothing to compare. A single packet that got lost looks the same, so it's asked once more before it's given up, and has `shortest` seconds at least. `isCompared` tells whether it was measured beside the others.
     static func quickest(_ urls: [URL], patience: Double = 1.5, shortest: Double = 0.5, accepts: @escaping @Sendable (PublicInfo) -> Bool = { _ in true },
-                         knows: @escaping @Sendable (URL) async -> Bool? = { _ in true }) async throws -> (info: PublicInfo, url: URL, strangers: [URL], isCompared: Bool) {
+                         knows: @escaping @Sendable (URL) async -> Bool? = { _ in true }, probe: @escaping Probe = timed) async throws -> (info: PublicInfo, url: URL, strangers: [URL], isCompared: Bool) {
         func only() async throws -> (PublicInfo, URL, [URL], Bool) { let found = try await reach(urls, accepts: accepts); return (found.info, found.url, [], found.url == urls[0]) }
         guard urls.count > 1 else { return try await only() }
         enum Event: Sendable { case heard, known(Measurement), done(Measurement?), askAgain, silence, patienceOver }
@@ -155,9 +162,7 @@ enum Discovery {
             var best: Measurement?
             // The first request also has to connect, which says little about the ones after it.
             for _ in 0 ..< 4 {
-                let start = ContinuousClock.now
-                guard let info = try? await client.publicInfo(), accepts(info) else { return best }
-                let seconds = start.duration(to: .now) / .seconds(1)
+                guard let (info, seconds) = try? await probe(client), accepts(info) else { return best }
                 if best == nil {
                     if index == 0 { tell.yield(.heard) }
                     let isKnown = await knows(url)
