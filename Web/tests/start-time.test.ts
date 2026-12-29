@@ -102,6 +102,41 @@ test('a slow item detail response never blocks playback startup', async () => {
   await until(() => playback.item.value?.Overview === 'Loaded later')
 })
 
+test('late item details preserve user seeks and reconcile preferred tracks', async () => {
+  let releaseItem = () => {}
+  const itemGate = new Promise<void>((resolve) => { releaseItem = resolve })
+  const streams = [
+    { Index: 0, Type: 'Video', Codec: 'h264' },
+    { Index: 1, Type: 'Audio', Codec: 'aac', Language: 'eng' },
+    { Index: 2, Type: 'Subtitle', Codec: 'subrip', Language: 'eng', DeliveryMethod: 'External', DeliveryUrl: '/sub.srt' },
+  ]
+  asked = serve(async ({ path }) => {
+    if (path === '/Items/m-late') {
+      await itemGate
+      return film('m-late', {
+        UserData: { PlaybackPositionTicks: 90 * 1e7, LastPlayedDate: '2026-02-02T00:00:00Z' },
+        MediaSources: [{ Id: 'm-late', Container: 'mp4', DefaultAudioStreamIndex: 1, DefaultSubtitleStreamIndex: 2, MediaStreams: streams }],
+      } as Partial<Item>)
+    }
+    if (path.endsWith('/PlaybackInfo')) {
+      return { PlaySessionId: 's5', MediaSources: [{ Id: 'm-late', Container: 'mp4', SupportsDirectPlay: true, DefaultAudioStreamIndex: 1, MediaStreams: streams }] }
+    }
+    return { Items: [] }
+  })
+  const listed = film('m-late', { UserData: { PlaybackPositionTicks: 10 * 1e7, LastPlayedDate: '2026-01-01T00:00:00Z' } })
+  const playing = playback.play(listed)
+  await until(() => !!video().src)
+  video().arrives(600)
+  await playing
+  // User manually seeks to 240s before late details arrive with saved position 90s and default subtitle 2.
+  playback.seek(240)
+  assert.equal(playback.position.value, 240)
+  releaseItem()
+  await until(() => playback.subtitleIndex.value === 2)
+  // User's manual seek must not be overwritten by the late 90s server position.
+  assert.equal(playback.position.value, 240)
+})
+
 test('mouse press on a direct-play card and hover on an audio item prewarm immediately', async () => {
   asked = serve(({ path }) => {
     if (path.endsWith('/PlaybackInfo')) return { PlaySessionId: 's4', MediaSources: [{ Id: '1', Container: 'mp4', SupportsDirectPlay: true, MediaStreams: [] }] }

@@ -105,7 +105,7 @@ interface Held { owner: Client; session: string | null; /** A channel, which eve
 let held: Held | null = null
 /** The last thing that was said about something that stopped. */
 let told: Promise<unknown> = Promise.resolve()
-let generation = 0, openedId: string | null = null, openedAt = 0
+let generation = 0, seeks = 0, openedId: string | null = null, openedAt = 0
 let autoplayed = 0, hasReported = false, lastReport = 0, lastPosition = 0
 /** It was paused for so long that the server took it for closed, and kept the place itself. */
 let isForgotten = false
@@ -295,18 +295,7 @@ async function load(at: number, options: LoadOptions = {}) {
     const detail = full ?? null
     if (wanted == null) from = placeOf(target, detail)
     const { tracks, burns } = tracksOf(found, detail, audio, subtitle)
-    // If full details arrive after playback opens, update item metadata and adjust resume position if watched newer elsewhere.
-    if (full === undefined) {
-      const askedAt = Date.now(), hadWanted = wanted != null
-      asked.then((late) => {
-        if (!late || mine !== generation) return
-        item.value = late
-        if (!hadWanted && !isChannel(target) && Date.now() - askedAt < 5000 && hasMoved(target, late)) {
-          const movedTo = placeOf(target, late)
-          if (Math.abs(movedTo - now()) > 1) applySeek(movedTo)
-        }
-      })
-    }
+    const seeksBefore = seeks, pickedBefore = picked, askedAt = Date.now(), hadWanted = wanted != null
     // Songs don't say which sound is theirs, as there's only one.
     let isOther = (audio == null && tracks.audio != null && tracks.audio !== (found.DefaultAudioStreamIndex ?? audioOf(found)[0]?.Index) && !isRead(found, tracks.audio)) || burns
     for (let asks = 0; asks < 2; asks++) {
@@ -328,6 +317,39 @@ async function load(at: number, options: LoadOptions = {}) {
       minute.value = Date.now()
     })
     burnt = burns
+    // If full details arrive after playback opens, update item metadata, reconcile saved tracks, and adjust resume position unless the user has sought.
+    if (detail == null) {
+      asked.then((late) => {
+        if (!late || mine !== generation) return
+        item.value = late
+        let movedTo: number | null = null
+        if (!hadWanted && !isChannel(target) && seeks === seeksBefore && Date.now() - askedAt < 5000 && hasMoved(target, late)) {
+          const place = placeOf(target, late)
+          if (Math.abs(place - now()) > 1) movedTo = place
+        }
+        const active = source.value
+        if (active && picked === pickedBefore && (audio == null || subtitle == null)) {
+          const resolved = tracksOf(active, late, audio, subtitle)
+          const audioChanged = audio == null && resolved.tracks.audio != null && resolved.tracks.audio !== audioIndex.value
+          const subChanged = subtitle == null && (resolved.tracks.subtitle !== subtitleIndex.value || resolved.burns !== burnt)
+          if (audioChanged) {
+            audioIndex.value = resolved.tracks.audio
+            if (subtitle == null) subtitleIndex.value = resolved.tracks.subtitle
+            reload(undefined, movedTo ?? undefined)
+            return
+          }
+          if (subChanged) {
+            subtitleIndex.value = resolved.tracks.subtitle
+            if (resolved.burns !== burnt) {
+              reload(undefined, movedTo ?? undefined)
+              return
+            }
+            report()
+          }
+        }
+        if (movedTo != null) applySeek(movedTo)
+      })
+    }
     session = info.PlaySessionId ?? null
     opener = owner
     const before = held
@@ -639,6 +661,7 @@ function seek(time: number) {
   applySeek(target)
 }
 function applySeek(target: number) {
+  seeks += 1
   goesOnAt = null
   lastPosition = target
   position.value = target
@@ -730,10 +753,10 @@ function toggleShuffle() {
 function setBitrate(limit: number | null) { bitrateLimit.value = limit; reload() }
 
 /** Opens the stream again at the same place, after a change that needs a new one. */
-function reload(version?: string) {
+function reload(version?: string, at?: number) {
   if (!isActive.value) return
   // Until something new has opened, the player still has the place of what was on before.
-  const place = openedId !== item.value?.Id ? undefined : error.value == null && now() > 0 ? now() : lastPosition
+  const place = at ?? (openedId !== item.value?.Id ? undefined : error.value == null && now() > 0 ? now() : lastPosition)
   const keeps = !version || version === source.value?.Id, wasPaused = isPaused.value && error.value == null && hasStarted.value
   // What went wrong with a channel may be the channel, so it's opened anew.
   if (error.value != null) letGo(); else stopEncoding()
