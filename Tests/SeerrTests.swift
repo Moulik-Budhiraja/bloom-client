@@ -746,14 +746,21 @@ import SwiftUI
         house.set("requests/unavailable", #"{"results":[{"id":5,"status":2,"type":"movie","media":{"id":3,"tmdbId":1,"mediaType":"movie","status":3}}]}"#)
         house.set("/api/v1/movie/1", film(#","serviceId":0"#))
         for path in ["media/3/file", "request/5"] { house.set("DELETE/api/v1/" + path, "{}") }
-        // Seerr takes a while to say how far the film is, and meanwhile someone goes on to an account with another library.
-        let server = try FakeServer { request in request.path == "/api/v1/movie/1" ? .after(0.6, house.answer(request)) : house.answer(request) }
+        // Hold the cancellation's lookup until the account has changed. The initial refresh also looks up the film.
+        let hold = FakeServer.Hold(), cancelling = Flag()
+        defer { hold.release() }
+        let server = try FakeServer { request in
+            let answer = house.answer(request)
+            return cancelling.isSet && request.path == "/api/v1/movie/1" ? .held(answer, by: hold) : answer
+        }
         let model = try signedIn(server), requests = model.requests, first = model.accounts.current
         requests.use(model.client, account: first)
         let isListed = await eventually { requests.open.count == 1 }
         XCTAssertTrue(isListed)
+        await requests.refresh()
         await requests.loadLibrary()
         let asked = server.requests(to: "/api/v1/movie/1").count
+        cancelling.isSet = true
         requests.cancel(requests.open)
         let isAsked = await eventually { server.requests(to: "/api/v1/movie/1").count > asked }
         XCTAssertTrue(isAsked)
@@ -761,6 +768,7 @@ import SwiftUI
         let second = Account(serverID: "seerr", serverName: "Other", serverURL: server.url, serverVersion: "10.10.0", userID: UUID().uuidString, userName: "Other")
         defer { Keychain.write(nil, "seerr/" + second.id) }
         requests.use(JellyfinClient(base: server.url, token: "t2", userID: second.userID, version: "10.10.0"), account: second)
+        hold.release()
         let isSent = await eventually { !server.requests(to: "/api/v1/request/5").isEmpty }
         XCTAssertTrue(isSent, "What was asked for is still taken back")
         XCTAssertTrue(server.requests(to: "/api/v1/media/3/file").isEmpty, "The other library says nothing about this film")
