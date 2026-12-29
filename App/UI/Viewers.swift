@@ -753,7 +753,7 @@ struct TrailerView: View {
     }
 }
 
-private extension WKWebView {
+extension WKWebView {
     /// Shows the app's own black until the page has something to draw.
     func hideBackground() {
         #if os(macOS)

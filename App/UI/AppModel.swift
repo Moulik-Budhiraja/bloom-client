@@ -3,7 +3,7 @@ import Network
 import SwiftUI
 
 enum Route: Hashable {
-    case home, search, favorites, downloads, requests, wrapped, settings
+    case home, search, favorites, downloads, requests, settings
     case library(Item)
     case detail(Item)
     case collection(Item)
@@ -125,6 +125,8 @@ final class AppModel {
     static func savedPlace(_ item: Item) -> Int { UserDefaults.standard.integer(forKey: "book/" + item.id) }
     /// A trailer that lives on the web.
     var trailer: URL?
+    /// The year in review.
+    var wrapped: WrappedShow? { didSet { if let oldValue, oldValue !== wrapped { oldValue.end() } } }
     #if os(macOS)
     /// What's open on the page in front, the last one opened at the end.
     @ObservationIgnored var unfolded: [Unfolded] = []
@@ -307,6 +309,7 @@ final class AppModel {
             return
         }
         openAccount = accounts.current?.id
+        wrapped = nil
         PageStore.shared.user = client?.userID ?? ""
         let hasStarted = startedWith != nil && startedWith == openAccount
         startedWith = nil

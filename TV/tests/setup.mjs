@@ -1,10 +1,10 @@
 // Just enough of a browser for the modules to load, and a stand-in for the TV's player that is as strict as the real one.
 const kept = new Map()
-globalThis.window = globalThis
+globalThis.window = Object.assign(globalThis, { innerWidth: 1920, innerHeight: 1080 })
 globalThis.VERSION = 'test'
 globalThis.localStorage = { getItem: (k) => (kept.has(k) ? kept.get(k) : null), setItem: (k, v) => kept.set(k, String(v)), removeItem: (k) => kept.delete(k) }
 class FakeElement {
-  constructor(name = 'div') { this.tagName = name.toUpperCase(); this.style = {}; this.children = []; this.parentNode = null; this.className = ''; this.offsetTop = 0; this.offsetLeft = 0; this.offsetWidth = 100; this.offsetHeight = 100 }
+  constructor(name = 'div') { this.tagName = name.toUpperCase(); this.style = { setProperty() {} }; this.children = []; this.parentNode = null; this.className = ''; this.offsetTop = 0; this.offsetLeft = 0; this.offsetWidth = 100; this.offsetHeight = 100 }
   get classList() {
     const list = () => this.className.split(' ').filter(Boolean), set = (l) => { this.className = l.join(' ') }
     const can = { add: (...n) => set([...new Set(list().concat(n))]), remove: (...n) => set(list().filter((x) => !n.includes(x))), contains: (n) => list().includes(n), toggle: (n, on = !can.contains(n)) => (on ? can.add(n) : can.remove(n)) }
@@ -24,9 +24,14 @@ class FakeElement {
   setAttribute() {}
   focus() {}
   blur() {}
+  play() {}
+  pause() {}
+  load() {}
+  removeAttribute() {}
 }
 const element = (name) => new FakeElement(name)
-globalThis.document = { getElementById: element, createElement: element, createTextNode: (words) => Object.assign(element(), { words }), documentElement: element(), body: element(), addEventListener() {} }
+globalThis.document = { getElementById: element, createElement: element, createElementNS: (_, name) => element(name), createTextNode: (words) => Object.assign(element(), { words }), documentElement: element(), body: element(), addEventListener() {}, removeEventListener() {} }
+globalThis.addEventListener = globalThis.removeEventListener = () => {}
 globalThis.requestAnimationFrame = (work) => setTimeout(work, 1)
 /** Pictures that arrive when a test says so. */
 export const pictures = []

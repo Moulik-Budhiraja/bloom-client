@@ -198,34 +198,3 @@ h2{font-size:3.4rem;line-height:4.2rem;font-weight:600;letter-spacing:-.012em}
 .hud .what::before{content:"";position:absolute;top:-60px;right:-24px;bottom:-16px;left:-90px}
 
 /* Wrapped */
-.wrapped .scroll{padding-top:52px;height:1080px}
-.wrapped .wait{position:absolute}
-.wrapped h1,.wrapped .facts h2,.wrapped .rank span,.wrapped h1 span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.wrapped h1 span{display:inline-block;vertical-align:bottom;max-width:760px}
-.wrapped .years{height:92px;justify-content:space-between}
-.wrapped .years .clip{margin:0;width:36rem;overflow:hidden}
-.wrapped .years .strip{min-width:100%;width:max-content;justify-content:flex-end}
-.wrapped .years .button{width:12rem;flex:none;justify-content:center;margin:0}
-.wrapped .highlights,.wrapped .facts,.wrapped .rankings{display:flex;align-items:center}
-.wrapped .highlights{height:390px}
-.wrapped .totals{width:960px}
-.wrapped .totals p{font-size:8.4rem;line-height:1.12;font-weight:600;letter-spacing:-.035em;white-space:nowrap}
-.wrapped strong{color:#f5c46b;font-weight:600}
-.wrapped .totals .quiet{font-size:3rem;line-height:1.25;margin-top:16px}
-.wrapped .posters{position:relative;width:780px;height:380px}
-.wrapped .picture{position:absolute;left:274px;top:0;width:232px;height:348px}
-.wrapped .picture:first-child{z-index:1}
-.wrapped .picture:first-child:nth-last-child(2),.wrapped .picture:nth-child(2):last-child{left:353px}
-.wrapped .picture:nth-child(2){transform:translate(-158px,24px) rotate(-10deg)}
-.wrapped .picture:nth-child(3){transform:translate(158px,24px) rotate(10deg)}
-.wrapped .facts{height:110px}
-.wrapped .facts div,.wrapped .rankings h2{width:900px;flex:none}
-.wrapped .facts h2{font-size:4rem;line-height:1.2;margin-top:6px;width:820px}
-.wrapped .rankings{height:64px}
-.wrapped .rank{height:66px}
-.wrapped .rank.second .strip{padding-left:900px}
-.wrapped .rank .button{width:866px;margin-right:34px;color:var(--ink)}
-.wrapped .rank .button.f,.wrapped .rank .f strong,.wrapped .rank .f small{color:var(--dark)}
-.wrapped .rank strong{width:50px;flex:none}
-.wrapped .rank small{flex:none;margin-left:auto;padding-left:18px;font-size:2.6rem;color:var(--soft);font-weight:500}
-.wrapped .scroll>p{margin:20px 0;font-size:2.4rem;line-height:1.25}

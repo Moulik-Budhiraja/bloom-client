@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Wrapped</title>
+<link rel="stylesheet" href="wrapped.css">
+<style>
+@font-face{font-family:"Instrument Sans";src:url(InstrumentSans.ttf);font-weight:400 700;font-display:block}
+html,body{margin:0;height:100%;overflow:hidden;overscroll-behavior:none}
+</style>
+</head>
+<body>
+<div id="show"></div>
+<script type="module">
+// The show in the Mac, iPhone and iPad apps. App/UI/WrappedShow.swift is what's around it, and passes on what's asked of the server.
+import moments from './moments.json' with { type: 'json' }
+import { Story } from './story.js'
+
+const { user, name, device } = window.about, tell = (does, more) => window.webkit.messageHandlers.bloom.postMessage({ does, ...more })
+const query = (values = {}) => { const all = new URLSearchParams(); for (const [key, value] of Object.entries(values)) if (value != null && value !== '') all.set(key, value); return all.size ? `?${all}` : '' }
+const ask = async (path, values, options) => { const answer = await fetch(`/server${path}${query(values)}`, options); if (!answer.ok) throw new Error(String(answer.status)); return answer }
+
+window.story = new Story(document.getElementById('show'), {
+  user, name, device, moments,
+  fetch: ask,
+  remove: (path, values) => ask(path, values, { method: 'DELETE' }),
+  picture: (path, values) => `/server${path}${query(values)}`,
+  async save(picture, title) {
+    const bytes = new Uint8Array(await picture.arrayBuffer())
+    let words = ''
+    for (let i = 0; i < bytes.length; i += 8192) words += String.fromCharCode(...bytes.subarray(i, i + 8192))
+    tell('save', { picture: btoa(words), name: title })
+  },
+  began: () => tell('begin'),
+  close: () => tell('close'),
+})
+</script>
+</body>
+</html>

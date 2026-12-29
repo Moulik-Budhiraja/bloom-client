@@ -24,8 +24,8 @@ server {
     add_header Vary "Accept, User-Agent, Accept-Encoding" always;
     add_header X-Content-Type-Options nosniff always;
     add_header Referrer-Policy same-origin always;
-    # Blob addresses are for subtitles and books, and pictures can come from other servers through links in descriptions.
-    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self' data: blob: ws: wss:; frame-src 'self' blob: https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'" always;
+    # Blob addresses are for subtitles and books, and pictures can come from other servers through links in descriptions. The songs in Wrapped are Apple's previews.
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self' data: blob: ws: wss: https://itunes.apple.com https://*.itunes.apple.com; frame-src 'self' blob: https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'" always;
   }
 
   # Names with a hash in them never change what they are.

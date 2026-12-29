@@ -8,6 +8,7 @@ import { isStarting } from './engines.js'
 import { drop, play } from './player.js'
 import { HomePage } from './pages.js'
 import { SignInPage } from './signin.js'
+import './wrapped/wrapped.css'
 
 const KEYS = {
   13: 'ok', 37: 'left', 38: 'up', 39: 'right', 40: 'down', 10009: 'back', 27: 'back', 8: 'back', 65385: 'back', 65376: 'done',

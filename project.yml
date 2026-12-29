@@ -20,6 +20,7 @@ targets:
     sources:
       - { path: App, excludes: [Fonts, Mobile] }
       - { path: App/Fonts, type: folder }
+      - { path: Wrapped, type: folder }
     dependencies:
       - { package: MPVUI, product: MPVUI }
       - { package: Sparkle }
@@ -58,6 +59,7 @@ targets:
     sources:
       - { path: App, excludes: [Fonts, Mac, Info.plist, Bloom.entitlements] }
       - { path: App/Fonts, type: folder }
+      - { path: Wrapped, type: folder }
     dependencies:
       - { package: MPVUI, product: MPVUI }
       - { sdk: libarchive.tbd }
@@ -73,6 +75,8 @@ targets:
         BloomUpdateFeed: $(UPDATE_FEED)
         LSApplicationCategoryType: public.app-category.entertainment
         NSLocalNetworkUsageDescription: Bloom finds and connects to Jellyfin servers on your network.
+        # For the poster at the end of Wrapped.
+        NSPhotoLibraryAddUsageDescription: Bloom saves your Wrapped poster to your photos.
         NSAppTransportSecurity: { NSAllowsArbitraryLoads: true }
         UIAppFonts: [Fonts/InstrumentSans.ttf]
         UIBackgroundModes: [audio, processing]

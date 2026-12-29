@@ -82,8 +82,9 @@ export function play(item, options = {}) {
   if (!options.isAutomatic) autoplayed = 0
   if (isStarting()) { window.onload = () => play(item, options); return }
   if (!options.group && app.sync && app.sync.isActive) return app.sync.offer(item, options.from == null ? startOf(item) : options.from, options.queue)
-  const last = app.player
+  const last = app.player, page = top()
   if (last) last.leave(true)
+  if (page && page.covered) page.covered()
   app.player = new Player(item, options, !!last)
 }
 

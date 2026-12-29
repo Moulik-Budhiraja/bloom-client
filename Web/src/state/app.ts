@@ -99,7 +99,7 @@ export const photo = signal<PhotoShow | null>(null)
 export const book = signal<Item | null>(null)
 /** A trailer that lives on the web. */
 export const trailer = signal<string | null>(null)
-export const isCovered = computed(() => playback.showsPlayer.value || !!photo.value || !!book.value || !!trailer.value)
+export const isCovered = computed(() => playback.showsPlayer.value || !!photo.value || !!book.value || !!trailer.value || route.value.page === 'wrapped')
 
 /** Shows a photo among others. The rest of a long list comes in around it once it's there. */
 export function showPhoto(items: Item[], item: Item, rest?: Promise<Item[]>) {

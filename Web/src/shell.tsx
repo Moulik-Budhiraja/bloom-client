@@ -26,7 +26,6 @@ import { KeyContext } from './ui/scroll'
 
 // The first of these is the likeliest to be needed.
 const PlayerView = later(() => import('./player/view').then((one) => one.PlayerView))
-const WrappedPage = later(() => import('./pages/wrapped').then((one) => one.WrappedPage), true)
 const SettingsPage = later(() => import('./pages/settings').then((one) => one.SettingsPage), true)
 const LiveTVPage = later<{ id: string }>(() => import('./pages/livetv').then((one) => one.LiveTVPage), true)
 const AlbumPage = later<{ id: string }>(() => import('./pages/album').then((one) => one.AlbumPage), true)
@@ -36,6 +35,7 @@ const ElsewherePage = later(() => import('./pages/elsewhere').then((one) => one.
 const PlayingBar = later(() => import('./ui/playing-bar').then((one) => one.PlayingBar))
 const PhotoViewer = later(() => import('./viewers/photo').then((one) => one.PhotoViewer))
 const BookViewer = later(() => import('./viewers/book').then((one) => one.BookViewer))
+const WrappedPage = later(() => import('./pages/wrapped').then((one) => one.WrappedPage))
 const TrailerViewer = later(() => import('./viewers/trailer').then((one) => one.TrailerViewer))
 
 function Contents({ page: { route } }: { page: Page }) {
@@ -43,7 +43,8 @@ function Contents({ page: { route } }: { page: Page }) {
     case 'home': return <HomePage />
     case 'search': return <SearchPage />
     case 'favorites': return <FavoritesPage />
-    case 'wrapped': return <WrappedPage />
+    // It fills the window, like the player.
+    case 'wrapped': return null
     case 'settings': return <SettingsPage />
     case 'playing': return <PlayingPage />
     case 'elsewhere': return <ElsewherePage />
@@ -131,6 +132,7 @@ export function App() {
       {photo.value && <PhotoViewer />}
       {book.value && <BookViewer key={book.value.Id} />}
       {trailer.value && <TrailerViewer />}
+      {page.value.route.page === 'wrapped' && <WrappedPage />}
       <Player />
       <NoticeLine />
       <MenuLayer />
