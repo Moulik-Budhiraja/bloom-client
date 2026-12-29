@@ -217,6 +217,8 @@ export const genres = (data) => {
 const cutBackdrop = (s, item, x, y, w, height, points) => {
   const el = s.picture(item, hasBackdrop(item) ? 'Backdrop' : 'Primary', w, height)
   clip(el, cut(points, 1, 1))
+  // Chrome can leave the outermost line of what it cuts, so there's nothing there.
+  Object.assign(el.style, { boxSizing: 'border-box', padding: '2px' })
   s.add(h('div', 'w-zoom', el), { x, y, w, h: height, move: 'pop', delay: 200, beat: 0.025 })
 }
 
@@ -230,7 +232,7 @@ export const favorite = (data) => {
       s.add(drawing(260, 260, [[[[60, 30], [260, 0], [260, 260], [0, 260]], YELLOW]]), { x: W - (tall ? 130 : 180), y: H - (tall ? 120 : 200), w: 260, h: 260, move: 'up', delay: 450 })
       if (tall) cutBackdrop(s, item, 0, H * 0.44, W, H * 0.4, [[0.03, 0.08], [0.97, 0], [1, 0.92], [0.12, 1]])
       else cutBackdrop(s, item, W - 720, 60, 690, 590, [[0.05, 0.06], [0.92, 0], [0.96, 0.92], [0.18, 1], [0, 0.6]])
-      s.add(label('You kept coming back to', tall ? 24 : 34, WHITE), { x: x + 2, y: tall ? 88 : 90, w: room, move: 'rise', delay: 300 })
+      s.add(label('You kept coming back to', tall ? 24 : Math.min(34, room / 11.8), WHITE), { x: x + 2, y: tall ? 88 : 90, w: room, move: 'rise', delay: 300 })
       const title = cutout(item.Name, tall ? 84 : 124, roll, { color: WHITE, delay: 700, step: 30 })
       s.add(title, { x, y: tall ? 128 : 146, w: room })
       s.fit(title, room, tall ? H * 0.44 - 140 : 370, 34)
@@ -463,7 +465,7 @@ export const ending = (data, story) => ({
     sheet.style.width = `${w}px`
     sheet.style.height = `${w * 1.5}px`
     story.print(sheet)
-    s.add(sheet, { x: tall ? (W - w) / 2 : W * 0.155, y: tall ? 78 : (H - w * 1.5) / 2, w, h: w * 1.5, turn: -2, move: 'drop', delay: 250 })
+    s.add(sheet, { x: tall ? (W - w) / 2 : Math.min(W * 0.155, W * 0.56 - w - 60), y: tall ? 78 : (H - w * 1.5) / 2, w, h: w * 1.5, turn: -2, move: 'drop', delay: 250 })
     const buttons = []
     const add = (name, text, run) => { const el = h('button', `w-${name}`, text); el.style.color = name === 'big' ? WHITE : INK; buttons.push({ el, run }); return el }
     const line = h('div', 'w-line', add('link', 'Play again', () => story.again()), ...story.years.filter((x) => x.year !== data.year).slice(0, tall ? 2 : 4).map((x) => add('link', String(x.year), () => story.pick(x.year))))
