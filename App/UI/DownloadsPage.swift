@@ -178,12 +178,12 @@ private struct WishRow: View {
             if wish.title.isShow, arrivals.count > 1 {
                 let going = arrivals.filter { $0.state != .queued || $0.share > 0 }, isLong = Set(arrivals.flatMap { $0.episodes.map(\.season) }).count > 1
                 PartLines(parts: going.map { part in
-                    .init(id: part.id, name: part.name(withSeason: isLong), share: part.share, text: part.state == .adding ? metrics.isCompact ? "Adding" : DownloadWords.adding : part.state == .moving ? DownloadWords.percent(part.share) : [part].text())
+                    .init(id: part.id, name: part.name(withSeason: isLong), share: part.share, text: part.state == .adding ? "Adding" : part.state == .moving ? DownloadWords.percent(part.share) : [part].text())
                 }, more: arrivals.filter { $0.state == .queued && $0.share == 0 }.reduce(0) { $0 + max(1, $1.episodes.count) })
             }
             if wish.isPartlyDecided {
                 HStack(spacing: 4) {
-                    Text(part(wish.undecided).map { $0 + " waiting for approval" } ?? "Waiting for approval").font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).lineLimit(1).padding(.trailing, 8)
+                    Text(([part(wish.undecided).map { $0 + (wish.undecided.flatMap(\.seasonNumbers).count > 1 ? " need approval" : " needs approval") } ?? "Waiting for approval"] + names(wish.undecided)).joined(separator: " · ")).font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).lineLimit(1).padding(.trailing, 8)
                     if manages { answers(size: 15, box: 36) } else { cancel(wish.undecided, size: 13, box: 36) }
                 }
                 .frame(minHeight: 36)
@@ -218,12 +218,16 @@ private struct WishRow: View {
 
     /// What was asked for, when it's from, and who asked if that was someone else.
     private func about(_ item: Item?) -> String {
+        // What still waits for approval has a line of its own.
+        let wish = wish.isPartlyDecided ? wish.decided : wish
         let only = wish.seasons.count == 1 && wish.arrivals.count == 1 && wish.arrivals[0].episodes.count == 1 ? wish.arrivals[0].episodes[0] : nil
         let what = !wish.title.isShow ? "Movie" : wish.seasons.isEmpty ? "Show" : Wish.name(wish.seasons) + (only.map { ", episode \($0.number)" } ?? "")
-        let others = Set(wish.requests.compactMap { $0.requestedBy?.id == model.requests.user?.id ? nil : $0.requestedBy?.displayName })
         // The year a show began says nothing about a season.
-        return ([what, wish.title.isShow && !wish.seasons.isEmpty ? nil : item?.productionYear.map(String.init)] + others.sorted().map(Optional.some)).compactMap { $0 }.joined(separator: " · ")
+        return ([what, wish.title.isShow && !wish.seasons.isEmpty ? nil : item?.productionYear.map(String.init)] + names(wish.requests).map(Optional.some)).compactMap { $0 }.joined(separator: " · ")
     }
+
+    /// Who else asked for it.
+    private func names(_ requests: [SeerrRequest]) -> [String] { Set(requests.compactMap { $0.requestedBy?.id == model.requests.user?.id ? nil : $0.requestedBy?.displayName }).sorted() }
 }
 
 extension Wish {
@@ -320,7 +324,7 @@ extension AppModel {
         let coming = Wish.coming(wishes), most = 10
         func name(_ wish: Wish) -> String { [requests.item(wish.title)?.title ?? "", wish.title.isShow && !wish.seasons.isEmpty ? Wish.name(wish.seasons) : nil].compactMap { $0 }.joined(separator: ", ") }
         func open(_ wish: Wish) -> (@MainActor () -> Void) { { if let item = self.requests.item(wish.title) { self.open(item) } else { self.jump(to: .downloads) } } }
-        if !coming.isEmpty { parts.append(BarPart(title: "To your library", entries: coming.prefix(most).map { BarEntry("\(name($0)): \($0.arrivals.text())", id: $0.title.path, run: open($0)) })) }
+        if !coming.isEmpty { parts.append(BarPart(title: "To your library", entries: coming.prefix(most).map { BarEntry("\(name($0.decided)): \($0.arrivals.text())", id: $0.title.path, run: open($0)) })) }
         if !loads.isEmpty {
             parts.append(BarPart(title: "To \(Platform.thisDevice.lowercasedFirst)", entries: loads.prefix(most).map { load in
                 BarEntry("\(Downloads.name(load.entries.map(\.item))): \(Downloads.shared.words(for: load, brief: true).joined(separator: ", "))", id: load.id) { self.jump(to: .downloads) }

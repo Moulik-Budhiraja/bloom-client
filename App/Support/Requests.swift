@@ -1045,7 +1045,7 @@ final class Requests {
             skipped = anyone
             await recommender.use(choices: choices.value)
             let next = await recommender.suggestions(), beyond = isOn ? await recommender.rows(asked: mine, skip: anyone, dismissed: dismissed) : []
-            let likes = isOn ? await recommender.tastes(asked: mine) : []
+            let likes = isOn ? await recommender.tastes(asked: mine, shown: areEarly ? tastes : []) : []
             guard !Task.isCancelled, self.account?.id == account.id else { return }
             let new = Recommended(suggested: next.isEmpty && catalog.isEmpty && !knowsLibrary ? suggested : next, rows: beyond.isEmpty && isOn ? rows : beyond, tastes: likes.isEmpty && isOn ? tastes : likes)
             if rows.isEmpty { areEarly = !hasGathered }

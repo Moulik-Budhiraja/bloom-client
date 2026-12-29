@@ -419,14 +419,16 @@ actor Recommender {
     }
 
     /// What someone likes, the strongest first and each about something else than those before it.
-    func tastes(asked: [(TitleID, Date?)], now: Date = .now) async -> [TasteTile] {
+    /// - Parameter shown: the ones that are on the screen already, which keep their pictures.
+    func tastes(asked: [(TitleID, Date?)], shown: [TasteTile] = [], now: Date = .now) async -> [TasteTile] {
         await read()
         guard !isStarting else { return [] }
-        var used = Set<String>()
+        let own = Dictionary(shown.map { ($0.category, $0.backdrop) }) { a, _ in a }
+        var used = Set(shown.compactMap(\.backdrop))
         return Taste.apart(interests(profile(asked, now: now))).prefix(60).map { interest in
             // Every one has a picture of its own.
             let pictures = interest.titles.compactMap { facts[$0]?.backdrop } + collected(interest.category).compactMap(\.backdropPath)
-            let backdrop = pictures.first { !used.contains($0) } ?? pictures.first
+            let backdrop = own[interest.category] ?? pictures.first { !used.contains($0) } ?? pictures.first
             if let backdrop { used.insert(backdrop) }
             return TasteTile(category: interest.category, about: Taste.names(interest.titles.compactMap { facts[$0]?.name }), backdrop: backdrop)
         }
