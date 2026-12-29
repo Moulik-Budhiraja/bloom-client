@@ -6,6 +6,8 @@ import SwiftUI
 enum Standing: Codable, Hashable, Sendable {
     /// Nobody has asked for it.
     case missing
+    /// Seerr has yet to accept the request.
+    case sending
     /// Someone who may decide that has to allow it first.
     case waiting
     /// Being looked for, or not out yet.
@@ -18,6 +20,7 @@ enum Standing: Codable, Hashable, Sendable {
     case there(String?)
 
     var isOnItsWay: Bool { switch self { case .waiting, .requested, .downloading: true; default: false } }
+    var isAvailable: Bool { if case .there = self { true } else { false } }
     var isDownloading: Bool { if case .downloading = self { true } else { false } }
     /// Which one to go by when several things were asked for of one title.
     var rank: Int { switch self { case .downloading: 4; case .failed: 3; case .waiting: 2; default: 1 } }
@@ -117,7 +120,27 @@ final class Requests {
     /// The same by the server's own IDs.
     private(set) var copies: [String: Item] = [:]
     /// How far along every title is that Seerr said something about.
-    private(set) var standings: [TitleID: Standing] = [:]
+    @ObservationIgnored private var standings: [TitleID: Standing] = [:]
+    /// UIKit updates visible cells together. SwiftUI can follow just the title each card shows.
+    private(set) var statusRevision = 0
+
+    private subscript(_ title: TitleID) -> Standing? {
+        get {
+            access(keyPath: \.[title])
+            return standings[title]
+        }
+        set {
+            guard standings[title] != newValue else { return }
+            withMutation(keyPath: \.[title]) { standings[title] = newValue }
+            statusRevision &+= 1
+        }
+    }
+
+    private func replaceStandings(_ new: [TitleID: Standing]) {
+        for title in standings.keys where new[title] == nil { self[title] = nil }
+        for (title, state) in new { self[title] = state }
+    }
+
     /// What isn't there yet, the newest first.
     private(set) var open: [SeerrRequest] = []
     private(set) var finished: [SeerrRequest] = []
@@ -159,7 +182,8 @@ final class Requests {
     /// Whether anyone wants recommendations yet. They take a lot of asking, so it doesn't happen while the app starts.
     @ObservationIgnored private var isWanted = false
     /// Requests that are being made right now, and ones that are being taken back. What Seerr says about them in between is already out of date.
-    @ObservationIgnored private var sending: Set<TitleID> = []
+    @ObservationIgnored private var sending: [TitleID: UUID] = [:]
+    @ObservationIgnored private var retrying: Set<Int> = []
     @ObservationIgnored private var cancelling: [SeerrRequest] = []
     /// Requests that are off the list, until Seerr has said what became of them.
     @ObservationIgnored private var left: [TitleID: [SeerrRequest]] = [:]
@@ -204,14 +228,14 @@ final class Requests {
             refreshing = nil
             connection = .looking
             client = nil; about = nil; user = nil
-            library = [:]; catalog = []; copies = [:]; standings = [:]
+            library = [:]; catalog = []; copies = [:]; replaceStandings([:])
             open = []; finished = []; failed = []; known = [:]
             seasons = nil
             recommending?.cancel()
             suggested = []; rows = []; fresh = nil
             hasLoaded = false; hasAll = false; hasGathered = false
             trouble = nil; isReached = false; knowsLibrary = false
-            asking = nil; arrived = []; sending = []; cancelling = []; left = [:]; lookedUp = []
+            asking = nil; arrived = []; sending = [:]; cancelling = []; left = [:]; lookedUp = []
             refreshed = .distantPast
             Task { [recommender] in await recommender.use(account: account?.id ?? "") }
             // The way it was last time, so that nothing has to wait for the network.
@@ -364,8 +388,8 @@ final class Requests {
 
     /// Requests that were made in a session that's over may not have got through. The list says which did.
     private func dropSending() {
-        for title in sending { standings[title] = nil }
-        sending = []
+        for title in sending.keys where self[title] == .sending { self[title] = nil }
+        sending = [:]
     }
 
     /// Where it was before someone disconnected it, so that connecting again takes one tap.
@@ -382,11 +406,11 @@ final class Requests {
         write(nil)
         saved = Saved(isOff: true)
         client = nil; user = nil; about = nil
-        standings = [:]; open = []; finished = []; failed = []
+        replaceStandings([:]); open = []; finished = []; failed = []
         rows = []; fresh = nil
         hasLoaded = false; hasAll = false; hasGathered = false
         trouble = nil; isReached = false; asking = nil
-        sending = []; cancelling = []; left = [:]
+        sending = [:]; cancelling = []; left = [:]
         connection = last
     }
 
@@ -487,7 +511,7 @@ final class Requests {
     /// The one that's in the library. Seerr also knows some that the server has no number for.
     private func copy(of title: TitleID) -> Item? {
         if let own = library[title] { return own }
-        if case let .there(id?) = standings[title] { return copies[id] }
+        if case let .there(id?) = self[title] { return copies[id] }
         return nil
     }
 
@@ -514,12 +538,12 @@ final class Requests {
     /// How far along a title is that can't be played. Nothing for what's in the library, and for what isn't a film or a show.
     func standing(_ item: Item) -> Standing? {
         guard item.isListed, let title = item.titleID, copy(of: title) == nil else { return nil }
-        return hasGone(title) ? .missing : standings[title] ?? .missing
+        return hasGone(title) ? .missing : self[title] ?? .missing
     }
 
     /// Whether Seerr thinks that something is there and it isn't. It only looks once a day.
     private func hasGone(_ title: TitleID) -> Bool {
-        guard case .there = standings[title] else { return false }
+        guard case .there = self[title] else { return false }
         return knowsLibrary && seesAll && !arrived.contains(title) && copy(of: title) == nil
     }
 
@@ -545,15 +569,33 @@ final class Requests {
         let unsettled = unsettled
         for found in titles { if let title = found.titleID, !unsettled.contains(title) { new[title] = found.mediaInfo.flatMap { $0.standing == .missing ? nil : $0.standing } } }
         // Seasons of a show can be asked for one by one.
-        for (title, requests) in Dictionary(grouping: open + failed, by: \.titleID) { if let title, !sending.contains(title) { new[title] = requests.map(\.standing).max { $0.rank < $1.rank } } }
-        if new != standings { standings = new }
+        for (title, requests) in Dictionary(grouping: currentRequests, by: \.titleID) {
+            guard let title, sending[title] == nil else { continue }
+            let best = requests.map(\.standing).max { $0.rank < $1.rank }
+            if !title.isShow, best == .failed, case .there = new[title], !hasGone(title) { continue }
+            new[title] = best
+        }
+        replaceStandings(new)
         // What someone has asked for needs no recommending any more, and what was taken back does again.
         // Without knowing the library it would recommend what is there already.
         if isWanted, knowsLibrary || !catalog.isEmpty, wantedTitles != skipped { recommend() }
     }
 
+    /// A failed copy of a film mustn't hide a live request or offer to retry it.
+    /// Different seasons of a show can succeed and fail independently.
+    var currentRequests: [SeerrRequest] {
+        guard !failed.isEmpty else { return open }
+        let active = Set(open.compactMap(\.titleID))
+        return failed.filter { request in
+            guard let title = request.titleID else { return false }
+            if title.isShow { return true }
+            if case .there = self[title], !hasGone(title) { return false }
+            return !active.contains(title) && library[title] == nil
+        } + open
+    }
+
     /// Titles about which Seerr's answers are out of date before they're here.
-    private var unsettled: Set<TitleID> { sending.union(cancelling.compactMap(\.titleID)) }
+    private var unsettled: Set<TitleID> { Set(sending.keys).union(cancelling.compactMap(\.titleID)) }
     /// What anyone has asked for and isn't there yet.
     private var wantedTitles: Set<TitleID> { Set((open + failed).compactMap(\.titleID)) }
 
@@ -599,7 +641,7 @@ final class Requests {
             var gone = Set<TitleID>()
             // From a list that was cut short nothing can be missing.
             if let underway, underway.isWhole {
-                let still = Set(underway.media.compactMap(\.titleID) + new.compactMap(\.titleID) + (bad ?? failed).compactMap(\.titleID)).union(sending)
+                let still = Set(underway.media.compactMap(\.titleID) + new.compactMap(\.titleID) + (bad ?? failed).compactMap(\.titleID)).union(sending.keys)
                 gone = Set(standings.filter { $0.value.isOnItsWay && !still.contains($0.key) }.keys)
             }
             gone.formUnion(left.keys)
@@ -630,7 +672,7 @@ final class Requests {
         var new = standings
         let unsettled = unsettled
         for media in underway { if let title = media.titleID, !unsettled.contains(title) { new[title] = media.standing } }
-        if new != standings { standings = new }
+        replaceStandings(new)
     }
 
     /// What was asked for and isn't on the list any more is there now, or was turned down.
@@ -644,14 +686,17 @@ final class Requests {
                 // One that Seerr can't say anything about is given up on. When it couldn't be asked, the next time will do.
                 guard let error = error as? SeerrError, error != .unreachable, error != .signedOut else { continue }
                 left[title] = nil
-                if !unsettled.contains(title), !wantedTitles.contains(title), !coming.contains(title) { standings[title] = nil }
+                if !unsettled.contains(title), !wantedTitles.contains(title), !coming.contains(title) { self[title] = nil }
                 continue
             }
             guard self.client === client else { return }
             let own = left.removeValue(forKey: title) ?? []
             // More seasons of a show can still be on their way, and then that's how far along it is.
-            if !unsettled.contains(title), !wantedTitles.contains(title) { standings[title] = media.standing == .missing ? nil : media.standing }
-            guard case .there = media.standing else { continue }
+            let state = media.standing
+            if !unsettled.contains(title), !wantedTitles.contains(title) || !title.isShow && state.isAvailable {
+                self[title] = state == .missing ? nil : state
+            }
+            guard state.isAvailable else { continue }
             isThere = true
             arrived.insert(title)
             guard !own.isEmpty, let name = item(title)?.title else { continue }
@@ -711,8 +756,12 @@ final class Requests {
     /// Asks for a film right away, and for which seasons of a show.
     func request(_ item: Item) {
         guard let client else { return offerToConnect() }
-        guard let title = item.titleID else { return }
-        guard title.isShow else { return send(item, title, seasons: []) }
+        guard let title = item.titleID, sending[title] == nil else { return }
+        guard title.isShow else {
+            // A second click can already be queued when the button changes.
+            guard standing(item) == .missing else { return }
+            return send(item, title, seasons: [])
+        }
         guard asking != title else { return }
         let id = account?.id, page = model?.page.id
         // By the time Seerr answers, someone may be looking at something else, or be someone else.
@@ -750,6 +799,7 @@ final class Requests {
     }
 
     func send(_ choice: SeasonChoice) {
+        guard seasons?.id == choice.id else { return }
         closeSeasons()
         if !choice.chosen.isEmpty { send(choice.item, choice.title, seasons: choice.chosen.sorted()) }
     }
@@ -758,26 +808,35 @@ final class Requests {
 
     private func send(_ item: Item, _ title: TitleID, seasons: [Int]) {
         guard let client else { return offerToConnect() }
-        let before = standings[title], isBack = hasGone(title), id = account?.id, name = user?.id
-        // The app may have connected anew in the meantime, and that changes nothing about the request.
-        func isSame() -> Bool { isOn && account?.id == id && user?.id == name }
-        withAnimation(Motion.arrive) {
-            if copy(of: title) == nil { standings[title] = .requested; known[title] = item.brief }
-        }
-        sending.insert(title)
+        guard sending[title] == nil else { return }
+        let before = self[title], isBack = hasGone(title), id = account?.id, attempt = UUID()
+        sending[title] = attempt
+        if copy(of: title) == nil { self[title] = .sending }
         Task {
             do {
                 if isBack { try await startOver(title, client, for: id) }
+                guard sending[title] == attempt else { return }
                 let made = try await client.request(title, seasons: seasons)
-                guard isSame() else { return }
-                sending.remove(title)
-                withAnimation(Motion.arrive) { open.removeAll { $0.id == made.id }; open.insert(made, at: 0); learn([]) }
-                if copy(of: title) != nil { model?.show(seasons.count == 1 ? "Requested season \(seasons[0])" : "Requested \(seasons.count) seasons") }
+                guard sending[title] == attempt else { return }
+                guard made.titleID == title, let status = made.status, (1 ... 5).contains(status) else { throw SeerrError.badResponse }
+                if status == 3 { throw SeerrError.refused("The request was declined.") }
+                sending[title] = nil
+                if copy(of: title) == nil { known[title] = item.brief }
+                if status == 4 {
+                    failed.removeAll { $0.id == made.id }
+                    failed.insert(made, at: 0)
+                    model?.show("The request failed.")
+                } else {
+                    open.removeAll { $0.id == made.id }
+                    open.insert(made, at: 0)
+                    if copy(of: title) != nil { model?.show(seasons.count == 1 ? "Requested season \(seasons[0])" : "Requested \(seasons.count) seasons") }
+                }
+                learn([])
                 await refresh(now: true)
             } catch {
-                guard isSame() else { return }
-                sending.remove(title)
-                withAnimation(Motion.arrive) { standings[title] = before }
+                guard sending[title] == attempt else { return }
+                sending[title] = nil
+                if self[title] == .sending { self[title] = before }
                 model?.show(error.localizedDescription)
                 // Someone else may have asked for it in the meantime.
                 if error as? SeerrError != .unreachable { await refresh(now: true) }
@@ -795,11 +854,11 @@ final class Requests {
     }
 
     /// The requests for a title that can still be taken back.
-    func requests(for title: TitleID) -> [SeerrRequest] { (open + failed).filter { $0.titleID == title && canCancel($0) } }
+    func requests(for title: TitleID) -> [SeerrRequest] { currentRequests.filter { $0.titleID == title && canCancel($0) } }
     func canCancel(_ request: SeerrRequest) -> Bool { user?.canCancel(request) == true }
 
     /// The one that failed, for whoever may have it tried again.
-    func failure(of title: TitleID?) -> SeerrRequest? { user?.manages == true ? failed.first { $0.titleID == title } : nil }
+    func failure(of title: TitleID?) -> SeerrRequest? { user?.manages == true ? currentRequests.first { $0.titleID == title && $0.status == 4 } : nil }
 
     /// Whether what's being fetched for a request can be stopped with it. A show comes as a whole, so with it would go the seasons that are there already.
     /// And someone who doesn't get to see everything can't know whether the film is there.
@@ -841,7 +900,7 @@ final class Requests {
         withAnimation(Motion.arrive) {
             open.removeAll { gone.contains($0.id) }
             failed.removeAll { gone.contains($0.id) }
-            for title in titles { standings[title] = nil }
+            for title in titles { self[title] = nil }
             learn([])
         }
         Task {
@@ -876,10 +935,11 @@ final class Requests {
     }
 
     func retry(_ request: SeerrRequest) {
-        guard let client else { return }
+        guard let client, currentRequests.contains(where: { $0.id == request.id && $0.status == 4 }), retrying.insert(request.id).inserted else { return }
         Task {
-            do { try await client.retry(request.id) } catch { model?.show(error.localizedDescription) }
-            await refresh(all: hasLoaded, now: true)
+            defer { retrying.remove(request.id) }
+            do { try await client.retry(request.id) } catch { if self.client === client { model?.show(error.localizedDescription) } }
+            if self.client === client { await refresh(all: true, now: true) }
         }
     }
 

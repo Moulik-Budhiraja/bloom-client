@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Says on a cover that a title isn't in the library, and how far along it is once someone has asked for it.
 enum CardMark: Hashable {
-    case missing, requested, failed
+    case missing, sending, requested, failed
     /// In fiftieths, so that a cover is only drawn again when there's something to see.
     case downloading(Int)
 
@@ -12,16 +12,18 @@ enum CardMark: Hashable {
         switch standing {
         case nil, .there: return nil
         case .missing: self = .missing
+        case .sending: self = .sending
         case .waiting, .requested: self = .requested
         case .failed: self = .failed
         case let .downloading(part, _): self = .downloading(Int((min(1, max(0, part)) * 50).rounded()))
         }
     }
 
-    var symbol: String? { switch self { case .missing: "plus"; case .requested: "clock"; case .failed: "exclamationmark"; case .downloading: nil } }
+    var symbol: String? { switch self { case .missing: "plus"; case .sending: "ellipsis"; case .requested: "clock"; case .failed: "exclamationmark"; case .downloading: nil } }
     var label: String {
         switch self {
         case .missing: "Not in your library"
+        case .sending: "Sending request"
         case .requested: "Requested"
         case .failed: "The request failed"
         case let .downloading(part): "\(part * 2) percent downloaded"
@@ -56,6 +58,7 @@ extension Standing {
     func text(release: Date? = nil, now: Date = .now) -> String {
         switch self {
         case .missing: return "Request"
+        case .sending: return "Sending request…"
         case .waiting: return "Waiting for approval"
         case .requested:
             guard let release, release > now else { return "Requested" }
@@ -89,6 +92,7 @@ struct RequestButton: View {
         ZStack {
             switch standing {
             case .missing: SolidButton(title: "Request", symbol: "plus", isEnabled: requests.asking == nil || requests.asking != item.titleID, isWide: isWide) { requests.request(item) }
+            case .sending: SolidButton(title: standing.text(), isEnabled: false, isWide: isWide) {}
             case .there: SolidButton(title: "Play", symbol: "play.fill", isWide: isWide) { play(owned, standing) }
             case .failed:
                 // Seerr counts the one that failed as asked for, so only someone who may have it tried again can do something.
@@ -269,7 +273,7 @@ struct RequestsPage: View {
     @Environment(\.isActivePage) private var isActive
 
     var body: some View {
-        let requests = model.requests, coming = Self.together(requests.failed + requests.open)
+        let requests = model.requests, coming = Self.together(requests.currentRequests)
         // Something that has been deleted since isn't in the library, whatever Seerr thinks.
         let done = Self.once(Self.titles(requests.finished).compactMap(requests.item).filter { !$0.isListed || !requests.knowsLibrary })
         PageScroll {
