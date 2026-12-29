@@ -363,7 +363,7 @@ export const songQuiz = (item, wrong, record) => ({
     s.add(cutout('Which movie is this from?', tall ? 68 : 92, roll, { delay: 300, step: 28 }), { x: margin(s), y: tall ? 78 : 88, w: tall ? W - 44 : W - 128, fit: tall ? 140 : 110 })
     const reveal = (isStill) => {
       const { song } = record, text = h('div', 'w-middle', h('div', '', cutout(song.name, tall ? 34 : 50, roll, { color: YELLOW, step: 15, delay: isStill ? 0 : 250, wild: 0.6 }), label(`${song.by}, ${item.Name}`, tall ? 18 : 24, WHITE)))
-      const ww = tall ? W - 20 : W - 560, hh = tall ? 116 : 138, tag = h('div', '', at(strip(ww, hh, INK, roll), 0, 0), at(text, 26, 0, ww - 52, hh))
+      const ww = tall ? W - 20 : W - 560, hh = tall ? 128 : 138, tag = h('div', '', at(strip(ww, hh, INK, roll), 0, 0), at(text, 26, 0, ww - 52, hh))
       s.add(tag, { x: tall ? 10 : W - ww - 40, y: H - hh - (tall ? 26 : 34), w: ww, h: hh, move: 'up', delay: isStill ? 0 : 120 })
       s.fit(text.firstChild.firstChild, ww - 60, 60, tall ? 18 : 22)
     }
