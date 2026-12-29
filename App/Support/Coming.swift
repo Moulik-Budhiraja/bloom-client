@@ -48,9 +48,34 @@ extension SeerrMedia {
 }
 
 extension [Arrival] {
+    /// With a size for each one: Seerr doesn't know it for some that haven't started, and those count as much as the others do on average.
+    private var sized: [Arrival] {
+        let known = filter { $0.size > 0 }, episodes = known.reduce(0) { $0 + Swift.max(1, $1.episodes.count) }
+        guard episodes > 0, known.count < count else { return self }
+        let usual = known.reduce(0) { $0 + $1.size } / Double(episodes)
+        return map { part in
+            guard part.size == 0 else { return part }
+            var part = part
+            part.size = usual * Double(Swift.max(1, part.episodes.count))
+            part.left = part.state == .adding ? 0 : part.size
+            return part
+        }
+    }
+
     var share: Double? {
-        let size = reduce(0) { $0 + $1.size }
-        return size > 0 ? 1 - reduce(0) { $0 + $1.left } / size : nil
+        let all = sized, size = all.reduce(0) { $0 + $1.size }
+        return size > 0 ? 1 - all.reduce(0) { $0 + $1.left } / size : nil
+    }
+
+    /// When all of it should be there. What's queued comes after what's coming in now, at the same speed.
+    func until(now: Date = .now) -> Date? {
+        let all = sized, moving = all.compactMap { part in part.state == .moving ? part.until.map { (left: part.left, until: $0) } : nil }.filter { $0.until > now }
+        guard let last = moving.map(\.until).max() else { return nil }
+        let speed = moving.reduce(0) { $0 + $1.left / $1.until.timeIntervalSince(now) }, queued = all.filter { $0.state == .queued }.reduce(0) { $0 + $1.left }
+        guard speed > 0, queued > 0 else { return last }
+        // To the minute, or it would be another date every time someone looks.
+        let end = now.timeIntervalSinceReferenceDate + (queued + moving.reduce(0) { $0 + $1.left }) / speed
+        return Swift.max(last, Date(timeIntervalSinceReferenceDate: (end / 60).rounded() * 60))
     }
 
     var state: Arrival.State { filter { $0.state != .adding }.map(\.state).min { $0.rawValue < $1.rawValue } ?? (isEmpty ? .queued : .adding) }
@@ -64,8 +89,7 @@ extension [Arrival] {
         case .paused: return percent.map { "Paused at \($0)" } ?? "Paused"
         case .stalled: return percent.map { "\($0), stalled" } ?? "Stalled"
         case .moving:
-            let until = filter { $0.state == .moving }.compactMap(\.until).max()
-            return [percent ?? "0%", until.flatMap { $0 > now ? Format.left($0.timeIntervalSince(now)) : nil }].compactMap { $0 }.joined(separator: ", ")
+            return [percent ?? "0%", until(now: now).map { Format.left($0.timeIntervalSince(now)) }].compactMap { $0 }.joined(separator: ", ")
         }
     }
 }

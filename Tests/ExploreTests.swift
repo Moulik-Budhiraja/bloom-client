@@ -325,8 +325,24 @@ private func list(_ titles: [SeerrTitle]) -> String { #"{"results":\#(String(dec
         XCTAssertEqual(text([part(nil, size: 100, left: 0, nil)]), "Adding to your library")
         XCTAssertEqual(text([part(nil, size: 0, left: 0, nil)]), "Queued")
         // One that's there already doesn't hide what the others are doing.
-        XCTAssertEqual(text([part(1, size: 100, left: 0, "completed", id: "a"), part(2, size: 100, left: 50, id: "b", until: "2026-12-29T12:10:00Z"), part(3, size: 0, left: 0, "queued", id: "c")]), "75%, 10 min left")
+        XCTAssertEqual(text([part(1, size: 100, left: 0, "completed", id: "a"), part(2, size: 100, left: 50, id: "b", until: "2026-12-29T12:10:00Z"), part(3, size: 100, left: 0, "completed", id: "c")]), "83%, 10 min left")
         XCTAssertEqual(text([part(1, size: 100, left: 0, "completed", id: "a"), part(2, size: 100, left: 100, "queued", id: "b")]), "50%, queued")
+    }
+
+    func testEpisodesThatHaventStartedCountToo() throws {
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-29T12:00:00Z")), ten = "2026-12-29T12:10:00Z"
+        func text(_ parts: [SeerrDownload]) -> String { media(parts).arrivals.text(now: now) }
+        XCTAssertEqual(text([part(1, size: 100, left: 0, "completed", id: "a"), part(2, size: 100, left: 50, id: "b", until: ten), part(3, size: 100, left: 100, "queued", id: "c")]), "50%, 30 min left")
+        // Seerr doesn't always know how large those are.
+        XCTAssertEqual(text([part(1, size: 100, left: 0, "completed", id: "a"), part(2, size: 100, left: 50, id: "b", until: ten), part(3, size: 0, left: 0, "queued", id: "c")]), "50%, 30 min left")
+        XCTAssertEqual(text((1 ... 4).map { part($0, size: 400, left: 200, id: "pack", until: ten) } + [part(5, size: 0, left: 0, "queued", id: "five")]), "40%, 15 min left")
+        // Two at once are twice as fast, and it's never sooner than the last one that's coming in now.
+        XCTAssertEqual(text([part(1, size: 100, left: 50, id: "a", until: ten), part(2, size: 100, left: 50, id: "b", until: ten), part(3, size: 100, left: 100, "queued", id: "c")]), "33%, 20 min left")
+        XCTAssertEqual(text([part(1, size: 100, left: 10, id: "a", until: "2026-12-29T13:00:00Z"), part(2, size: 100, left: 90, id: "b", until: "2026-12-29T12:01:00Z"), part(3, size: 100, left: 100, "queued", id: "c")]), "33%, 1 hr left")
+        // A title's own page says the same.
+        guard case let .downloading(share, until) = try XCTUnwrap(media([part(1, size: 100, left: 50, id: "a", until: ISO8601DateFormatter().string(from: .now.addingTimeInterval(600))), part(2, size: 0, left: 0, "queued", id: "b")]).downloading) else { return XCTFail() }
+        XCTAssertEqual(share, 0.25, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(until).timeIntervalSinceNow, 1800, accuracy: 60)
     }
 
     func testWhatMovesIsAboveWhatWaits() {

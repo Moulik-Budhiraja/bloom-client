@@ -38,8 +38,8 @@ extension SeerrMedia {
 
     /// Everything that's coming in for it, taken together.
     var downloading: Standing? {
-        let all = arrivals.filter { $0.size > 0 }
-        return all.share.map { .downloading($0, until: all.compactMap(\.until).max()) }
+        let all = arrivals
+        return all.share.map { .downloading($0, until: all.until()) }
     }
 }
 
