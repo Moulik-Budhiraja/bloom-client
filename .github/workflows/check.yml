@@ -11,7 +11,8 @@ concurrency:
 jobs:
   check:
     runs-on: [self-hosted, macos-ephemeral]
-    timeout-minutes: 120
+    # Mac tests alone can take 100 minutes before the simulator tests and builds.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - name: Install xcodegen
