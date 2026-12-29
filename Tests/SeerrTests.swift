@@ -18,6 +18,8 @@ import SwiftUI
         /// How long it takes to say what's in the library and to sign someone in.
         var libraryDelay = 0.0
         var signInDelay = 0.0
+        /// How long one path takes.
+        var delays: [String: Double] = [:]
         /// Whether Seerr doesn't answer at all.
         var isGone = false
         /// What Jellyfin says about whoever is signed in. Nothing while it doesn't answer that.
@@ -56,7 +58,7 @@ import SwiftUI
                     if path == "/api/v1/auth/me" { return .json(user) }
                     if path == "/api/v1/request", request.method == "GET" { return .json(answers["requests/" + (request.query["filter"] ?? "")] ?? #"{"results":[]}"#) }
                     if path == "/api/v1/media", let filter = request.query["filter"], let page = answers["media/" + filter] { return .json(page) }
-                    return answers[request.method == "GET" ? path : request.method + path].map { .json($0) } ?? .refusal(404, #"{"message":"Not there"}"#)
+                    return answers[request.method == "GET" ? path : request.method + path].map { .after(delays[path] ?? 0, .json($0)) } ?? .refusal(404, #"{"message":"Not there"}"#)
                 default: return .json("{}")
                 }
             }
@@ -1315,6 +1317,59 @@ import SwiftUI
         house.set("/api/v1/discover/trending", list((20 ..< 50).map { title($0, "Name\($0)") }))
         await model.requests.prepare()
         XCTAssertFalse(model.requests.rows.isEmpty)
+    }
+
+    func testTheFirstRecommendationsGrowIntoTheProperOnes() async throws {
+        let house = House(), films = 1 ... 32
+        house.library = #"{"Items":["# + films.map { #"{"Id":"i\#($0)","Name":"Film \#($0)","Type":"Movie","ProviderIds":{"Tmdb":"\#($0)"},"UserData":{"Played":true}}"# }.joined(separator: ",") + "]}"
+        let (model, _) = try await connected(house), requests = model.requests
+        quiet(house)
+        house.set("/api/v1/discover/trending", list((20 ..< 50).map { title($0, "Name\($0)") }))
+        house.set("/api/v1/discover/movies", list((100 ..< 140).map { title($0, "Other\($0)") }))
+        // What the later ones are about takes a while.
+        for film in films {
+            house.set("/api/v1/movie/\(film)", #"{"id":\#(film),"title":"Film \#(film)","releaseDate":"2010-01-01","keywords":[{"id":50,"name":"\#(film < 25 ? "heist" : "robot")"}]}"#)
+            if film > 24 { house.delays["/api/v1/movie/\(film)"] = 1.5 }
+        }
+        requests.look(true)
+        let gathering = Task { await requests.prepare() }
+        let isEarly = await eventually { !requests.tastes.isEmpty && !requests.rows.isEmpty }
+        XCTAssertTrue(isEarly)
+        let first = requests.tastes.map(\.category), robots = Bloom.Category.subject(Subject.named["Robots"]!)
+        XCTAssertTrue(first.contains(.subject(Subject.named["Heists"]!)))
+        XCTAssertFalse(first.contains(robots))
+        let hasGrown = await eventually { requests.tastes.contains { $0.category == robots } }
+        XCTAssertTrue(hasGrown)
+        XCTAssertEqual(Array(requests.tastes.map(\.category).prefix(first.count)), first, "Nothing moves while it's being looked at")
+        await gathering.value
+        await requests.recommending?.value
+
+        // Coming back leads to the proper ones, also after scrolling down. From then on they stay where they are.
+        await requests.explorer.more()
+        XCTAssertFalse(requests.explorer.rows.isEmpty)
+        requests.look(false)
+        requests.look(true)
+        XCTAssertTrue(requests.explorer.rows.isEmpty)
+        await requests.explorer.more()
+        requests.look(false)
+        requests.look(true)
+        XCTAssertFalse(requests.explorer.rows.isEmpty)
+    }
+
+    func testTheVeryFirstRowsWaitForWhatGoesWithSomeonesTitles() async throws {
+        let house = House()
+        house.library = #"{"Items":[{"Id":"i1","Name":"Film 1","Type":"Movie","ProviderIds":{"Tmdb":"1"},"UserData":{"Played":true}}]}"#
+        let (model, _) = try await connected(house), requests = model.requests
+        quiet(house)
+        house.set("/api/v1/discover/trending", list((20 ..< 50).map { title($0, "Name\($0)") }))
+        house.set("/api/v1/movie/1/recommendations", list((60 ..< 80).map { title($0, "Close\($0)") }))
+        house.delays["/api/v1/movie/1/recommendations"] = 1.5
+        requests.look(true)
+        let gathering = Task { await requests.prepare() }
+        let isThere = await eventually { !requests.rows.isEmpty }
+        XCTAssertTrue(isThere)
+        XCTAssertTrue(requests.rows.flatMap(\.items).contains { $0.titleID?.id ?? 0 >= 60 })
+        await gathering.value
     }
 
     func testOnlyWhatSeerrHasJustSaidIsLearned() async throws {

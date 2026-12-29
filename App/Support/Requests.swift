@@ -183,6 +183,8 @@ final class Requests {
     @ObservationIgnored private(set) var recommending: Task<Void, Never>?
     /// Newer recommendations than the ones that are being looked at.
     @ObservationIgnored private var fresh: Recommended?
+    /// Whether the ones that are shown are the very first, from before everything was there that says what someone likes.
+    @ObservationIgnored private var areEarly = false
     @ObservationIgnored private var isLookedAt = false
     @ObservationIgnored private var lastLook = Date.distantPast
     /// Whether anyone wants recommendations yet. They take a lot of asking, so it doesn't happen while the app starts.
@@ -416,7 +418,7 @@ final class Requests {
         saved = Saved(isOff: true)
         client = nil; user = nil; about = nil
         replaceStandings([:]); open = []; finished = []; failed = []; arrivals = [:]
-        rows = []; tastes = []; fresh = nil
+        rows = []; tastes = []; fresh = nil; areEarly = false
         explorer.reset()
         hasLoaded = false; hasAll = false; hasGathered = false
         trouble = nil; isReached = false; asking = nil
@@ -1023,8 +1025,8 @@ final class Requests {
         let isBack = !explorer.rows.isEmpty && Date.now.timeIntervalSince(lastLook) < 1800
         if isLookedAt || on { lastLook = .now }
         isLookedAt = on
-        if let new = fresh, !isBack {
-            fresh = nil
+        if let new = fresh, !isBack || areEarly && hasGathered {
+            fresh = nil; areEarly = false
             if new.suggested != suggested { suggested = new.suggested }
             if new.tastes != tastes { tastes = new.tastes }
             if new.rows != rows { rows = new.rows; explorer.reset() }
@@ -1046,14 +1048,18 @@ final class Requests {
             let likes = isOn ? await recommender.tastes(asked: mine) : []
             guard !Task.isCancelled, self.account?.id == account.id else { return }
             let new = Recommended(suggested: next.isEmpty && catalog.isEmpty && !knowsLibrary ? suggested : next, rows: beyond.isEmpty && isOn ? rows : beyond, tastes: likes.isEmpty && isOn ? tastes : likes)
+            if rows.isEmpty { areEarly = !hasGathered }
             // The rows further down go on from the first ones, so those stay for as long as there are any.
             let stays = isLookedAt || !explorer.rows.isEmpty, hasTile = Set(tastes.map(\.category))
             withAnimation(Motion.arrive) {
                 if suggested.isEmpty || !stays { suggested = new.suggested }
                 // What someone has just said they like shows at once.
                 if tastes.isEmpty || !stays || choices.value.liked.contains(where: { !hasTile.contains($0) }) { tastes = new.tastes }
+                // The first time there are only a few to begin with. The others go after those, so that nothing moves.
+                else if !hasGathered { tastes += new.tastes.filter { !hasTile.contains($0.category) } }
                 if rows.isEmpty || !stays { rows = new.rows }
             }
+            if !stays, hasGathered { areEarly = false }
             fresh = stays ? new : nil
             await DiskCache.shared.write(new, Recommended.key(account))
         }

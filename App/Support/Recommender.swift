@@ -37,6 +37,8 @@ actor Recommender {
     private var gathering: Task<Void, Never>?
     /// Who the running collection asks.
     private var source: SeerrClient?
+    /// Whether the very first lists are still on their way. What's popular comes before what goes with someone's own titles, and says nothing about them.
+    private var isStarting = false
     /// Whether that has answered anything yet. One that can't get at TMDB refuses everything.
     private var hasAnswered = false
     /// Answers about subjects, which many titles share.
@@ -186,11 +188,13 @@ actor Recommender {
             Wanted(key: "coming/tv", path: "/discover/tv/upcoming", days: 1),
         ]
         first += liked.prefix(24).map(recommended)
-        guard await fetch(first, client, at: 6) else { return await save() }
-
-        // What someone's titles are about, and then what else is like that.
+        // What someone's titles are about, and then what else is like that. The ones that say most come along with the first.
         let own = profile(asked).liked.prefix(260).map { Wanted(key: "", path: $0.id.path, days: 120, title: $0.id) }
-        guard await fetch(Array(own), client, at: 6) else { return await save() }
+        isStarting = pool.lists.isEmpty
+        let isThere = await fetch(first + own.prefix(12), client, at: isStarting ? 9 : 6)
+        isStarting = false
+        guard isThere else { return await save() }
+        guard await fetch(Array(own.dropFirst(12)), client, at: 6) else { return await save() }
         let interests = interests(profile(asked)), shown = Taste.apart(interests).filter { [.genre, .decade, .language].contains($0.category.kind) }.prefix(6)
         let made = interests.filter { $0.category.kind == .theme || $0.category.kind == .studio }.prefix(26), people = interests.filter { $0.category.kind == .person }.prefix(12)
         guard await fetch((made + people + shown).map(\.category).flatMap(lists) + choices.disliked.flatMap(lists), client, at: 6) else { return await save() }
@@ -360,7 +364,7 @@ actor Recommender {
     ///   - skip: what anyone has requested, which needs no recommending.
     func rows(asked: [(TitleID, Date?)], skip: Set<TitleID>, dismissed: Set<String>, now: Date = .now) async -> [TitleRow] {
         await read()
-        guard !pool.lists.isEmpty else { return [] }
+        guard !pool.lists.isEmpty, !isStarting else { return [] }
         let judge = judge(asked, now: now), links = judge.links, today = dayString(now), day = Taste.day(now)
         var used = Set<TitleID>()
         func isNew(_ title: SeerrTitle) -> Bool { self.isNew(title, skip, dismissed) && !(title.titleID.map(used.contains) ?? true) }
@@ -415,6 +419,7 @@ actor Recommender {
     /// What someone likes, the strongest first and each about something else than those before it.
     func tastes(asked: [(TitleID, Date?)], now: Date = .now) async -> [TasteTile] {
         await read()
+        guard !isStarting else { return [] }
         var used = Set<String>()
         return Taste.apart(interests(profile(asked, now: now))).prefix(60).map { interest in
             // Every one has a picture of its own.

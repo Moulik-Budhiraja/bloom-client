@@ -5,6 +5,7 @@ struct DownloadsPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     @Environment(\.isActivePage) private var isActive
+    @Environment(\.barHasTitle) private var barHasTitle
 
     /// The two kinds share the sections, because it's the same question where someone looks: how far is it?
     private enum Line: Identifiable {
@@ -19,15 +20,18 @@ struct DownloadsPage: View {
         let waiting = loads.filter(\.hasFailed).map(Line.load) + Wish.waiting(wishes, release: requests.release).map(Line.wish)
         // Something that has been deleted since isn't in the library, whatever Seerr thinks.
         let done = requests.isOn ? Wish.once(Wish.titles(requests.finished).compactMap(requests.item).filter { !$0.isListed || !requests.knowsLibrary }) : []
+        let trouble = requests.isOn ? requests.trouble : nil, isEmpty = coming.isEmpty && waiting.isEmpty && here.isEmpty && done.isEmpty
         PageScroll {
             VStack(alignment: .leading, spacing: metrics.isCompact ? 34 : 44) {
-                VStack(alignment: .leading, spacing: 8) {
-                    PlaceTitle("Downloads")
-                    // What's below is from the last time it could be reached.
-                    if requests.isOn, let trouble = requests.trouble { Text(trouble).font(.ui(metrics.body * 1.05, 500)).foregroundStyle(Theme.soft) }
-                    if coming.isEmpty, waiting.isEmpty, here.isEmpty, done.isEmpty {
-                        if requests.isOn, !requests.hasLoaded, requests.trouble == nil { Spinner().frame(maxWidth: .infinity).padding(.top, 60) }
-                        else { EmptyMessage(text: requests.isOn ? "Films and shows you ask for, and what you download to \(Platform.thisDevice.lowercasedFirst), show up here." : "Movies, episodes and music you download play here without a connection.") }
+                if !barHasTitle || trouble != nil || isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        PlaceTitle("Downloads")
+                        // What's below is from the last time it could be reached.
+                        if let trouble { Text(trouble).font(.ui(metrics.body * 1.05, 500)).foregroundStyle(Theme.soft) }
+                        if isEmpty {
+                            if requests.isOn, !requests.hasLoaded, requests.trouble == nil { Spinner().frame(maxWidth: .infinity).padding(.top, 60) }
+                            else { EmptyMessage(text: requests.isOn ? "Films and shows you ask for, and what you download to \(Platform.thisDevice.lowercasedFirst), show up here." : "Movies, episodes and music you download play here without a connection.") }
+                        }
                     }
                 }
                 section("Downloading", coming)
@@ -119,7 +123,7 @@ private struct ComingRow<Status: View, Parts: View, Buttons: View>: View {
                 .onHover { if let item { model.prefetcher.point(at: item, $0) } }
                 parts.padding(.leading, width + gap)
             }
-            HStack(spacing: 2) { buttons }.padding(.trailing, -12).frame(height: height)
+            HStack(spacing: 2) { buttons }.frame(minWidth: 42).padding(.trailing, -12).frame(height: height)
         }
         .contextMenu { if let item { ItemMenu(items: [item]) } }
     }
@@ -170,7 +174,8 @@ private struct WishRow: View {
                 Text(arrivals.isEmpty ? wish.reason(release: requests.release(of: wish.title), now: time.date) : arrivals.text(now: time.date)).monospacedDigit().contentTransition(.numericText())
             }
         } parts: {
-            if wish.title.isShow {
+            // One download says all there is to say above.
+            if wish.title.isShow, arrivals.count > 1 {
                 let going = arrivals.filter { $0.state != .queued || $0.share > 0 }, isLong = Set(arrivals.flatMap { $0.episodes.map(\.season) }).count > 1
                 PartLines(parts: going.map { part in
                     .init(id: part.id, name: part.name(withSeason: isLong), share: part.share, text: part.state == .adding ? metrics.isCompact ? "Adding" : DownloadWords.adding : part.state == .moving ? DownloadWords.percent(part.share) : [part].text())
@@ -192,9 +197,11 @@ private struct WishRow: View {
 
     /// What was asked for, when it's from, and who asked if that was someone else.
     private func about(_ item: Item?) -> String {
-        let what = !wish.title.isShow ? "Movie" : wish.seasons.isEmpty ? "Show" : Wish.name(wish.seasons)
+        let only = wish.seasons.count == 1 && wish.arrivals.count == 1 && wish.arrivals[0].episodes.count == 1 ? wish.arrivals[0].episodes[0] : nil
+        let what = !wish.title.isShow ? "Movie" : wish.seasons.isEmpty ? "Show" : Wish.name(wish.seasons) + (only.map { ", episode \($0.number)" } ?? "")
         let others = Set(wish.requests.compactMap { $0.requestedBy?.id == model.requests.user?.id ? nil : $0.requestedBy?.displayName })
-        return ([what, item?.productionYear.map(String.init)] + others.sorted().map(Optional.some)).compactMap { $0 }.joined(separator: " · ")
+        // The year a show began says nothing about a season.
+        return ([what, wish.title.isShow && !wish.seasons.isEmpty ? nil : item?.productionYear.map(String.init)] + others.sorted().map(Optional.some)).compactMap { $0 }.joined(separator: " · ")
     }
 }
 

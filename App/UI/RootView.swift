@@ -49,6 +49,8 @@ struct RootView: View {
         .tint(Theme.ink)
         .task(id: model.accounts.connection) { await model.connectionChanged() }
         .task(id: model.accounts.current?.id) { await model.refreshAddress() }
+        // What's coming in shows in the bar, whatever page someone is on.
+        .task(id: watches) { if watches { await model.requests.watch() } }
         .onChange(of: model.playback.isVideo) { _, isOn in model.prefetcher.rest(isOn); if !Platform.isMac { Downloads.shared.pause(.playing, isOn) } }
         .onChange(of: model.playback.message) { _, text in if let text { model.show(text); model.playback.message = nil } }
         // A field left focused underneath would swallow the player's keys.
@@ -60,6 +62,8 @@ struct RootView: View {
         .background(WindowSetup(model: model, controls: controls, showsButtons: showsWindowButtons, showsPlayer: model.playback.showsPlayer))
         #endif
     }
+
+    private var watches: Bool { model.requests.isOn && !model.playback.showsPlayer }
 
     private static func metrics(_ geometry: GeometryProxy, _ settings: Settings) -> Metrics {
         let cards = settings.cardSize / 100, text = settings.textSize / 100
@@ -271,11 +275,7 @@ struct TopBar: View {
             .frame(height: Theme.barHeight).background(WindowHandle()).touchRow().padding(.top, metrics.safe.top)
         }
         .frame(maxHeight: .infinity, alignment: .top)
-        // The arrow fills as things come in, whatever page someone is on.
-        .task(id: watches) { if watches { await model.requests.watch() } }
     }
-
-    private var watches: Bool { model.requests.isOn && !model.playback.showsPlayer }
 
     private var current: String? {
         if model.isAt(.home) { return "home" }
