@@ -144,7 +144,9 @@ async function bytesOf(url) { const answer = await fetch(url); if (!answer.ok) t
 /** A song's name without what a shop adds to it, such as which movie it's from. */
 export const nameOf = (name, title = '') => {
   const isAbout = /\b(from|soundtrack|version|feat|remaster(ed)?|mix|edit|single|bonus|extended|hidden track)\b/i
-  return name.replace(/\s*(\([^()]*\)|\[[^\]]*\])/g, (part) => (isAbout.test(part) || (title && part.toLowerCase().includes(title.toLowerCase())) ? '' : part)).trim() || name
+  // Some are sold without the space after a colon.
+  const spaced = (words) => words.replace(/:(?=[^\s\d])/g, ': '), about = plain(title)
+  return spaced(name).replace(/\s*(\([^()]*\)|\[[^\]]*\])|\s+[-–]\s+.*$/g, (part) => (isAbout.test(part) || (about && plain(part).includes(about)) ? '' : part)).trim() || spaced(name)
 }
 const asSong = (results) => { const one = (results || []).find((x) => x.previewUrl); return one && { id: one.trackId, name: one.trackName, by: one.artistName, preview: one.previewUrl } }
 /** A song from the soundtrack of a title that the list doesn't have. */

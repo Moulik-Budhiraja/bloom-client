@@ -398,7 +398,7 @@ export const scenery = (test, color, after) => ({
     const { W, H, tall, roll } = s, { scene } = this, { x, y, w, h: height } = this.hole(s), edge = tall ? 12 : 16, away = () => roll.between(2, edge)
     const hole = [[x + away(), y + away()], [x + w - away(), y + away()], [x + w - away(), y + height - away()], [x + away(), y + height - away()]]
     s.sheet(frame(W, H, hole, color))
-    const still = s.picture(hasBackdrop(scene.item) || scene.item.Type === 'Episode' ? scene.item : scene.item, hasBackdrop(scene.item) ? 'Backdrop' : 'Primary', w, height), shutter = at(h('div', 'w-shutter', still), x, y, w, height)
+    const still = s.picture(scene.item, hasBackdrop(scene.item) ? 'Backdrop' : 'Primary', w, height), shutter = at(h('div', 'w-shutter', still), x, y, w, height)
     clip(shutter, cut(hole.map(([a, b]) => [a - x, b - y]), w, height))
     s.el.insertBefore(shutter, s.el.firstChild)
     this.shutter = shutter

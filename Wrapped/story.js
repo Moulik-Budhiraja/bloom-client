@@ -1,7 +1,7 @@
 // Wrapped: someone's year as a show that plays by itself, with scenes, songs and a few questions. The web page, the TV and the Mac, iPhone and iPad apps all show this one.
 import { findCast, loadYears, summarize } from './history.js'
 import { at, BLUE, clip, cutout, dice, drawing, fit, GREEN, h, INK, PINK, RED, strip, WHITE, YELLOW } from './paper.js'
-import { Film, findScene, makeScene } from './scene.js'
+import { Film, findScene, makeScene, plain } from './scene.js'
 import { Sound } from './sound.js'
 import { printPoster } from './poster.js'
 import * as show from './slides.js'
@@ -439,7 +439,7 @@ export class Story {
     if (!this.heard.some((x) => x.id === song.id)) this.heard.push(song)
     this.telling = setTimeout(() => {
       this.tag.textContent = ''
-      this.tag.appendChild(h('span', '', '♪ ', h('b', '', song.name), item && item.Name !== song.name ? `  ${item.Name}` : ''))
+      this.tag.appendChild(h('span', '', '♪ ', h('b', '', song.name), item && plain(item.Name) !== plain(song.name) ? `  ${item.Name}` : ''))
       this.tag.classList.add('w-on')
       this.telling = setTimeout(() => this.tag.classList.remove('w-on'), 4600)
     }, 500)

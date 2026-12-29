@@ -169,6 +169,7 @@ test('a song has its own name, not all that a shop adds', () => {
     ['Sunflower (Spider-Man: Into the Spider-Verse)', 'Sunflower', 'Spider-Man: Into the Spider-Verse'], ['Lift Me Up (From Black Panther: Wakanda Forever - Music From and Inspired By)', 'Lift Me Up'],
     ['Hero (Motion Picture Version) [feat. Josey Scott]', 'Hero'], ['Sweet Dreams (Are Made of This) [2005 Remaster]', 'Sweet Dreams (Are Made of This)'], ['(I’ve Had) The Time of My Life', '(I’ve Had) The Time of My Life', 'Dirty Dancing'],
     ['Don’t You (Forget About Me)', 'Don’t You (Forget About Me)', 'The Breakfast Club'], ['(Up)', '(Up)', 'Up'],
+    ['New Avengers - Avengers:Age of Ultron', 'New Avengers', 'Avengers: Age of Ultron'], ['Thor:The Dark World', 'Thor: The Dark World', 'Thor: The Dark World'], ['4:44 - Live', '4:44 - Live', 'Up'],
   ]) assert.equal(nameOf(long, title), short)
 })
 test('a song whose address is gone is looked up again, and one that is gone too is searched for', async (t) => {
