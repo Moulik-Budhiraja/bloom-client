@@ -22,6 +22,7 @@ export class WrappedPage extends Page {
     })
   }
   key(key) { return this.story.key(key) }
+  plays(key) { return this.story.key(key === 'playpause' ? 'space' : key) }
   shown() { this.story.wake() }
   /** Something plays over it, such as what another device sent here. */
   covered() { this.story.sleep() }
