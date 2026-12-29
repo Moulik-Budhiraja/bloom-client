@@ -196,5 +196,3 @@ h2{font-size:3.4rem;line-height:4.2rem;font-weight:600;letter-spacing:-.012em}
 .middle .code:empty{display:none}
 .hud .together{right:90px;top:calc(80px + 3.6rem);max-width:430px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:rgba(236,234,230,.78);font-size:2.6rem}
 .hud .what::before{content:"";position:absolute;top:-60px;right:-24px;bottom:-16px;left:-90px}
-
-/* Wrapped */
