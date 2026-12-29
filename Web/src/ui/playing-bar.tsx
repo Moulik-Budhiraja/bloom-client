@@ -52,9 +52,9 @@ function MusicBar({ item }: { item: Item }) {
         <span class="playing-words"><b>{title(item)}</b><span>{artistLine(item)}</span></span>
       </a>
       <div class="playing-buttons">
-        {isBook ? <IconButton icon="rewind" label={`Back ${skipBack} seconds`} size={26} seconds={skipBack} onClick={() => playback.skip(-skipBack)} /> : !compact && <IconButton icon="previous" label="Previous" size={26} onClick={playback.previous} />}
+        {isBook ? <IconButton icon="rewind" label={`Back ${skipBack} seconds`} size={26} seconds={skipBack} onClick={() => playback.skip(-skipBack)} /> : !compact && <IconButton icon="previous" label="Previous" size={26} onPointerDown={() => { if (playback.hasPrevious.value) playback.getReady(playback.queue.value[playback.index.value - 1].item, true, true) }} onClick={playback.previous} />}
         <IconButton icon={halted ? 'play' : 'pause'} label={halted ? 'Play' : 'Pause'} size={32} box={46} onClick={togglePlay} />
-        {isBook ? <IconButton icon="ahead" label={`Forward ${skipForward} seconds`} size={26} seconds={skipForward} onClick={() => playback.skip(skipForward)} /> : <IconButton icon="next" label="Next" size={26} onClick={playback.next} />}
+        {isBook ? <IconButton icon="ahead" label={`Forward ${skipForward} seconds`} size={26} seconds={skipForward} onClick={() => playback.skip(skipForward)} /> : <IconButton icon="next" label="Next" size={26} onPointerDown={() => { if (playback.nextEntry.value) playback.getReady(playback.nextEntry.value.item, true, true) }} onClick={playback.next} />}
       </div>
       {!compact && <SongScrubber />}
       {playback.canSetVolume && metrics.value.width > 1000 && <VolumeControl volume={volume} isMuted={muted} size={24} onChange={playback.setVolume} onMute={() => playback.setMuted(!muted)} />}

@@ -190,7 +190,8 @@ final class Prefetcher {
     // MARK: The pointer and the open page
 
     /// The pointer is over a title, or left it. What's needed to open it comes before everything else, and playing it is next.
-    func point(at item: Item, _ isOver: Bool) {
+    /// - Parameter plays: whether clicking this card plays immediately (such as Continue Watching or Next Up).
+    func point(at item: Item, _ isOver: Bool, plays: Bool = false) {
         guard isOver else {
             if pointed?.id == item.id { pointed?.task.cancel(); pointed = nil }
             // Back to what the page's own button plays, or to nothing.
@@ -201,23 +202,61 @@ final class Prefetcher {
         pointed?.task.cancel()
         pointed = (item.id, Task { [weak self] in
             // Passing over it on the way to something else isn't interest.
-            try? await Task.sleep(for: .milliseconds(60))
+            try? await Task.sleep(for: .milliseconds(55))
             guard !Task.isCancelled, let self else { return }
+            let knownTarget = self.playTarget(item)
+            if plays, let knownTarget, self.canPlayHere {
+                // Direct-play card: start opening the stream right away in parallel with page prep.
+                self.leaveTask?.cancel()
+                self.keepTask?.cancel()
+                self.model?.playback.getReady(for: knownTarget, opens: !self.isSaving)
+                await Reach().follow { await self.preparePage(item, .next) }
+                guard !Task.isCancelled else { return }
+                await self.decode(item)
+                return
+            }
+            if let knownTarget {
+                self.model?.playback.getReady(for: knownTarget, opens: false)
+            }
             await Reach().follow { await self.preparePage(item, .next) }
             guard !Task.isCancelled else { return }
             async let picture: Void = self.decode(item)
             let target = self.playTarget(item)
             if let target { self.model?.playback.getReady(for: target, opens: false) }
-            try? await Task.sleep(for: .milliseconds(220))
+            try? await Task.sleep(for: .milliseconds(60))
             if !Task.isCancelled, let target, self.canPlayHere { self.leaveTask?.cancel(); self.keepTask?.cancel(); self.model?.playback.getReady(for: target, opens: !self.isSaving) }
             await picture
+        })
+    }
+
+    /// The pointer is over an explicit Play control (Play button, song row, tray card, download row).
+    func hoverPlay(_ item: Item, _ isOver: Bool, whilePlaying: Bool = false) {
+        guard isOver else {
+            if pointed?.id == "play/" + item.id { pointed?.task.cancel(); pointed = nil }
+            if !whilePlaying { settle(after: 1) }
+            return
+        }
+        guard canPlayHere, whilePlaying || !isResting, let target = playTarget(item) else { return }
+        let key = "play/" + item.id
+        guard pointed?.id != key else { return }
+        pointed?.task.cancel()
+        pointed = (key, Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(40))
+            guard !Task.isCancelled, let self, self.canPlayHere else { return }
+            if !whilePlaying { self.leaveTask?.cancel(); self.keepTask?.cancel() }
+            self.model?.playback.getReady(for: target, opens: !self.isSaving, afterThis: whilePlaying)
         })
     }
 
     /// A title's page is on its way in. On iOS it only asks for the picture that fills the screen once it has stopped moving, which is time to fetch it in.
     /// That's for a title that has its small pictures already, because those go first.
     func opening(_ item: Item) {
-        guard let client, !isSaving, !isResting else { return }
+        guard let client, !isResting else { return }
+        if canPlayHere, let target = playTarget(item) {
+            // Start PlaybackInfo and first bytes while the detail page transition is still animating in.
+            model?.playback.getReady(for: target, opens: Platform.isMac && !isMetered, warmBytes: !isSaving)
+        }
+        guard !isSaving else { return }
         let full = page(item, client.userID)?.item ?? item
         guard !Artwork.hasOnlyCover(full, client: client), let small = Artwork.behindAtFirst(full, client: client), let whole = Artwork.behind(full, client: client) else { return }
         Task { if await ImageLoader.shared.has(small) { await ImageLoader.shared.fetch([whole], .next) } }
@@ -232,26 +271,29 @@ final class Prefetcher {
     /// What Play would start for a title. For a show that's an episode, which its page knows.
     private func playTarget(_ item: Item) -> Item? {
         guard !item.isListed else { return nil }
-        guard item.type == "Series" else { return item.isVideo ? item : nil }
+        guard item.type == "Series" else { return item.isVideo || item.isAudio ? item : nil }
         return client.flatMap { page(item, $0.userID)?.upNext }
     }
 
     private var canPlayHere: Bool { model.map { $0.devices.target == nil && $0.preferences.externalPlayer.isEmpty } ?? false }
 
-    /// A finger is on something that plays when it's let go.
-    func press(_ item: Item) {
-        guard canPlayHere, !isResting, let target = playTarget(item) else { return }
-        leaveTask?.cancel()
-        keepTask?.cancel()
-        model?.playback.getReady(for: target, opens: true)
-        settle(after: 5)
+    /// A finger or pointer is down on something that plays when it's let go.
+    func press(_ item: Item, whilePlaying: Bool = false) {
+        guard canPlayHere, whilePlaying || !isResting, let target = playTarget(item) else { return }
+        if !whilePlaying { leaveTask?.cancel(); keepTask?.cancel() }
+        model?.playback.getReady(for: target, opens: true, afterThis: whilePlaying)
+        if !whilePlaying { settle(after: 5) }
     }
 
     /// A title's page is open, where playing it is the most likely thing to happen.
     func open(_ target: Item) {
         opened = target
         leaveTask?.cancel()
-        keepReady(target)
+        // On a title page, start metadata/peek immediately even on iOS, and open after a short settle so scrolling stays smooth.
+        if canPlayHere, !isResting, !isAway {
+            model?.playback.getReady(for: target, opens: Platform.isMac ? !isMetered : false, warmBytes: !isSaving)
+        }
+        keepReady(target, after: Platform.isMac ? 0 : 0.25)
     }
 
     func close(_ target: Item) {
@@ -268,7 +310,7 @@ final class Prefetcher {
     }
 
     /// Goes back to what's most likely to be played, or to nothing.
-    private func settle(after delay: Double = Platform.isMac ? 0 : 0.6) {
+    private func settle(after delay: Double = Platform.isMac ? 0 : 0.4) {
         if let likely { leaveTask?.cancel(); keepReady(likely, after: delay) } else { keepTask?.cancel(); dropSoon() }
     }
 
@@ -277,19 +319,19 @@ final class Prefetcher {
 
     /// What's ready gets old after a few minutes, so a page that stays open has it renewed. After twenty minutes nobody is looking.
     /// On a phone or tablet it waits until the page has come to rest, because opening a video takes a moment from everything else.
-    private func keepReady(_ target: Item, after delay: Double = Platform.isMac ? 0 : 0.6) {
+    private func keepReady(_ target: Item, after delay: Double = Platform.isMac ? 0 : 0.4) {
         keepTask?.cancel()
         guard canPlayHere else { return }
         keepTask = Task {
-            try? await Task.sleep(for: .seconds(delay))
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
             for _ in 0 ..< 8 {
                 guard !Task.isCancelled, !isResting, !isAway else { return }
                 // On the home page nobody has shown any interest yet, so that can wait for a charged battery.
                 model?.playback.getReady(for: target, opens: opened == nil ? !isSaving : !isMetered)
                 if opened == nil {
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.sleep(for: .milliseconds(350))
                     guard !Task.isCancelled else { return }
-                    for other in others { model?.playback.getReady(for: other, opens: false) }
+                    for other in others { model?.playback.getReady(for: other, opens: false, warmBytes: !isSaving) }
                 }
                 try? await Task.sleep(for: .seconds(PlaybackManager.readyFor + 1))
             }
@@ -301,7 +343,8 @@ final class Prefetcher {
     func away(_ on: Bool) {
         guard isAway != on else { return }
         isAway = on
-        if on { ImageLoader.shared.away(true); keepTask?.cancel(); model?.playback.dropReadiness() } else { again() }
+        if on { ImageLoader.shared.away(true); keepTask?.cancel(); model?.playback.dropReadiness(); model?.playback.dropSpare() }
+        else { model?.playback.warmSpare(after: 0.1); again() }
     }
 
     /// A film that's open but not playing takes memory, so it's let go once it's no longer likely to be played.

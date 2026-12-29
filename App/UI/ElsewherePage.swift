@@ -139,7 +139,12 @@ struct ElsewherePage: View {
             if let new { last = new }
             if old?.id != new?.id { side = nil }
         }
-        .onChange(of: isActive, initial: true) { _, isActive in model.devices.isWatched = isActive }
+        .onChange(of: isActive, initial: true) { _, isActive in
+            model.devices.isWatched = isActive
+            if isActive, let item = (model.devices.shown ?? last)?.item {
+                model.playback.getReady(for: item, opens: false, warmBytes: !model.prefetcher.isMetered)
+            }
+        }
         .onDisappear { model.devices.isWatched = false }
     }
 
@@ -160,7 +165,9 @@ struct ElsewherePage: View {
                     .padding(.leading, -9).padding(.top, 4)
             }
             HStack(spacing: 0) {
-                SolidButton(title: "Play here") { model.devices.playHere(player) }.padding(.trailing, 11)
+                SolidButton(title: "Play here",
+                            hovered: { model.prefetcher.hoverPlay(item, $0) },
+                            pressed: { model.prefetcher.press(item) }) { model.devices.playHere(player) }.padding(.trailing, 11)
                 ForEach(sides, id: \.self) { one in
                     TextOption(title: one.rawValue, isOn: open == one, size: metrics.nav) { withAnimation(.easeOut(duration: 0.22)) { side = open == one ? nil : one } }
                 }
@@ -195,7 +202,9 @@ struct ElsewherePage: View {
                     }
                     .padding(.top, 20)
                 }
-                SolidButton(title: "Play here") { model.devices.playHere(player) }.padding(.top, 28)
+                SolidButton(title: "Play here",
+                            hovered: { model.prefetcher.hoverPlay(item, $0) },
+                            pressed: { model.prefetcher.press(item) }) { model.devices.playHere(player) }.padding(.top, 28)
             }
             .frame(width: controls)
         }

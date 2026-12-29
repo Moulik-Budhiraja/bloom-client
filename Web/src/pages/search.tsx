@@ -148,7 +148,7 @@ function RecentLine({ entry, item, onSearch }: { entry: remembered.Recent; item?
     setTimeout(() => remembered.opened(item), 600)
   }
   return (
-    <div class="recent-line" {...holds} {...(item ? reaching(item, item.Type === 'Episode') : {})}>
+    <div class="recent-line" {...holds} {...(item ? reaching(item, item.Type === 'Episode' || isAudio(item)) : {})}>
       <button type="button" onClick={press}>
         <span class={`recent-art ${isRound ? 'round' : isPoster ? 'upright' : ''}`}>{item ? <Cover item={item} art={owner && (isPoster ? poster(item, owner, pixels(50)) : artOf(item, shape!, owner, pixels(50)))} fit={isChannel(item) ? 'contain' : 'cover'} position={isRound ? 'top' : undefined} /> : <Icon name="search" size={23} />}</span>
         <span class="words"><b>{name}</b>{second && <span>{second}</span>}</span>

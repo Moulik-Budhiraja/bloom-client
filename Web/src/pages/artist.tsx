@@ -1,12 +1,15 @@
-import { useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { title, yearLine } from '../api/item'
-import type { NamedId } from '../api/types'
+import type { Item, NamedId } from '../api/types'
+import { contents } from '../player/queue'
+import { playback } from '../player/playback'
 import { client } from '../state/accounts'
 import { isFavorite, libraryChanged, openId, play, playAll, setFavorite } from '../state/app'
 import { useLoaded, usePageTitle } from '../state/pages'
 import { artistRequest } from '../state/requests'
 import { hashOf, lookUp } from '../state/router'
 import { ActionLine } from '../ui/action-line'
+import { ahead } from '../ui/ahead'
 import { pixels, poster } from '../ui/art'
 import { LongText } from '../ui/long-text'
 import { metrics } from '../ui/metrics'
@@ -24,7 +27,20 @@ export function ArtistLink({ artist, text = artist?.Name ?? '' }: { artist?: Nam
 
 export function ArtistPage({ id }: { id: string }) {
   const { value, failure } = useLoaded(artistRequest(id)), item = value?.item ?? lookUp(id), all = metrics.value, owner = client.value, size = all.poster * 1.1, [showsMore, setShowsMore] = useState(false)
+  const [tracks, setTracks] = useState<Item[] | null>(null), loadingTracks = useRef(false)
   usePageTitle(item?.Name)
+  useEffect(() => { setTracks(null); loadingTracks.current = false }, [owner, id])
+  const warmTracks = (pressed: boolean) => {
+    if (tracks?.[0]) { if (pressed) ahead.pressPlay(tracks[0], true); else ahead.hoverPlay(tracks[0], true, true); return }
+    if (loadingTracks.current || !owner || !item) return
+    loadingTracks.current = true
+    void contents(owner, item).then((list) => {
+      loadingTracks.current = false
+      if (!list.length) return
+      setTracks(list)
+      playback.getReady(list[0], pressed, true)
+    }, () => { loadingTracks.current = false })
+  }
   if (!item) return failure ? <PageScroll><div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div></PageScroll> : null
   return (
     <PageScroll>
@@ -34,10 +50,10 @@ export function ArtistPage({ id }: { id: string }) {
           <div>
             <PageTitle text={title(item)} />
             <div class="music-actions">
-              <SolidButton title="Play" icon="play" onClick={() => play(item)} />
+              <SolidButton title="Play" icon="play" onPointerEnter={(event) => { if (event.pointerType === 'mouse') warmTracks(false) }} onPointerLeave={() => { if (tracks?.[0]) ahead.hoverPlay(tracks[0], false, true) }} onPointerDown={() => warmTracks(true)} onClick={() => (tracks?.length ? playAll(tracks) : play(item))} />
               {!(all.isCompact && showsMore) && (
                 <>
-                  <IconButton icon="shuffle" label="Shuffle" size={24} box={48} onClick={() => play(item, { shuffled: true })} />
+                  <IconButton icon="shuffle" label="Shuffle" size={24} box={48} onClick={() => (tracks?.length ? playAll(tracks, 0, true) : play(item, { shuffled: true }))} />
                   <IconButton icon={isFavorite(item) ? 'heartFilled' : 'heart'} label="Favorite" size={24} box={48} isOn={isFavorite(item)} onClick={() => setFavorite(!isFavorite(item), item)} />
                 </>
               )}

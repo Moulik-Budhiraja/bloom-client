@@ -7,7 +7,9 @@ import { devices, open } from '../state/app'
 import { useIsActive, usePageTitle } from '../state/pages'
 import type { RemotePlayer } from '../state/remote'
 import { back } from '../state/router'
+import { playback } from '../player/playback'
 import { artOf, hashOf as blurOf, pixels, RATIOS, shapeOf } from '../ui/art'
+import { reachingPlay } from '../ui/card'
 import { metrics } from '../ui/metrics'
 import { Cover } from '../ui/picture'
 import { Choices, FadingLine, IconButton, SolidButton, TextOption } from '../ui/pieces'
@@ -31,13 +33,13 @@ export function ElsewherePage() {
   // While the page goes away it still shows what was on.
   last.current = player
   usePageTitle(player?.deviceName)
-  useEffect(() => { devices.watch(isActive); return () => devices.watch(false) }, [isActive])
+  useEffect(() => { devices.watch(isActive); if (isActive && item) playback.getReady(item, false); return () => devices.watch(false) }, [isActive, item?.Id])
   useEffect(() => setSide(null), [player?.id])
   const isUpright = all.isCompact, top = <header class="top"><div class="bar"><IconButton icon="back" label="Back" size={26} box={isUpright ? 44 : 40} class="leave" onClick={() => back()} /><DeviceNames player={player} /></div></header>
   if (!player || !item) return <div class="playing-page on-art">{top}</div>
   const sides = sidesOf(player), side = chosen && sides.includes(chosen) ? chosen : null, volume = player.takes('SetVolume') ? player.volume : undefined
   const loudness = volume != null && <VolumeControl volume={volume} isMuted={player.isMuted} size={24} onChange={(to) => devices.setVolume(player, to)} onMute={() => devices.toggleMute(player)} />
-  const here = <SolidButton title="Play here" onClick={() => devices.playHere(player)} />
+  const here = <SolidButton title="Play here" {...reachingPlay(item)} onClick={() => devices.playHere(player)} />
   return (
     <div class={`playing-page elsewhere on-art ${isUpright ? 'upright' : ''}`}>
       <Behind item={item} shape={shapeOf(item) === 'square' ? 'square' : 'poster'} />

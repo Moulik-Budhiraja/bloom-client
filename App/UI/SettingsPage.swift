@@ -501,13 +501,13 @@ private struct DownloadRow: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(PlainPress(scale: 1))
+            .buttonStyle(PlainPress(scale: 1) { if entry.isComplete { model.prefetcher.press(item) } })
             if entry.failed != nil, let client = model.client { if metrics.isCompact { IconButton("arrow.clockwise", "Try again", size: 17, box: 44) { Downloads.shared.retry(entry, client: client) } } else { TextOption(title: "Try again", size: metrics.body) { Downloads.shared.retry(entry, client: client) } } }
             if metrics.isCompact { IconButton(entry.isComplete ? "trash" : "xmark", entry.isComplete ? "Remove" : "Cancel", size: 17, box: 44) { Downloads.shared.remove(entry) }.padding(.trailing, -12) }
             else { TextOption(title: entry.isComplete ? "Remove" : "Cancel", size: metrics.body) { Downloads.shared.remove(entry) } }
         }
         .frame(height: 92)
-        .onHover { hovering = $0 }
+        .onHover { hovering = $0; if entry.isComplete { model.prefetcher.hoverPlay(item, $0) } }
     }
 
     /// The rest of the show or album follows, as far as it's downloaded.

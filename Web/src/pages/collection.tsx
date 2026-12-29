@@ -1,11 +1,12 @@
-import { title } from '../api/item'
+import { isPlayableFolder, title } from '../api/item'
 import { client } from '../state/accounts'
-import { canEditCollections, libraryChanged, play, show, type Action } from '../state/app'
+import { canEditCollections, libraryChanged, play, playAll, show, type Action } from '../state/app'
 import { useLoaded, usePageTitle } from '../state/pages'
 import { collectionRequest } from '../state/requests'
 import { lookUp } from '../state/router'
 import type { Item } from '../api/types'
 import { ActionLine } from '../ui/action-line'
+import { reachingPlay } from '../ui/card'
 import { metrics } from '../ui/metrics'
 import { EmptyMessage, PageTitle, TextOption } from '../ui/pieces'
 import { CardGrid } from '../ui/rows'
@@ -26,12 +27,16 @@ export function CollectionPage({ id }: { id: string }) {
         <div class="set-top">
           <div class="set-line">
             <PageTitle text={known ? title(known) : ''} />
-            {items.length > 0 && known && (
-              <div class="tools">
-                <TextOption title="Play all" size={nav} onClick={() => play(value!.item)} /><TextOption title="Shuffle" size={nav} onClick={() => play(value!.item, { shuffled: true })} />
-                <ActionLine item={value!.item} skips={['Play', 'Resume', 'Shuffle']} opensLeft={!isCompact} textSize={nav} size={20} box={38} />
-              </div>
-            )}
+            {items.length > 0 && known && (() => {
+              const flat = items.every((one) => !one.IsFolder && !isPlayableFolder(one))
+              return (
+                <div class="tools">
+                  <TextOption title="Play all" size={nav} {...reachingPlay(items[0])} onClick={() => (flat ? playAll(items) : play(value!.item))} />
+                  <TextOption title="Shuffle" size={nav} onClick={() => (flat ? playAll(items, 0, true) : play(value!.item, { shuffled: true }))} />
+                  <ActionLine item={value!.item} skips={['Play', 'Resume', 'Shuffle']} opensLeft={!isCompact} textSize={nav} size={20} box={38} />
+                </div>
+              )
+            })()}
           </div>
           {value?.item.Overview && <p class="set-overview selectable">{value.item.Overview}</p>}
           {value && !items.length ? <EmptyMessage text="There's nothing in this collection yet." /> : !value && failure && <EmptyMessage text={failure} button="Try again" onClick={libraryChanged} />}

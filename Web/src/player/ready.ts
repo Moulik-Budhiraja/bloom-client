@@ -12,7 +12,7 @@ const MOST_KNOWN = 8
 /** What a film was opened with. One that was opened for something else is of no use. */
 export type Way = ConstructorParameters<typeof Film>[0]
 export interface Asked { owner: Client; queue: Promise<Built | null>; /** What plays before it. */ intros: Promise<Item[]> | null; full: Promise<Item | null>; info: Promise<PlaybackInfo | null> }
-interface Ready extends Asked { item: Item; /** What the answers depend on besides the item. */ key: string; made: number; opening: Promise<void> | null; film: Film | null; way: Way | null }
+interface Ready extends Asked { item: Item; /** What the answers depend on besides the item. */ key: string; made: number; opening: Promise<void> | null; film: Film | null; way: Way | null; resolvedQueue?: Built | null; resolvedFull?: Item | null }
 
 interface Ways {
   key: () => string
@@ -41,6 +41,8 @@ export class Readiness {
       this.forget((one) => one.item.Id === item.Id || Date.now() - one.made >= KNOWN_FOR)
       if (this.all.length >= MOST_KNOWN) { const oldest = this.all.find((one) => !one.opening); this.forget((one) => one === oldest) }
       const made: Ready = ready = { ...this.ways.ask(owner, item), item, key: this.ways.key(), made: Date.now(), opening: null, film: null, way: null }
+      made.queue.then((built) => { made.resolvedQueue = built }, () => {})
+      made.full.then((detail) => { made.resolvedFull = detail }, () => {})
       this.all.push(made)
       // An answer that never came is asked for again the next time.
       made.info.then((info) => { if (!info) this.forget((one) => one === made) })
@@ -66,9 +68,9 @@ export class Readiness {
   }
 
   /** What was asked about an item that's played now. */
-  known(owner: Client, item: Item): Asked | undefined { return this.find(owner, item) }
+  known(owner: Client, item: Item): (Asked & { resolvedQueue?: Built | null; resolvedFull?: Item | null }) | undefined { return this.find(owner, item) }
   /** Hands over what's there. It's good for one time, as the server knows each by its own number. */
-  take(owner: Client, item: Item): (Asked & { film: (way: Way) => Film | null; /** Lets go of the film when it wasn't taken. */ drop: () => void }) | undefined {
+  take(owner: Client, item: Item): (Asked & { resolvedFull?: Item | null; film: (way: Way) => Film | null; /** Lets go of the film when it wasn't taken. */ drop: () => void }) | undefined {
     const ready = this.find(owner, item)
     if (!ready) return undefined
     this.all.splice(this.all.indexOf(ready), 1)

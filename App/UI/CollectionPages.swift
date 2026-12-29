@@ -23,9 +23,16 @@ struct CollectionPage: View {
                     PageTitle(data.value?.item.title ?? initial.title).textSelection(.enabled)
                     if !metrics.isCompact { Spacer() }
                     if let items = data.value?.items, !items.isEmpty {
+                        let playable = items.allSatisfy { $0.isFolder != true && !$0.isPlayableFolder }
                         HStack(spacing: 0) {
-                            TextOption(title: "Play all", size: metrics.nav) { model.play(initial) }
-                            TextOption(title: "Shuffle", size: metrics.nav) { model.play(initial, shuffled: true) }
+                            TextOption(title: "Play all", size: metrics.nav,
+                                       hovered: { if let first = items.first { model.prefetcher.hoverPlay(first, $0) } },
+                                       pressed: { if let first = items.first { model.prefetcher.press(first) } }) {
+                                if playable { model.play(items) } else { model.play(initial) }
+                            }
+                            TextOption(title: "Shuffle", size: metrics.nav) {
+                                if playable { model.play(items, shuffled: true) } else { model.play(initial, shuffled: true) }
+                            }
                             ActionMenu(item: data.value?.item ?? initial, skips: ["Play", "Resume", "Shuffle"], opensLeft: !metrics.isCompact, textSize: metrics.nav).frame(height: 38)
                         }
                         .padding(metrics.isCompact ? .leading : .trailing, metrics.isCompact ? -11 : -14)

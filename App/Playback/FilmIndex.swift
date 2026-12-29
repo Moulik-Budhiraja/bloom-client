@@ -159,7 +159,7 @@ extension FilmIndex {
     static func read(size: Int64, duration: Double, _ fetch: Fetch) async throws -> FilmIndex {
         let head = try await fetch(0 ..< min(size, 65536))
         let known: FilmIndex? = if head.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) { try await matroska(head, size: size, duration: duration, fetch) }
-            else if head.count > 12, ["ftyp", "moov", "mdat", "free", "wide", "skip"].contains(name(head, 4)) { try await mp4(size: size, duration: duration, fetch) }
+            else if head.count > 12, ["ftyp", "moov", "mdat", "free", "wide", "skip"].contains(name(head, 4)) { try await mp4(head, size: size, duration: duration, fetch) }
             else { nil }
         return known ?? FilmIndex(size: size, duration: duration)
     }
@@ -424,10 +424,16 @@ extension FilmIndex {
         }
     }
 
-    private static func mp4(size: Int64, duration: Double, _ fetch: Fetch) async throws -> FilmIndex? {
+    private static func mp4(_ firstHead: Data, size: Int64, duration: Double, _ fetch: Fetch) async throws -> FilmIndex? {
+        let initial = [UInt8](firstHead)
         var at: Int64 = 0, found: Range<Int64>?
         for _ in 0 ..< 32 where found == nil && at + 16 <= size {
-            let head = Boxes(bytes: [UInt8](try await fetch(at ..< at + 16)))
+            let slice: [UInt8] = if at + 16 <= Int64(initial.count) {
+                Array(initial[Int(at) ..< Int(at) + 16])
+            } else {
+                [UInt8](try await fetch(at ..< at + 16))
+            }
+            let head = Boxes(bytes: slice)
             guard head.bytes.count == 16 else { return nil }
             var long = Int64(head.word(0))
             if long == 1 { long = Int64(head.long(8)) } else if long == 0 { long = size - at }
@@ -435,7 +441,14 @@ extension FilmIndex {
             if String(decoding: head.bytes[4 ..< 8], as: UTF8.self) == "moov" { found = at ..< at + long }
             at += long
         }
-        guard let found, let bytes = try await whole(found, size, fetch) else { return nil }
+        guard let found else { return nil }
+        let bytes: [UInt8]
+        if found.upperBound <= Int64(initial.count) {
+            bytes = Array(initial[Int(found.lowerBound) ..< Int(found.upperBound)])
+        } else {
+            guard let loaded = try await whole(found, size, fetch) else { return nil }
+            bytes = loaded
+        }
         let boxes = Boxes(bytes: bytes), all = 8 ..< bytes.count
         for track in boxes.list(all) where track.name == "trak" {
             guard boxes.kind(of: track.body) == "vide", let scale = boxes.scale(of: track.body), let tables = boxes.find(["mdia", "minf", "stbl"], in: track.body) else { continue }
@@ -558,5 +571,43 @@ extension FilmIndex {
             return film.isExact ? film : nil
         }
         return nil
+    }
+}
+
+/// Keeps parsed container indices in memory and on disk so re-opening or resuming a film knows keyframe offsets on the first round trip.
+final class FilmIndexCache: @unchecked Sendable {
+    static let shared = FilmIndexCache()
+    private let lock = NSLock()
+    private var entries: [String: (index: FilmIndex, used: Int)] = [:]
+    private var uses = 0
+    private let limit = 64
+
+    static func key(source: String, size: Int64, tag: String?) -> String {
+        "film-index/\(source)/\(size)/\(tag ?? "")"
+    }
+
+    func get(_ key: String) -> FilmIndex? {
+        if let hit = lock.withLock({ () -> FilmIndex? in
+            guard var entry = entries[key] else { return nil }
+            uses += 1
+            entry.used = uses
+            entries[key] = entry
+            return entry.index
+        }) { return hit }
+        guard let saved: FilmIndex = DiskCache.shared.readNow(key) else { return nil }
+        set(saved, for: key, persist: false)
+        return saved
+    }
+
+    func set(_ index: FilmIndex, for key: String, persist: Bool = true) {
+        guard index.isExact else { return }
+        lock.withLock {
+            uses += 1
+            entries[key] = (index, uses)
+            if entries.count > limit {
+                for (old, _) in entries.sorted(by: { $0.value.used < $1.value.used }).prefix(limit / 4) { entries[old] = nil }
+            }
+        }
+        if persist { Task { await DiskCache.shared.write(index, key) } }
     }
 }

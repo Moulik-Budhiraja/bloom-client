@@ -181,6 +181,15 @@ async function playHere(player: RemotePlayer) {
   // The film starts after an answer of the server, when this touch is long forgotten.
   playback.unlock()
   const ids = isAudio(item) ? (player.session.NowPlayingQueue ?? []).map((one) => one.Id) : [], known = new Map<string, Item>()
+  if (ids.length <= 1 && playback.readyFor(item).isKnown) {
+    const from = player.position()
+    if (target.peek()?.Id === player.id) target.value = null
+    if (player.canControl) stop(player); else { hide(player.id, true); gone(player) }
+    await leavePage()
+    if (owner !== client.peek()) return
+    playback.play(item, { from })
+    return
+  }
   if (ids.length > 1) { const around = Math.max(0, ids.indexOf(item.Id) - 20); await owner.byId([...new Set(ids.slice(around, around + 100))], known).catch(() => {}) }
   const list = ids.flatMap((id) => known.get(id) ?? []), at = list.findIndex((one) => one.Id === item.Id), whole = at < 0 ? await owner.item(item.Id).catch(() => null) : null
   if (owner !== client.peek() || mine !== handovers) return

@@ -14,13 +14,15 @@ final class ResumeTests: XCTestCase {
     private var server: FakeServer!
     private let details = FakeServer.Hold()
     private let pendingSubtitles = FakeServer.Hold()
+    private let heldStream = FakeServer.Hold()
     /// What mpv has written in its log.
     private var log: [String] = []
     private static var made: [Int: Data] = [:]
+    private static var madeLarge: Data?
 
     override func setUp() async throws {
-        let film = try await film(keyFrameEvery: 100), sparse = try await self.film(keyFrameEvery: 300)
-        let (head, rest) = texts(), details = self.details, pendingSubtitles = self.pendingSubtitles
+        let film = try await film(keyFrameEvery: 100), sparse = try await self.film(keyFrameEvery: 300), large = try await largeFilm()
+        let (head, rest) = texts(), details = self.details, pendingSubtitles = self.pendingSubtitles, heldStream = self.heldStream
         server = try FakeServer { request in
             if request.path.contains("texts") {
                 if request.path.hasSuffix("/PlaybackInfo") {
@@ -36,11 +38,19 @@ final class ResumeTests: XCTestCase {
                 }
             }
             if request.path.hasSuffix("/PlaybackInfo") {
-                let size = request.path.contains("kept") ? #""Size":\#(request.path.contains("sparse") ? sparse.count : film.count),"# : ""
+                let count = request.path.contains("sparse") ? sparse.count : request.path.contains("index") ? large.count : film.count
+                let size = request.path.contains("kept") ? #""Size":\#(count),"# : ""
                 return .json(#"{"MediaSources":[{"Id":"film","Container":"mp4",\#(size)"RunTimeTicks":300000000,"SupportsDirectPlay":true,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":160,"Height":90}]}],"PlaySessionId":"s"}"#)
             }
             if request.path.contains("song/stream") { return .data(silence(seconds: 30)) }
-            if request.path.contains("/stream"), request.path.contains("kept") { return .part(request.path.contains("sparse") ? sparse : film) }
+            if request.path.contains("/stream"), request.path.contains("kept") {
+                if request.path.contains("held") { return .held(.part(film), by: heldStream) }
+                if request.path.contains("index") {
+                    // The index sits in the first 64 KB, while the key frame at 10s sits past it and is held back.
+                    return (request.span?.lowerBound ?? 0) == 0 ? .part(large) : .held(.part(large), by: heldStream)
+                }
+                return .part(request.path.contains("sparse") ? sparse : film)
+            }
             if request.path.contains("/stream") { return request.path.contains("slow") ? .after(1, .data(film)) : .data(request.path.contains("sparse") ? sparse : film) }
             if request.path.hasPrefix("/MediaSegments/") { return .json(#"{"Items":[{"Id":"intro","Type":"Intro","StartTicks":110000000,"EndTicks":160000000}]}"#) }
             if request.path.contains("/Subtitles/") { return .status(404) }
@@ -119,16 +129,17 @@ final class ResumeTests: XCTestCase {
     /// It can be picked while the film is a little before that, or before there's a picture at all.
     func testAReceiverStartsAtThePlace() async throws {
         for isShown in [true, false] {
+            let id = isShown ? "kept" : "keptheld"
             if isShown {
-                let here = await play(item("kept", leftAt: 17), until: 10.2)
+                let here = await play(item(id, leftAt: 17), until: 10.2)
                 XCTAssertLessThan(here, 15)
             } else {
-                manager.play(item("kept", leftAt: 17))
-                let opens = await eventually { self.manager.openedID == "kept" }
+                manager.play(item(id, leftAt: 17))
+                let opens = await eventually { self.manager.openedID == id }
                 XCTAssertTrue(opens)
                 XCTAssertFalse(manager.hasStarted)
             }
-            let before = server.requests(to: "/Items/kept/PlaybackInfo").count
+            let before = server.requests(to: "/Items/\(id)/PlaybackInfo").count
             // The menu gets it ready, which may be done by the time that a receiver is picked.
             manager.airPlay.prepare()
             if isShown {
@@ -136,6 +147,7 @@ final class ResumeTests: XCTestCase {
                 XCTAssertTrue(isReady)
             }
             receiver.choose(true)
+            if !isShown { heldStream.release() }
             var first = Double.greatestFiniteMagnitude
             let plays = await eventually {
                 guard self.manager.airPlay.isActive else { return false }
@@ -146,7 +158,7 @@ final class ResumeTests: XCTestCase {
             }
             XCTAssertTrue(plays, "\(isShown): \(manager.error ?? "no error") at \(manager.position)")
             XCTAssertGreaterThan(first, 16.9, "\(isShown)")
-            let asked = server.requests(to: "/Items/kept/PlaybackInfo")
+            let asked = server.requests(to: "/Items/\(id)/PlaybackInfo")
             XCTAssertEqual(asked.count, before + 1, "\(isShown)")
             XCTAssertEqual(Double(asked.last?.json["StartTimeTicks"] as? Int64 ?? 0) / ticksPerSecond, 17, accuracy: 0.01, "\(isShown)")
             let place = await close()
@@ -157,7 +169,7 @@ final class ResumeTests: XCTestCase {
 
     /// Nothing is shown here, so it stays on its way.
     func testTheReserveBeginsAtTheKeyFrameToo() async throws {
-        manager.play(item("kept", leftAt: 17))
+        manager.play(item("keptindex", leftAt: 17))
         let begins = await eventually { self.manager.reserve.map { abs($0.outlook.place - 10) < 0.5 } ?? false }
         XCTAssertTrue(begins)
         try await Task.sleep(for: .milliseconds(500))
@@ -504,5 +516,51 @@ final class ResumeTests: XCTestCase {
         let film = try Data(contentsOf: url)
         Self.made[frames] = film
         return film
+    }
+
+    /// Same 10-second key frames as `film(keyFrameEvery: 100)`, with enough bytes in the opening ten seconds that the 10s key frame sits past 64 KB.
+    private func largeFilm() async throws -> Data {
+        if let made = Self.madeLarge { return made }
+        let url = FileManager.default.temporaryDirectory.appending(path: "film-large-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 180,
+            AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: 100, AVVideoAllowFrameReorderingKey: false, AVVideoAverageBitRateKey: 300_000],
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 180,
+        ])
+        writer.shouldOptimizeForNetworkUse = true
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        var noiseBuffer: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &noiseBuffer)
+        let noisy = try XCTUnwrap(noiseBuffer)
+        CVPixelBufferLockBaseAddress(noisy, [])
+        if let base = CVPixelBufferGetBaseAddress(noisy) {
+            var state: UInt64 = 0x1234_5678_9ABC_DEF0
+            let count = CVPixelBufferGetBytesPerRow(noisy) * CVPixelBufferGetHeight(noisy)
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            for i in 0 ..< count {
+                state = state &* 6364136223846793005 &+ 1
+                bytes[i] = UInt8(truncatingIfNeeded: state >> 56)
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(noisy, [])
+        var grayBuffer: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &grayBuffer)
+        let gray = try XCTUnwrap(grayBuffer)
+        CIContext().render(CIImage(color: .gray).cropped(to: CGRect(x: 0, y: 0, width: 320, height: 180)), to: gray)
+        for frame in 0 ..< 300 {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
+            adaptor.append(frame < 100 && frame % 4 == 0 ? noisy : gray, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 10))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        let data = try Data(contentsOf: url)
+        Self.madeLarge = data
+        return data
     }
 }

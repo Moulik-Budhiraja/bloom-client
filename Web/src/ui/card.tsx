@@ -64,10 +64,17 @@ export function useItemMenu(open: (x: number, y: number) => void, isOn = true) {
 
 /** Tells what someone is about to open or play. */
 export const reaching = (item: Item, plays = false) => ({
-  onPointerEnter: (event: PointerEvent) => { if (event.pointerType === 'mouse') ahead.point(item) },
+  onPointerEnter: (event: PointerEvent) => { if (event.pointerType === 'mouse') ahead.point(item, plays) },
   onPointerLeave: (event: PointerEvent) => { if (event.pointerType === 'mouse') ahead.leave(item) },
-  onPointerDown: (event: PointerEvent) => { if (event.button === 0) ahead.press(item, plays) },
+  onPointerDown: (event: PointerEvent) => { if (event.button === 0) ahead.press(item, plays, event.pointerType) },
   onPointerCancel: () => ahead.release(),
+})
+
+/** Tells what someone is about to play from an explicit button or row. */
+export const reachingPlay = (item?: Item, whilePlaying = false) => (!item ? {} : {
+  onPointerEnter: (event: PointerEvent) => { if (event.pointerType === 'mouse') ahead.hoverPlay(item, true, whilePlaying) },
+  onPointerLeave: (event: PointerEvent) => { if (event.pointerType === 'mouse') ahead.hoverPlay(item, false, whilePlaying) },
+  onPointerDown: (event: PointerEvent) => { if (event.button === 0) ahead.pressPlay(item, whilePlaying) },
 })
 
 export function openItemMenu(item: Item, x: number, y: number, { plays, extra, canSelect = true }: { plays?: boolean; extra?: Action[]; canSelect?: boolean } = {}) {

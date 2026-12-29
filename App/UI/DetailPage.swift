@@ -319,12 +319,10 @@ struct DetailPage: View {
         .onDisappear { model.themes.stop(); model.prefetcher.close(playTarget); trailerTask?.cancel() }
         // Whoever has gone on to something else doesn't want the trailer over it.
         .onChange(of: isActive) { _, active in if !active { trailerTask?.cancel() } }
-        .task(id: Playable(id: playTarget.id, isActive: isActive && data.value != nil)) {
-            // Once the page itself is there.
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled else { return }
+        .task(id: Playable(id: playTarget.id, isActive: isActive && (!isShow || data.value?.upNext != nil))) {
             guard !item.isListed else { return }
-            if isActive, data.value != nil { model.prefetcher.open(playTarget) } else { model.prefetcher.close(playTarget) }
+            let ready = isActive && (!isShow || data.value?.upNext != nil)
+            if ready { model.prefetcher.open(playTarget) } else { model.prefetcher.close(playTarget) }
         }
     }
 
@@ -399,7 +397,11 @@ struct DetailPage: View {
 
     private var ownActions: some View {
         HStack(spacing: 6) {
-            if !item.isMissing { SolidButton(title: playTitle, symbol: item.isBook ? "book.fill" : "play.fill") { model.play(playTarget) }.padding(.trailing, 10) }
+            if !item.isMissing {
+                SolidButton(title: playTitle, symbol: item.isBook ? "book.fill" : "play.fill",
+                            hovered: { if !item.isBook { model.prefetcher.hoverPlay(playTarget, $0) } },
+                            pressed: { if !item.isBook { model.prefetcher.press(playTarget) } }) { model.play(playTarget) }.padding(.trailing, 10)
+            }
             trailerButton
             marks
             if !Platform.isMac { downloadButton }
@@ -411,7 +413,11 @@ struct DetailPage: View {
     /// The main thing across the whole width, and everything else spread out under it.
     private var compactActions: some View {
         VStack(spacing: 6) {
-            if item.isListed { RequestButton(item: item, release: release, isWide: true) } else if !item.isMissing { SolidButton(title: playTitle, symbol: item.isBook ? "book.fill" : "play.fill", isWide: true) { model.play(playTarget) } }
+            if item.isListed { RequestButton(item: item, release: release, isWide: true) }
+            else if !item.isMissing {
+                SolidButton(title: playTitle, symbol: item.isBook ? "book.fill" : "play.fill", isWide: true,
+                            pressed: { if !item.isBook { model.prefetcher.press(playTarget) } }) { model.play(playTarget) }
+            }
             HStack(spacing: 0) {
                 if !showsMore {
                     Group {
@@ -430,7 +436,11 @@ struct DetailPage: View {
     }
 
     @ViewBuilder private var trailerButton: some View {
-        if data.value?.trailer != nil || item.remoteTrailers?.isEmpty == false { IconButton("movieclapper", "Trailer", size: 20, box: 48) { playTrailer() } }
+        if data.value?.trailer != nil || item.remoteTrailers?.isEmpty == false {
+            IconButton("movieclapper", "Trailer", size: 20, box: 48,
+                       hovered: { if let local = data.value?.trailer { model.prefetcher.hoverPlay(local, $0) } },
+                       pressed: { if let local = data.value?.trailer { model.prefetcher.press(local) } }) { playTrailer() }
+        }
     }
 
     @ViewBuilder private var marks: some View {

@@ -1,0 +1,116 @@
+import { Media, serve, until, wait, type Asked } from './setup'
+import assert from 'node:assert/strict'
+import { after, beforeEach, test } from 'node:test'
+import type { Item } from '../src/api/types'
+import { engine, playback } from '../src/player/playback'
+import * as accounts from '../src/state/accounts'
+import { store } from '../src/state/pages'
+import { Ahead } from '../src/ui/ahead'
+
+const later = globalThis.setTimeout
+globalThis.setTimeout = ((run: () => void, time = 0) => { const timer = later(run, time); if (time > 10_000) timer.unref(); return timer }) as typeof setTimeout
+
+const film = (Id: string, more: Partial<Item> = {}): Item => ({ Id, Type: 'Movie', Name: Id, ImageTags: {}, RunTimeTicks: 600 * 1e7, UserData: { PlaybackPositionTicks: 0 }, ...more }) as Item
+const episode = (Id: string, num: number, more: Partial<Item> = {}): Item => ({ Id, Type: 'Episode', Name: `Episode ${num}`, SeriesId: 'show-1', ParentIndexNumber: 1, IndexNumber: num, RunTimeTicks: 600 * 1e7, UserData: { PlaybackPositionTicks: 0 }, ...more }) as Item
+const song = (Id: string): Item => ({ Id, Type: 'Audio', Name: Id, RunTimeTicks: 240 * 1e7, UserData: { PlaybackPositionTicks: 0 } }) as Item
+
+const video = () => engine.video as unknown as Media
+
+let asked: Asked[] = []
+let ahead: Ahead
+
+accounts.add({ User: { Id: 'ada', Name: 'Ada' }, AccessToken: 'token-start' } as never)
+
+beforeEach(async () => {
+  ahead?.reset()
+  ahead?.away(true)
+  playback.stop()
+  playback.forget()
+  store.clear()
+  await wait(20)
+  ahead = new Ahead()
+})
+
+after(() => {
+  ahead?.reset()
+  ahead?.away(true)
+  playback.stop()
+  accounts.showSignIn()
+})
+
+test('hasStarted flips immediately when the first frame arrives instead of waiting for the 250ms tick', async () => {
+  asked = serve(({ path }) => {
+    if (path.endsWith('/PlaybackInfo')) return { PlaySessionId: 's1', MediaSources: [{ Id: 'm1', Container: 'mp4', SupportsDirectPlay: true, MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'h264' }, { Index: 1, Type: 'Audio', Codec: 'aac' }] }] }
+    if (path === '/Items/m1') return film('m1')
+    return { Items: [] }
+  })
+  playback.getReady(film('m1'), false)
+  await until(() => playback.readyFor(film('m1')).isKnown)
+  const start = performance.now()
+  const playing = playback.play(film('m1'))
+  await until(() => !!video().src)
+  video().arrives(600)
+  await playing
+  const elapsed = performance.now() - start
+  assert.equal(playback.hasPicture.value, true)
+  assert.equal(playback.hasStarted.value, true)
+  assert.ok(elapsed < 100, `expected < 100ms, got ${elapsed.toFixed(1)}ms`)
+})
+
+test('episode playback starts immediately without waiting for the series episode list, then widens the queue', async () => {
+  let releaseEpisodes = () => {}
+  const episodesGate = new Promise<void>((resolve) => { releaseEpisodes = resolve })
+  const ep1 = episode('ep-1', 1), ep2 = episode('ep-2', 2), ep3 = episode('ep-3', 3)
+  asked = serve(async ({ path }) => {
+    if (path === '/Shows/show-1/Episodes') { await episodesGate; return { Items: [ep1, ep2, ep3] } }
+    if (path.endsWith('/PlaybackInfo')) return { PlaySessionId: 's2', MediaSources: [{ Id: 'ep-2', Container: 'mp4', SupportsDirectPlay: true, MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'h264' }, { Index: 1, Type: 'Audio', Codec: 'aac' }] }] }
+    if (path === '/Items/ep-2') return ep2
+    return { Items: [] }
+  })
+  const start = performance.now()
+  const playing = playback.play(ep2)
+  await until(() => !!video().src)
+  video().arrives(600)
+  await playing
+  const elapsed = performance.now() - start
+  assert.equal(playback.hasStarted.value, true)
+  assert.equal(playback.queue.value.map((one) => one.item.Id).join(','), 'ep-2')
+  assert.ok(elapsed < 100, `expected < 100ms before episodes resolved, got ${elapsed.toFixed(1)}ms`)
+  releaseEpisodes()
+  await until(() => playback.queue.value.length === 3)
+  assert.deepEqual(playback.queue.value.map((one) => one.item.Id), ['ep-1', 'ep-2', 'ep-3'])
+  assert.equal(playback.index.value, 1)
+})
+
+test('a slow item detail response never blocks playback startup', async () => {
+  let releaseItem = () => {}
+  const itemGate = new Promise<void>((resolve) => { releaseItem = resolve })
+  asked = serve(async ({ path }) => {
+    if (path === '/Items/m-slow') { await itemGate; return film('m-slow', { Overview: 'Loaded later' }) }
+    if (path.endsWith('/PlaybackInfo')) return { PlaySessionId: 's3', MediaSources: [{ Id: 'm-slow', Container: 'mp4', SupportsDirectPlay: true, MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'h264' }, { Index: 1, Type: 'Audio', Codec: 'aac' }] }] }
+    return { Items: [] }
+  })
+  const start = performance.now()
+  const playing = playback.play(film('m-slow'))
+  await until(() => !!video().src)
+  video().arrives(600)
+  await playing
+  const elapsed = performance.now() - start
+  assert.equal(playback.hasStarted.value, true)
+  assert.ok(elapsed < 100, `expected < 100ms while /Items/m-slow is held, got ${elapsed.toFixed(1)}ms`)
+  releaseItem()
+  await until(() => playback.item.value?.Overview === 'Loaded later')
+})
+
+test('mouse press on a direct-play card and hover on an audio item prewarm immediately', async () => {
+  asked = serve(({ path }) => {
+    if (path.endsWith('/PlaybackInfo')) return { PlaySessionId: 's4', MediaSources: [{ Id: '1', Container: 'mp4', SupportsDirectPlay: true, MediaStreams: [] }] }
+    return { Items: [] }
+  })
+  ahead.press(film('card-1'), true, 'mouse')
+  await until(() => asked.some((one) => one.path === '/Items/card-1/PlaybackInfo'))
+  assert.ok(playback.readyFor(film('card-1')).isKnown)
+  ahead.pressPlay(song('track-1'), true)
+  await until(() => asked.some((one) => one.path === '/Items/track-1/PlaybackInfo'))
+  assert.ok(playback.readyFor(song('track-1')).isKnown)
+})

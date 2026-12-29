@@ -168,7 +168,8 @@ final class Reserve: @unchecked Sendable {
     /// Nil when there's nowhere to keep anything.
     /// - Parameters:
     ///   - room: The most that's kept, in bytes. It's less when the device is short of space.
-    init?(url: URL, headers: [String: String], size: Int64, duration: Double, start: Double, reach: Foresight.Reach, room: Int64 = Reserve.usualRoom, lanes: Int = 3, patience: Double = 40, picturePatience: Double = 12, rest: Double = 1.5) {
+    ///   - index: A previously parsed index for this exact file, so pins and the start key frame can be fetched in parallel on the first round trip.
+    init?(url: URL, headers: [String: String], size: Int64, duration: Double, start: Double, reach: Foresight.Reach, room: Int64 = Reserve.usualRoom, lanes: Int = 3, patience: Double = 40, picturePatience: Double = 12, rest: Double = 1.5, index cachedIndex: FilmIndex? = nil, onIndex: (@Sendable (FilmIndex) -> Void)? = nil) {
         let allowed = Self.quickRoom(most: room)
         guard size > 0, allowed > 0 else { return nil }
         // Without a name it can't be left behind, whatever happens to the app.
@@ -196,16 +197,25 @@ final class Reserve: @unchecked Sendable {
         }
         pressure.activate()
         self.pressure = pressure
-        Task.detached(priority: .userInitiated) { [weak self] in
-            // Without it nothing can be told for certain, so a server that's away for a moment is asked again.
-            while await self?.readIndex() == false { try? await Task.sleep(for: .seconds(3)) }
+        if let cachedIndex, cachedIndex.size == size, cachedIndex.isExact {
+            gate.withLock { film = cachedIndex; startEarly(); arrange() }
+        } else {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                // Without it nothing can be told for certain, so a server that's away for a moment is asked again.
+                while await self?.readIndex(onIndex: onIndex) == false { try? await Task.sleep(for: .seconds(3)) }
+            }
         }
     }
 
     /// Whether that's done. Until then it goes by a guess.
-    private func readIndex() async -> Bool {
+    private func readIndex(onIndex: (@Sendable (FilmIndex) -> Void)? = nil) async -> Bool {
         let reader = reader(for: .index)
-        do { learn(try await FilmIndex.read(size: size, duration: duration) { try await reader.all(of: $0) }); return true } catch {
+        do {
+            let parsed = try await FilmIndex.read(size: size, duration: duration) { try await reader.all(of: $0) }
+            learn(parsed)
+            if parsed.isExact { onIndex?(parsed) }
+            return true
+        } catch {
             if index == nil { learn(FilmIndex(size: size, duration: duration)) }
             return gate.withLock { isClosed }
         }
@@ -604,7 +614,13 @@ final class Reserve: @unchecked Sendable {
             // While the device is short of memory only the film itself is fetched.
             if memoryLimit != .max { list.removeAll { $0.reason != .place && $0.reason != .glance } }
             // They're what the player reads first there, and hardly count next to the picture.
-            asides = list.filter { $0.isAside && $0.reason == .place }.map(\.range)
+            // When the index came from cache, fetch any missing pins outside the opening span (such as moov/cues at EOF) in parallel on the first round trip.
+            let placeRange = list.first(where: { $0.reason == .place })?.range
+            let missingPins = film.pins.filter { pin in
+                !have.contains(pin) && Int64(pin.count) <= (4 << 20)
+                    && !(placeRange.map { $0.lowerBound <= pin.lowerBound && $0.upperBound >= pin.upperBound } ?? false)
+            }
+            asides = missingPins + list.filter { $0.isAside && $0.reason == .place }.map(\.range)
             list.removeAll { $0.isAside && $0.reason == .place }
             guesses = Set(list.filter { !$0.isAside && ($0.reason == .glance || $0.reason == .landing) }.map(\.range))
             // Somewhere new only the picture there counts, and a server that reads in several places at once is slower at each of them. The guesses wait until there's enough to show it.

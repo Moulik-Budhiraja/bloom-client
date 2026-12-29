@@ -16,7 +16,7 @@ import { ActionLine } from '../ui/action-line'
 import { ahead, placesOf } from '../ui/ahead'
 import { hasNothing, hasOnlyCover, logo, poster, shapeOf } from '../ui/art'
 import { Backdrop } from '../ui/backdrop'
-import type { CardProps } from '../ui/card'
+import { reachingPlay, type CardProps } from '../ui/card'
 import { frostAt } from '../ui/frost'
 import { Icon } from '../ui/icons'
 import { plain } from '../ui/long-text'
@@ -94,11 +94,11 @@ function Front({ item, data, onlyCover, isEmpty }: { item: Item; data?: TitleDat
   const isShow = item.Type === 'Series', target = isShow ? data?.upNext ?? item : item, trailers = item.RemoteTrailers ?? []
   const words = isShow && !data ? 'Play' : playTitle(item, target), isActive = useIsActive(), isKnown = isShow ? !!data?.upNext : !isMissing(item) && !isBook(item)
   useEffect(() => { if (isActive && isKnown) return ahead.open(target) }, [isActive, isKnown, placesOf([target])])
-  const main = !isMissing(item) && <SolidButton title={words} icon={isBook(item) ? 'book' : 'play'} isWide={isCompact} onClick={() => play(target)} />
+  const main = !isMissing(item) && <SolidButton title={words} icon={isBook(item) ? 'book' : 'play'} isWide={isCompact} {...(!isBook(item) ? reachingPlay(target) : {})} onClick={() => play(target)} />
   const played = isPlayed(item), marked = isBook(item) ? (played ? 'Read' : 'Mark as read') : played ? 'Watched' : 'Mark as watched'
   const buttons = (
     <>
-      {(data?.trailer || trailers.length > 0) && <IconButton icon="clapper" label="Trailer" size={22} box={48} onClick={() => { if (data?.trailer) play(data.trailer); else openTrailer(trailers.at(-1)!.Url!) }} />}
+      {(data?.trailer || trailers.length > 0) && <IconButton icon="clapper" label="Trailer" size={22} box={48} {...reachingPlay(data?.trailer ?? undefined)} onClick={() => { if (data?.trailer) play(data.trailer); else openTrailer(trailers.at(-1)!.Url!) }} />}
       <IconButton icon="check" label={marked} size={24} box={48} isOn={played} class="mark" onClick={() => setPlayed(!played, item)} />
       <IconButton icon={isFavorite(item) ? 'heartFilled' : 'heart'} label="Favorite" size={24} box={48} isOn={isFavorite(item)} onClick={() => setFavorite(!isFavorite(item), item)} />
       {isCompact && canDownload.value && !isMissing(item) && <IconButton icon="download" label="Download" size={24} box={48} onClick={() => download([item])} />}

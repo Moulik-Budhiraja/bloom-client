@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks'
+import { useEffect, useState } from 'preact/hooks'
 import { length } from '../api/format'
 import { artistLine, isAudio, rowId, runtime, title, yearLine } from '../api/item'
 import type { Item } from '../api/types'
@@ -10,6 +10,7 @@ import { albumRequest } from '../state/requests'
 import { lookUp } from '../state/router'
 import { ActionLine } from '../ui/action-line'
 import { hashOf as blurOf, pixels, poster } from '../ui/art'
+import { reachingPlay } from '../ui/card'
 import { LongText } from '../ui/long-text'
 import { metrics } from '../ui/metrics'
 import { Cover } from '../ui/picture'
@@ -26,6 +27,7 @@ const SKIPS = ['Play', 'Shuffle', 'Add to favorites', 'Remove from favorites']
 export function AlbumPage({ id }: { id: string }) {
   const { value, failure, edit } = useLoaded(albumRequest(id)), item = value?.item ?? lookUp(id), songs = value?.items ?? [], all = metrics.value, owner = client.value, [showsMore, setShowsMore] = useState(false)
   usePageTitle(item?.Name)
+  useEffect(() => { if (songs[0]) playback.getReady(songs[0], false, true) }, [songs[0]?.Id])
   if (!item) return failure ? <PageScroll><div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div></PageScroll> : null
   const art = all.isCompact ? Math.min(260, all.width * 0.6) : all.poster * 1.35, artist = item.AlbumArtists?.[0] ?? item.ArtistItems?.[0], seconds = songs.reduce((sum, song) => sum + runtime(song), 0)
   const facts = [yearLine(item), songs.length ? `${songs.length} ${songs.every(isAudio) ? 'song' : 'item'}${songs.length === 1 ? '' : 's'}` : null, seconds > 0 ? length(seconds) : null].filter(Boolean)
@@ -40,7 +42,7 @@ export function AlbumPage({ id }: { id: string }) {
             {facts.map((fact) => <span key={fact}>{fact}</span>)}
           </div>
           <div class="music-actions">
-            <SolidButton title="Play" icon="play" isDisabled={!songs.length} onClick={() => playAll(songs)} />
+            <SolidButton title="Play" icon="play" isDisabled={!songs.length} {...reachingPlay(songs[0], true)} onClick={() => playAll(songs)} />
             {/* On a phone the options have the row to themselves. */}
             {!(all.isCompact && showsMore) && (
               <>

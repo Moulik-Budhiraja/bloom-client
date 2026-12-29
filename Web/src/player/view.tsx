@@ -165,7 +165,13 @@ function Head() {
 
 function Buttons({ tray }: { tray: Tray | null }) {
   const { width } = metrics.value, box = Math.min(60, Math.max(46, width * 0.029)), size = Math.min(36, Math.max(27, width * 0.017)), { volume, muted } = settings.value
-  const previous = playback.hasPrevious.value && <IconButton icon="previous" label="Previous" size={size} box={box} onClick={() => { playback.goPrevious(); controls.wake() }} />, next = playback.hasNext.value && <IconButton icon="next" label="Next" size={size} box={box} onClick={playback.next} />
+  const prevItem = playback.hasPrevious.value ? playback.queue.value[playback.index.value - 1]?.item : undefined
+  const nextItem = playback.nextEntry.value?.item
+  const warm = (target?: Item) => (!target ? {} : {
+    onPointerEnter: (event: PointerEvent) => { if (event.pointerType === 'mouse') playback.getReady(target, !playback.isSmall.peek(), true) },
+    onPointerDown: () => playback.getReady(target, !playback.isSmall.peek(), true),
+  })
+  const previous = playback.hasPrevious.value && <IconButton icon="previous" label="Previous" size={size} box={box} {...warm(prevItem)} onClick={() => { playback.goPrevious(); controls.wake() }} />, next = playback.hasNext.value && <IconButton icon="next" label="Next" size={size} box={box} {...warm(nextItem)} onClick={playback.next} />
   // An iPhone only fills its screen with its own player, which a page added to the Home Screen doesn't need.
   const canFill = playback.canFillScreen() || (isIPhone && !matchMedia('(display-mode: standalone)').matches)
   return (

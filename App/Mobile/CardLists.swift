@@ -91,8 +91,8 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
         if path.section != section, let header { return header(view, path) }
         let cell = view.dequeueConfiguredReusableCell(using: registration, for: path, item: Item(id: ""))
         if let size { cell.show(face(path.item), size, isOnArt: isOnArt) }
-        cell.pressed = { [weak self] in self.flatMap { list in list.card(path.item).map { if $0.plays { list.model.prefetcher.press($0.item) } } } }
-        cell.hovered = { [weak self] isOver in self.flatMap { list in list.card(path.item).map { list.model.prefetcher.point(at: $0.item, isOver) } } }
+        cell.pressed = { [weak self] in self.flatMap { list in list.card(path.item).map { if $0.plays || $0.item.isAudio || ($0.item.type == "Video" && $0.item.extraType != nil) { list.model.prefetcher.press($0.item, whilePlaying: $0.item.isAudio) } } } }
+        cell.hovered = { [weak self] isOver in self.flatMap { list in list.card(path.item).map { list.model.prefetcher.point(at: $0.item, isOver, plays: $0.plays || $0.item.isAudio || ($0.item.type == "Video" && $0.item.extraType != nil)) } } }
         cell.activated = { [weak self] in self.flatMap { list in list.card(path.item)?.tap(picture: true, list.model) } }
         return cell
     }

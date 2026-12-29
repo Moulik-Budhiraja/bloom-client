@@ -6,7 +6,7 @@ import { playback } from '../player/playback'
 import { client } from '../state/accounts'
 import { isFavorite, selection, toggleSelection, type Action } from '../state/app'
 import { pixels, poster } from './art'
-import { openItemMenu, useItemMenu } from './card'
+import { openItemMenu, reachingPlay, useItemMenu } from './card'
 import { Icon } from './icons'
 import { metrics } from './metrics'
 import { Cover } from './picture'
@@ -26,7 +26,7 @@ export function SongRow({ item, number, showsArt = false, showsArtist = true, sh
   const { isCompact, width } = metrics.value, owner = client.value, isCurrent = !!item && playback.item.value?.Id === item.Id && playback.isActive.value, isChosen = !!item && selection.value.some((one) => one.Id === item.Id)
   const { swallow, ...holds } = useItemMenu((x, y) => item && openItemMenu(item, x, y, { extra }), !!item), artist = item ? artistLine(item) : ''
   return (
-    <button type="button" class={`song ${showsArt || isCompact ? 'tall' : ''} ${isCurrent ? 'now' : ''} ${isChosen ? 'chosen' : ''}`} disabled={!item} aria-current={isCurrent || undefined} {...holds} onClick={() => { if (swallow() || !item) return; if (selection.value.length) return toggleSelection(item); onPlay() }}>
+    <button type="button" class={`song ${showsArt || isCompact ? 'tall' : ''} ${isCurrent ? 'now' : ''} ${isChosen ? 'chosen' : ''}`} disabled={!item} aria-current={isCurrent || undefined} {...holds} {...reachingPlay(item, true)} onClick={() => { if (swallow() || !item) return; if (selection.value.length) return toggleSelection(item); onPlay() }}>
       {showsArt ? <span class="song-art">{item && <Cover item={item} art={owner && poster(item, owner, pixels(44))} />}</span>
         : number != null && <span class="song-number"><span class="numbers">{number}</span><Icon name="volume" size={18} /><Icon name={isCurrent && !playback.isPaused.value ? 'pause' : 'play'} size={18} /></span>}
       <span class="song-name"><b>{item ? title(item) : ' '}</b>{isCompact && showsArtist && artist && <span>{artist}</span>}</span>

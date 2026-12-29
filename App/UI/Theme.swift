@@ -176,25 +176,29 @@ struct IconButton: View {
     var box: CGFloat = 40
     var isOn = false
     var weight = Font.Weight.medium
+    var hovered: ((Bool) -> Void)?
+    var pressed: (() -> Void)?
     let action: () -> Void
     @State private var hovering = false
 
-    init(_ symbol: String, _ label: String, size: CGFloat = 19, box: CGFloat = 40, isOn: Bool = false, weight: Font.Weight = .medium, action: @escaping () -> Void) {
+    init(_ symbol: String, _ label: String, size: CGFloat = 19, box: CGFloat = 40, isOn: Bool = false, weight: Font.Weight = .medium, hovered: ((Bool) -> Void)? = nil, pressed: (() -> Void)? = nil, action: @escaping () -> Void) {
         self.symbol = symbol
         self.label = label
         self.size = size
         self.box = box
         self.isOn = isOn
         self.weight = weight
+        self.hovered = hovered
+        self.pressed = pressed
         self.action = action
     }
 
     var body: some View {
         Button(action: action) { IconFace(symbol: symbol, size: size, box: box, weight: weight, isBright: hovering || isOn) }
-            .buttonStyle(PlainPress(scale: 0.93))
+            .buttonStyle(PlainPress(scale: 0.93, pressed: pressed))
             // The checkmark symbol calls itself selected whether it's on or not.
             .accessibilityRemoveTraits(isOn ? [] : .isSelected)
-            .onHover { hovering = $0 }
+            .onHover { hovering = $0; hovered?($0) }
             .animation(.easeOut(duration: 0.18), value: hovering)
             .help(label)
             .accessibilityLabel(label)
@@ -209,6 +213,8 @@ struct SolidButton: View {
     var isEnabled = true
     /// Runs from one margin to the other.
     var isWide = false
+    var hovered: ((Bool) -> Void)?
+    var pressed: (() -> Void)?
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.metrics) private var metrics
@@ -226,10 +232,10 @@ struct SolidButton: View {
             .background(hovering ? Color.white : Theme.ink, in: Capsule())
             .contentShape(Capsule())
         }
-        .buttonStyle(PlainPress())
+        .buttonStyle(PlainPress(pressed: pressed))
         .opacity(isEnabled ? 1 : 0.4)
         .disabled(!isEnabled)
-        .onHover { hovering = $0 }
+        .onHover { hovering = $0; hovered?($0) }
         .animation(.easeOut(duration: 0.18), value: hovering)
     }
 }
@@ -255,6 +261,8 @@ struct TextOption: View {
     var size: CGFloat?
     var dim = 0.68
     var padding: CGFloat = 11
+    var hovered: ((Bool) -> Void)?
+    var pressed: (() -> Void)?
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.metrics) private var metrics
@@ -270,8 +278,8 @@ struct TextOption: View {
                 .animation(.easeOut(duration: 0.15)) { $0.opacity(isOn || hovering ? 1 : dim) }
                 .padding(.horizontal, padding).padding(.vertical, 9)
         }
-        .buttonStyle(PlainPress())
-        .onHover { hovering = $0 }
+        .buttonStyle(PlainPress(pressed: pressed))
+        .onHover { hovering = $0; hovered?($0) }
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }
