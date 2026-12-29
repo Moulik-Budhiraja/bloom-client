@@ -242,16 +242,24 @@ actor Recommender {
         return Taste.suggestions(shelf, links: links, history: history)
     }
 
-    private func profile(_ asked: [(TitleID, Date?)]) -> Taste.Profile {
+    private func profile(_ asked: [(TitleID, Date?)], now: Date = .now) -> Taste.Profile {
         func liked(_ id: TitleID, _ item: Item?, _ weight: Double) -> Taste.Profile.Liked {
             let known = pool.titles[id], names = (item?.genres ?? []).compactMap { Taste.genreNumbers[$0.lowercased()] }
-            return .init(id: id, name: item?.title ?? known?.called ?? "", weight: weight, genres: names.isEmpty ? known?.genreIds ?? [] : names, language: item?.originalLanguage ?? known?.originalLanguage)
+            return .init(id: id, name: item?.title ?? known?.called ?? "", weight: weight, genres: names.isEmpty ? known?.genreIds ?? [] : names, language: item?.originalLanguage ?? known?.originalLanguage, year: item?.productionYear ?? known?.year)
         }
         var all: [TitleID: Taste.Profile.Liked] = [:]
-        for item in watched { if let id = item.titleID { all[id] = liked(id, item, Taste.Profile.weight(lastWatched(item))) } }
-        for (id, date) in asked where all[id] == nil { all[id] = liked(id, library[id], Taste.Profile.weight(date)) }
+        let watched = watched, weights = Taste.weights(watched, history: history, now: now)
+        for item in watched {
+            guard let id = item.titleID, let weight = weights[item.id], weight > (all[id]?.weight ?? 0) else { continue }
+            all[id] = liked(id, item, weight)
+        }
+        for (id, date) in asked where all[id] == nil { all[id] = liked(id, library[id], Taste.Profile.weight(date, now: now)) }
         // Someone who has just started hasn't said much yet, so what they keep has to do.
-        if all.count < 8 { for (id, item) in library where all[id] == nil { all[id] = liked(id, item, 0.25) } }
+        if all.count < 8 {
+            // A few actual choices should still outweigh hundreds of titles on a shared server.
+            let weight = all.isEmpty ? 0.25 : min(0.1, 0.5 / Double(max(1, library.count)))
+            for (id, item) in library where all[id] == nil { all[id] = liked(id, item, weight) }
+        }
         return Taste.Profile(all.values.sorted { ($0.weight, $1.id.id) > ($1.weight, $0.id.id) })
     }
 
@@ -262,7 +270,7 @@ actor Recommender {
     func rows(asked: [(TitleID, Date?)], skip: Set<TitleID>, dismissed: Set<String>, now: Date = .now) async -> [TitleRow] {
         await read()
         guard !pool.lists.isEmpty else { return [] }
-        let profile = profile(asked), links = links, today = dayString(now), day = Taste.day(now)
+        let profile = profile(asked, now: now), links = links, today = dayString(now), day = Taste.day(now)
         var used = Set<TitleID>()
         func isNew(_ title: SeerrTitle) -> Bool {
             guard let id = title.titleID, title.posterPath != nil, !title.called.isEmpty, !Taste.isTaken(title) else { return false }
@@ -282,17 +290,19 @@ actor Recommender {
         let missing = row("Missing from your collections", order.flatMap { set in listed("set/" + set).filter { isNew($0) && isOut($0) } }, atLeast: 1)
 
         let ranked = Taste.ranked(pool.titles.values.filter { isNew($0) && isOut($0) && ($0.voteCount ?? 0) >= 40 }, links: links, profile: profile, now: now)
-        let you = row("For you", Taste.oneOfEach(Array(ranked.prefix(90).map(\.title))))
+        let you = row("For you", Taste.forYou(ranked))
 
         // The last thing they watched, and two from the days before that change from day to day.
-        var because: [TitleRow] = []
+        var because: [TitleRow] = [], featured: [Item] = []
         let recent = Array(watched.filter { lastWatched($0) != nil }.prefix(9)), turns = recent.dropFirst().sorted { Taste.chance($0.id, day) > Taste.chance($1.id, day) }
         for item in recent.prefix(1) + turns where because.count < 3 {
-            guard let id = item.titleID else { continue }
-            let close = (links[id] ?? []).compactMap { pool.titles[$0] }.filter { isNew($0) && isOut($0) && Taste.quality($0) > 6 }
-            // A film and a show can have the same name.
-            let name = "Because you watched \(item.title)"
-            if !because.contains(where: { $0.title == name }), let row = row(name, Taste.oneOfEach(close), atLeast: 6) { because.append(row) }
+            guard let id = item.titleID, !featured.contains(where: { Taste.isSameSeries($0, item) }) else { continue }
+            let titles = (links[id] ?? []).compactMap { pool.titles[$0] }
+            let close = Taste.because(item, known: pool.titles[id], titles: titles).filter { isNew($0) && isOut($0) && Taste.quality($0) > 6 }
+            if let row = row("Because you watched \(item.title)", Taste.oneOfEach(close), atLeast: 6) {
+                featured.append(item)
+                because.append(row)
+            }
         }
 
         func best(_ titles: [SeerrTitle]) -> [SeerrTitle] { Taste.oneOfEach(Taste.ranked(titles, links: links, profile: profile, now: now).map(\.title)) }

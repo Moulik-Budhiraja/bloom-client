@@ -668,7 +668,7 @@ final class Requests {
 
     private func recall(_ account: Account) async {
         async let asked: Asked? = DiskCache.shared.read("asked/" + account.id)
-        async let recommended: Recommended? = DiskCache.shared.read("recommended/" + account.id)
+        async let recommended: Recommended? = DiskCache.shared.read(Recommended.key(account))
         let (before, liked) = await (asked, recommended)
         guard self.account?.id == account.id else { return }
         if let before, isOn {
@@ -885,7 +885,13 @@ final class Requests {
 
     // MARK: Recommendations
 
-    private struct Recommended: Codable { var suggested: [Item]; var rows: [TitleRow] }
+    private struct Recommended: Codable {
+        var suggested: [Item]
+        var rows: [TitleRow]
+
+        // Reuse the collected titles, but rank them again before showing the first page after an update.
+        static func key(_ account: Account) -> String { "recommended/v2/" + account.id }
+    }
 
     /// Gets what the recommendations are made from, a little at a time.
     func prepare() async {
@@ -938,7 +944,7 @@ final class Requests {
                 if rows.isEmpty || !isLookedAt { rows = new.rows }
             }
             fresh = isLookedAt ? new : nil
-            await DiskCache.shared.write(new, "recommended/" + account.id)
+            await DiskCache.shared.write(new, Recommended.key(account))
         }
     }
 
