@@ -51,6 +51,8 @@ enum Platform {
     static func activate() {}
     static var isAway: Bool { UIApplication.shared.applicationState == .background }
     static func isInFront() async { while UIApplication.shared.applicationState != .active { try? await Task.sleep(for: .milliseconds(200)) } }
+    /// How tall the line with the clock is, or nothing while it's hidden.
+    static var statusBar: CGFloat { UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.statusBarManager?.statusBarFrame.height }.max() ?? 0 }
     static var longestSide: Int { Int(max(UIScreen.main.nativeBounds.width, UIScreen.main.nativeBounds.height)) }
     static func toggleFullScreen() {}
     static let isSelecting = false

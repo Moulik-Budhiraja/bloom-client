@@ -150,6 +150,27 @@ test('black bars in the picture are found, and a dark picture isn’t taken for 
   assert.equal(scenes.barsOf(rows(0, 10)), null)
   assert.equal(scenes.barsOf(rows(35)), null)
 })
+
+test('a scene isn’t taken for the one before it while its first picture is still missing', () => {
+  const page = globalThis as { document?: unknown }, before = page.document
+  // Whether each row of the canvas is bright. It keeps what was drawn on it last.
+  let drawn = Array(90).fill(0), picture: number[] | null = null
+  const paper = { clearRect: () => { drawn = Array(90).fill(0) }, drawImage: () => { if (picture) drawn = picture }, getImageData: () => ({ data: Uint8ClampedArray.from(drawn.flatMap((x) => Array(24 * 4).fill(x))) }) }
+  page.document = { createElement: () => ({ setAttribute() {}, removeAttribute() {}, addEventListener() {}, pause() {}, load() {}, getContext: () => paper }) }
+  try {
+    const film = new scenes.Film({ playing() {}, failed() {} })
+    picture = Array(90).fill(200)
+    film.look()
+    assert.deepEqual([film.hasLooked, film.bars], [true, 0])
+    film.close()
+    picture = null
+    assert.equal(film.look(), false)
+    assert.equal(film.hasLooked, false)
+    picture = Array.from({ length: 90 }, (_, y) => (y < 10 || y >= 80 ? 0 : 200))
+    assert.equal(film.look(), true)
+    assert.equal(film.bars, 10 / 90)
+  } finally { page.document = before }
+})
 test('a line is shown in two parts that say all of it', () => {
   for (const line of ['I am Groot', 'What’s up, danger?', 'You sit on a throne of lies.', 'No.']) assert.equal(show.halves(line).join(' '), line)
   assert.equal(show.halves('You sit on a throne of lies.').length, 2)

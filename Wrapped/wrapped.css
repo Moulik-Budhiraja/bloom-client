@@ -50,8 +50,11 @@
 .wrapped-show .w-bars b{display:block;-webkit-flex:1;flex:1;height:.4em;margin:0 .2em;background:rgba(20,20,20,.28);box-shadow:0 0 0 1px rgba(255,255,255,.12);overflow:hidden}
 .wrapped-show .w-bars i{display:block;height:100%;background:#fff;-webkit-transform:scaleX(0);transform:scaleX(0);-webkit-transform-origin:0 0;transform-origin:0 0}
 .wrapped-show .w-top{display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center;-webkit-justify-content:space-between;justify-content:space-between;padding-top:.6em}
-.wrapped-show .w-controls{display:-webkit-flex;display:flex;pointer-events:auto;-webkit-flex:none;flex:none}
-.wrapped-show .w-control{display:block;width:4.4em;height:4.4em;padding:1.05em;color:#fff;-webkit-filter:drop-shadow(0 0 1px rgba(20,20,20,.9)) drop-shadow(0 1px 3px rgba(20,20,20,.45));filter:drop-shadow(0 0 1px rgba(20,20,20,.9)) drop-shadow(0 1px 3px rgba(20,20,20,.45))}
+.wrapped-show .w-controls{position:relative;display:-webkit-flex;display:flex;pointer-events:auto;-webkit-flex:none;flex:none}
+/* a strip like the song's, so that they can be seen on anything */
+.wrapped-show:not(.w-tv) .w-controls::before{content:'';position:absolute;top:.33em;bottom:.33em;left:-.5em;right:-1.6em;right:calc(-1.6em - var(--w-right,0px));background:#141414;-webkit-clip-path:polygon(1.5% 0,100% 4%,100% 100%,0 94%);clip-path:polygon(1.5% 0,100% 4%,100% 100%,0 94%)}
+.wrapped-show .w-control{position:relative;display:block;width:4.4em;height:4.4em;padding:1.05em;color:#fff}
+.wrapped-show:not(.w-tv) .w-control:focus-visible{box-shadow:none;outline:.22em solid #fff;outline-offset:-.68em}
 .wrapped-show .w-control svg,.wrapped-show .w-paused-sign svg{display:block;width:100%;height:100%;fill:none;stroke:currentColor;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
 .wrapped-show .w-solid{fill:currentColor;stroke:none}
 .wrapped-show .w-song{overflow:hidden;min-width:0;padding:.3em 0;-webkit-transform:translate3d(-110%,0,0);transform:translate3d(-110%,0,0);-webkit-transition:-webkit-transform .45s cubic-bezier(.3,1.3,.5,1);transition:transform .45s cubic-bezier(.3,1.3,.5,1);margin:0 1em 0 -1.6em;margin-left:calc(-1.6em - var(--w-left,0px))}

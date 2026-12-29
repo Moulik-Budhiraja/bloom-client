@@ -81,6 +81,7 @@ export class Story {
     this.head.style.marginTop = !tall && u < 0.7 ? '-5px' : ''
     this.head.style.padding = `${top}px calc(1.6em + ${right}px) 0 calc(1.6em + ${left}px)`
     this.root.style.setProperty('--w-left', `${left}px`)
+    this.root.style.setProperty('--w-right', `${right}px`)
   }
   resized() {
     const { W, H, u, left, top } = this
@@ -346,7 +347,9 @@ export class Story {
     clearTimeout(this.looking)
     this.looking = setTimeout(() => {
       const next = this.slides.slice(this.at + 1, this.at + 5).map((x) => x.made || x).filter((x) => x.draw && !x.isScene && !x.waits && !x.isAside)
-      for (const slide of next.slice(0, 2)) if (!slide.ahead) slide.ahead = this.compose(slide, true).el
+      // One with a whole pile of them needs more time than that.
+      const pile = this.slides.slice(this.at + 1).find((x) => x.isPile)
+      for (const slide of next.slice(0, 2).concat((this.at > 2 && pile) || [])) if (!slide.ahead) slide.ahead = this.compose(slide, true).el
     }, 1300)
   }
   songFor(slide) { return slide.of && !slide.record ? this.songOf(slide.of) : null }
@@ -460,8 +463,8 @@ export class Story {
     this.film.play()
   }
   placeFilm(slide) {
-    const { u, film } = this, hole = slide.hole(this), w = hole.w * u + 2, height = hole.h * u + 2, over = height * film.bars / (1 - 2 * film.bars), side = over * w / height
-    // The paper around the hole covers what's outside of it, and that's where black bars go.
+    const { u, film } = this, hole = slide.hole(this), w = hole.w * u + 2, height = hole.h * u + 2, bars = Math.max(film.bars, 0.012), over = height * bars / (1 - 2 * bars), side = over * w / height
+    // The paper around the hole covers what's outside of it, and that's where black bars go. Many films have a dark line at the edge.
     at(film.el, Math.floor(hole.x * u + this.left - 1 - side), Math.floor(hole.y * u + this.top - 1 - over), Math.ceil(w + side * 2), Math.ceil(height + over * 2))
   }
   filmPlays() {
@@ -469,6 +472,9 @@ export class Story {
     if (!filming) return
     if (this.film.look()) this.placeFilm(filming.slide)
     if (filming.isOn) return
+    // It isn't seen until its bars are gone, unless it's too dark to tell.
+    if (!filming.playsSince) filming.playsSince = Date.now()
+    if (!this.film.hasLooked && Date.now() - filming.playsSince < 700) return
     filming.isOn = true
     this.root.classList.add('w-filming')
     const { slide } = filming, wait = Math.max(0, 480 - (Date.now() - filming.since))
@@ -528,7 +534,7 @@ export class Story {
       choose(list) { if (story.current !== slide) return; stage.choices = list; stage.focused = null; for (const one of list) one.el.onclick = one.run; if (list.length && story.host.isTV) story.focus(list[0]) },
       finish: (ms) => story.finish(ms),
       picture: (item, kind, w, height) => story.picture(item, kind, w, height),
-      poster(item, w) { return story.poster(item, w, this.roll) },
+      poster(item, w, sharpness) { return story.poster(item, w, this.roll, sharpness) },
       portrait: (person, w) => { const image = story.image(`/Items/${person.id}/Images/Primary`, { tag: person.image, maxWidth: story.pixels(w) }); image.style.width = image.style.height = `${w}px`; image.style.objectPosition = '50% 18%'; return image },
       sheet(svg) { svg.setAttribute('class', `w-paper w-sheet ${isStill ? '' : 'w-from-' + story.sheet}`); el.insertBefore(svg, content) },
     }
@@ -561,8 +567,8 @@ export class Story {
     return el
   }
   posterOf(item, w) { return [`/Items/${item.Id}/Images/Primary`, { tag: (item.ImageTags || {}).Primary, maxWidth: this.pixels(w) }] }
-  poster(item, w, roll) {
-    const el = this.image(...this.posterOf(item, w))
+  poster(item, w, roll, sharpness = 1) {
+    const el = this.image(...this.posterOf(item, w * sharpness))
     el.className = 'w-poster'
     el.style.width = `${w}px`
     el.style.height = `${w * 1.5}px`

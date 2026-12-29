@@ -7,11 +7,13 @@ struct RootView: View {
     @State private var upright: Metrics?
     #if os(iOS)
     @State private var hidesPages = false
+    /// How much room the clock takes on an iPad. When it was turned while that was hidden, the system leaves none for it afterwards.
+    @State private var clock: CGFloat = 0
     #endif
 
     var body: some View {
         GeometryReader { geometry in
-            let metrics = Self.metrics(geometry, model.preferences.settings)
+            let metrics = metrics(geometry, model.preferences.settings)
             ZStack {
                 Theme.background
                 if let locked = model.accounts.locked { PasscodePage(account: locked) }
@@ -42,6 +44,7 @@ struct RootView: View {
         // Pages keep their size when the keyboard comes up. What it would cover makes room by itself.
         .ignoresSafeArea(.keyboard)
         .readsKeyboard()
+        .onChange(of: hidesSystemBars) { _, hides in if hides, !Platform.isPhone { clock = Platform.statusBar } }
         .statusBarHidden(hidesSystemBars).persistentSystemOverlays(hidesSystemBars ? .hidden : .automatic)
         .modifier(MobileSetup(model: model, controls: controls))
         #endif
@@ -65,13 +68,15 @@ struct RootView: View {
 
     private var watches: Bool { model.requests.isOn && !model.playback.showsPlayer }
 
-    private static func metrics(_ geometry: GeometryProxy, _ settings: Settings) -> Metrics {
+    private func metrics(_ geometry: GeometryProxy, _ settings: Settings) -> Metrics {
         let cards = settings.cardSize / 100, text = settings.textSize / 100
         #if os(macOS)
         return Metrics(width: geometry.size.width, height: geometry.size.height, cards: cards, text: text)
         #else
-        let safe = geometry.safeAreaInsets
-        return Metrics(width: geometry.size.width + safe.leading + safe.trailing, height: geometry.size.height + safe.top + safe.bottom, safe: safe, cards: cards, text: text)
+        var safe = geometry.safeAreaInsets
+        let width = geometry.size.width + safe.leading + safe.trailing, height = geometry.size.height + safe.top + safe.bottom
+        if !hidesSystemBars { safe.top = max(safe.top, clock) }
+        return Metrics(width: width, height: height, safe: safe, cards: cards, text: text)
         #endif
     }
 
@@ -79,7 +84,12 @@ struct RootView: View {
     private var hidesSystemBars: Bool { model.playback.showsPlayer && !controls.isVisible || model.trailer != nil || model.wrapped != nil }
 
     private func pageMetrics(_ now: Metrics) -> Metrics {
-        guard Platform.isPhone, now.width > now.height else { return now }
+        guard Platform.isPhone else {
+            var pages = now
+            pages.safe.top = max(now.safe.top, clock)
+            return pages
+        }
+        guard now.width > now.height else { return now }
         return upright ?? Metrics(width: now.height, height: now.width, safe: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0), cards: now.cards, text: now.text)
     }
     #endif
@@ -87,7 +97,9 @@ struct RootView: View {
     /// Close, minimise and full screen fade out with the player's controls.
     private var showsWindowButtons: Bool {
         let playback = model.playback
-        return !playback.showsPlayer && model.wrapped == nil || controls.isVisible || playback.error != nil || playback.asksStillWatching
+        // Wrapped has its own things where they are.
+        guard playback.showsPlayer else { return model.wrapped == nil }
+        return controls.isVisible || playback.error != nil || playback.asksStillWatching
     }
 
     #if os(macOS)
