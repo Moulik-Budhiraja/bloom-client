@@ -807,7 +807,7 @@ final class PlaybackManager {
         applyTracksIfReady()
         noteStarted()
         if !reportedStart, readyNow { reportStart() }
-        if let last, last !== reserve { last.close() }
+        if let last, last !== reserve { last.discard() }
         let knownQueue = ready.queue
         ready.full = nil
         dropReadiness(all: true)
@@ -1278,7 +1278,7 @@ final class PlaybackManager {
                 player.setPlaybackRate(isLive ? 1 : effectiveSpeed)
             }
             // Only now, as nothing reads from it any more.
-            if let last, last !== reserve { last.close() }
+            if let last, last !== reserve { last.discard() }
             // This one's details may still be on their way, and are wanted.
             ready?.full = nil
             dropReadiness(all: true)
@@ -1688,7 +1688,7 @@ final class PlaybackManager {
             opening = nil
             player?.stop()
             player = nil
-            reserve?.close()
+            reserve?.discard()
             reserve = nil
         }
 
@@ -1806,7 +1806,7 @@ final class PlaybackManager {
                 guard ahead.contains(where: { $0 === ready }), ready.reserve == nil, ready.opening == nil, afterThis || !isActive else { return }
                 let activePeeks = ahead.filter { $0 !== ready && $0.player == nil && $0.reserve != nil }
                 if activePeeks.count >= Self.mostWarmReserves, let oldest = activePeeks.first {
-                    oldest.reserve?.close()
+                    oldest.reserve?.discard()
                     oldest.reserve = nil
                     oldest.warming?.cancel()
                     oldest.warming = nil
@@ -2153,7 +2153,7 @@ final class PlaybackManager {
         if neverOpened || !reportedStart && !airPlay.isActive {
             player?.stop()
             if neverOpened { openedID = nil }
-            reserve?.close()
+            reserve?.discard()
             reserve = nil
             reserved = nil
         }
@@ -2541,16 +2541,16 @@ final class PlaybackManager {
         let reserve = reserve
         self.reserve = nil
         reserved = nil
-        guard let player else { reserve?.close(); return }
+        guard let player else { reserve?.discard(); return }
         defer { self.player = nil }
-        guard isVideo, showsPlayer, !airPlay.isActive, hasPicture else { player.stop(); reserve?.close(); return }
+        guard isVideo, showsPlayer, !airPlay.isActive, hasPicture else { player.stop(); reserve?.discard(); return }
         leaving?.player.stop()
         leaving = Leaving(player: player, position: position, duration: duration, chapters: chapters, isPaused: isPaused)
         player.pause()
         Task {
             try? await Task.sleep(for: .milliseconds(650))
             player.stop()
-            reserve?.close()
+            reserve?.discard()
             if leaving?.player === player { leaving = nil }
         }
     }

@@ -14,10 +14,14 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - What your other devices are playing, in a bar at the bottom of every page. Open it to pause, skip, seek, change the volume, subtitles or sound, or choose "Play here" to continue on this device from the same place. "Play on" sends what you choose to another device. Both only show devices signed in to the same Jellyfin account, and Bloom ignores playback commands from other accounts.
 - Downloads that play without a connection, show their speed, and carry on while the iPhone app is closed. The Lock Screen and the Dynamic Island show how far they are. When the system or a lost connection stops one, it goes on by itself. A film that's playing from the server gets the connection first.
 - Smaller downloads from 480p to 4K, with an estimate of the space each one takes. The device makes them itself with its video hardware while the original comes in, so the server needs no transcoding. HDR stays HDR at 4K and 1440p, and smaller sizes are SDR.
-- Search in your library, or in every film and show there is when you have [Seerr](https://github.com/seerr-team/seerr) beside Jellyfin. Titles you don't have can be requested in the app, by season for shows, and it shows how far along each request is. The app finds Seerr by itself and signs in through Quick Connect.
+- Explore, with [Seerr](https://github.com/seerr-team/seerr) beside Jellyfin: rows of films and shows that go on for as long as you scroll, and a search through every title there is. "See more" at the end of a row opens everything of that kind, for movies, shows or both. Without Seerr it searches your library and suggests what to watch from it.
+- Your taste, worked out from what you watched, favorited and asked for: themes, genres, people, studios, decades and languages. It decides what Explore and the suggestions show first. A thumbs up or down on any of them changes it, and is kept with your account on the server.
+- Requests for titles you don't have, by season for shows. The app finds Seerr by itself and signs in through Quick Connect.
+- A Downloads page with everything that's on its way. It shows how far each request is and when it should be done, episode by episode for a show, why something hasn't started yet, and what is being saved to the device. The arrow in the bar fills as they come in.
 - Suggestions based on what you've watched, from your library and from what isn't in it. "More like this" on a title has both, and a plus on the cover marks what you don't have.
 - Recent searches, and a way to take something out of Continue watching or Next up without marking it as watched. Both are kept with your account on the server, so every device shows the same.
 - Settings that follow your Jellyfin account. Choose the cloud beside a setting to change it on just this device. Choose the device icon to go back to the shared value or use yours everywhere. On the TV, switch between “All devices” and “This TV” at the end of the row.
+- Wrapped in the account menu, or in Settings under Account on the TV. It plays your year as a show of about three minutes, with your movies, shows, hours, genres and the actor you saw most. It has short scenes from your own files, songs from the soundtracks and two questions to guess, and at the end you can save a poster. The scenes come from a list of well-known moments in about 600 titles. The songs are 30-second previews from iTunes, which each device gets from Apple. Jellyfin gives each watched item one last play date, so watching it again in a later year moves it to that year.
 - Several servers and accounts, Quick Connect, and a passcode for an account
 - More than one address for a server, such as one at home and one from outside. The app measures them when it opens and when the network changes, and uses the quickest one that takes your sign-in.
 - On the iPhone and iPad, a swipe to the right anywhere on a page goes back. Photos, trailers, books and the playing song close when they're pulled down.
@@ -91,11 +95,12 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 - `App/Support` has accounts, settings, recent searches, requests, recommendations, downloads, the artwork cache and what is fetched ahead of time.
 - `Web/src` is the web version, and `Web/server` is what serves it. Its folders have the same parts as the apps: `api`, `player`, `pages`, `ui`, and `state` for accounts and settings. `Web/src/viewers` opens books, photos and trailers.
 - `TV/src` is the TV app, and `TV/install` signs it and puts it on a TV.
+- `Wrapped` is the year in review. The apps, the web version and the TV app all show this one, and `moments.json` has its scenes and songs.
 - `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, seeks that replace the one before, and a way to take single pictures from a file.
 
 ## Licences
 
-MPVUI is under the MIT licence. The Mac app uses a [replaceable build of libmpv](MacRelease/Player/README.md) with GPL features disabled in mpv and FFmpeg. The iOS app still uses MPVUI's GPL build. Instrument Sans is under the SIL Open Font License.
+MPVUI is under the MIT licence. The Mac app uses a [replaceable build of libmpv](MacRelease/Player/README.md) with GPL features disabled in mpv and FFmpeg. The iOS app still uses MPVUI's GPL build. Instrument Sans and Londrina Solid are under the SIL Open Font License.
 
 The TV app comes with Arimo, Nunito Sans, Gelasio and Courier Prime for subtitles, which are under the SIL Open Font License, and with DejaVu Sans, which has [its own licence](TV/app/fonts/LICENSES.txt).
 

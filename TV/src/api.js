@@ -128,6 +128,12 @@ export class Client {
     if (!text) return null
     try { return JSON.parse(text) } catch (e) { return text }
   }
+  /** The answer itself, for what isn't JSON or is more than fits in the usual time. */
+  async answer(path, query, wait = 60000) {
+    const answer = await within(wait, fetch(this.url(path, query), { headers: { Authorization: this.authorization } }))
+    if (!answer.ok) throw new ServerError(answer.status)
+    return answer
+  }
   get(path, query, wait) { return this.send('GET', path, query, undefined, wait) }
   post(path, body, query) { return this.send('POST', path, query, body) }
 

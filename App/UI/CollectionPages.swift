@@ -138,6 +138,7 @@ struct PersonPage: View {
                         HStack(spacing: 8) {
                             PageTitle(item.title).textSelection(.enabled)
                             if !item.isListed { IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) } }
+                            if let taste = taste(item) { Thumbs(category: taste) }
                         }
                         .frame(minHeight: metrics.title * 1.25)
                         let life = Self.life(item)
@@ -174,6 +175,12 @@ struct PersonPage: View {
             if let listing = initial.listing { return await data.load(.listedPerson(listing.id, model.requests, user: client.userID), from: client) }
             await data.load(.person(initial.id, user: client.userID), from: client)
         }
+    }
+
+    /// Whoever TMDB knows can be someone's taste.
+    private func taste(_ item: Item) -> Category? {
+        guard model.requests.isOn, let number = item.listing?.id ?? item.providerIds?["Tmdb"].flatMap(Int.init) else { return nil }
+        return .person(number, item.title, item.listing?.poster)
     }
 
     private static func life(_ item: Item) -> String {

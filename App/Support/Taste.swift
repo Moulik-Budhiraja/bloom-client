@@ -1,9 +1,6 @@
 import Foundation
 
 /// Works out what someone would like next from what they've watched. Nothing here asks a server for anything, so all of it can be tested.
-///
-/// The numbers were settled by hiding every title that was already watched, one at a time, and seeing how far up it came back. These put
-/// 66 of 78 back in the first thirty, where drawing from the same titles by chance would manage 20.
 enum Taste {
     // MARK: Comparing titles
 
@@ -71,6 +68,31 @@ enum Taste {
 
     private static func isStarted(_ item: Item) -> Bool { item.isPlayed || (item.progress ?? 0) > 0 || (item.userData?.playCount ?? 0) > 1 || (item.userData?.playedPercentage ?? 0) > 0 }
 
+    /// Jellyfin records a play date even when a whole library is marked watched in one go.
+    /// Keep those titles out of suggestions, but let the batch count about as much as one choice.
+    static func weights(_ items: [Item], history: [String: Seen], now: Date) -> [String: Double] {
+        let dated = items.compactMap { item -> (String, Date)? in
+            guard let date = history[item.id]?.date, date != .distantPast else { return nil }
+            return (item.id, date)
+        }.sorted { $0.1 < $1.1 }
+        var weights: [String: Double] = [:]
+        var start = dated.startIndex
+        while start < dated.endIndex {
+            var end = start + 1
+            while end < dated.endIndex, dated[end].1.timeIntervalSince(dated[end - 1].1) < 120 { end += 1 }
+            let count = end - start
+            for (id, date) in dated[start ..< end] {
+                weights[id] = Profile.weight(date, now: now) / Double(count >= 3 ? count : 1)
+            }
+            start = end
+        }
+        for item in items {
+            if item.isFavorite { weights[item.id] = 1.5 }
+            else if weights[item.id] == nil { weights[item.id] = Profile.weight(nil) }
+        }
+        return weights
+    }
+
     /// What a place in a list of recommendations is worth.
     static func worth(_ place: Int) -> Double { 1 / log2(Double(place) / 4 + 2) }
 
@@ -92,8 +114,11 @@ enum Taste {
     /// - Parameters:
     ///   - links: what TMDB recommends with each title. Without any, titles are compared by what they're about.
     ///   - history: what was watched, by the ID of the film or show.
-    static func suggestions(_ shelf: Shelf, links: [TitleID: [TitleID]], history: [String: Seen] = [:], day: Int = day(), limit: Int = 48) -> [Item] {
+    static func suggestions(_ shelf: Shelf, links: [TitleID: [TitleID]], history: [String: Seen] = [:], day: Int = day(), limit: Int = 48, now: Date = .now) -> [Item] {
         let watched = shelf.items.indices.filter { isLiked(shelf.items[$0], history[shelf.items[$0].id]) }
+        let strength = weights(watched.map { shelf.items[$0] }, history: history, now: now)
+        // Age matters less here. A close match to an old favourite is still worth finding on a small shelf.
+        let interest = shelf.items.map { pow(strength[$0.id] ?? 0, 0.25) }
         var known = [Double](repeating: 0, count: shelf.items.count)
         for list in links.values { for id in list { if let place = shelf.places[id] { known[place] += 1 } } }
         // One that's recommended with everything says less.
@@ -104,21 +129,25 @@ enum Taste {
             guard let id = item.titleID, let list = links[id] else { continue }
             for (place, other) in list.enumerated() {
                 guard let target = shelf.places[other], target != index else { continue }
-                if counts.contains(index) { linked[target] += worth(place) / fame[target] }
-                if counts.contains(target) { linked[index] += worth(place) / fame[target] }
+                if counts.contains(index) { linked[target] += interest[index] * worth(place) / fame[target] }
+                if counts.contains(target) { linked[index] += interest[target] * worth(place) / fame[target] }
             }
         }
         func isOld(_ item: Item) -> Bool { isWatched(item) || isStarted(item) || history[item.id] != nil }
         // A film can be there twice, and then it has only been watched in one of the places.
         let old = Set(shelf.items.filter(isOld).compactMap(\.titleID))
         let ranked = shelf.items.indices.filter { !isOld(shelf.items[$0]) && !(shelf.items[$0].titleID.map(old.contains) ?? false) }.map { index -> (index: Int, score: Double) in
-            let closest = watched.map { shelf.likeness(index, $0) }.sorted(by: >).prefix(6)
+            let closest = watched.map { shelf.likeness(index, $0) * interest[$0] }.sorted(by: >).prefix(6)
             let content = closest.isEmpty ? 0 : closest.reduce(0, +) / Double(closest.count), item = shelf.items[index]
             let score = 0.6 * log1p(linked[index]) + 5 * content + 0.08 * ((item.communityRating ?? 6.5) - 6.5)
             return (index, score + 0.05 * chance(item.id, day))
-        }.sorted { ($0.score, $1.index) > ($1.score, $0.index) }.map { shelf.items[$0.index] }
+        }.sorted { ($0.score, $1.index) > ($1.score, $0.index) }
+        // Only the first few dozen can move. Keep the rest for picking the earliest unseen part of a collection.
+        let first = ranked.prefix(48).map { (title: $0.index, score: $0.score) }
+        let spaced = spread(first, limit: first.count, similar: { a, b in shelf.likeness(a, b) })
+        let ordered = (spaced + ranked.dropFirst(first.count).map(\.index)).map { shelf.items[$0] }
         // Nobody looks for something to watch and wants three minutes of it, so the shorts that come with a film are last.
-        let all = once(ranked), short = all.filter(isShort)
+        let all = once(ordered), short = all.filter(isShort)
         return Array((inOrder(all.filter { !isShort($0) }) + short).prefix(limit))
     }
 
@@ -165,12 +194,13 @@ enum Taste {
 
     /// What someone likes, summed up from titles that count for more the more recent they are.
     struct Profile: Sendable {
-        struct Liked: Sendable { var id: TitleID; var name: String; var weight: Double; var genres: [Int]; var language: String? }
+        struct Liked: Sendable { var id: TitleID; var name: String; var weight: Double; var genres: [Int]; var language: String?; var year: Int? = nil }
 
         let liked: [Liked]
         let genres: [Int: Double]
         let languages: [String: Double]
         let shows: Double
+        let years: [Int: Double]
 
         init(_ liked: [Liked]) {
             self.liked = liked
@@ -181,6 +211,15 @@ enum Taste {
                 languages[title.language ?? "en", default: 0] += title.weight / total
                 if title.id.isShow { shows += title.weight / total }
             }
+            // Use a broad window so a preference for newer films doesn't depend on the exact release year.
+            var years: [Int: Double] = [:]
+            for title in liked {
+                guard let year = title.year, (1 ... 9999).contains(year) else { continue }
+                for offset in -10 ... 10 {
+                    years[year + offset, default: 0] += title.weight / total * (1 - Double(abs(offset)) / 11)
+                }
+            }
+            self.years = years
             self.genres = genres
             self.languages = languages
             self.shows = shows
@@ -189,12 +228,13 @@ enum Taste {
         /// Something from yesterday says a good deal more than something from last year.
         static func weight(_ date: Date?, now: Date = .now) -> Double {
             guard let date else { return 0.4 }
-            return 0.4 + 0.6 * pow(0.5, max(0, now.timeIntervalSince(date)) / 86400 / 30)
+            return 0.25 + 0.75 * pow(0.5, max(0, now.timeIntervalSince(date)) / 86400 / 35)
         }
     }
 
     /// Puts titles that aren't in the library in the order someone would most likely ask for them.
-    static func ranked(_ pool: [SeerrTitle], links: [TitleID: [TitleID]], profile: Profile, now: Date = .now) -> [(title: SeerrTitle, score: Double)] {
+    /// - Parameter fondness: how much of what they like there is in each, as far as that's known.
+    static func ranked(_ pool: [SeerrTitle], links: [TitleID: [TitleID]], profile: Profile, fondness: [TitleID: Double] = [:], now: Date = .now) -> [(title: SeerrTitle, score: Double)] {
         var linked: [TitleID: Double] = [:]
         for title in profile.liked { for (place, id) in (links[title.id] ?? []).enumerated() { linked[id, default: 0] += title.weight * worth(place) } }
         // A genre counts for how much more of it there is than in what's offered.
@@ -203,15 +243,45 @@ enum Taste {
         let year = Calendar.current.component(.year, from: now), day = day(now)
         return pool.map { title in
             let id = title.titleID ?? TitleID(isShow: false, id: title.id)
-            var score = log1p(linked[id] ?? 0) + log10(1 + Double(title.voteCount ?? 0)) + 0.5 * (quality(title) - 6.3)
-            if let genres = title.genreIds, !genres.isEmpty {
-                score += 0.35 * genres.reduce(0) { $0 + log(((profile.genres[$1] ?? 0) + 0.01) / ((usual[$1] ?? 0) / max(1, total) + 0.01)) } / Double(genres.count)
+            // Votes establish confidence. Another ten thousand votes shouldn't outweigh a personal match.
+            let votes = Double(title.voteCount ?? 0)
+            var score = 1.55 * log1p(linked[id] ?? 0) + 2 * (fondness[id] ?? 0) + 0.75 * log10(1 + min(votes, 15000)) + 0.5 * (quality(title) - 6.3)
+            if let release = title.year { score += 2.4 * (profile.years[release] ?? 0) }
+            if !profile.genres.isEmpty, let genres = title.genreIds, !genres.isEmpty {
+                score += 0.65 * genres.reduce(0) { $0 + log(((profile.genres[$1] ?? 0) + 0.01) / ((usual[$1] ?? 0) / max(1, total) + 0.01)) } / Double(genres.count)
             }
-            if (title.year ?? 0) >= year - 1 { score += 0.6 * min(3, log1p((title.popularity ?? 0) / 10)) }
-            score += 0.3 * log((profile.languages[title.originalLanguage ?? "en"] ?? 0) + 0.02)
-            if id.isShow { score += 0.2 * log(profile.shows + 0.03) }
+            if (title.year ?? 0) >= year - 1 { score += 0.45 * min(3, log1p((title.popularity ?? 0) / 10)) }
+            if !profile.liked.isEmpty {
+                score += 0.3 * log((profile.languages[title.originalLanguage ?? "en"] ?? 0) + 0.02)
+                score += 0.10 * log((id.isShow ? profile.shows : 1 - profile.shows) + 0.03)
+            }
             return (title, score + 0.12 * chance("\(id.path)", day))
-        }.sorted { ($0.score, $1.title.id) > ($1.score, $0.title.id) }
+        }.sorted { ($0.score, $1.title.id, $1.title.mediaType ?? "") > ($1.score, $0.title.id, $0.title.mediaType ?? "") }
+    }
+
+    /// A close match can wait a few places if the last pick was nearly identical.
+    private static func spread<T>(_ ranked: [(title: T, score: Double)], limit: Int, duplicate: (T, T) -> Bool = { _, _ in false }, similar: (T, T) -> Double) -> [T] {
+        var choices = ranked.map { (title: $0.title, score: $0.score, penalty: 0.0) }
+        var result: [T] = []
+        func adjusted(_ index: Int) -> Double { choices[index].score - choices[index].penalty }
+        while result.count < limit, let best = choices.indices.max(by: { adjusted($0) < adjusted($1) }) {
+            let pick = choices.remove(at: best)
+            result.append(pick.title)
+            choices.removeAll { duplicate(pick.title, $0.title) }
+            for index in choices.indices {
+                let overlap = similar(pick.title, choices[index].title)
+                choices[index].penalty = max(choices[index].penalty * 0.65, 1.4 * overlap * overlap)
+            }
+        }
+        return result
+    }
+
+    static func forYou(_ ranked: [(title: SeerrTitle, score: Double)], limit: Int = 24) -> [SeerrTitle] {
+        spread(Array(ranked.prefix(90)), limit: limit, duplicate: { isSameSeries($0.called, $1.called) }) { a, b in
+            guard a.mediaType == b.mediaType, let first = a.genreIds, !first.isEmpty, let second = b.genreIds else { return 0 }
+            let genres = Set(first)
+            return Double(genres.intersection(second).count) / Double(genres.union(second).count)
+        }
     }
 
     /// Words that say nothing about which series a title is from.

@@ -389,7 +389,7 @@ private struct AccountSettings: View {
                 }
                 SettingsLine("Seerr") {
                     if model.requests.isOn, let url = model.requests.client?.base {
-                        TextOption(title: url.absoluteString, isOn: true) { model.open(.requests) }
+                        TextOption(title: url.absoluteString, isOn: true) { model.open(.downloads) }
                         TextOption(title: "Disconnect") { model.requests.disconnect(); model.show("Seerr disconnected") }
                     } else { TextOption(title: "Connect…") { model.connectSeerr() } }
                 }
@@ -452,86 +452,5 @@ private struct AccountSettings: View {
                 model.show(model.accounts.current?.serverURL == url ? "Added. It's faster, so it's in use now." : "Added. The other one is faster from here.")
             }
         }
-    }
-}
-
-struct DownloadsPage: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
-
-    var body: some View {
-        let downloads = Downloads.shared
-        PageScroll {
-            VStack(alignment: .leading, spacing: 22) {
-                HStack(alignment: .firstTextBaseline, spacing: 18) {
-                    PlaceTitle("Downloads")
-                    if downloads.totalBytes > 0 { Text(Format.bytes(downloads.totalBytes)).font(.ui(metrics.nav)).foregroundStyle(Theme.soft) }
-                }
-                if downloads.entries.isEmpty { EmptyMessage(text: "Movies, episodes and music you download play here without a connection.") }
-                LazyVStack(spacing: 0) { ForEach(downloads.entries) { DownloadRow(entry: $0) } }
-            }
-            .padding(.horizontal, metrics.margin)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-}
-
-private struct DownloadRow: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
-    let entry: Downloads.Entry
-    @State private var hovering = false
-
-    var body: some View {
-        let progress = Downloads.shared.progress(for: entry.item.id), item = entry.item
-        HStack(spacing: metrics.isCompact ? 0 : 20) {
-            Button { if entry.isComplete { play(item) } } label: {
-                HStack(spacing: metrics.isCompact ? 14 : 20) {
-                    ZStack {
-                        Cover(item: item, url: Downloads.shared.picture(for: item.id) ?? model.client.flatMap { client in item.isAudio ? Artwork.poster(item, client: client, width: 400) : Artwork.wide(item, client: client, width: 400) }, hash: Artwork.hash(item, .wide))
-                        if entry.isComplete, hovering { Image(systemName: "play.fill").font(.system(size: 20)).foregroundStyle(.white).artShadow(0.8) }
-                    }
-                    .frame(width: item.isAudio ? 72 : metrics.isCompact ? 112 : 128, height: metrics.isCompact && !item.isAudio ? 63 : 72).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.title).font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(1)
-                        if let progress, entry.failed == nil, !waits, progress > 0 { TimelineView(.periodic(from: .now, by: 1)) { time in coming(progress, at: time.date) } } else { line(status(progress)) }
-                        if let progress { ProgressLine(value: progress).frame(maxWidth: 320).padding(.top, 5).accessibilityHidden(true) }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PlainPress(scale: 1) { if entry.isComplete { model.prefetcher.press(item) } })
-            if entry.failed != nil, let client = model.client { if metrics.isCompact { IconButton("arrow.clockwise", "Try again", size: 17, box: 44) { Downloads.shared.retry(entry, client: client) } } else { TextOption(title: "Try again", size: metrics.body) { Downloads.shared.retry(entry, client: client) } } }
-            if metrics.isCompact { IconButton(entry.isComplete ? "trash" : "xmark", entry.isComplete ? "Remove" : "Cancel", size: 17, box: 44) { Downloads.shared.remove(entry) }.padding(.trailing, -12) }
-            else { TextOption(title: entry.isComplete ? "Remove" : "Cancel", size: metrics.body) { Downloads.shared.remove(entry) } }
-        }
-        .frame(height: 92)
-        .onHover { hovering = $0; if entry.isComplete { model.prefetcher.hoverPlay(item, $0) } }
-    }
-
-    /// The rest of the show or album follows, as far as it's downloaded.
-    private func play(_ item: Item) {
-        let all = Downloads.shared.companions(of: item)
-        model.playback.play(all, at: all.firstIndex { $0.id == item.id } ?? 0)
-    }
-
-    private var waits: Bool { entry.size != nil && Downloads.shared.pauses.contains(.playing) }
-
-    private func line(_ text: String) -> some View { Text(text).font(.ui(metrics.body)).monospacedDigit().foregroundStyle(Theme.soft).lineLimit(1) }
-
-    /// How far it is and how fast it's going. A phone has room for them only one under the other.
-    @ViewBuilder private func coming(_ progress: Double, at date: Date) -> some View {
-        let share = DownloadWords.share(progress, of: entry.bytes, isAbout: entry.size != nil)
-        let speed = Downloads.shared.speed(of: entry, at: date).map { [Format.speed($0.bytes), $0.left.map(Format.left)].compactMap { $0 } } ?? []
-        if metrics.isCompact {
-            VStack(alignment: .leading, spacing: 1) { line(share); line(speed.isEmpty ? " " : speed.joined(separator: " · ")) }
-        } else { line(([share] + speed).joined(separator: " · ")) }
-    }
-
-    private func status(_ progress: Double?) -> String {
-        if let failed = entry.failed { return failed }
-        if progress != nil { return waits ? DownloadWords.afterVideo : DownloadWords.waiting }
-        return [entry.item.subtitle, entry.size == nil ? "" : entry.conversion?.name ?? "", Format.bytes(entry.bytes)].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }

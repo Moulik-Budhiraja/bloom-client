@@ -2,11 +2,17 @@ import Foundation
 
 /// How downloads are going, in the same words on their page, on the Lock Screen and on the system's own card.
 enum DownloadWords {
-    static let waiting = "Waiting", afterVideo = "Goes on after the video", forServer = "Waiting for the server"
+    static let waiting = "Waiting", afterVideo = "Goes on after the video", forServer = "Waiting for the server", adding = "Adding to your library"
 
     /// What's made smaller only has a size once it's done.
     static func size(_ bytes: Int64, isAbout: Bool) -> String { isAbout ? "about " + Format.aboutBytes(bytes) : Format.bytes(bytes) }
-    static func percent(_ share: Double) -> String { "\(Int(share * 100))%" }
+    static func percent(_ share: Double) -> String { "\(Int(share * 100 + 1e-6))%" }
+    /// "5.2 of 8.2 GB", in the same unit.
+    static func part(_ share: Double, of bytes: Int64) -> String {
+        let unit = bytes >= 999_500_000 ? 1e9 : 1e6, digits = unit == 1e9 ? 1 : 0
+        func number(_ value: Double) -> String { (value / unit).formatted(.number.precision(.fractionLength(digits))) }
+        return "\(number(Double(bytes) * share)) of \(number(Double(bytes))) \(unit == 1e9 ? "GB" : "MB")"
+    }
     static func share(_ share: Double, of bytes: Int64, isAbout: Bool) -> String { percent(share) + " of " + size(bytes, isAbout: isAbout) }
 }
 

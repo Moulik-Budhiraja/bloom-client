@@ -1,31 +1,91 @@
 import SwiftUI
 
-/// What to look through while searching.
-enum SearchScope: String, CaseIterable { case library = "Library", everything = "Everything" }
+/// What to look through on the Explore page.
+enum SearchScope: String, CaseIterable { case everything = "Everything", library = "Library" }
 
-/// What there is beyond the library, before anything is typed.
+/// What there is beyond the library, before anything is typed. It goes on for as long as someone scrolls.
 struct EverythingRows: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
-    var body: some View {
+    /// Whether the end of the page is nearly in view.
+    let isNearEnd: Bool
+
+    private enum Line: Identifiable {
+        case titles(TitleRow), taste
+        var id: String { switch self { case let .titles(row): row.id; case .taste: "taste" } }
+    }
+    private struct End: Hashable { let isNear: Bool; let count: Int; let isOn: Bool }
+
+    private var lines: [Line] {
         let requests = model.requests
+        let rows = (requests.rows + requests.explorer.rows).map { row in var row = row; row.items = requests.current(row.items); return row }.filter { !$0.items.isEmpty }
+        guard !requests.tastes.isEmpty, !rows.isEmpty else { return rows.map(Line.titles) }
+        // What they like comes right below what's picked for them.
+        let first = rows.prefix { $0.category == .forYou }.count
+        return rows.prefix(first).map(Line.titles) + [.taste] + rows.dropFirst(first).map(Line.titles)
+    }
+
+    var body: some View {
+        let requests = model.requests, explorer = requests.explorer
         if !requests.isOn { SeerrDoor().padding(.horizontal, metrics.margin) } else {
-            let coming = RequestsPage.titles(requests.open).filter { requests.library[$0] == nil }.compactMap(requests.item)
-            let rows = [TitleRow(title: Self.requested, items: coming)] + requests.rows.map { TitleRow(title: $0.title, items: requests.current($0.items)) }
-            RowStack(rows.filter { !$0.items.isEmpty }) { row in
-                Row(data: row.items, cellWidth: metrics.poster, label: {
-                    if row.title == Self.requested { Button { model.open(.requests) } label: { RowTitle(row.title) }.buttonStyle(PlainPress(scale: 1)) } else { RowTitle(row.title) }
-                }) { item in Card(item: item, shape: .poster, width: metrics.poster) }
+            VStack(alignment: .leading, spacing: 0) {
+                RowStack(lines, isEndless: true) { line in
+                    switch line {
+                    case let .titles(row): titles(row)
+                    case .taste: TasteRow()
+                    }
+                }
+                if requests.rows.isEmpty, requests.hasGathered { Text("No recommendations right now.").font(.ui(metrics.reading, 560)).foregroundStyle(Theme.soft).padding(.horizontal, metrics.margin) }
+                else if requests.rows.isEmpty || !explorer.isDone { Spinner().frame(maxWidth: .infinity).padding(.top, 60) }
             }
-            if requests.rows.isEmpty {
-                if requests.hasGathered { Text("No recommendations right now.").font(.ui(metrics.reading, 560)).foregroundStyle(Theme.soft).padding(.horizontal, metrics.margin) }
-                else { Spinner().frame(maxWidth: .infinity).padding(.top, 60) }
+            .loads(id: End(isNear: isNearEnd && !requests.rows.isEmpty, count: explorer.rows.count, isOn: requests.isOn)) {
+                guard isNearEnd, !requests.rows.isEmpty else { return }
+                for pause in [4, 15, 60] {
+                    await explorer.more()
+                    guard explorer.isStuck, !Task.isCancelled else { return }
+                    try? await Task.sleep(for: .seconds(pause))
+                }
             }
         }
     }
 
-    /// What's on its way comes first, and its title leads to all of it.
-    private static let requested = "Requested"
+    private func titles(_ row: TitleRow) -> some View {
+        let open = row.category.map { category in { model.open(category) } }
+        return Row(data: row.items, cellWidth: metrics.poster, more: open, label: {
+            if let open { RowLink(row.title, action: open) } else { RowTitle(row.title) }
+        }) { item in Card(item: item, shape: .poster, width: metrics.poster) }
+    }
+}
+
+/// What someone likes, as pictures that lead to more of it.
+private struct TasteRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.metrics) private var metrics
+    var body: some View {
+        // People have portraits instead, which don't go with these.
+        let tiles = model.requests.tastes.filter { $0.category.kind != .person && $0.backdrop != nil }.prefix(16)
+        if !tiles.isEmpty {
+            Row(data: Array(tiles), cellWidth: metrics.still, more: { model.open(.taste) }, label: { RowLink("Your taste") { model.open(.taste) } }) { .taste($0, width: metrics.still, model) }
+        }
+    }
+}
+
+extension Card {
+    /// Something someone likes.
+    @MainActor static func taste(_ tile: TasteTile, width: CGFloat?, _ model: AppModel) -> Card {
+        let isPerson = tile.category.kind == .person
+        var item = Item(id: "taste/" + tile.id, name: tile.category.name)
+        item.listing = Listing(id: 0, poster: tile.category.picture, backdrop: tile.backdrop)
+        return Card(item: item, shape: isPerson ? .poster : .wide, width: width, title: tile.category.name, subtitle: tile.about, action: { model.open(tile.category) }, isFromTop: isPerson, isNamed: true, hasMenu: false)
+    }
+}
+
+extension AppModel {
+    /// Everything of one kind. A person has a page already.
+    func open(_ category: Category) {
+        guard category.kind == .person, let number = Int(category.key) else { return open(.category(category)) }
+        open(.person(Item(SeerrPerson(id: number, name: category.name, profilePath: category.picture))))
+    }
 }
 
 extension SeerrClient {

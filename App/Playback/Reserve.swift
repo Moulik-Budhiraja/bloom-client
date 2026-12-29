@@ -96,7 +96,7 @@ final class Reserve: @unchecked Sendable {
     enum Purpose: Sendable { case film, index, picture }
 
     // Everything below is only touched while holding this.
-    private let gate = NSCondition()
+    private let gate: NSCondition
     private var url: URL
     private var headers: [String: String]
     let size: Int64
@@ -169,7 +169,8 @@ final class Reserve: @unchecked Sendable {
     /// - Parameters:
     ///   - room: The most that's kept, in bytes. It's less when the device is short of space.
     ///   - index: A previously parsed index for this exact file, so pins and the start key frame can be fetched in parallel on the first round trip.
-    init?(url: URL, headers: [String: String], size: Int64, duration: Double, start: Double, reach: Foresight.Reach, room: Int64 = Reserve.usualRoom, lanes: Int = 3, patience: Double = 40, picturePatience: Double = 12, rest: Double = 1.5, index cachedIndex: FilmIndex? = nil, onIndex: (@Sendable (FilmIndex) -> Void)? = nil) {
+    init?(url: URL, headers: [String: String], size: Int64, duration: Double, start: Double, reach: Foresight.Reach, room: Int64 = Reserve.usualRoom, lanes: Int = 3, patience: Double = 40, picturePatience: Double = 12, rest: Double = 1.5, gate: NSCondition = NSCondition(), index cachedIndex: FilmIndex? = nil, onIndex: (@Sendable (FilmIndex) -> Void)? = nil) {
+        self.gate = gate
         let allowed = Self.quickRoom(most: room)
         guard size > 0, allowed > 0 else { return nil }
         // Without a name it can't be left behind, whatever happens to the app.
@@ -242,6 +243,12 @@ final class Reserve: @unchecked Sendable {
             trouble = nil
             arrange()
         }
+    }
+
+    /// A discarded video can still be reading from disk under the gate.
+    /// Don't make the interface wait for that read, the transfers or the file to close.
+    func discard() {
+        DispatchQueue.global(qos: .utility).async { self.close() }
     }
 
     /// Lets go of the line. Whoever still waits is told so.

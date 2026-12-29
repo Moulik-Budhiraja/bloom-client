@@ -112,7 +112,7 @@ final class SeerrClient: Sendable {
         case 401, 403: throw path.hasPrefix("/auth/") ? SeerrError.signedOut : .refused(Self.message(data) ?? "Your account isn't allowed to do that.")
         default:
             // That's what something in between says while Seerr is away.
-            if (502 ... 504).contains(code) { Reach.note(SeerrError.unreachable) }
+            if (502 ... 504).contains(code) { Reach.note(SeerrError.unreachable); throw SeerrError.unreachable }
             throw SeerrError.refused(Self.message(data) ?? "Seerr returned error \(code).")
         }
     }
@@ -304,11 +304,16 @@ struct SeerrMedia: Codable, Hashable, Sendable {
 }
 
 struct SeerrDownload: Codable, Hashable, Sendable {
+    struct Episode: Codable, Hashable, Sendable { var seasonNumber: Int?; var episodeNumber: Int? }
+
     var size: Double?
     var sizeLeft: Double?
     var status: String?
     var estimatedCompletionTime: String?
     var title: String?
+    /// The same for everything that comes in one piece, such as the episodes of a season.
+    var downloadId: String?
+    var episode: Episode?
 }
 
 struct SeerrRequest: Codable, Hashable, Sendable {
@@ -391,6 +396,17 @@ struct SeerrPerson: Codable, Hashable, Sendable {
 struct SeerrWork: Codable, Sendable {
     var cast: [SeerrTitle]?
     var crew: [SeerrTitle]?
+
+    /// What someone made or was in that people know them for, the best known first.
+    var known: [SeerrTitle] {
+        let parts = (cast ?? []).filter { title in
+            // Being a guest somewhere says nothing about an actor.
+            !(title.genreIds ?? []).contains { [10767, 10763, 10764].contains($0) } && !["self", "himself", "herself", "themselves"].contains { (title.character ?? "").lowercased().hasPrefix($0) }
+        }
+        let made = (crew ?? []).filter { ["Director", "Writer", "Screenplay", "Creator", "Novel"].contains($0.job ?? "") }
+        var seen = Set<TitleID>()
+        return (parts + made).filter { $0.adult != true && $0.posterPath != nil }.sorted { ($0.voteCount ?? 0) > ($1.voteCount ?? 0) }.filter { $0.titleID.map { seen.insert($0).inserted } ?? false }
+    }
 }
 
 // MARK: - Days

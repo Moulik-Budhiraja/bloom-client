@@ -8,6 +8,7 @@ import { isStarting } from './engines.js'
 import { drop, play } from './player.js'
 import { HomePage } from './pages.js'
 import { SignInPage } from './signin.js'
+import './wrapped/wrapped.css'
 
 const KEYS = {
   13: 'ok', 37: 'left', 38: 'up', 39: 'right', 40: 'down', 10009: 'back', 27: 'back', 8: 'back', 65385: 'back', 65376: 'done',
@@ -22,7 +23,12 @@ function press(key, count) {
   const page = top()
   if (!page) return
   if (key === 'back') { if (!(page.back && page.back()) && !close()) quit(); return }
-  if (key === 'play' || key === 'playpause') { if (count) return; key = 'ok' }
+  if (key === 'play' || key === 'pause' || key === 'playpause') {
+    if (count) return
+    // A page that plays something itself takes these as they are.
+    if (page.plays) return page.plays(key)
+    if (key !== 'pause') key = 'ok'
+  }
   // Only what moves the focus repeats.
   if (count && (key === 'ok' || key === 'hold')) return
   if (['ok', 'hold', 'left', 'right', 'up', 'down'].includes(key)) page.key(key)

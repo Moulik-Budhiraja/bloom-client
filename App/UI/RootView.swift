@@ -7,11 +7,13 @@ struct RootView: View {
     @State private var upright: Metrics?
     #if os(iOS)
     @State private var hidesPages = false
+    /// How much room the clock takes on an iPad. When it was turned while that was hidden, the system leaves none for it afterwards.
+    @State private var clock: CGFloat = 0
     #endif
 
     var body: some View {
         GeometryReader { geometry in
-            let metrics = Self.metrics(geometry, model.preferences.settings)
+            let metrics = metrics(geometry, model.preferences.settings)
             ZStack {
                 Theme.background
                 if let locked = model.accounts.locked { PasscodePage(account: locked) }
@@ -42,6 +44,7 @@ struct RootView: View {
         // Pages keep their size when the keyboard comes up. What it would cover makes room by itself.
         .ignoresSafeArea(.keyboard)
         .readsKeyboard()
+        .onChange(of: hidesSystemBars) { _, hides in if hides, !Platform.isPhone { clock = Platform.statusBar } }
         .statusBarHidden(hidesSystemBars).persistentSystemOverlays(hidesSystemBars ? .hidden : .automatic)
         .modifier(MobileSetup(model: model, controls: controls))
         #endif
@@ -49,6 +52,8 @@ struct RootView: View {
         .tint(Theme.ink)
         .task(id: model.accounts.connection) { await model.connectionChanged() }
         .task(id: model.accounts.current?.id) { await model.refreshAddress() }
+        // What's coming in shows in the bar, whatever page someone is on.
+        .task(id: watches) { if watches { await model.requests.watch() } }
         .onChange(of: model.playback.isVideo) { _, isOn in model.prefetcher.rest(isOn); if !Platform.isMac { Downloads.shared.pause(.playing, isOn) } }
         .onChange(of: model.playback.message) { _, text in if let text { model.show(text); model.playback.message = nil } }
         // A field left focused underneath would swallow the player's keys.
@@ -61,21 +66,30 @@ struct RootView: View {
         #endif
     }
 
-    private static func metrics(_ geometry: GeometryProxy, _ settings: Settings) -> Metrics {
+    private var watches: Bool { model.requests.isOn && !model.playback.showsPlayer }
+
+    private func metrics(_ geometry: GeometryProxy, _ settings: Settings) -> Metrics {
         let cards = settings.cardSize / 100, text = settings.textSize / 100
         #if os(macOS)
         return Metrics(width: geometry.size.width, height: geometry.size.height, cards: cards, text: text)
         #else
-        let safe = geometry.safeAreaInsets
-        return Metrics(width: geometry.size.width + safe.leading + safe.trailing, height: geometry.size.height + safe.top + safe.bottom, safe: safe, cards: cards, text: text)
+        var safe = geometry.safeAreaInsets
+        let width = geometry.size.width + safe.leading + safe.trailing, height = geometry.size.height + safe.top + safe.bottom
+        if !hidesSystemBars { safe.top = max(safe.top, clock) }
+        return Metrics(width: width, height: height, safe: safe, cards: cards, text: text)
         #endif
     }
 
     #if os(iOS)
-    private var hidesSystemBars: Bool { model.playback.showsPlayer && !controls.isVisible || model.trailer != nil }
+    private var hidesSystemBars: Bool { model.playback.showsPlayer && !controls.isVisible || model.trailer != nil || model.wrapped != nil }
 
     private func pageMetrics(_ now: Metrics) -> Metrics {
-        guard Platform.isPhone, now.width > now.height else { return now }
+        guard Platform.isPhone else {
+            var pages = now
+            pages.safe.top = max(now.safe.top, clock)
+            return pages
+        }
+        guard now.width > now.height else { return now }
         return upright ?? Metrics(width: now.height, height: now.width, safe: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0), cards: now.cards, text: now.text)
     }
     #endif
@@ -83,7 +97,9 @@ struct RootView: View {
     /// Close, minimise and full screen fade out with the player's controls.
     private var showsWindowButtons: Bool {
         let playback = model.playback
-        return !playback.showsPlayer || controls.isVisible || playback.error != nil || playback.asksStillWatching
+        // Wrapped has its own things where they are.
+        guard playback.showsPlayer else { return model.wrapped == nil }
+        return controls.isVisible || playback.error != nil || playback.asksStillWatching
     }
 
     #if os(macOS)
@@ -135,6 +151,7 @@ struct RootView: View {
             if let book = model.book { BookReader(item: book).modifier(PulledDown(isOpen: isFree) { model.book = nil }).transition(.opacity).zIndex(2) }
             TurnedAway(value: model.photo, isSideways: isSideways) { PhotoViewer(show: $0).modifier(PulledDown(isOpen: isFree && model.photo != nil, behind: behind) { model.photo = nil }) }.zIndex(2)
             TurnedAway(value: model.trailer, isSideways: isSideways) { TrailerView(url: $0).modifier(PulledDown(isOpen: isFree && model.trailer != nil, behind: behind) { model.trailer = nil }) }.zIndex(2)
+            TurnedAway(value: model.wrapped, isSideways: isSideways) { WrappedView(show: $0).modifier(PulledDown(isOpen: isFree && model.wrapped != nil, behind: behind) { model.wrapped = nil }) }.zIndex(2)
             // The small window's picture belongs to the player's own view, which has to stay for as long as the window does.
             let isAside = !model.playback.showsPlayer, isSmall = isAside && model.playback.isInPictureInPicture
             TurnedAway(value: !isAside || isSmall ? true : nil, isSideways: isSideways) { _ in
@@ -147,6 +164,7 @@ struct RootView: View {
             if let book = model.book { BookReader(item: book).transition(.opacity).zIndex(2) }
             if let show = model.photo { PhotoViewer(show: show).transition(.opacity).zIndex(2) }
             if let trailer = model.trailer { TrailerView(url: trailer).transition(.opacity).zIndex(2) }
+            if let wrapped = model.wrapped { WrappedView(show: wrapped).transition(.opacity).zIndex(2) }
             if model.playback.showsPlayer { PlayerView(controls: controls).transition(.opacity).zIndex(3) }
             #endif
         }
@@ -159,13 +177,15 @@ struct RootView: View {
         .animation(Motion.turn, value: model.photo == nil)
         .animation(Motion.turn, value: model.book?.id)
         .animation(Motion.turn, value: model.trailer)
+        .animation(Motion.turn, value: model.wrapped)
+        .onChange(of: model.playback.isActive && !model.playback.isPaused) { _, plays in if plays { model.wrapped?.sleep() } }
     }
 
     private var isCovered: Bool { model.pagesAreCovered }
 }
 
 extension AppModel {
-    var pagesAreCovered: Bool { playback.showsPlayer || photo != nil || book != nil || trailer != nil || enlarged?.isLeaving == false }
+    var pagesAreCovered: Bool { playback.showsPlayer || photo != nil || book != nil || trailer != nil || wrapped != nil || enlarged?.isLeaving == false }
 }
 
 #if os(iOS)
@@ -204,7 +224,8 @@ struct PageView: View {
             case .search: SearchPage()
             case .favorites: FavoritesPage()
             case .downloads: DownloadsPage()
-            case .requests: RequestsPage()
+            case let .category(category): CategoryPage(category)
+            case .taste: TastePage()
             case .settings: SettingsPage()
             case let .library(item): LibraryPage(library: item)
             case let .detail(item): DetailPage(initial: item)
@@ -273,12 +294,13 @@ struct TopBar: View {
 
     private var current: String? {
         if model.isAt(.home) { return "home" }
+        if model.isAt(.search) { return "explore" }
         if model.isAt(.favorites) { return "favorites" }
         return model.visibleLibraries.first { model.isAt(AppModel.place($0)) }?.id
     }
 }
 
-/// Home, the libraries and favourites. The bar says which one is current: a line that had to find out for itself kept the old one marked when it came back and the page changed at once.
+/// Home, Explore, the libraries and favourites. The bar says which one is current: a line that had to find out for itself kept the old one marked when it came back and the page changed at once.
 private struct Places: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
@@ -289,6 +311,7 @@ private struct Places: View {
             FadingLine {
                 HStack(spacing: 0) {
                     place("Home", "home", .home)
+                    place("Explore", "explore", .search)
                     ForEach(model.visibleLibraries) { library in place(library.title, library.id, AppModel.place(library)) }
                     place("Favorites", "favorites", .favorites)
                 }
@@ -353,8 +376,8 @@ extension AppModel {
 
     /// Whether the bar should mark a place as the one we're in, including pages opened from it.
     func isAt(_ route: Route) -> Bool {
-        // What was found by searching has no place in the bar.
-        if !usesTabs, stack.contains(where: { $0.route == .search }) { return false }
+        // What was found by searching belongs there, wherever the search began.
+        if !usesTabs, route == .search || stack.contains(where: { $0.route == .search }) { return route == .search && stack.contains { $0.route == .search } }
         if route == .home { return usesTabs ? tab == .home : stack.count == 1 }
         guard usesTabs ? tab == .library : stack.count > 1 else { return false }
         // A library's details change when it's scanned; it's still the same place.

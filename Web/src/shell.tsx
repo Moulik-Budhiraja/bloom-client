@@ -35,6 +35,7 @@ const ElsewherePage = later(() => import('./pages/elsewhere').then((one) => one.
 const PlayingBar = later(() => import('./ui/playing-bar').then((one) => one.PlayingBar))
 const PhotoViewer = later(() => import('./viewers/photo').then((one) => one.PhotoViewer))
 const BookViewer = later(() => import('./viewers/book').then((one) => one.BookViewer))
+const WrappedPage = later(() => import('./pages/wrapped').then((one) => one.WrappedPage))
 const TrailerViewer = later(() => import('./viewers/trailer').then((one) => one.TrailerViewer))
 
 function Contents({ page: { route } }: { page: Page }) {
@@ -42,6 +43,8 @@ function Contents({ page: { route } }: { page: Page }) {
     case 'home': return <HomePage />
     case 'search': return <SearchPage />
     case 'favorites': return <FavoritesPage />
+    // It fills the window, like the player.
+    case 'wrapped': return null
     case 'settings': return <SettingsPage />
     case 'playing': return <PlayingPage />
     case 'elsewhere': return <ElsewherePage />
@@ -129,6 +132,7 @@ export function App() {
       {photo.value && <PhotoViewer />}
       {book.value && <BookViewer key={book.value.Id} />}
       {trailer.value && <TrailerViewer />}
+      {page.value.route.page === 'wrapped' && <WrappedPage />}
       <Player />
       <NoticeLine />
       <MenuLayer />
