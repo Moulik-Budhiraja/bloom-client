@@ -99,7 +99,10 @@ final class FakeServer: @unchecked Sendable {
 
     init(_ answer: @escaping @Sendable (Request) -> Reply) throws {
         self.answer = answer
-        listener = try NWListener(using: .tcp, on: .any)
+        // Listening everywhere would let another program take the same port on this address, and answer in its place.
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
         listener.newConnectionHandler = { [weak self] connection in
             guard let self, !isAway else { return connection.cancel() }
             connection.start(queue: queue)

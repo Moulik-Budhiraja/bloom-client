@@ -206,6 +206,8 @@ const TABS = {
     fact('Address', app.account.base),
     'You',
     fact('Signed in as', app.account.userName),
+    // It brings along a long list of scenes and songs, which nothing else needs.
+    action('Wrapped', 'View your year', () => import('./wrapped.js').then((one) => one.openWrapped())),
     action('Password', 'Change it…', () => page.changePassword()),
     action('Quick Connect', 'Sign in another device…', () => page.letIn()),
     action('', 'Sign out', async () => { await signOut(); start(new SignInPage()) }),

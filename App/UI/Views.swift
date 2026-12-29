@@ -97,6 +97,12 @@ struct Card {
     var isCurrent = false
     var isRecording = false
     var isDim = false
+    /// The one at the end of a row, which leads to the rest instead of to a title.
+    var isMore = false
+
+    static func more(shape: Artwork.Shape, width: CGFloat, action: @escaping () -> Void) -> Card {
+        Card(item: Item(id: "more", name: "See more"), shape: shape, width: width, title: "", subtitle: "", action: action, hasMenu: false, isMore: true)
+    }
 
     /// "Season 1" says little by itself, so a season goes by the name of its show.
     var name: String { title ?? (item.type == "Season" ? item.seriesName : nil) ?? item.title }
@@ -121,7 +127,8 @@ struct Card {
     @MainActor func tap(picture: Bool, _ model: AppModel) {
         if hasMenu, Platform.isSelecting || !model.selection.isEmpty { return canSelect ? model.toggleSelection(item) : () }
         opened?()
-        if picture, let action { return action() }
+        // What isn't an item has no page of its own to open.
+        if picture || item.type == nil, let action { return action() }
         if picture, plays { return model.play(item) }
         if item.isPhoto { return model.photo = PhotoShow(items: context().filter { $0.isPhoto }, item: item) }
         if item.isAudio, case let context = context(), !context.isEmpty { return model.play(context, at: context.firstIndex { $0.id == item.id } ?? 0) }
@@ -329,6 +336,30 @@ private struct PageFetching: ViewModifier {
     }
 }
 
+#if os(macOS)
+/// The last one in a row, for whoever wants more of the same.
+private struct MoreTile: View {
+    @Environment(\.metrics) private var metrics
+    let card: Card
+    @State private var hovering = false
+    var body: some View {
+        Button { card.action?() } label: {
+            VStack(spacing: 12) {
+                Image(systemName: "arrow.right").font(.system(size: 24, weight: .semibold))
+                Text(card.item.title).font(.ui(metrics.body * 1.05, 600))
+            }
+            .foregroundStyle(Theme.ink)
+            .frame(width: card.width, height: (card.width ?? 0) / (card.shape ?? .poster).ratio)
+            .background(Color.white.opacity(hovering ? 0.1 : 0.06), in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+            .contentShape(Rectangle())
+            .animation(.easeOut(duration: 0.18), value: hovering)
+        }
+        .buttonStyle(PlainPress(scale: 0.985))
+        .onHover { hovering = $0 }
+    }
+}
+#endif
+
 /// A titled line of cards that scrolls sideways.
 struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: Identifiable, Data.Index == Int {
     @Environment(\.metrics) private var metrics
@@ -336,6 +367,8 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
     let cellWidth: CGFloat
     /// The item to start at, such as the next episode of a season.
     var start: Data.Element.ID?
+    /// Opens the rest of what the row begins with. It ends with a card for that.
+    var more: (() -> Void)?
     @ViewBuilder var label: Label
     var cell: (Data.Element) -> Card
     #if os(macOS)
@@ -346,7 +379,7 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
     @State private var titles = SeenTitles()
 
     /// Worked out here, because a lazy row only guesses its length until every card has been on screen.
-    private var length: CGFloat { CGFloat(data.count) * (cellWidth + metrics.gap) - metrics.gap + 2 * metrics.margin }
+    private var length: CGFloat { CGFloat(data.count + (more == nil ? 0 : 1)) * (cellWidth + metrics.gap) - metrics.gap + 2 * metrics.margin }
 
     var body: some View {
         let _ = frame
@@ -361,7 +394,10 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
             .frame(height: 34)
 
             ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: metrics.gap) { ForEach(data) { element in CardView(cell(element), in: titles).id(element.id) } }
+                LazyHStack(alignment: .top, spacing: metrics.gap) {
+                    ForEach(data) { element in CardView(cell(element), in: titles).id(element.id) }
+                    if let more, let first = data.first.map(cell) { MoreTile(card: .more(shape: first.shape ?? Artwork.shape(first.item), width: cellWidth, action: more)) }
+                }
                     .scrollTargetLayout()
                     .padding(.vertical, 8)
             }
@@ -396,7 +432,13 @@ struct Row<Data: RandomAccessCollection, Label: View>: View where Data.Element: 
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 0) { label; Spacer(minLength: 20) }.buttonStyle(.plain).padding(.horizontal, metrics.margin).frame(height: 34)
             let first = data.startIndex
-            CardStrip(ids: data.map { AnyHashable($0.id) }, start: start.flatMap { id in data.firstIndex { $0.id == id } }.map { $0 - first }, width: cellWidth) { cell(data[first + $0]) }.padding(.bottom, 8)
+            let ids = data.map { AnyHashable($0.id) }, isLong = more != nil && !data.isEmpty
+            CardStrip(ids: isLong ? ids + ["more"] : ids, start: start.flatMap { id in data.firstIndex { $0.id == id } }.map { $0 - first }, width: cellWidth) { place in
+                guard place == data.count, let more else { return cell(data[first + place]) }
+                let last = cell(data[first])
+                return .more(shape: last.shape ?? Artwork.shape(last.item), width: cellWidth, action: more)
+            }
+            .padding(.bottom, 8)
         }
     }
     #endif
@@ -439,8 +481,10 @@ private struct RowArrows: View {
 struct RowStack<Line: Identifiable, Content: View>: View {
     @Environment(\.metrics) private var metrics
     let lines: [Line]
+    /// Whether there can be hundreds of them.
+    let isEndless: Bool
     @ViewBuilder var row: (Line) -> Content
-    init(_ lines: [Line], @ViewBuilder row: @escaping (Line) -> Content) { self.lines = lines; self.row = row }
+    init(_ lines: [Line], isEndless: Bool = false, @ViewBuilder row: @escaping (Line) -> Content) { self.lines = lines; self.isEndless = isEndless; self.row = row }
 
     #if os(macOS)
     var body: some View { LazyVStack(alignment: .leading, spacing: metrics.rowSpacing) { ForEach(lines) { row($0) } } }
@@ -448,10 +492,13 @@ struct RowStack<Line: Identifiable, Content: View>: View {
     @Environment(\.isSettledPage) private var isSettled
     /// Those that were on the page before stay when another comes in above them.
     @State private var made: Set<Line.ID> = []
+    /// How high the rows are that can be left out.
+    @State private var height: CGFloat = 0
     var body: some View {
+        let first = Set(lines.prefix(isEndless ? 6 : .max).map(\.id))
         VStack(alignment: .leading, spacing: metrics.rowSpacing) {
             ForEach(lines.enumerated().filter { $0.offset < 3 || made.contains($0.element.id) }.map(\.element)) { line in
-                row(line).background { GeometryReader { Color.clear.preference(key: RowPlaces.self, value: [line.id: $0.frame(in: .named("page"))]) } }
+                Group { if first.contains(line.id) { row(line) } else { NearRow(height: $height) { row(line) } } }.background { GeometryReader { Color.clear.preference(key: RowPlaces.self, value: [line.id: $0.frame(in: .named("page"))]) } }
             }
         }
             .task(id: isSettled ? lines.map(\.id) : []) {
@@ -470,6 +517,26 @@ struct RowStack<Line: Identifiable, Content: View>: View {
 }
 
 #if os(iOS)
+/// One of very many rows. Far from the screen there's only room for it, because a phone doesn't have the memory for all of them.
+private struct NearRow<Content: View>: View {
+    @Environment(\.metrics) private var metrics
+    @Binding var height: CGFloat
+    @ViewBuilder var content: Content
+    @State private var isNear = true
+
+    var body: some View {
+        let reach = metrics.height * 2.5
+        ZStack(alignment: .top) {
+            if isNear { content.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if $0 > 0, $0 != height { height = $0 } } }
+            else { Color.clear.frame(height: height).accessibilityHidden(true) }
+        }
+        .onGeometryChange(for: Bool.self) { row in
+            let place = row.frame(in: .scrollView(axis: .vertical))
+            return place.maxY > -reach && place.minY < reach + reach / 2.5
+        } action: { isNear = $0 }
+    }
+}
+
 /// Where each row is in its page.
 private struct RowPlaces: PreferenceKey {
     static let defaultValue: [AnyHashable: CGRect] = [:]
@@ -482,6 +549,24 @@ struct RowTitle: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View { Text(text).font(.ui(metrics.heading, 620)).foregroundStyle(Theme.ink).lineLimit(1).accessibilityAddTraits(.isHeader) }
+}
+
+/// The title of a row that goes on elsewhere.
+struct RowLink: View {
+    @Environment(\.metrics) private var metrics
+    let text: String
+    let action: () -> Void
+    init(_ text: String, action: @escaping () -> Void) { self.text = text; self.action = action }
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                RowTitle(text)
+                Image(systemName: "chevron.right").font(.system(size: metrics.heading * 0.62, weight: .semibold)).foregroundStyle(Theme.soft)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainPress(scale: 1))
+    }
 }
 
 struct PageTitle: View {

@@ -6,6 +6,8 @@ import SwiftUI
 enum Standing: Codable, Hashable, Sendable {
     /// Nobody has asked for it.
     case missing
+    /// Seerr has yet to accept the request.
+    case sending
     /// Someone who may decide that has to allow it first.
     case waiting
     /// Being looked for, or not out yet.
@@ -18,6 +20,7 @@ enum Standing: Codable, Hashable, Sendable {
     case there(String?)
 
     var isOnItsWay: Bool { switch self { case .waiting, .requested, .downloading: true; default: false } }
+    var isAvailable: Bool { if case .there = self { true } else { false } }
     var isDownloading: Bool { if case .downloading = self { true } else { false } }
     /// Which one to go by when several things were asked for of one title.
     var rank: Int { switch self { case .downloading: 4; case .failed: 3; case .waiting: 2; default: 1 } }
@@ -35,10 +38,8 @@ extension SeerrMedia {
 
     /// Everything that's coming in for it, taken together.
     var downloading: Standing? {
-        let all = (downloadStatus ?? []).filter { ($0.size ?? 0) > 0 }
-        guard !all.isEmpty else { return nil }
-        let size = all.reduce(0) { $0 + ($1.size ?? 0) }, left = all.reduce(0) { $0 + min($1.size ?? 0, max(0, $1.sizeLeft ?? 0)) }
-        return .downloading(1 - left / size, until: all.compactMap { $0.estimatedCompletionTime.flatMap(parseDate) }.max())
+        let all = arrivals
+        return all.share.map { .downloading($0, until: all.until()) }
     }
 }
 
@@ -117,11 +118,33 @@ final class Requests {
     /// The same by the server's own IDs.
     private(set) var copies: [String: Item] = [:]
     /// How far along every title is that Seerr said something about.
-    private(set) var standings: [TitleID: Standing] = [:]
+    @ObservationIgnored private var standings: [TitleID: Standing] = [:]
+    /// UIKit updates visible cells together. SwiftUI can follow just the title each card shows.
+    private(set) var statusRevision = 0
+
+    private subscript(_ title: TitleID) -> Standing? {
+        get {
+            access(keyPath: \.[title])
+            return standings[title]
+        }
+        set {
+            guard standings[title] != newValue else { return }
+            withMutation(keyPath: \.[title]) { standings[title] = newValue }
+            statusRevision &+= 1
+        }
+    }
+
+    private func replaceStandings(_ new: [TitleID: Standing]) {
+        for title in standings.keys where new[title] == nil { self[title] = nil }
+        for (title, state) in new { self[title] = state }
+    }
+
     /// What isn't there yet, the newest first.
     private(set) var open: [SeerrRequest] = []
     private(set) var finished: [SeerrRequest] = []
     private(set) var failed: [SeerrRequest] = []
+    /// What's coming in, whoever asked for it.
+    private(set) var arrivals: [TitleID: [Arrival]] = [:]
     private(set) var hasLoaded = false
     /// Why the requests couldn't be fetched the last time.
     private(set) var trouble: String?
@@ -141,8 +164,13 @@ final class Requests {
     private(set) var suggested: [Item] = []
     /// What there is beyond it.
     private(set) var rows: [TitleRow] = []
+    /// What they like, going by what they watched and asked for.
+    private(set) var tastes: [TasteTile] = []
 
     @ObservationIgnored let wishes: Shared<Wishes>
+    @ObservationIgnored let choices: Shared<Choices>
+    /// The rows below the first ones.
+    @ObservationIgnored private(set) lazy var explorer = Explorer(self)
     @ObservationIgnored weak var model: AppModel?
     @ObservationIgnored let recommender = Recommender()
     @ObservationIgnored private let defaults: UserDefaults
@@ -155,11 +183,15 @@ final class Requests {
     @ObservationIgnored private(set) var recommending: Task<Void, Never>?
     /// Newer recommendations than the ones that are being looked at.
     @ObservationIgnored private var fresh: Recommended?
+    /// Whether the ones that are shown are the very first, from before everything was there that says what someone likes.
+    @ObservationIgnored private var areEarly = false
     @ObservationIgnored private var isLookedAt = false
+    @ObservationIgnored private var lastLook = Date.distantPast
     /// Whether anyone wants recommendations yet. They take a lot of asking, so it doesn't happen while the app starts.
     @ObservationIgnored private var isWanted = false
     /// Requests that are being made right now, and ones that are being taken back. What Seerr says about them in between is already out of date.
-    @ObservationIgnored private var sending: Set<TitleID> = []
+    @ObservationIgnored private var sending: [TitleID: UUID] = [:]
+    @ObservationIgnored private var retrying: Set<Int> = []
     @ObservationIgnored private var cancelling: [SeerrRequest] = []
     /// Requests that are off the list, until Seerr has said what became of them.
     @ObservationIgnored private var left: [TitleID: [SeerrRequest]] = [:]
@@ -185,6 +217,7 @@ final class Requests {
     init(defaults: UserDefaults) {
         self.defaults = defaults
         wishes = Shared(Wishes(), shelf: "bloomrequests", prefix: "wishes/", defaults: defaults)
+        choices = Shared(Choices(), shelf: "bloomtaste", prefix: "taste/", defaults: defaults)
         Task { [recommender] in await recommender.whenChanged { [weak self] in self?.recommend() } }
     }
 
@@ -198,20 +231,22 @@ final class Requests {
         self.jellyfin = jellyfin
         self.account = account
         wishes.use(jellyfin, account: account?.id)
+        choices.use(jellyfin, account: account?.id)
         if isNew {
             connecting?.cancel()
             refreshing?.cancel()
             refreshing = nil
             connection = .looking
             client = nil; about = nil; user = nil
-            library = [:]; catalog = []; copies = [:]; standings = [:]
-            open = []; finished = []; failed = []; known = [:]
+            library = [:]; catalog = []; copies = [:]; replaceStandings([:])
+            open = []; finished = []; failed = []; arrivals = [:]; known = [:]
             seasons = nil
             recommending?.cancel()
-            suggested = []; rows = []; fresh = nil
+            suggested = []; rows = []; tastes = []; fresh = nil; areEarly = false
+            explorer.reset()
             hasLoaded = false; hasAll = false; hasGathered = false
             trouble = nil; isReached = false; knowsLibrary = false
-            asking = nil; arrived = []; sending = []; cancelling = []; left = [:]; lookedUp = []
+            asking = nil; arrived = []; sending = [:]; cancelling = []; left = [:]; lookedUp = []
             refreshed = .distantPast
             Task { [recommender] in await recommender.use(account: account?.id ?? "") }
             // The way it was last time, so that nothing has to wait for the network.
@@ -364,8 +399,8 @@ final class Requests {
 
     /// Requests that were made in a session that's over may not have got through. The list says which did.
     private func dropSending() {
-        for title in sending { standings[title] = nil }
-        sending = []
+        for title in sending.keys where self[title] == .sending { self[title] = nil }
+        sending = [:]
     }
 
     /// Where it was before someone disconnected it, so that connecting again takes one tap.
@@ -382,11 +417,12 @@ final class Requests {
         write(nil)
         saved = Saved(isOff: true)
         client = nil; user = nil; about = nil
-        standings = [:]; open = []; finished = []; failed = []
-        rows = []; fresh = nil
+        replaceStandings([:]); open = []; finished = []; failed = []; arrivals = [:]
+        rows = []; tastes = []; fresh = nil; areEarly = false
+        explorer.reset()
         hasLoaded = false; hasAll = false; hasGathered = false
         trouble = nil; isReached = false; asking = nil
-        sending = []; cancelling = []; left = [:]
+        sending = [:]; cancelling = []; left = [:]
         connection = last
     }
 
@@ -487,7 +523,7 @@ final class Requests {
     /// The one that's in the library. Seerr also knows some that the server has no number for.
     private func copy(of title: TitleID) -> Item? {
         if let own = library[title] { return own }
-        if case let .there(id?) = standings[title] { return copies[id] }
+        if case let .there(id?) = self[title] { return copies[id] }
         return nil
     }
 
@@ -514,12 +550,12 @@ final class Requests {
     /// How far along a title is that can't be played. Nothing for what's in the library, and for what isn't a film or a show.
     func standing(_ item: Item) -> Standing? {
         guard item.isListed, let title = item.titleID, copy(of: title) == nil else { return nil }
-        return hasGone(title) ? .missing : standings[title] ?? .missing
+        return hasGone(title) ? .missing : self[title] ?? .missing
     }
 
     /// Whether Seerr thinks that something is there and it isn't. It only looks once a day.
     private func hasGone(_ title: TitleID) -> Bool {
-        guard case .there = standings[title] else { return false }
+        guard case .there = self[title] else { return false }
         return knowsLibrary && seesAll && !arrived.contains(title) && copy(of: title) == nil
     }
 
@@ -545,17 +581,35 @@ final class Requests {
         let unsettled = unsettled
         for found in titles { if let title = found.titleID, !unsettled.contains(title) { new[title] = found.mediaInfo.flatMap { $0.standing == .missing ? nil : $0.standing } } }
         // Seasons of a show can be asked for one by one.
-        for (title, requests) in Dictionary(grouping: open + failed, by: \.titleID) { if let title, !sending.contains(title) { new[title] = requests.map(\.standing).max { $0.rank < $1.rank } } }
-        if new != standings { standings = new }
+        for (title, requests) in Dictionary(grouping: currentRequests, by: \.titleID) {
+            guard let title, sending[title] == nil else { continue }
+            let best = requests.map(\.standing).max { $0.rank < $1.rank }
+            if !title.isShow, best == .failed, case .there = new[title], !hasGone(title) { continue }
+            new[title] = best
+        }
+        replaceStandings(new)
         // What someone has asked for needs no recommending any more, and what was taken back does again.
         // Without knowing the library it would recommend what is there already.
         if isWanted, knowsLibrary || !catalog.isEmpty, wantedTitles != skipped { recommend() }
     }
 
+    /// A failed copy of a film mustn't hide a live request or offer to retry it.
+    /// Different seasons of a show can succeed and fail independently.
+    var currentRequests: [SeerrRequest] {
+        guard !failed.isEmpty else { return open }
+        let active = Set(open.compactMap(\.titleID))
+        return failed.filter { request in
+            guard let title = request.titleID else { return false }
+            if title.isShow { return true }
+            if case .there = self[title], !hasGone(title) { return false }
+            return !active.contains(title) && library[title] == nil
+        } + open
+    }
+
     /// Titles about which Seerr's answers are out of date before they're here.
-    private var unsettled: Set<TitleID> { sending.union(cancelling.compactMap(\.titleID)) }
+    private var unsettled: Set<TitleID> { Set(sending.keys).union(cancelling.compactMap(\.titleID)) }
     /// What anyone has asked for and isn't there yet.
-    private var wantedTitles: Set<TitleID> { Set((open + failed).compactMap(\.titleID)) }
+    var wantedTitles: Set<TitleID> { Set((open + failed).compactMap(\.titleID)) }
 
     private var pause: Double { standings.values.contains(where: \.isDownloading) ? 8 : 25 }
 
@@ -599,7 +653,7 @@ final class Requests {
             var gone = Set<TitleID>()
             // From a list that was cut short nothing can be missing.
             if let underway, underway.isWhole {
-                let still = Set(underway.media.compactMap(\.titleID) + new.compactMap(\.titleID) + (bad ?? failed).compactMap(\.titleID)).union(sending)
+                let still = Set(underway.media.compactMap(\.titleID) + new.compactMap(\.titleID) + (bad ?? failed).compactMap(\.titleID)).union(sending.keys)
                 gone = Set(standings.filter { $0.value.isOnItsWay && !still.contains($0.key) }.keys)
             }
             gone.formUnion(left.keys)
@@ -608,6 +662,8 @@ final class Requests {
             // Not into the place of someone who has come in the meantime.
             defer { if self.client === client { keep() } }
             withAnimation(Motion.arrive) {
+                let coming = arrivals(new, underway?.media ?? [])
+                if arrivals != coming { arrivals = coming }
                 if open != new { open = new }
                 if let ready, finished != ready { finished = ready }
                 if let bad, failed != bad { failed = bad }
@@ -615,7 +671,7 @@ final class Requests {
                 if let underway { learn(underway: underway.media) }
                 learn([])
             }
-            await name((new + (ready ?? []) + (bad ?? [])).compactMap(\.titleID), client)
+            await name((new + (ready ?? []) + (bad ?? [])).compactMap(\.titleID) + arrivals.keys, client)
             if !gone.isEmpty { await arrive(gone, coming: Set((underway?.media ?? []).compactMap(\.titleID)), client) }
         } catch SeerrError.unreachable {
             guard self.client === client else { return }
@@ -627,10 +683,36 @@ final class Requests {
     }
 
     private func learn(underway: [SeerrMedia]) {
-        var new = standings
+        var new = standings, seen = Set<TitleID>()
         let unsettled = unsettled
-        for media in underway { if let title = media.titleID, !unsettled.contains(title) { new[title] = media.standing } }
-        if new != standings { standings = new }
+        for media in underway {
+            guard let title = media.titleID, !unsettled.contains(title) else { continue }
+            // Seerr can have a title twice, and only one of them knows what comes in.
+            if seen.insert(title).inserted || media.standing.rank > new[title]?.rank ?? 0 { new[title] = media.standing }
+        }
+        replaceStandings(new)
+    }
+
+    private func arrivals(_ requests: [SeerrRequest], _ underway: [SeerrMedia]) -> [TitleID: [Arrival]] {
+        var found: [TitleID: [Arrival]] = [:]
+        for (title, media) in requests.map({ ($0.titleID, $0.media) }) + underway.map({ ($0.titleID, $0) }) {
+            guard let title, let coming = media?.arrivals, !coming.isEmpty, !cancelling.contains(where: { $0.titleID == title }) else { continue }
+            found[title] = coming
+        }
+        return found
+    }
+
+    /// Everything that was asked for and isn't there, and everything that comes in.
+    var wished: [Wish] { Wish.all(currentRequests, arrivals) }
+    /// When a title can first be had.
+    func release(of title: TitleID) -> Date? { item(title)?.premiereDate.flatMap(parseDate) }
+
+    /// Keeps up with what's coming in while nobody looks at a page that does.
+    func watch() async {
+        while !Task.isCancelled {
+            await refresh()
+            await Reach.rest(!arrivals.isEmpty ? 15 : open.isEmpty ? 300 : 60)
+        }
     }
 
     /// What was asked for and isn't on the list any more is there now, or was turned down.
@@ -644,14 +726,17 @@ final class Requests {
                 // One that Seerr can't say anything about is given up on. When it couldn't be asked, the next time will do.
                 guard let error = error as? SeerrError, error != .unreachable, error != .signedOut else { continue }
                 left[title] = nil
-                if !unsettled.contains(title), !wantedTitles.contains(title), !coming.contains(title) { standings[title] = nil }
+                if !unsettled.contains(title), !wantedTitles.contains(title), !coming.contains(title) { self[title] = nil }
                 continue
             }
             guard self.client === client else { return }
             let own = left.removeValue(forKey: title) ?? []
             // More seasons of a show can still be on their way, and then that's how far along it is.
-            if !unsettled.contains(title), !wantedTitles.contains(title) { standings[title] = media.standing == .missing ? nil : media.standing }
-            guard case .there = media.standing else { continue }
+            let state = media.standing
+            if !unsettled.contains(title), !wantedTitles.contains(title) || !title.isShow && state.isAvailable {
+                self[title] = state == .missing ? nil : state
+            }
+            guard state.isAvailable else { continue }
             isThere = true
             arrived.insert(title)
             guard !own.isEmpty, let name = item(title)?.title else { continue }
@@ -668,16 +753,16 @@ final class Requests {
 
     private func recall(_ account: Account) async {
         async let asked: Asked? = DiskCache.shared.read("asked/" + account.id)
-        async let recommended: Recommended? = DiskCache.shared.read("recommended/" + account.id)
+        async let recommended: Recommended? = DiskCache.shared.read(Recommended.key(account))
         let (before, liked) = await (asked, recommended)
         guard self.account?.id == account.id else { return }
         if let before, isOn {
             for item in before.known { if let title = item.titleID, known[title] == nil { known[title] = item } }
-            if refreshed == .distantPast { open = before.open; finished = before.finished; failed = before.failed; hasLoaded = true; learn([]) }
+            if refreshed == .distantPast { open = before.open; finished = before.finished; failed = before.failed; arrivals = arrivals(before.open, []); hasLoaded = true; learn([]) }
         }
         if let liked {
             if suggested.isEmpty { suggested = liked.suggested }
-            if rows.isEmpty, isOn { rows = liked.rows }
+            if rows.isEmpty, isOn { rows = liked.rows; tastes = liked.tastes }
         }
     }
 
@@ -711,8 +796,12 @@ final class Requests {
     /// Asks for a film right away, and for which seasons of a show.
     func request(_ item: Item) {
         guard let client else { return offerToConnect() }
-        guard let title = item.titleID else { return }
-        guard title.isShow else { return send(item, title, seasons: []) }
+        guard let title = item.titleID, sending[title] == nil else { return }
+        guard title.isShow else {
+            // A second click can already be queued when the button changes.
+            guard standing(item) == .missing else { return }
+            return send(item, title, seasons: [])
+        }
         guard asking != title else { return }
         let id = account?.id, page = model?.page.id
         // By the time Seerr answers, someone may be looking at something else, or be someone else.
@@ -728,7 +817,7 @@ final class Requests {
                 guard !choice.open.isEmpty else {
                     let failed = choice.seasons.filter { $0.state == SeasonChoice.failed }
                     guard !failed.isEmpty else { model?.show("Every season is there or on its way."); return }
-                    model?.show(failed.count == 1 ? "The request for season \(failed[0].number) failed." : "The requests for \(failed.count) seasons failed.", answers: [.init(title: "Requests") { [weak self] in self?.model?.open(.requests) }], for: 6)
+                    model?.show(failed.count == 1 ? "The request for season \(failed[0].number) failed." : "The requests for \(failed.count) seasons failed.", answers: [.init(title: "Downloads") { [weak self] in self?.model?.open(.downloads) }], for: 6)
                     return
                 }
                 model?.dismissNotice()
@@ -750,6 +839,7 @@ final class Requests {
     }
 
     func send(_ choice: SeasonChoice) {
+        guard seasons?.id == choice.id else { return }
         closeSeasons()
         if !choice.chosen.isEmpty { send(choice.item, choice.title, seasons: choice.chosen.sorted()) }
     }
@@ -758,26 +848,35 @@ final class Requests {
 
     private func send(_ item: Item, _ title: TitleID, seasons: [Int]) {
         guard let client else { return offerToConnect() }
-        let before = standings[title], isBack = hasGone(title), id = account?.id, name = user?.id
-        // The app may have connected anew in the meantime, and that changes nothing about the request.
-        func isSame() -> Bool { isOn && account?.id == id && user?.id == name }
-        withAnimation(Motion.arrive) {
-            if copy(of: title) == nil { standings[title] = .requested; known[title] = item.brief }
-        }
-        sending.insert(title)
+        guard sending[title] == nil else { return }
+        let before = self[title], isBack = hasGone(title), id = account?.id, attempt = UUID()
+        sending[title] = attempt
+        if copy(of: title) == nil { self[title] = .sending }
         Task {
             do {
                 if isBack { try await startOver(title, client, for: id) }
+                guard sending[title] == attempt else { return }
                 let made = try await client.request(title, seasons: seasons)
-                guard isSame() else { return }
-                sending.remove(title)
-                withAnimation(Motion.arrive) { open.removeAll { $0.id == made.id }; open.insert(made, at: 0); learn([]) }
-                if copy(of: title) != nil { model?.show(seasons.count == 1 ? "Requested season \(seasons[0])" : "Requested \(seasons.count) seasons") }
+                guard sending[title] == attempt else { return }
+                guard made.titleID == title, let status = made.status, (1 ... 5).contains(status) else { throw SeerrError.badResponse }
+                if status == 3 { throw SeerrError.refused("The request was declined.") }
+                sending[title] = nil
+                if copy(of: title) == nil { known[title] = item.brief }
+                if status == 4 {
+                    failed.removeAll { $0.id == made.id }
+                    failed.insert(made, at: 0)
+                    model?.show("The request failed.")
+                } else {
+                    open.removeAll { $0.id == made.id }
+                    open.insert(made, at: 0)
+                    if copy(of: title) != nil { model?.show(seasons.count == 1 ? "Requested season \(seasons[0])" : "Requested \(seasons.count) seasons") }
+                }
+                learn([])
                 await refresh(now: true)
             } catch {
-                guard isSame() else { return }
-                sending.remove(title)
-                withAnimation(Motion.arrive) { standings[title] = before }
+                guard sending[title] == attempt else { return }
+                sending[title] = nil
+                if self[title] == .sending { self[title] = before }
                 model?.show(error.localizedDescription)
                 // Someone else may have asked for it in the meantime.
                 if error as? SeerrError != .unreachable { await refresh(now: true) }
@@ -795,11 +894,11 @@ final class Requests {
     }
 
     /// The requests for a title that can still be taken back.
-    func requests(for title: TitleID) -> [SeerrRequest] { (open + failed).filter { $0.titleID == title && canCancel($0) } }
+    func requests(for title: TitleID) -> [SeerrRequest] { currentRequests.filter { $0.titleID == title && canCancel($0) } }
     func canCancel(_ request: SeerrRequest) -> Bool { user?.canCancel(request) == true }
 
     /// The one that failed, for whoever may have it tried again.
-    func failure(of title: TitleID?) -> SeerrRequest? { user?.manages == true ? failed.first { $0.titleID == title } : nil }
+    func failure(of title: TitleID?) -> SeerrRequest? { user?.manages == true ? currentRequests.first { $0.titleID == title && $0.status == 4 } : nil }
 
     /// Whether what's being fetched for a request can be stopped with it. A show comes as a whole, so with it would go the seasons that are there already.
     /// And someone who doesn't get to see everything can't know whether the film is there.
@@ -841,7 +940,7 @@ final class Requests {
         withAnimation(Motion.arrive) {
             open.removeAll { gone.contains($0.id) }
             failed.removeAll { gone.contains($0.id) }
-            for title in titles { standings[title] = nil }
+            for title in titles { self[title] = nil; arrivals[title] = nil }
             learn([])
         }
         Task {
@@ -867,25 +966,36 @@ final class Requests {
         }
     }
 
-    func answer(_ request: SeerrRequest, approves: Bool) {
+    func answer(_ requests: [SeerrRequest], approves: Bool) {
         guard let client else { return }
         Task {
-            do { try await client.answer(request.id, approves: approves) } catch { model?.show(error.localizedDescription) }
-            await refresh(all: hasLoaded, now: true)
+            do { for request in requests { try await client.answer(request.id, approves: approves) } } catch { if self.client === client { model?.show(error.localizedDescription) } }
+            if self.client === client { await refresh(all: hasLoaded, now: true) }
         }
     }
 
     func retry(_ request: SeerrRequest) {
-        guard let client else { return }
+        guard let client, currentRequests.contains(where: { $0.id == request.id && $0.status == 4 }), retrying.insert(request.id).inserted else { return }
         Task {
-            do { try await client.retry(request.id) } catch { model?.show(error.localizedDescription) }
-            await refresh(all: hasLoaded, now: true)
+            defer { retrying.remove(request.id) }
+            do { try await client.retry(request.id) } catch { if self.client === client { model?.show(error.localizedDescription) } }
+            if self.client === client { await refresh(all: true, now: true) }
         }
     }
 
     // MARK: Recommendations
 
-    private struct Recommended: Codable { var suggested: [Item]; var rows: [TitleRow] }
+    private struct Recommended: Codable {
+        var suggested: [Item]
+        var rows: [TitleRow]
+        var tastes: [TasteTile]
+
+        // Reuse the collected titles, but rank them again before showing the first page after an update.
+        static func key(_ account: Account) -> String { "recommended/v3/" + account.id }
+    }
+
+    /// What this account has asked for itself, and when.
+    var mine: [(TitleID, Date?)] { (open + failed + finished).filter { $0.requestedBy?.id == user?.id }.compactMap { request in request.titleID.map { ($0, request.createdAt.flatMap(parseDate)) } } }
 
     /// Gets what the recommendations are made from, a little at a time.
     func prepare() async {
@@ -898,7 +1008,7 @@ final class Requests {
         await refresh(all: true)
         // Seerr was found again meanwhile, or someone else signed in. That has it start over.
         guard self.client === client else { return }
-        if knowsLibrary { await recommender.gather(client) } else if Task.isCancelled { return }
+        if knowsLibrary { await recommender.gather(client, asked: mine) } else if Task.isCancelled { return }
         guard self.client === client else { return }
         if rows.isEmpty {
             recommend()
@@ -911,11 +1021,15 @@ final class Requests {
 
     /// Someone opened the page they're on, or left it. That's when it may change: titles that move while a finger is on its way to them get in the way.
     func look(_ on: Bool) {
+        // Whoever has scrolled down past the first rows and opened something there wants to find the same rows when they come back.
+        let isBack = !explorer.rows.isEmpty && Date.now.timeIntervalSince(lastLook) < 1800
+        if isLookedAt || on { lastLook = .now }
         isLookedAt = on
-        if let new = fresh {
-            fresh = nil
+        if let new = fresh, !isBack || areEarly && hasGathered {
+            fresh = nil; areEarly = false
             if new.suggested != suggested { suggested = new.suggested }
-            if new.rows != rows { rows = new.rows }
+            if new.tastes != tastes { tastes = new.tastes }
+            if new.rows != rows { rows = new.rows; explorer.reset() }
         }
         // A film that was watched just now needs no suggesting, and the next list isn't there yet.
         if on, let model, suggested.contains(where: model.isPlayed) { suggested.removeAll(where: model.isPlayed) }
@@ -927,18 +1041,27 @@ final class Requests {
         recommending = Task {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let account else { return }
-            let mine = (open + failed + finished).filter { $0.requestedBy?.id == user?.id }.compactMap { request in request.titleID.map { ($0, request.createdAt.flatMap(parseDate)) } }
-            let anyone = wantedTitles, dismissed = Set(wishes.value.dismissed)
+            let mine = mine, anyone = wantedTitles, dismissed = Set(wishes.value.dismissed)
             skipped = anyone
+            await recommender.use(choices: choices.value)
             let next = await recommender.suggestions(), beyond = isOn ? await recommender.rows(asked: mine, skip: anyone, dismissed: dismissed) : []
+            let likes = isOn ? await recommender.tastes(asked: mine, shown: areEarly ? tastes : []) : []
             guard !Task.isCancelled, self.account?.id == account.id else { return }
-            let new = Recommended(suggested: next.isEmpty && catalog.isEmpty && !knowsLibrary ? suggested : next, rows: beyond.isEmpty && isOn ? rows : beyond)
+            let new = Recommended(suggested: next.isEmpty && catalog.isEmpty && !knowsLibrary ? suggested : next, rows: beyond.isEmpty && isOn ? rows : beyond, tastes: likes.isEmpty && isOn ? tastes : likes)
+            if rows.isEmpty { areEarly = !hasGathered }
+            // The rows further down go on from the first ones, so those stay for as long as there are any.
+            let stays = isLookedAt || !explorer.rows.isEmpty, hasTile = Set(tastes.map(\.category))
             withAnimation(Motion.arrive) {
-                if suggested.isEmpty || !isLookedAt { suggested = new.suggested }
-                if rows.isEmpty || !isLookedAt { rows = new.rows }
+                if suggested.isEmpty || !stays { suggested = new.suggested }
+                // What someone has just said they like shows at once.
+                if tastes.isEmpty || !stays || choices.value.liked.contains(where: { !hasTile.contains($0) }) { tastes = new.tastes }
+                // The first time there are only a few to begin with. The others go after those, so that nothing moves.
+                else if areEarly { tastes += new.tastes.filter { !hasTile.contains($0.category) } }
+                if rows.isEmpty || !stays { rows = new.rows }
             }
-            fresh = isLookedAt ? new : nil
-            await DiskCache.shared.write(new, "recommended/" + account.id)
+            if !stays, hasGathered { areEarly = false }
+            fresh = stays ? new : nil
+            await DiskCache.shared.write(new, Recommended.key(account))
         }
     }
 
@@ -987,26 +1110,50 @@ final class Requests {
     }
 
     /// What someone made or was in that people know them for, the best known first.
-    static func known(for work: SeerrWork) -> [Item] {
-        let parts = (work.cast ?? []).filter { title in
-            // Being a guest somewhere says nothing about an actor.
-            !(title.genreIds ?? []).contains { [10767, 10763, 10764].contains($0) } && !["self", "himself", "herself", "themselves"].contains { (title.character ?? "").lowercased().hasPrefix($0) }
-        }
-        let made = (work.crew ?? []).filter { ["Director", "Writer", "Screenplay", "Creator", "Novel"].contains($0.job ?? "") }
-        var seen = Set<TitleID>()
-        return (parts + made).filter { $0.adult != true && $0.posterPath != nil }.sorted { ($0.voteCount ?? 0) > ($1.voteCount ?? 0) }
-            .filter { $0.titleID.map { seen.insert($0).inserted } ?? false }.compactMap { Item($0) }
-    }
+    static func known(for work: SeerrWork) -> [Item] { work.known.compactMap { Item($0) } }
 
     // MARK: Taste
+
+    /// What's already there of a kind of titles, for the page that has all of it.
+    func items(of category: Category) -> [Item] { (rows + explorer.rows).first { $0.category == category }?.items ?? [] }
+
+    /// Has more or nothing of a kind of titles recommended from now on. Nothing takes back what was said before.
+    func say(_ likes: Bool?, _ category: Category) {
+        let before = choices.value.likes(category)
+        withAnimation(Motion.arrive) {
+            choices.change { $0.set(category, likes) }
+            if likes == false {
+                tastes.removeAll { $0.category == category }
+                rows.removeAll { $0.category == category }
+                explorer.drop(category)
+            }
+        }
+        recommend()
+        // The library doesn't say which picture TMDB has of someone.
+        if likes == true, category.kind == .person, category.picture == nil, let client, let number = Int(category.key) {
+            Task {
+                guard let picture = try? await client.person(number).profilePath, choices.value.likes(category) == true else { return }
+                choices.change { $0.set(.person(number, category.name, picture), true) }
+                recommend()
+            }
+        }
+        guard likes == false else { return }
+        let account = account?.id
+        model?.show("You'll see less of \(category.name)", answers: [.init(title: "Undo") { [weak self] in
+            self?.model?.dismissNotice()
+            // Someone else may be signed in by now.
+            if let self, self.account?.id == account { say(before, category) }
+        }], for: 6)
+    }
 
     func isDismissed(_ item: Item) -> Bool { wishes.value.dismissed.contains(item.id) }
 
     func dismiss(_ item: Item) {
         withAnimation(Motion.arrive) { wishes.change { $0.dismiss(item.id) } }
+        let account = account?.id
         model?.show("You won't be recommended \(item.title) again", answers: [.init(title: "Undo") { [weak self] in
-            withAnimation(Motion.arrive) { self?.wishes.change { $0.dismissed.removeAll { $0 == item.id } } }
             self?.model?.dismissNotice()
+            if let self, self.account?.id == account { withAnimation(Motion.arrive) { self.wishes.change { $0.dismissed.removeAll { $0 == item.id } } } }
         }], for: 6)
     }
 

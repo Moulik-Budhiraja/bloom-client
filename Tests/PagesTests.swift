@@ -90,7 +90,7 @@ import XCTest
     func testAPageShowsAfterAFilm() async throws {
         try await open()
         check("home")
-        for route in [Route.settings, .requests, .favorites] {
+        for route in [Route.settings, .taste, .favorites] {
             for before in [[Item](), [alien], [alien, ripley]] {
                 for item in before { model.open(item); try await settle(); check("\(route) after \(item.title)") }
                 // Going back changes this too when the art was bright.

@@ -146,14 +146,14 @@ final class Accounts {
     /// Refreshes what we know about the server, and switches to whichever of its addresses is quickest from here.
     /// - Returns: The addresses it gave up, because a different copy of the server answers there.
     @discardableResult
-    func refresh() async -> [URL] {
+    func refresh(probe: @escaping Discovery.Probe = Discovery.timed) async -> [URL] {
         guard let asked = current ?? locked, let client = client(for: asked.id) else { return [] }
         let id = asked.serverID, token = client.token, others = asked.otherURLs ?? []
         // One that was left in doubt goes first, so it's taken back when it's about as quick. The other one works meanwhile, so it gets more time to answer.
         let left = others.first { $0 == leftInDoubt }
         let found = try? await Discovery.quickest([left, asked.serverURL].compactMap { $0 } + others.filter { $0 != left }, shortest: left == nil ? 0.5 : 2, accepts: { $0.id == id }, knows: { url in
             await JellyfinClient(base: url, token: token, userID: asked.userID, version: asked.serverVersion).isSignedIn()
-        })
+        }, probe: probe)
         // Another answer can have come first, or someone changed the addresses meanwhile. A look that was cut short hasn't heard everyone.
         guard !Task.isCancelled, let (info, url, strangers, isCompared) = found, var account = current ?? locked, account.id == asked.id, account.serverURL == asked.serverURL, account.otherURLs == asked.otherURLs, self.client(for: account.id)?.token == token else { return [] }
         let changed = url != account.serverURL || info.version != account.serverVersion

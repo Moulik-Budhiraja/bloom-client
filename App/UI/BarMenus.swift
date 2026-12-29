@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The icons in the bar that open a menu.
-enum BarMenu { case account, devices, together }
+enum BarMenu { case account, devices, together, downloads }
 
 /// One line of such a menu.
 struct BarEntry: Identifiable {
@@ -34,6 +34,7 @@ extension AppModel {
         case .account: accountParts
         case .devices: deviceParts(isLooking)
         case .together: playback.sync.isActive ? groupParts : togetherParts(isLooking)
+        case .downloads: downloadParts
         }
     }
 
@@ -43,14 +44,14 @@ extension AppModel {
         case .account: nil
         case .devices: devices.refresh
         case .together: playback.sync.isActive ? nil : playback.sync.lookUp
+        case .downloads: requests.isOn ? refreshRequests : nil
         }
     }
 
+    private func refreshRequests() async { await requests.refresh() }
+
     private var accountParts: [BarPart] {
-        var places = [BarEntry("Settings") { self.jump(to: .settings) }]
-        if requests.isOn { places.insert(BarEntry("Requests") { self.jump(to: .requests) }, at: 0) }
-        // A phone has them at the foot of the screen.
-        if !usesTabs { places.insert(BarEntry("Downloads") { self.jump(to: .downloads) }, at: 0) }
+        let places = [BarEntry("Wrapped") { self.openWrapped() }, BarEntry("Settings") { self.jump(to: .settings) }]
         let people = accounts.all.map { account in
             let isOn = account.id == accounts.current?.id
             return BarEntry(name(account), id: account.id, isOn: isOn) { if !isOn { self.accounts.open(account) } }
@@ -149,7 +150,7 @@ final class OpenMenu {
 
 // MARK: - The icons
 
-/// Watching together, playing on something else, search and who's signed in.
+/// Watching together, playing on something else, search, what's downloading and who's signed in.
 struct BarIcons: View {
     @Environment(AppModel.self) private var model
     var showsSearch = true
@@ -159,10 +160,11 @@ struct BarIcons: View {
         HStack(spacing: 4) {
             if model.user?.policy?.syncPlayAccess != "None" { BarMenuButton(.together, "SyncPlay", value: sync.groupName, isOn: sync.isActive) { IconFace(symbol: "person.2", size: 18, isBright: $0) } }
             BarMenuButton(.devices, "Play on", value: target?.name, isOn: target != nil) { IconFace(symbol: "tv.badge.wifi", size: 18, isBright: $0) }
-            if showsSearch { IconButton("magnifyingglass", "Search", size: 18, isOn: model.page.route == .search) { model.page.route == .search ? model.back() : model.open(.search) } }
+            if showsSearch { IconButton("magnifyingglass", "Search", size: 18) { model.search() } }
+            // A phone has them at the foot of the screen.
+            if !model.usesTabs { BarMenuButton(.downloads, "Downloads", isOn: model.page.route == .downloads) { DownloadsFace(isBright: $0) } }
             BarMenuButton(.account, "Account") { _ in
                 Avatar(name: model.accounts.current?.userName ?? "", url: model.user.flatMap { model.client?.userImageURL($0) }, size: 30)
-                    .overlay(alignment: .bottomTrailing) { if Downloads.shared.isBusy { Circle().fill(Theme.ink).frame(width: 9, height: 9) } }
                     // As large as the others, so that all menus open at the same height.
                     .frame(width: 40, height: 40)
             }

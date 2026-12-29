@@ -33,10 +33,13 @@ import XCTest
 
     func testTheAccountMenuLeadsEverywhere() throws {
         let model = try model()
-        XCTAssertEqual(titles(model.parts(of: .account)), [["Downloads", "Settings"], ["Test", "Add account"], ["Sign out"]])
+        XCTAssertEqual(titles(model.parts(of: .account)), [["Wrapped", "Settings"], ["Test", "Add account"], ["Sign out"]])
         XCTAssertNil(model.lookUp(for: .account))
-        try pick("Downloads", model.parts(of: .account))
-        XCTAssertEqual(model.page.route, .downloads)
+        try pick("Wrapped", model.parts(of: .account))
+        // It lies over the page, which stays as it was.
+        XCTAssertNotNil(model.wrapped)
+        XCTAssertEqual(model.page.route, .home)
+        model.wrapped = nil
         try pick("Settings", model.parts(of: .account))
         XCTAssertEqual(model.page.route, .settings)
         try pick("Add account", model.parts(of: .account))
@@ -44,9 +47,13 @@ import XCTest
         XCTAssertEqual(model.accounts.all.count, 1)
     }
 
-    /// Downloads are a place of their own at the foot of a phone.
-    func testAPhoneHasNoSecondWayToDownloads() throws {
-        XCTAssertEqual(titles(try model(tabs: true).parts(of: .account)), [["Settings"], ["Test", "Add account"], ["Sign out"]])
+    func testTheDownloadsMenuLeadsToAllOfThem() throws {
+        let model = try model()
+        XCTAssertEqual(titles(model.parts(of: .downloads)), [["Nothing is downloading"], ["All downloads"]])
+        XCTAssertNil(model.lookUp(for: .downloads), "Without Seerr there's nothing to ask for")
+        XCTAssertNil(model.downloadShare)
+        try pick("All downloads", model.parts(of: .downloads))
+        XCTAssertEqual(model.page.route, .downloads)
     }
 
     func testAnotherAccountIsOnePickAway() throws {

@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Says on a cover that a title isn't in the library, and how far along it is once someone has asked for it.
 enum CardMark: Hashable {
-    case missing, requested, failed
+    case missing, sending, requested, failed
     /// In fiftieths, so that a cover is only drawn again when there's something to see.
     case downloading(Int)
 
@@ -12,16 +12,18 @@ enum CardMark: Hashable {
         switch standing {
         case nil, .there: return nil
         case .missing: self = .missing
+        case .sending: self = .sending
         case .waiting, .requested: self = .requested
         case .failed: self = .failed
         case let .downloading(part, _): self = .downloading(Int((min(1, max(0, part)) * 50).rounded()))
         }
     }
 
-    var symbol: String? { switch self { case .missing: "plus"; case .requested: "clock"; case .failed: "exclamationmark"; case .downloading: nil } }
+    var symbol: String? { switch self { case .missing: "plus"; case .sending: "ellipsis"; case .requested: "clock"; case .failed: "exclamationmark"; case .downloading: nil } }
     var label: String {
         switch self {
         case .missing: "Not in your library"
+        case .sending: "Sending request"
         case .requested: "Requested"
         case .failed: "The request failed"
         case let .downloading(part): "\(part * 2) percent downloaded"
@@ -56,12 +58,13 @@ extension Standing {
     func text(release: Date? = nil, now: Date = .now) -> String {
         switch self {
         case .missing: return "Request"
+        case .sending: return "Sending request…"
         case .waiting: return "Waiting for approval"
         case .requested:
             guard let release, release > now else { return "Requested" }
             return "Requested, out \(Self.day(release, now: now))"
         case let .downloading(part, until):
-            guard part < 0.999 else { return "Adding it to the library" }
+            guard part < 0.999 else { return DownloadWords.adding }
             let percent = "\(Int(part * 100))%"
             guard let until, until > now else { return percent }
             return "\(percent), \(Format.left(until.timeIntervalSince(now)))"
@@ -89,6 +92,7 @@ struct RequestButton: View {
         ZStack {
             switch standing {
             case .missing: SolidButton(title: "Request", symbol: "plus", isEnabled: requests.asking == nil || requests.asking != item.titleID, isWide: isWide) { requests.request(item) }
+            case .sending: SolidButton(title: standing.text(), isEnabled: false, isWide: isWide) {}
             case .there: SolidButton(title: "Play", symbol: "play.fill", isWide: isWide) { play(owned, standing) }
             case .failed:
                 // Seerr counts the one that failed as asked for, so only someone who may have it tried again can do something.
@@ -258,137 +262,6 @@ private struct SeasonCheck: View {
         }
         .frame(width: 25, height: 25)
         .animation(.easeOut(duration: 0.12), value: isOn)
-    }
-}
-
-// MARK: - All requests
-
-struct RequestsPage: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
-    @Environment(\.isActivePage) private var isActive
-
-    var body: some View {
-        let requests = model.requests, coming = Self.together(requests.failed + requests.open)
-        // Something that has been deleted since isn't in the library, whatever Seerr thinks.
-        let done = Self.once(Self.titles(requests.finished).compactMap(requests.item).filter { !$0.isListed || !requests.knowsLibrary })
-        PageScroll {
-            VStack(alignment: .leading, spacing: 22) {
-                PageTitle("Requests")
-                if !requests.isOn { SeerrDoor() } else if coming.isEmpty, done.isEmpty {
-                    if let trouble = requests.trouble { EmptyMessage(text: trouble) }
-                    else if requests.hasLoaded { EmptyMessage(text: "Films and shows you ask for are listed here until they're in your library.") }
-                    else { Spinner().frame(maxWidth: .infinity).padding(.top, 60) }
-                } else if let trouble = requests.trouble {
-                    // What's below is from the last time it could be reached.
-                    Text(trouble).font(.ui(metrics.body * 1.05, 500)).foregroundStyle(Theme.soft)
-                }
-                if !coming.isEmpty {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: metrics.isCompact ? 300 : 460), spacing: metrics.gap * 3)], alignment: .leading, spacing: metrics.isCompact ? 12 : 26) {
-                        ForEach(coming) { RequestRow(group: $0) }
-                    }
-                }
-                if !done.isEmpty {
-                    RowTitle("In your library").padding(.top, coming.isEmpty ? 0 : 22)
-                    CardGrid(width: metrics.poster, ids: done.map(\.id)) { Card(item: done[$0], shape: .poster) }
-                }
-            }
-            .padding(.horizontal, metrics.margin)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .loads(id: isActive && requests.isOn) {
-            guard isActive else { return }
-            await requests.loadLibrary()
-            await requests.follow(all: true)
-        }
-    }
-
-    struct Group: Identifiable { let title: TitleID; var requests: [SeerrRequest]; var id: TitleID { title } }
-
-    /// Someone can ask for the seasons of a show one after the other, and that's still one show.
-    static func together(_ all: [SeerrRequest]) -> [Group] {
-        var groups: [Group] = []
-        for request in all {
-            guard let title = request.titleID else { continue }
-            if let place = groups.firstIndex(where: { $0.title == title }) { groups[place].requests.append(request) } else { groups.append(Group(title: title, requests: [request])) }
-        }
-        // What's coming in now is what someone comes here to see.
-        return groups.enumerated().sorted { a, b in
-            func rank(_ group: Group) -> Int { group.requests.contains { $0.standing.isDownloading } ? 0 : group.requests.contains { $0.standing == .failed || $0.standing == .waiting } ? 1 : 2 }
-            return (rank(a.element), a.offset) < (rank(b.element), b.offset)
-        }.map(\.element)
-    }
-
-    /// Two titles at TMDB can be the same one in the library.
-    static func once(_ items: [Item]) -> [Item] { var seen = Set<String>(); return items.filter { seen.insert($0.id).inserted } }
-
-    static func titles(_ all: [SeerrRequest]) -> [TitleID] { var seen = Set<TitleID>(); return all.compactMap(\.titleID).filter { seen.insert($0).inserted } }
-}
-
-private struct RequestRow: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.metrics) private var metrics
-    let group: RequestsPage.Group
-    @State private var hovering = false
-
-    private var standing: Standing { group.requests.map(\.standing).max { $0.rank < $1.rank } ?? .requested }
-
-    var body: some View {
-        let requests = model.requests, item = requests.item(group.title), size = metrics.isCompact ? CGSize(width: 60, height: 90) : CGSize(width: 80, height: 120)
-        HStack(spacing: metrics.isCompact ? 14 : 18) {
-            Button { if let item { model.open(item) } } label: {
-                HStack(spacing: metrics.isCompact ? 14 : 18) {
-                    ZStack {
-                        if let item { Cover(item: item, url: model.client.flatMap { Artwork.poster(item, client: $0, width: 240) }) } else { Theme.ink.opacity(0.08) }
-                    }
-                    .frame(width: size.width, height: size.height).clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item?.title ?? " ").font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(2)
-                        Text(about(item)).font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).lineLimit(1)
-                        TimelineView(.periodic(from: .now, by: 15)) { time in Text(status(item, time.date)).monospacedDigit().contentTransition(.numericText()) }.font(.ui(metrics.body, 500)).foregroundStyle(Theme.ink).lineLimit(1)
-                        if case let .downloading(part, _) = standing { ProgressLine(value: part, done: "downloaded").frame(maxWidth: 440).padding(.top, 6).accessibilityHidden(true) }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PlainPress(scale: 1))
-            buttons
-        }
-        .frame(minHeight: size.height + 8)
-        .onHover { hovering = $0; if let item { model.prefetcher.point(at: item, $0) } }
-        .contextMenu { if let item { ItemMenu(items: [item]) } }
-    }
-
-    @ViewBuilder private var buttons: some View {
-        let requests = model.requests, own = group.requests.filter(requests.canCancel)
-        if requests.user?.manages == true, let waiting = group.requests.first(where: { $0.standing == .waiting }) {
-            IconButton("checkmark", "Approve", size: 18, box: 42) { requests.answer(waiting, approves: true) }
-            IconButton("xmark", "Decline", size: 17, box: 42) { requests.answer(waiting, approves: false) }.padding(.trailing, -12)
-        } else {
-            if requests.user?.manages == true, let failed = group.requests.first(where: { $0.standing == .failed }) { IconButton("arrow.clockwise", "Try again", size: 17, box: 42) { requests.retry(failed) } }
-            if !own.isEmpty { IconButton("xmark", "Cancel the request", size: 15, box: 42) { requests.cancel(own) }.opacity(Platform.isMac && !hovering ? 0.35 : 0.7).padding(.trailing, -12) }
-        }
-    }
-
-    /// What was asked for, when it's from, and who asked if that was someone else.
-    private func about(_ item: Item?) -> String {
-        let numbers = Array(Set(group.requests.flatMap(\.seasonNumbers))).sorted()
-        let what = !group.title.isShow ? "Movie" : numbers.isEmpty ? "Show" : Self.seasons(numbers)
-        let others = Set(group.requests.compactMap { $0.requestedBy?.id == model.requests.user?.id ? nil : $0.requestedBy?.displayName })
-        return ([what, item?.productionYear.map(String.init)] + others.sorted().map(Optional.some)).compactMap { $0 }.joined(separator: " · ")
-    }
-
-    static func seasons(_ numbers: [Int]) -> String {
-        guard numbers.count > 1 else { return numbers[0] == 0 ? "Specials" : "Season \(numbers[0])" }
-        // "Seasons 1 to 4" instead of naming each.
-        if numbers.count > 2, numbers.last! - numbers[0] == numbers.count - 1 { return "Seasons \(numbers[0]) to \(numbers.last!)" }
-        return "Seasons " + numbers.map(String.init).formatted(.list(type: .and))
-    }
-
-    private func status(_ item: Item?, _ now: Date) -> String {
-        if case .requested = standing, let date = item?.premiereDate.flatMap(parseDate), date > now { return "Out \(Standing.day(date, now: now))" }
-        return standing.text(now: now)
     }
 }
 

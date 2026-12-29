@@ -72,7 +72,7 @@ struct BloomCommands: Commands {
         CommandGroup(replacing: .newItem) {}
         CommandGroup(after: .toolbar) {
             Button("Back") { model.back() }.keyboardShortcut("[").disabled(!model.canGoBack)
-            Button("Search") { if model.page.route != .search { model.open(.search) } }.keyboardShortcut("f").disabled(model.client == nil)
+            Button("Search") { model.search() }.keyboardShortcut("f").disabled(model.client == nil)
             Button("Refresh") { Task { await model.loadLibraries() }; model.refreshLibrary() }.keyboardShortcut("r").disabled(model.client == nil)
             Divider()
             Button("Home") { model.jump(to: .home) }.keyboardShortcut("1").disabled(model.client == nil)
@@ -208,9 +208,10 @@ struct WindowSetup: NSViewRepresentable {
             guard !isTyping, modifiers.isSubset(of: .shift) else { return false }
             if model.photo != nil { return photoKey(event) }
             if model.trailer != nil || model.book != nil { return bookKey(event) }
+            if let wrapped = model.wrapped, !model.playback.showsPlayer { return wrappedKey(event, wrapped) }
             if model.playback.showsPlayer { return playerKey(event, shift: modifiers.contains(.shift)) }
             switch event.charactersIgnoringModifiers {
-            case "/": if model.client != nil, model.page.route != .search { model.open(.search); return true }
+            case "/": if model.client != nil { model.search(); return true }
             case " ": if model.playback.isActive { model.playback.togglePlay(); return true }
             default: break
             }
@@ -232,6 +233,7 @@ struct WindowSetup: NSViewRepresentable {
             else if model.photo != nil { model.photo = nil }
             else if let enlarged = model.enlarged, !enlarged.isLeaving { model.shrink() }
             else if model.book != nil { model.book = nil }
+            else if model.wrapped != nil { model.wrapped = nil }
             else { return false }
             return true
         }
@@ -259,6 +261,13 @@ struct WindowSetup: NSViewRepresentable {
         private func bookKey(_ event: NSEvent) -> Bool {
             guard model.book != nil, event.keyCode == 123 || event.keyCode == 124 else { return false }
             model.turnPage(event.keyCode == 124 ? 1 : -1)
+            return true
+        }
+
+        private func wrappedKey(_ event: NSEvent, _ show: WrappedShow) -> Bool {
+            let keys: [UInt16: String] = [49: "space", 36: "ok", 76: "ok", 123: "left", 124: "right", 125: "down", 126: "up"]
+            guard let key = keys[event.keyCode] ?? (event.charactersIgnoringModifiers?.lowercased() == "m" ? "mute" : nil) else { return false }
+            show.press(key)
             return true
         }
 

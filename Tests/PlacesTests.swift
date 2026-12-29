@@ -40,6 +40,37 @@ import XCTest
         XCTAssertTrue(model.canGoBack)
     }
 
+    func testExploreIsAPlaceAndSearchingStartsAnywhere() {
+        let model = model(tabs: false)
+        model.jump(to: .search)
+        XCTAssertFalse(model.wantsToType, "Someone who looks around needs no keyboard")
+        XCTAssertTrue(model.isAt(.search))
+        XCTAssertFalse(model.isAt(.home))
+        XCTAssertFalse(model.showsBack)
+        model.search()
+        XCTAssertTrue(model.wantsToType)
+        XCTAssertEqual(model.pages.count, 2, "It's the page that's there already")
+        // What's found there still belongs there, also when it's in a library.
+        model.open(.category(.popular))
+        XCTAssertTrue(model.isAt(.search))
+        XCTAssertFalse(model.isAt(.library(films)))
+        XCTAssertTrue(model.showsBack)
+        // From a title it's a page on top of that, which leads back.
+        model.jump(to: .library(films))
+        model.open(.detail(alien))
+        model.search()
+        XCTAssertEqual(model.page.route, .search)
+        XCTAssertTrue(model.showsBack)
+        model.back()
+        XCTAssertEqual(model.page.route, .detail(alien))
+        XCTAssertTrue(model.isAt(.library(films)))
+        XCTAssertFalse(model.isAt(.search))
+        let phone = self.model(tabs: true)
+        phone.search()
+        XCTAssertEqual(phone.tab, .search)
+        XCTAssertTrue(phone.wantsToType)
+    }
+
     func testTappingTheOpenPlaceGoesToItsStartAndThenItsTop() {
         let model = model(tabs: true)
         model.open(.detail(alien))

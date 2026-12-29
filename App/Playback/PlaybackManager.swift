@@ -997,7 +997,7 @@ final class PlaybackManager {
                 player.setPlaybackRate(isLive ? 1 : effectiveSpeed)
             }
             // Only now, as nothing reads from it any more.
-            if let last, last !== reserve { last.close() }
+            if let last, last !== reserve { last.discard() }
             // This one's details may still be on their way, and are wanted.
             ready?.full = nil
             dropReadiness(all: true)
@@ -1315,7 +1315,7 @@ final class PlaybackManager {
             opening = nil
             player?.stop()
             player = nil
-            reserve?.close()
+            reserve?.discard()
             reserve = nil
         }
 
@@ -1691,7 +1691,7 @@ final class PlaybackManager {
         if neverOpened || !reportedStart && !airPlay.isActive {
             player?.stop()
             if neverOpened { openedID = nil }
-            reserve?.close()
+            reserve?.discard()
             reserve = nil
             reserved = nil
         }
@@ -2075,16 +2075,16 @@ final class PlaybackManager {
         let reserve = reserve
         self.reserve = nil
         reserved = nil
-        guard let player else { reserve?.close(); return }
+        guard let player else { reserve?.discard(); return }
         defer { self.player = nil }
-        guard isVideo, showsPlayer, !airPlay.isActive, hasPicture else { player.stop(); reserve?.close(); return }
+        guard isVideo, showsPlayer, !airPlay.isActive, hasPicture else { player.stop(); reserve?.discard(); return }
         leaving?.player.stop()
         leaving = Leaving(player: player, position: position, duration: duration, chapters: chapters, isPaused: isPaused)
         player.pause()
         Task {
             try? await Task.sleep(for: .milliseconds(650))
             player.stop()
-            reserve?.close()
+            reserve?.discard()
             if leaving?.player === player { leaving = nil }
         }
     }

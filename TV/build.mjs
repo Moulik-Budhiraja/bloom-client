@@ -14,6 +14,7 @@ await build({
   minify: true,
   format: 'iife',
   target: 'chrome56',
+  loader: { '.woff2': 'file' },
   define: { VERSION: JSON.stringify(version) },
 })
 writeFileSync(out + 'config.xml', readFileSync(out + 'config.xml', 'utf8').replace('version="0.0.0"', `version="${version}"`))

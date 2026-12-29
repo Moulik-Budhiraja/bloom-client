@@ -18,7 +18,7 @@ if [[ $1 != back ]]; then
   ./build-web.sh
   rsync -a build/web $stage/
   cp Web/server/{compose.yml,bloom.conf.template} $stage/
-  [[ -z $(git status --porcelain Web) ]] && changes= || changes=' with changes'
+  [[ -z $(git status --porcelain Web Wrapped) ]] && changes= || changes=' with changes'
   print -r -- "$(git rev-parse --short HEAD)$changes" > $stage/COMMIT
 fi
 

@@ -3,7 +3,11 @@ import Network
 import SwiftUI
 
 enum Route: Hashable {
-    case home, search, favorites, downloads, requests, settings
+    case home, search, favorites, downloads, settings
+    /// Everything of one kind, also what isn't in the library.
+    case category(Category)
+    /// What someone likes, going by what they watch.
+    case taste
     case library(Item)
     case detail(Item)
     case collection(Item)
@@ -71,6 +75,8 @@ final class AppModel {
     func isRoot(_ page: Page) -> Bool { page.id == stack[0].id || !stack.contains { $0.id == page.id } }
     /// Goes up when the place that's already open is tapped again.
     private(set) var topRequests = 0
+    /// Whether someone wants to type what they're looking for, and not only to look around. The page that takes the cursor there sets it back.
+    var wantsToType = false
     /// What the system keeps for itself at the foot of the screen.
     var bottomInset: CGFloat = 0
     private(set) var playlists: [Item] = []
@@ -125,6 +131,8 @@ final class AppModel {
     static func savedPlace(_ item: Item) -> Int { UserDefaults.standard.integer(forKey: "book/" + item.id) }
     /// A trailer that lives on the web.
     var trailer: URL?
+    /// The year in review.
+    var wrapped: WrappedShow? { didSet { if let oldValue, oldValue !== wrapped { oldValue.end() } } }
     #if os(macOS)
     /// What's open on the page in front, the last one opened at the end.
     @ObservationIgnored var unfolded: [Unfolded] = []
@@ -273,7 +281,9 @@ final class AppModel {
     var showsBack: Bool {
         if usesTabs { return canGoBack }
         return switch page.route {
-        case .home, .liveTV, .favorites, .search: false
+        case .home, .liveTV, .favorites: false
+        // Explore is in the bar too, but searching can start from any page.
+        case .search: stack.count > 2
         // Folders inside a library open the same way but aren't in the bar.
         case .library(let item): canGoBack && !libraries.contains { $0.id == item.id }
         default: canGoBack
@@ -307,6 +317,7 @@ final class AppModel {
             return
         }
         openAccount = accounts.current?.id
+        wrapped = nil
         PageStore.shared.user = client?.userID ?? ""
         let hasStarted = startedWith != nil && startedWith == openAccount
         startedWith = nil
@@ -440,6 +451,12 @@ final class AppModel {
             barGlass = 0
             stack.append(Page(route: route))
         }
+    }
+
+    /// Goes to where everything can be searched, ready for typing.
+    func search() {
+        wantsToType = true
+        if page.route != .search { if usesTabs { select(.search) } else { open(.search) } }
     }
 
     func back() {
@@ -1170,7 +1187,7 @@ final class AppModel {
             case "DisplayContent":
                 if let id = argument("ItemId") { Task { if let item = try? await client?.item(id) { open(item) } } }
             case "GoHome": jump(to: .home)
-            case "GoToSearch": jump(to: .search)
+            case "GoToSearch": search()
             default: break
             }
         default: break

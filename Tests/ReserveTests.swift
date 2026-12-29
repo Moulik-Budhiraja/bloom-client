@@ -1583,6 +1583,28 @@ final class ReserveTests: XCTestCase {
         XCTAssertTrue(ranges(other).contains { $0.contains(12_000_000) })
     }
 
+    @MainActor func testDiscardingAPrefetchedFilmDoesntWaitForADiskRead() async throws {
+        let gate = NSCondition(), busy = Flag(), release = DispatchSemaphore(value: 0)
+        let server = try FakeServer { _ in .late("", seconds: 10) }
+        let reserve = try XCTUnwrap(Reserve(url: server.url, headers: [:], size: 1 << 28, duration: 2400, start: 0, reach: .start, gate: gate))
+        // Hold the same lock as a reader until the main thread can handle the next action.
+        DispatchQueue.global().async {
+            gate.withLock {
+                busy.isSet = true
+                _ = release.wait(timeout: .now() + 2)
+            }
+        }
+        let reading = await eventually { busy.isSet }
+        XCTAssertTrue(reading)
+        let start = ContinuousClock.now
+        reserve.discard()
+        release.signal()
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(250))
+        let closed = await eventually { reserve.isBroken }
+        XCTAssertTrue(closed)
+        withExtendedLifetime(server) {}
+    }
+
     @MainActor func testNothingIsLeftOfIt() async throws {
         let film = Self.film, server = try FakeServer { _ in .part(film, after: 0.02) }
         var reserve = Reserve(url: server.url, headers: [:], size: Int64(film.count), duration: 2400, start: 0, reach: .all)

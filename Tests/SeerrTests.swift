@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @testable import Bloom
 
 /// Finding Seerr, signing in to it, asking for things and following them, and what's recommended.
@@ -17,6 +18,8 @@ import XCTest
         /// How long it takes to say what's in the library and to sign someone in.
         var libraryDelay = 0.0
         var signInDelay = 0.0
+        /// How long one path takes.
+        var delays: [String: Double] = [:]
         /// Whether Seerr doesn't answer at all.
         var isGone = false
         /// What Jellyfin says about whoever is signed in. Nothing while it doesn't answer that.
@@ -55,7 +58,7 @@ import XCTest
                     if path == "/api/v1/auth/me" { return .json(user) }
                     if path == "/api/v1/request", request.method == "GET" { return .json(answers["requests/" + (request.query["filter"] ?? "")] ?? #"{"results":[]}"#) }
                     if path == "/api/v1/media", let filter = request.query["filter"], let page = answers["media/" + filter] { return .json(page) }
-                    return answers[request.method == "GET" ? path : request.method + path].map { .json($0) } ?? .refusal(404, #"{"message":"Not there"}"#)
+                    return answers[request.method == "GET" ? path : request.method + path].map { .after(delays[path] ?? 0, .json($0)) } ?? .refusal(404, #"{"message":"Not there"}"#)
                 default: return .json("{}")
                 }
             }
@@ -210,9 +213,7 @@ import XCTest
         XCTAssertTrue(isOn)
         XCTAssertEqual(requests.user?.id, 7)
         XCTAssertEqual(house.signIns, 1)
-        let line = model.parts(of: .account)[0].entries.first { $0.title == "Requests" }
-        try XCTUnwrap(line?.run)()
-        XCTAssertEqual(model.page.route, .requests)
+        XCTAssertNotNil(model.lookUp(for: .downloads))
         // The next time it goes on with the same session.
         let again = Requests(defaults: UserDefaults(suiteName: "tests.seerr.testItConnectsByItselfAndCanBeLeft()")!)
         again.port = requests.port
@@ -224,7 +225,7 @@ import XCTest
         requests.use(model.client, account: model.accounts.current)
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertFalse(requests.isOn)
-        XCTAssertFalse(model.parts(of: .account)[0].entries.contains { $0.title == "Requests" })
+        XCTAssertNil(model.lookUp(for: .downloads))
         XCTAssertEqual(house.signIns, 1)
     }
 
@@ -252,7 +253,7 @@ import XCTest
         house.forgetSessions()
         house.close()
         requests.request(film)
-        XCTAssertEqual(requests.standing(film), .requested)
+        XCTAssertEqual(requests.standing(film), .sending)
         // The app connects anew while that's under way, and Seerr doesn't take the sign-in.
         requests.use(model.client, account: model.accounts.current)
         let isLocked = await eventually { if case .locked = requests.connection { true } else { false } }
@@ -353,8 +354,8 @@ import XCTest
         house.set("POST/api/v1/request", #"{"id":5,"status":2,"type":"movie",\#(media)}}"#)
         house.set("requests/unavailable", #"{"results":[{"id":5,"status":2,"type":"movie",\#(media)}}]}"#)
         requests.request(film)
-        // It says so before Seerr has answered.
-        XCTAssertEqual(requests.standing(film), .requested)
+        // The request is unconfirmed until Seerr answers.
+        XCTAssertEqual(requests.standing(film), .sending)
         let isListed = await eventually { requests.open.count == 1 }
         XCTAssertTrue(isListed)
         let post = try XCTUnwrap(server.requests(to: "/api/v1/request").first { $0.method == "POST" })
@@ -378,10 +379,171 @@ import XCTest
         XCTAssertNotNil(requests.library[id])
     }
 
+    #if os(macOS)
+    /// The button at the top of a movie page, with the same movie in its collection below.
+    func testTheMoviePageWaitsForConfirmationBeforeItSaysRequested() async throws {
+        let house = House(), hold = FakeServer.Hold()
+        defer { hold.release() }
+        let made = #"{"id":5,"status":2,"type":"movie","media":{"id":3,"tmdbId":1,"mediaType":"movie","status":3}}"#
+        let server = try FakeServer { request in
+            request.path == "/api/v1/request" && request.method == "POST" ? .held(.json(made), by: hold) : house.answer(request)
+        }
+        house.set("/api/v1/movie/1", #"{"id":1,"title":"One","collection":{"id":10,"name":"The trilogy"}}"#)
+        house.set("/api/v1/collection/10", #"{"parts":[{"id":1,"title":"One"},{"id":2,"title":"Two"},{"id":3,"title":"Three"}]}"#)
+        let model = try signedIn(server), film = try XCTUnwrap(Item(SeerrTitle(id: 1, mediaType: "movie", title: "One")))
+        model.requests.use(model.client, account: model.accounts.current)
+        let connected = await eventually { model.requests.isOn }
+        XCTAssertTrue(connected)
+        await model.requests.refresh()
+        func readAloud(_ on: Bool) { _ = NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: on as NSNumber, with: "AXEnhancedUserInterface") }
+        readAloud(true)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900), styleMask: [.titled], backing: .buffered, defer: false)
+        let page = NSHostingView(rootView: DetailPage(initial: film).environment(model))
+        window.contentView = page
+        defer { window.contentView = nil; readAloud(false) }
+        func find(_ text: String, in view: NSObject) -> NSObject? {
+            func ask(_ what: String) -> Any? { view.responds(to: NSSelectorFromString(what)) ? view.value(forKey: what) : nil }
+            let words = [ask("accessibilityLabel"), ask("accessibilityValue")].compactMap { $0 as? String }
+            if words.contains(where: { $0.components(separatedBy: ", ").contains(text) }) { return view }
+            for child in ask("accessibilityChildren") as? [NSObject] ?? [] { if let result = find(text, in: child) { return result } }
+            return nil
+        }
+        let ready = await eventually(within: 5) { find("Request", in: page) != nil && find("The trilogy", in: page) != nil }
+        XCTAssertTrue(ready)
+        let button = try XCTUnwrap(find("Request", in: page))
+        let began = ContinuousClock.now
+        _ = button.perform(NSSelectorFromString("accessibilityPerformPress"))
+        let sending = await eventually(within: 3) { find("Sending request…", in: page) != nil && server.requests(to: "/api/v1/request").contains { $0.method == "POST" } }
+        XCTAssertTrue(sending)
+        XCTAssertLessThan(began.duration(to: .now), .seconds(3))
+        XCTAssertNil(find("Requested", in: page))
+        house.set("requests/unavailable", #"{"results":[\#(made)]}"#)
+        hold.release()
+        let accepted = await eventually(within: 5) { find("Requested", in: page) != nil }
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(server.requests(to: "/api/v1/request").filter { $0.method == "POST" }.count, 1)
+    }
+    #endif
+
+    func testRepeatedPressesSendOneRequestAndOnlyUpdateItsCards() async throws {
+        let house = House(), hold = FakeServer.Hold()
+        defer { hold.release() }
+        let made = #"{"id":5,"status":2,"type":"movie","media":{"id":3,"tmdbId":1,"mediaType":"movie","status":3}}"#
+        let server = try FakeServer { request in
+            request.path == "/api/v1/request" && request.method == "POST" ? .held(.refusal(201, made), by: hold) : house.answer(request)
+        }
+        let model = try signedIn(server), requests = model.requests
+        requests.use(model.client, account: model.accounts.current)
+        let connected = await eventually { requests.isOn }
+        XCTAssertTrue(connected)
+        await requests.refresh()
+        let film = try XCTUnwrap(Item(title(1, "One")))
+        let press = try XCTUnwrap(model.actions(for: film).first { $0.title == "Request" }).run
+        let changed = Flag(), others = Flag()
+        withObservationTracking { _ = Card(item: film).mark(model) } onChange: { changed.isSet = true }
+        withObservationTracking {
+            for number in 2 ... 200 { _ = Card(item: Item(title(number, "Other"))!).mark(model) }
+        } onChange: { others.isSet = true }
+        func posts() -> Int { server.requests(to: "/api/v1/request").filter { $0.method == "POST" }.count }
+
+        press()
+        press()
+        XCTAssertTrue(changed.isSet)
+        XCTAssertFalse(others.isSet)
+        XCTAssertEqual(Card(item: film).mark(model)?.label, "Sending request")
+        XCTAssertFalse(requests.standing(film)?.isOnItsWay == true)
+        XCTAssertTrue(requests.open.isEmpty)
+        let sent = await eventually { posts() > 0 }
+        XCTAssertTrue(sent)
+        press()
+        await requests.refresh(now: true)
+        XCTAssertEqual(requests.standing(film)?.text(), "Sending request…")
+        house.set("requests/unavailable", #"{"results":[\#(made)]}"#)
+        hold.release()
+        let accepted = await eventually { requests.standing(film) == .requested }
+        XCTAssertTrue(accepted)
+        press()
+        await requests.refresh(now: true)
+        XCTAssertEqual(posts(), 1)
+        XCTAssertEqual(requests.open.map(\.id), [5])
+        XCTAssertFalse(others.isSet)
+    }
+
+    func testAnActiveFilmWinsOverAFailedDuplicateButDifferentSeasonsStay() async throws {
+        let house = House()
+        house.user = #"{"id":7,"permissions":2}"#
+        let (model, _) = try await connected(house), requests = model.requests
+        let film = try XCTUnwrap(Item(title(1, "One"))), show = try XCTUnwrap(Item(title(2, "Two", type: "tv")))
+        let failed = #"{"id":1,"status":4,"type":"movie","media":{"id":11,"tmdbId":1,"mediaType":"movie","status":3}}"#
+        let live = #"{"id":2,"status":2,"type":"movie","media":{"id":12,"tmdbId":1,"mediaType":"movie","status":3}}"#
+        let first = #"{"id":3,"status":4,"type":"tv","media":{"tmdbId":2},"seasons":[{"seasonNumber":1}]}"#
+        let second = #"{"id":4,"status":2,"type":"tv","media":{"tmdbId":2},"seasons":[{"seasonNumber":2}]}"#
+        house.set("requests/failed", #"{"results":[\#(failed),\#(first)]}"#)
+        house.set("requests/unavailable", #"{"results":[\#(live),\#(second)]}"#)
+        await requests.refresh(all: true, now: true)
+        XCTAssertEqual(requests.standing(film), .requested)
+        XCTAssertEqual(Card(item: film).mark(model), .requested)
+        XCTAssertNil(requests.failure(of: film.titleID))
+        let groups = Wish.all(requests.currentRequests, [:])
+        XCTAssertEqual(groups.first { $0.title == film.titleID }?.requests.map(\.id), [2])
+        XCTAssertEqual(groups.first { $0.title == show.titleID }?.requests.map(\.id), [3, 4])
+        XCTAssertEqual(requests.failure(of: show.titleID)?.id, 3)
+        XCTAssertEqual(requests.requests(for: try XCTUnwrap(film.titleID)).map(\.id), [2])
+
+        // The failed copy stays on the server even after the other one arrives.
+        house.set("requests/unavailable", #"{"results":[\#(second)]}"#)
+        house.set("/api/v1/movie/1", #"{"id":1,"title":"One","mediaInfo":{"status":5,"jellyfinMediaId":"here"}}"#)
+        await requests.refresh(now: true)
+        XCTAssertEqual(requests.standing(film), .there("here"))
+        requests.learn([])
+        XCTAssertNil(requests.failure(of: film.titleID))
+        XCTAssertFalse(requests.currentRequests.contains { $0.titleID == film.titleID })
+        XCTAssertEqual(requests.failure(of: show.titleID)?.id, 3)
+    }
+
+    func testTwoPressesOnTheSameSeasonOnlySendItOnce() async throws {
+        let house = House(), (model, server) = try await connected(house), requests = model.requests
+        let show = try XCTUnwrap(Item(title(2, "Two", type: "tv")))
+        house.set("/api/v1/tv/2", #"{"id":2,"name":"Two","seasons":[{"seasonNumber":1,"episodeCount":8}]}"#)
+        requests.request(show)
+        let picked = await eventually { requests.seasons != nil }
+        XCTAssertTrue(picked)
+        let choice = try XCTUnwrap(requests.seasons)
+        let made = #"{"id":8,"status":1,"type":"tv","media":{"tmdbId":2,"mediaType":"tv","status":2},"seasons":[{"seasonNumber":1}]}"#
+        house.set("POST/api/v1/request", made)
+        house.set("requests/unavailable", #"{"results":[\#(made)]}"#)
+        requests.send(choice)
+        requests.send(choice)
+        XCTAssertEqual(requests.standing(show), .sending)
+        let waiting = await eventually { requests.standing(show) == .waiting }
+        XCTAssertTrue(waiting)
+        await requests.refresh(now: true)
+        XCTAssertEqual(server.requests(to: "/api/v1/request").filter { $0.method == "POST" }.count, 1)
+    }
+
+    func testARefusalInASuccessfulReplyDoesntCountAsRequested() async throws {
+        let house = House(), (model, _) = try await connected(house), requests = model.requests
+        await requests.refresh()
+        let film = try XCTUnwrap(Item(title(1, "One")))
+        house.set("POST/api/v1/request", #"{"id":5,"status":3,"type":"movie","media":{"tmdbId":1}}"#)
+        requests.request(film)
+        let declined = await eventually { requests.standing(film) == .missing }
+        XCTAssertTrue(declined)
+        XCTAssertEqual(model.notice?.text, "The request was declined.")
+        XCTAssertTrue(requests.open.isEmpty)
+
+        house.set("POST/api/v1/request", #"{"id":6,"status":4,"type":"movie","media":{"tmdbId":1}}"#)
+        requests.request(film)
+        let failed = await eventually { requests.standing(film) == .failed }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(requests.failed.map(\.id), [6])
+        XCTAssertTrue(requests.open.isEmpty)
+    }
+
     func testARequestThatFailsLeavesNothingBehind() async throws {
         let house = House(), (model, _) = try await connected(house), requests = model.requests, film = try XCTUnwrap(Item(title(2, "Two")))
         requests.request(film)
-        XCTAssertEqual(requests.standing(film), .requested)
+        XCTAssertEqual(requests.standing(film), .sending)
         let isBack = await eventually { requests.standing(film) == .missing }
         XCTAssertTrue(isBack)
         XCTAssertEqual(model.notice?.text, "Not there.")
@@ -430,9 +592,13 @@ import XCTest
         await requests.refresh(now: true)
         XCTAssertEqual(requests.standing(film), .failed)
         house.set("POST/api/v1/request/5/retry", "{}")
-        requests.retry(try XCTUnwrap(requests.failure(of: film.titleID)))
-        let isRetried = await eventually { server.requests(to: "/api/v1/request/5/retry").count == 1 }
+        let failure = try XCTUnwrap(requests.failure(of: film.titleID))
+        requests.retry(failure)
+        requests.retry(failure)
+        let isRetried = await eventually { !server.requests(to: "/api/v1/request/5/retry").isEmpty }
         XCTAssertTrue(isRetried)
+        await requests.refresh(now: true)
+        XCTAssertEqual(server.requests(to: "/api/v1/request/5/retry").count, 1)
     }
 
     func testCancellingAFilmStopsItsDownloadAndAShowKeepsWhatItHas() async throws {
@@ -580,14 +746,21 @@ import XCTest
         house.set("requests/unavailable", #"{"results":[{"id":5,"status":2,"type":"movie","media":{"id":3,"tmdbId":1,"mediaType":"movie","status":3}}]}"#)
         house.set("/api/v1/movie/1", film(#","serviceId":0"#))
         for path in ["media/3/file", "request/5"] { house.set("DELETE/api/v1/" + path, "{}") }
-        // Seerr takes a while to say how far the film is, and meanwhile someone goes on to an account with another library.
-        let server = try FakeServer { request in request.path == "/api/v1/movie/1" ? .after(0.6, house.answer(request)) : house.answer(request) }
+        // Hold the cancellation's lookup until the account has changed. The initial refresh also looks up the film.
+        let hold = FakeServer.Hold(), cancelling = Flag()
+        defer { hold.release() }
+        let server = try FakeServer { request in
+            let answer = house.answer(request)
+            return cancelling.isSet && request.path == "/api/v1/movie/1" ? .held(answer, by: hold) : answer
+        }
         let model = try signedIn(server), requests = model.requests, first = model.accounts.current
         requests.use(model.client, account: first)
         let isListed = await eventually { requests.open.count == 1 }
         XCTAssertTrue(isListed)
+        await requests.refresh()
         await requests.loadLibrary()
         let asked = server.requests(to: "/api/v1/movie/1").count
+        cancelling.isSet = true
         requests.cancel(requests.open)
         let isAsked = await eventually { server.requests(to: "/api/v1/movie/1").count > asked }
         XCTAssertTrue(isAsked)
@@ -595,6 +768,7 @@ import XCTest
         let second = Account(serverID: "seerr", serverName: "Other", serverURL: server.url, serverVersion: "10.10.0", userID: UUID().uuidString, userName: "Other")
         defer { Keychain.write(nil, "seerr/" + second.id) }
         requests.use(JellyfinClient(base: server.url, token: "t2", userID: second.userID, version: "10.10.0"), account: second)
+        hold.release()
         let isSent = await eventually { !server.requests(to: "/api/v1/request/5").isEmpty }
         XCTAssertTrue(isSent, "What was asked for is still taken back")
         XCTAssertTrue(server.requests(to: "/api/v1/media/3/file").isEmpty, "The other library says nothing about this film")
@@ -707,7 +881,7 @@ import XCTest
         requests.use(model.client, account: model.accounts.current)
         let isNew = await eventually { requests.client !== before }
         XCTAssertTrue(isNew)
-        XCTAssertEqual(requests.standing(film), .requested)
+        XCTAssertEqual(requests.standing(film), .sending)
         let isBack = await eventually { requests.standing(film) == .missing }
         XCTAssertTrue(isBack)
         XCTAssertEqual(model.notice?.text, "Movie quota exceeded.")
@@ -858,11 +1032,11 @@ import XCTest
         XCTAssertTrue(isOn)
         requests.request(film)
         requests.learn([found])
-        XCTAssertEqual(requests.standing(film), .requested)
+        XCTAssertEqual(requests.standing(film), .sending)
         house.set("requests/unavailable", #"{"results":[{"id":5,"status":2,"type":"movie","media":{"id":3,"tmdbId":1,"mediaType":"movie","status":3}}]}"#)
-        let isListed = await eventually { requests.open.count == 1 }
-        XCTAssertTrue(isListed)
-        XCTAssertEqual(requests.standing(film), .requested)
+        // A simultaneous refresh can list it before the delayed POST answers.
+        let accepted = await eventually { requests.open.count == 1 && requests.standing(film) == .requested }
+        XCTAssertTrue(accepted)
     }
 
     func testASeasonThatWasTurnedDownHasntArrived() async throws {
@@ -894,7 +1068,7 @@ import XCTest
         XCTAssertTrue(isOn)
         requests.request(show)
         XCTAssertEqual(requests.asking, show.titleID)
-        model.open(.requests)
+        model.open(.downloads)
         let isDone = await eventually { requests.asking == nil }
         XCTAssertTrue(isDone)
         XCTAssertNil(requests.seasons, "They have gone on to another page")
@@ -955,16 +1129,26 @@ import XCTest
 
     func testAFilmWithTwoNumbersIsListedOnce() {
         let coco = Item(id: "coco", name: "Coco", type: "Movie"), dune = Item(id: "dune", name: "Dune", type: "Movie")
-        XCTAssertEqual(RequestsPage.once([coco, coco, dune]).map(\.id), ["coco", "dune"])
+        XCTAssertEqual(Wish.once([coco, coco, dune]).map(\.id), ["coco", "dune"])
     }
 
     func testTheRequestsOfAShowAreTogether() {
         func request(_ id: Int, _ title: Int, season: Int, status: Int = 2, _ left: Double? = nil) -> SeerrRequest {
             SeerrRequest(id: id, status: status, type: "tv", media: SeerrMedia(tmdbId: title, status: 3, downloadStatus: left.map { [SeerrDownload(size: 10, sizeLeft: $0)] }), seasons: [.init(seasonNumber: season)])
         }
-        let groups = RequestsPage.together([request(1, 1, season: 1), request(2, 2, season: 1, 5), request(3, 1, season: 2)])
-        XCTAssertEqual(groups.map(\.title.id), [2, 1])
-        XCTAssertEqual(groups[1].requests.map(\.id), [1, 3])
+        let groups = Wish.all([request(1, 1, season: 1), request(2, 2, season: 1, 5), request(3, 1, season: 2)], [:])
+        // What still has to be approved is told apart from the rest of the show.
+        let partly = Wish.all([request(1, 5, season: 1), request(2, 5, season: 2), request(3, 5, season: 3)].enumerated().map { place, one in var one = one; one.status = place == 0 ? 2 : 1; return one }, [:])[0]
+        XCTAssertTrue(partly.isPartlyDecided)
+        XCTAssertEqual(partly.undecided.map(\.id), [2, 3])
+        XCTAssertEqual(partly.decided.seasons, [1])
+        XCTAssertEqual(partly.decided.standing, .requested)
+        let undecided = Wish(title: partly.title, requests: partly.undecided)
+        XCTAssertFalse(undecided.isPartlyDecided)
+        XCTAssertTrue(Wish(title: partly.title, requests: partly.undecided, arrivals: [Arrival(id: "a")]).isPartlyDecided)
+        XCTAssertEqual(groups.map(\.title.id), [1, 2])
+        XCTAssertEqual(groups[0].requests.map(\.id), [1, 3])
+        XCTAssertEqual(groups[0].seasons, [1, 2])
     }
 
     func testWhatTheButtonSays() {
@@ -975,7 +1159,7 @@ import XCTest
         XCTAssertFalse(Standing.requested.text(release: now.addingTimeInterval(86400 * 20), now: now).contains("2027"))
         XCTAssertEqual(Standing.downloading(0.426, until: now.addingTimeInterval(700)).text(now: now), "42%, 12 min left")
         XCTAssertEqual(Standing.downloading(0.426, until: now.addingTimeInterval(-5)).text(now: now), "42%")
-        XCTAssertEqual(Standing.downloading(1, until: nil).text(now: now), "Adding it to the library")
+        XCTAssertEqual(Standing.downloading(1, until: nil).text(now: now), "Adding to your library")
         XCTAssertEqual(CardMark(.downloading(0.42, until: nil)), .downloading(21))
         XCTAssertNil(CardMark(.there(nil)))
         XCTAssertNil(CardMark(nil))
@@ -1150,6 +1334,61 @@ import XCTest
         house.set("/api/v1/discover/trending", list((20 ..< 50).map { title($0, "Name\($0)") }))
         await model.requests.prepare()
         XCTAssertFalse(model.requests.rows.isEmpty)
+    }
+
+    func testTheFirstRecommendationsGrowIntoTheProperOnes() async throws {
+        let house = House(), films = 1 ... 32
+        house.library = #"{"Items":["# + films.map { #"{"Id":"i\#($0)","Name":"Film \#($0)","Type":"Movie","ProviderIds":{"Tmdb":"\#($0)"},"UserData":{"Played":true}}"# }.joined(separator: ",") + "]}"
+        let (model, _) = try await connected(house), requests = model.requests
+        quiet(house)
+        house.set("/api/v1/discover/trending", list((20 ..< 50).map { title($0, "Name\($0)") }))
+        // What the later ones are about takes a while.
+        for film in films {
+            house.set("/api/v1/movie/\(film)", #"{"id":\#(film),"title":"Film \#(film)","releaseDate":"2010-01-01","keywords":[{"id":\#(film < 25 ? 10051 : 14544),"name":"Word"}]}"#)
+            if film > 24 { house.delays["/api/v1/movie/\(film)"] = 1.5 }
+        }
+        // One of the last to be asked about has something to recommend that nothing else has.
+        house.set("/api/v1/movie/9/recommendations", list((200 ..< 230).map { title($0, "Close\($0)") }))
+        requests.look(true)
+        let gathering = Task { await requests.prepare() }
+        let isEarly = await eventually { !requests.tastes.isEmpty && !requests.rows.isEmpty }
+        XCTAssertTrue(isEarly)
+        let first = requests.tastes.map(\.category), robots = Bloom.Category.subject(Subject.named["Robots"]!)
+        XCTAssertTrue(first.contains(.subject(Subject.named["Heists"]!)))
+        XCTAssertFalse(first.contains(robots))
+        let hasGrown = await eventually { requests.tastes.contains { $0.category == robots } }
+        XCTAssertTrue(hasGrown)
+        XCTAssertEqual(Array(requests.tastes.map(\.category).prefix(first.count)), first, "Nothing moves while it's being looked at")
+        await gathering.value
+        await requests.recommending?.value
+
+        // Coming back leads to the proper ones, also after scrolling down. From then on they stay where they are.
+        house.set("/api/v1/discover/movies", list((700 ..< 760).map { title($0, "Other\($0)") }))
+        await requests.explorer.more()
+        XCTAssertFalse(requests.explorer.rows.isEmpty)
+        requests.look(false)
+        requests.look(true)
+        XCTAssertTrue(requests.explorer.rows.isEmpty)
+        await requests.explorer.more()
+        requests.look(false)
+        requests.look(true)
+        XCTAssertFalse(requests.explorer.rows.isEmpty)
+    }
+
+    func testTheVeryFirstRowsWaitForWhatGoesWithSomeonesTitles() async throws {
+        let house = House()
+        house.library = #"{"Items":[{"Id":"i1","Name":"Film 1","Type":"Movie","ProviderIds":{"Tmdb":"1"},"UserData":{"Played":true}}]}"#
+        let (model, _) = try await connected(house), requests = model.requests
+        quiet(house)
+        house.set("/api/v1/discover/trending", list((20 ..< 50).map { title($0, "Name\($0)") }))
+        house.set("/api/v1/movie/1/recommendations", list((60 ..< 80).map { title($0, "Close\($0)") }))
+        house.delays["/api/v1/movie/1/recommendations"] = 1.5
+        requests.look(true)
+        let gathering = Task { await requests.prepare() }
+        let isThere = await eventually { !requests.rows.isEmpty }
+        XCTAssertTrue(isThere)
+        XCTAssertTrue(requests.rows.flatMap(\.items).contains { $0.titleID?.id ?? 0 >= 60 })
+        await gathering.value
     }
 
     func testOnlyWhatSeerrHasJustSaidIsLearned() async throws {

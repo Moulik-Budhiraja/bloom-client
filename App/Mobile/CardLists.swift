@@ -185,7 +185,7 @@ final class CardList: NSObject, UICollectionViewDataSource, UICollectionViewDele
 /// What a card can show changes in these places, and everything that shows cards has to notice.
 @MainActor private func watchCards(_ model: AppModel) {
     _ = model.userData
-    _ = model.requests.standings
+    _ = model.requests.statusRevision
     _ = model.requests.library
     _ = model.selection
     _ = model.preferences.showsNames

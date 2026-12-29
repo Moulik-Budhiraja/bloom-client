@@ -11,7 +11,7 @@ const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '
 const native = new URL('server/native.js', import.meta.url)
 
 let { out } = await buildApp({ minify: false }), timer
-watch(new URL('src', import.meta.url), { recursive: true }, () => {
+for (const folder of ['src', '../Wrapped']) watch(new URL(folder, import.meta.url), { recursive: true }, () => {
   clearTimeout(timer)
   timer = setTimeout(() => buildApp({ minify: false }).then(() => console.log('Built'), (error) => console.error(error.message)), 150)
 })
