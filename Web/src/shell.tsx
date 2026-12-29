@@ -26,6 +26,7 @@ import { KeyContext } from './ui/scroll'
 
 // The first of these is the likeliest to be needed.
 const PlayerView = later(() => import('./player/view').then((one) => one.PlayerView))
+const WrappedPage = later(() => import('./pages/wrapped').then((one) => one.WrappedPage), true)
 const SettingsPage = later(() => import('./pages/settings').then((one) => one.SettingsPage), true)
 const LiveTVPage = later<{ id: string }>(() => import('./pages/livetv').then((one) => one.LiveTVPage), true)
 const AlbumPage = later<{ id: string }>(() => import('./pages/album').then((one) => one.AlbumPage), true)
@@ -42,6 +43,7 @@ function Contents({ page: { route } }: { page: Page }) {
     case 'home': return <HomePage />
     case 'search': return <SearchPage />
     case 'favorites': return <FavoritesPage />
+    case 'wrapped': return <WrappedPage />
     case 'settings': return <SettingsPage />
     case 'playing': return <PlayingPage />
     case 'elsewhere': return <ElsewherePage />

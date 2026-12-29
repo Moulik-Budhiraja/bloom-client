@@ -6,7 +6,7 @@ import * as router from '../src/state/router'
 const ID = '0123456789abcdef0123456789abcdef', OTHER = 'fedcba9876543210fedcba9876543210'
 
 test('every page has an address that leads back to it', () => {
-  const all: router.Route[] = [{ page: 'home' }, { page: 'search' }, { page: 'settings' }, { page: 'title', id: ID }, { page: 'library', id: ID }, { page: 'genre', id: ID, library: OTHER }]
+  const all: router.Route[] = [{ page: 'home' }, { page: 'search' }, { page: 'settings' }, { page: 'wrapped' }, { page: 'title', id: ID }, { page: 'library', id: ID }, { page: 'genre', id: ID, library: OTHER }]
   for (const one of all) assert.deepEqual(router.parse(router.hashOf(one)), one)
 })
 test("addresses from Jellyfin's own pages lead to the title, and broken ones home", () => {

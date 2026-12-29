@@ -33,10 +33,12 @@ import XCTest
 
     func testTheAccountMenuLeadsEverywhere() throws {
         let model = try model()
-        XCTAssertEqual(titles(model.parts(of: .account)), [["Downloads", "Settings"], ["Test", "Add account"], ["Sign out"]])
+        XCTAssertEqual(titles(model.parts(of: .account)), [["Downloads", "Wrapped", "Settings"], ["Test", "Add account"], ["Sign out"]])
         XCTAssertNil(model.lookUp(for: .account))
         try pick("Downloads", model.parts(of: .account))
         XCTAssertEqual(model.page.route, .downloads)
+        try pick("Wrapped", model.parts(of: .account))
+        XCTAssertEqual(model.page.route, .wrapped)
         try pick("Settings", model.parts(of: .account))
         XCTAssertEqual(model.page.route, .settings)
         try pick("Add account", model.parts(of: .account))
@@ -46,7 +48,7 @@ import XCTest
 
     /// Downloads are a place of their own at the foot of a phone.
     func testAPhoneHasNoSecondWayToDownloads() throws {
-        XCTAssertEqual(titles(try model(tabs: true).parts(of: .account)), [["Settings"], ["Test", "Add account"], ["Sign out"]])
+        XCTAssertEqual(titles(try model(tabs: true).parts(of: .account)), [["Wrapped", "Settings"], ["Test", "Add account"], ["Sign out"]])
     }
 
     func testAnotherAccountIsOnePickAway() throws {

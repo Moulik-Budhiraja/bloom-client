@@ -47,7 +47,7 @@ extension AppModel {
     }
 
     private var accountParts: [BarPart] {
-        var places = [BarEntry("Settings") { self.jump(to: .settings) }]
+        var places = [BarEntry("Wrapped") { self.jump(to: .wrapped) }, BarEntry("Settings") { self.jump(to: .settings) }]
         if requests.isOn { places.insert(BarEntry("Requests") { self.jump(to: .requests) }, at: 0) }
         // A phone has them at the foot of the screen.
         if !usesTabs { places.insert(BarEntry("Downloads") { self.jump(to: .downloads) }, at: 0) }

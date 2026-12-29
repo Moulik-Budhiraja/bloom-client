@@ -201,6 +201,14 @@ export class Client {
   }
   /** A few titles to choose from, other ones each time. The server has an address for this that makes the same choice, but it always looks up everything about each title, which takes it seconds. */
   async suggestions() { return (await this.items({ includeItemTypes: 'Movie,Series', recursive: true, sortBy: 'Random', limit: 24, excludeLocationTypes: 'Virtual', collapseBoxSetItems: false, enableTotalRecordCount: false })).Items }
+  // Wrapped needs LastPlayedDate and Genres, which the usual lists leave out.
+  watched(startIndex) {
+    return this.get('/Items', {
+      userId: this.user, recursive: true, includeItemTypes: 'Movie,Episode', isPlayed: true, collapseBoxSetItems: false,
+      fields: 'Genres', enableImageTypes: 'Primary', sortBy: 'DatePlayed,SortName', sortOrder: 'Descending,Ascending',
+      startIndex, limit: 500, enableTotalRecordCount: true,
+    })
+  }
   async items(query) {
     const all = await this.get('/Items', Object.assign({ userId: this.user, enableImageTypes: IMAGES, fields: GRID }, query))
     return { Items: trimAll(all.Items), TotalRecordCount: all.TotalRecordCount }

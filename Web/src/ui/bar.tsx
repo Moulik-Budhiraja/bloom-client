@@ -22,7 +22,7 @@ const inOrder = (entries: Entry[]) => entries.sort((a, b) => a.title.localeCompa
 export function accountParts(): Part[] {
   const now = current.value
   return [
-    { entries: [{ title: 'Settings', run: () => go({ page: 'settings' }) }, ...(isAdmin.value ? [{ title: 'Admin dashboard', run: openDashboard }] : [])] },
+    { entries: [{ title: 'Wrapped', run: () => go({ page: 'wrapped' }) }, { title: 'Settings', run: () => go({ page: 'settings' }) }, ...(isAdmin.value ? [{ title: 'Admin dashboard', run: openDashboard }] : [])] },
     { entries: [...accounts.value.map((account): Entry => ({ id: account.userId, title: account.userName, isOn: account.userId === now?.userId, run: () => { if (account.userId !== now?.userId) openAccount(account) } })), { title: 'Add account', run: addAccount }] },
     { entries: [{ title: 'Sign out', run: () => { if (now) signOut(now) } }] },
   ]
