@@ -157,10 +157,13 @@ export class Film {
     try {
       if (!this.canvas) this.canvas = Object.assign(document.createElement('canvas'), { width: w, height })
       const page = this.canvas.getContext('2d', { willReadFrequently: true })
+      // Before its first picture nothing is drawn, and what's there is from the scene before.
+      page.clearRect(0, 0, w, height)
       page.drawImage(this.el, 0, 0, w, height)
       const dots = page.getImageData(0, 0, w, height).data, rows = Array.from({ length: height }, (_, y) => Math.max(...dots.slice(y * w * 4, (y + 1) * w * 4).filter((x, i) => i % 4 < 3)))
       const found = barsOf(rows)
-      if (found == null) return false
+      // Too dark to tell, or not there yet, so the next moment has to do.
+      if (found == null) { this.looked = 0; return false }
       // A dark frame looks as though it had more of them than there are.
       const old = this.bars
       this.bars = this.hasLooked ? Math.min(old, found) : found

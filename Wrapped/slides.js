@@ -298,12 +298,13 @@ export const ages = (data) => {
   if (all.length < 5 || last.ProductionYear - first.ProductionYear < 8) return null
   const most = 22, some = all.length <= most ? all : Array.from({ length: most }, (_, i) => all[Math.round(i * (all.length - 1) / (most - 1))])
   return {
-    name: 'ages', color: PINK, ms: 8200,
+    name: 'ages', color: PINK, ms: 8200, isPile: true,
     draw(s) {
       const { W, H, tall, roll } = s, w = tall ? 190 : 300, cx = tall ? W / 2 : W - 380, cy = tall ? H * 0.55 : H / 2, x = margin(s), room = tall ? W - 48 : W - 760, wide = w * (tall ? 1.95 : 2.3), wait = 600, step = 5000 / some.length
       const size = tall ? 150 : 264, year = at(h('div'), x, tall ? 84 : 110, room)
       s.add(drawing(wide, wide, [[disc(wide, 13, roll), YELLOW]]), { x: cx - wide / 2, y: cy - wide / 2, w: wide, h: wide, move: 'pop', delay: 200, beat: 0.05 })
-      some.forEach((item, i) => s.add(s.poster(item, w), { x: cx - w / 2 + roll.between(-1, 1) * w * 0.32, y: cy - w * 0.75 + roll.between(-1, 1) * w * 0.12, w, h: w * 1.5, turn: roll.between(-13, 13), move: 'stamp', delay: wait + i * step }))
+      // Only the last one stays on top for long.
+      some.forEach((item, i) => s.add(s.poster(item, w, i < some.length - 1 ? 0.6 : 1), { x: cx - w / 2 + roll.between(-1, 1) * w * 0.32, y: cy - w * 0.75 + roll.between(-1, 1) * w * 0.12, w, h: w * 1.5, turn: roll.between(-13, 13), move: 'stamp', delay: wait + i * step }))
       s.el.appendChild(year)
       let shown = -1
       s.each((ms) => {
