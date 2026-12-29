@@ -76,7 +76,7 @@ struct RootView: View {
     }
 
     #if os(iOS)
-    private var hidesSystemBars: Bool { model.playback.showsPlayer && !controls.isVisible || model.trailer != nil }
+    private var hidesSystemBars: Bool { model.playback.showsPlayer && !controls.isVisible || model.trailer != nil || model.wrapped != nil }
 
     private func pageMetrics(_ now: Metrics) -> Metrics {
         guard Platform.isPhone, now.width > now.height else { return now }
@@ -87,7 +87,7 @@ struct RootView: View {
     /// Close, minimise and full screen fade out with the player's controls.
     private var showsWindowButtons: Bool {
         let playback = model.playback
-        return !playback.showsPlayer || controls.isVisible || playback.error != nil || playback.asksStillWatching
+        return !playback.showsPlayer && model.wrapped == nil || controls.isVisible || playback.error != nil || playback.asksStillWatching
     }
 
     #if os(macOS)
@@ -139,6 +139,7 @@ struct RootView: View {
             if let book = model.book { BookReader(item: book).modifier(PulledDown(isOpen: isFree) { model.book = nil }).transition(.opacity).zIndex(2) }
             TurnedAway(value: model.photo, isSideways: isSideways) { PhotoViewer(show: $0).modifier(PulledDown(isOpen: isFree && model.photo != nil, behind: behind) { model.photo = nil }) }.zIndex(2)
             TurnedAway(value: model.trailer, isSideways: isSideways) { TrailerView(url: $0).modifier(PulledDown(isOpen: isFree && model.trailer != nil, behind: behind) { model.trailer = nil }) }.zIndex(2)
+            TurnedAway(value: model.wrapped, isSideways: isSideways) { WrappedView(show: $0).modifier(PulledDown(isOpen: isFree && model.wrapped != nil, behind: behind) { model.wrapped = nil }) }.zIndex(2)
             // The small window's picture belongs to the player's own view, which has to stay for as long as the window does.
             let isAside = !model.playback.showsPlayer, isSmall = isAside && model.playback.isInPictureInPicture
             TurnedAway(value: !isAside || isSmall ? true : nil, isSideways: isSideways) { _ in
@@ -151,6 +152,7 @@ struct RootView: View {
             if let book = model.book { BookReader(item: book).transition(.opacity).zIndex(2) }
             if let show = model.photo { PhotoViewer(show: show).transition(.opacity).zIndex(2) }
             if let trailer = model.trailer { TrailerView(url: trailer).transition(.opacity).zIndex(2) }
+            if let wrapped = model.wrapped { WrappedView(show: wrapped).transition(.opacity).zIndex(2) }
             if model.playback.showsPlayer { PlayerView(controls: controls).transition(.opacity).zIndex(3) }
             #endif
         }
@@ -163,13 +165,15 @@ struct RootView: View {
         .animation(Motion.turn, value: model.photo == nil)
         .animation(Motion.turn, value: model.book?.id)
         .animation(Motion.turn, value: model.trailer)
+        .animation(Motion.turn, value: model.wrapped)
+        .onChange(of: model.playback.isActive && !model.playback.isPaused) { _, plays in if plays { model.wrapped?.sleep() } }
     }
 
     private var isCovered: Bool { model.pagesAreCovered }
 }
 
 extension AppModel {
-    var pagesAreCovered: Bool { playback.showsPlayer || photo != nil || book != nil || trailer != nil || enlarged?.isLeaving == false }
+    var pagesAreCovered: Bool { playback.showsPlayer || photo != nil || book != nil || trailer != nil || wrapped != nil || enlarged?.isLeaving == false }
 }
 
 #if os(iOS)
@@ -210,7 +214,6 @@ struct PageView: View {
             case .downloads: DownloadsPage()
             case let .category(category): CategoryPage(category)
             case .taste: TastePage()
-            case .wrapped: WrappedPage()
             case .settings: SettingsPage()
             case let .library(item): LibraryPage(library: item)
             case let .detail(item): DetailPage(initial: item)

@@ -79,7 +79,7 @@ struct MobileSetup: ViewModifier {
     @State private var resumes = false
     @State private var hasTurned = false
 
-    private var turns: Bool { model.playback.showsPlayer || model.photo != nil || model.trailer != nil }
+    private var turns: Bool { model.playback.showsPlayer || model.photo != nil || model.trailer != nil || model.wrapped != nil }
 
     func body(content: Content) -> some View {
         content

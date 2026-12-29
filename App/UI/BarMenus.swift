@@ -51,7 +51,7 @@ extension AppModel {
     private func refreshRequests() async { await requests.refresh() }
 
     private var accountParts: [BarPart] {
-        let places = [BarEntry("Wrapped") { self.jump(to: .wrapped) }, BarEntry("Settings") { self.jump(to: .settings) }]
+        let places = [BarEntry("Wrapped") { self.openWrapped() }, BarEntry("Settings") { self.jump(to: .settings) }]
         let people = accounts.all.map { account in
             let isOn = account.id == accounts.current?.id
             return BarEntry(name(account), id: account.id, isOn: isOn) { if !isOn { self.accounts.open(account) } }

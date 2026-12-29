@@ -6,7 +6,6 @@ import { FONTS, HOME_SECTIONS, isLocal, MODES, prefs, ranges, rateName, RATES, r
 import * as text from './text.js'
 import { Buttons, button, h, icon, Page } from './ui.js'
 import { Input, watchable } from './pages.js'
-import { WrappedPage } from './wrapped.js'
 import { SignInPage } from './signin.js'
 
 const SWITCH = [[true, 'On'], [false, 'Off']]
@@ -207,7 +206,8 @@ const TABS = {
     fact('Address', app.account.base),
     'You',
     fact('Signed in as', app.account.userName),
-    action('Wrapped', 'View your year', () => open(new WrappedPage())),
+    // It brings along a long list of scenes and songs, which nothing else needs.
+    action('Wrapped', 'View your year', () => import('./wrapped.js').then((one) => one.openWrapped())),
     action('Password', 'Change it…', () => page.changePassword()),
     action('Quick Connect', 'Sign in another device…', () => page.letIn()),
     action('', 'Sign out', async () => { await signOut(); start(new SignInPage()) }),

@@ -21,7 +21,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or 
 - Suggestions based on what you've watched, from your library and from what isn't in it. "More like this" on a title has both, and a plus on the cover marks what you don't have.
 - Recent searches, and a way to take something out of Continue watching or Next up without marking it as watched. Both are kept with your account on the server, so every device shows the same.
 - Settings that follow your Jellyfin account. Choose the cloud beside a setting to change it on just this device. Choose the device icon to go back to the shared value or use yours everywhere. On the TV, switch between “All devices” and “This TV” at the end of the row.
-- Wrapped in the account menu, or in Settings under Account on the TV. Pick a year to see your movies, episodes, combined runtime, top shows, longest movies, busiest month and top genre. Jellyfin gives each watched item one last play date, so watching it again in a later year moves it to that year.
+- Wrapped in the account menu, or in Settings under Account on the TV. It plays your year as a show of about three minutes, with your movies, shows, hours, genres and the actor you saw most. It has short scenes from your own files, songs from the soundtracks and two questions to guess, and at the end you can save a poster. The scenes come from a list of well-known moments in about 600 titles. The songs are 30-second previews from iTunes, which each device gets from Apple. Jellyfin gives each watched item one last play date, so watching it again in a later year moves it to that year.
 - Several servers and accounts, Quick Connect, and a passcode for an account
 - More than one address for a server, such as one at home and one from outside. The app measures them when it opens and when the network changes, and uses the quickest one that takes your sign-in.
 - On the iPhone and iPad, a swipe to the right anywhere on a page goes back. Photos, trailers, books and the playing song close when they're pulled down.
@@ -95,11 +95,12 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 - `App/Support` has accounts, settings, recent searches, requests, recommendations, downloads, the artwork cache and what is fetched ahead of time.
 - `Web/src` is the web version, and `Web/server` is what serves it. Its folders have the same parts as the apps: `api`, `player`, `pages`, `ui`, and `state` for accounts and settings. `Web/src/viewers` opens books, photos and trailers.
 - `TV/src` is the TV app, and `TV/install` signs it and puts it on a TV.
+- `Wrapped` is the year in review. The apps, the web version and the TV app all show this one, and `moments.json` has its scenes and songs.
 - `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, seeks that replace the one before, and a way to take single pictures from a file.
 
 ## Licences
 
-MPVUI is under the MIT licence. The Mac app uses a [replaceable build of libmpv](MacRelease/Player/README.md) with GPL features disabled in mpv and FFmpeg. The iOS app still uses MPVUI's GPL build. Instrument Sans is under the SIL Open Font License.
+MPVUI is under the MIT licence. The Mac app uses a [replaceable build of libmpv](MacRelease/Player/README.md) with GPL features disabled in mpv and FFmpeg. The iOS app still uses MPVUI's GPL build. Instrument Sans and Londrina Solid are under the SIL Open Font License.
 
 The TV app comes with Arimo, Nunito Sans, Gelasio and Courier Prime for subtitles, which are under the SIL Open Font License, and with DejaVu Sans, which has [its own licence](TV/app/fonts/LICENSES.txt).
 

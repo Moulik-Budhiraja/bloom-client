@@ -36,7 +36,10 @@ import XCTest
         XCTAssertEqual(titles(model.parts(of: .account)), [["Wrapped", "Settings"], ["Test", "Add account"], ["Sign out"]])
         XCTAssertNil(model.lookUp(for: .account))
         try pick("Wrapped", model.parts(of: .account))
-        XCTAssertEqual(model.page.route, .wrapped)
+        // It lies over the page, which stays as it was.
+        XCTAssertNotNil(model.wrapped)
+        XCTAssertEqual(model.page.route, .downloads)
+        model.wrapped = nil
         try pick("Settings", model.parts(of: .account))
         XCTAssertEqual(model.page.route, .settings)
         try pick("Add account", model.parts(of: .account))
