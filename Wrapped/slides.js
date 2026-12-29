@@ -336,7 +336,7 @@ function choices(s, { right, wrong, onAnswer, x, y, w, gap, columns }) {
     if (isRight) { s.sound.right(); s.el.appendChild(confetti(spot[0], spot[1], s.isTV ? 26 : 60, s.roll)) } else s.sound.wrong()
     onAnswer(isRight)
   }
-  if (s.slide.answer) for (const one of buttons) { one.el.disabled = true; one.el.classList.add(one.item === right ? 'w-right' : 'w-wrong', 'w-done') } else { s.choose(buttons); s.on(s.slide.ms - 4500, () => answer(null)) }
+  if (s.slide.answer) for (const one of buttons) { one.el.disabled = true; one.el.classList.add(one.item === right ? 'w-right' : 'w-wrong', 'w-done') } else { s.choose(buttons); s.on(s.slide.ms - 4500, () => answer(null), true) }
 }
 
 export const songQuiz = (item, wrong, record) => ({

@@ -7,6 +7,7 @@ const { Client, TICKS } = await import('../src/api.js')
 const { Page } = await import('../src/ui.js')
 const { SettingsPage } = await import('../src/settings.js')
 const { WrappedPage } = await import('../src/wrapped.js')
+const { songQuiz } = await import('../src/wrapped/slides.js')
 
 const account = { base: 'http://server', user: 'one', token: 'a', userName: 'Jo', version: '12.1.0' }
 const until = async (ready) => { for (let i = 0; i < 200 && !ready(); i++) await wait(5); assert.ok(ready()) }
@@ -47,6 +48,22 @@ test('what another device starts here comes first, and the show waits', (t) => {
   page.shown(false)
   assert.deepEqual(did, ['sleep', 'wake'])
   close()
+})
+test('a question nobody answers goes on by itself, even if it had to be drawn anew', async (t) => {
+  begin(t)
+  const { story } = open(new WrappedPage()), item = (Id) => ({ Id, Name: Id, Type: 'Movie', ImageTags: { Primary: 'p' } }), { innerWidth } = window
+  await until(() => story.stage.choices)
+  const quiz = songQuiz(item('right'), [item('one'), item('two')], { song: { name: 'Song', by: 'Someone' } })
+  story.enter(quiz)
+  t.after(() => { window.innerWidth = innerWidth; close() })
+  window.innerWidth = 1440
+  const { stageOf } = story
+  story.resized()
+  assert.notEqual(story.stageOf, stageOf)
+  assert.equal(quiz.answer, undefined)
+  story.clock = quiz.ms - 4400
+  story.frame(story.last || 0)
+  assert.equal(quiz.answer.Name, 'right')
 })
 test('everything it asks for is asked in the name of the account', async (t) => {
   begin(t)

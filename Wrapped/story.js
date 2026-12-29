@@ -507,7 +507,8 @@ export class Story {
     el.appendChild(content)
     const stageOf = {
       W, H, tall, pad, el: content, slide, isStill, sound: this.sound, isTV: this.host.isTV, isCalm: this.root.classList.contains('w-calm'), roll: dice(slide.seed || (slide.seed = Math.floor(this.roll() * 1e9) + 1)), pulses: [], events: [], steps: [],
-      on(ms, run) { if (!isStill) this.events.push([ms, run]) },
+      /** Runs something at a moment of the slide. A slide that's drawn anew has had its sounds already, but not what it can't go on without. */
+      on(ms, run, isNeeded) { if (!isStill || isNeeded) this.events.push([ms, run]) },
       /** Runs with the time in ms on each frame until it says it's done. */
       each(run) { this.steps.push(run) },
       pulse(one, amount) { this.pulses.push([one, amount]) },
