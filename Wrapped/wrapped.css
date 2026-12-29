@@ -17,6 +17,8 @@
 .wrapped-show .w-cutout{font-family:"Londrina Solid","Instrument Sans",Instrument,sans-serif;font-weight:900;line-height:.98;word-spacing:.02em}
 .wrapped-show .w-low{display:-webkit-flex;display:flex;-webkit-align-items:flex-end;align-items:flex-end}
 .wrapped-show .w-measuring *{-webkit-animation:none!important;animation:none!important;-webkit-transform:none!important;transform:none!important}
+/* a number that had to be made smaller is in the middle of its place */
+.wrapped-show .w-counting{display:-webkit-flex;display:flex;-webkit-flex-direction:column;flex-direction:column;-webkit-justify-content:center;justify-content:center}
 .wrapped-show .w-word{display:inline-block;white-space:nowrap}
 .wrapped-show .w-word>span,.wrapped-show .w-word>span>span{display:inline-block}
 .wrapped-show .w-label{font-weight:700}

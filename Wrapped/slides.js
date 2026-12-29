@@ -13,11 +13,14 @@ const margin = (s) => (s.tall ? 24 : 64)
 const listed = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`)
 
 /** Counts up to a number, with letters that are cut anew each time. */
-function counting(s, to, size, color, w, height, ms = 1300) {
+function counting(s, to, size, color, w, ms = 1300) {
   const box = h('div', 'w-counting'), roll = s.roll
-  const show = (n, isLast) => { box.textContent = ''; const el = cutout(number(n), size, roll, { color, step: 0, wild: 1.3, move: isLast ? 'settle' : 'plain' }); box.appendChild(el); s.fit(el, w, height) }
-  // The number as it ends up says how large it can be.
-  show(to, true)
+  let first
+  const show = (n, isLast) => { box.textContent = ''; const el = cutout(number(n), first ? parseFloat(first.style.fontSize) : size, roll, { color, step: 0, wild: 1.3, move: isLast ? 'settle' : 'plain' }); box.appendChild(el); return el }
+  // The number as it ends up says how large they all are.
+  first = show(to, true)
+  box.style.height = `${size * 0.98}px`
+  s.fit(first, w, Infinity)
   if (s.isStill) return box
   let last = -1
   s.each((ms0) => {
@@ -119,7 +122,7 @@ export const count = (data) => {
         s.add(wall, tall ? { x: -50, y: 430, w: W + 100, h: H, turn: -5, move: 'up', delay: 250 } : { x: W - 610, y: -120, w: 700, h: H + 240, turn: 5, move: 'right', delay: 250 })
       }
       const room = tall ? W - 48 : items.length ? W - 700 : W - 128
-      s.add(counting(s, first, tall ? 230 : 380, YELLOW, room, tall ? 220 : 350), { x, y: tall ? 84 : 64, w: room, move: 'pop', delay: 200, beat: 0.05 })
+      s.add(counting(s, first, tall ? 230 : 380, YELLOW, room), { x, y: tall ? 84 : 64, w: room, move: 'pop', delay: 200, beat: 0.05 })
       s.add(cutout(word, tall ? 84 : 132, roll, { color: WHITE, delay: 1500 }), { x, y: tall ? 294 : 418, w: room })
       if (movies && episodes) s.add(label(`and ${number(episodes)} ${plural(episodes, 'episode')}`, tall ? 24 : 36, WHITE), { x: x + 4, y: tall ? 384 : 556, w: room, move: 'rise', delay: 1900 })
     },
@@ -141,10 +144,12 @@ export const hours = (data) => {
       const hand = (length, w, color, name) => { const el = drawing(size, size, [[[[c - w * 0.6, c + w], [c + w * 0.6, c + w], [c + w * 0.45, c - length], [c - w * 0.5, c - length * 0.97]], color]]); el.setAttribute('class', `w-paper w-hand w-${name}`); return at(el, 0, 0) }
       const clock = h('div', '', at(drawing(size, size, face), 0, 0), hand(c * 0.52, 26, INK, 'short'), hand(c * 0.74, 26, RED, 'long'), at(drawing(size, size, [[disc(48, 7, roll).map(([a, b]) => [a + c - 24, b + c - 24]), YELLOW]]), 0, 0))
       s.add(clock, { x, y, w: size, h: size, move: tall ? 'up' : 'right', delay: 200, beat: 0.03 })
-      const left = margin(s), room = tall ? W - 48 : W - 720 - x
-      s.add(counting(s, all, tall ? 190 : 350, YELLOW, room, tall ? 190 : 330, 1700), { x: left, y: tall ? 80 : 74, w: room, move: 'pop', delay: 200 })
+      // The number may lie over the edge of the clock.
+      const left = margin(s), room = tall ? W - 48 : x - left + 120, name = long && label(long.Name, tall ? 22 : 34), most = tall ? room : room - 70
+      s.add(counting(s, all, tall ? 190 : 350, YELLOW, room, 1700), { x: left, y: tall ? 80 : 74, w: room, move: 'pop', delay: 200 })
       s.add(cutout(plural(all, 'hour'), tall ? 74 : 132, roll, { color: WHITE, delay: 1700 }), { x: left, y: tall ? 252 : 398, w: room })
-      if (times > 1) s.add(h('div', 'w-short', label(`That’s ${number(times)} times`, tall ? 22 : 34), label(long.Name, tall ? 22 : 34)), { x: left + 2, y: tall ? 336 : 536, w: tall ? room : room + 30, move: 'rise', delay: 2300 })
+      if (times > 1) s.add(h('div', 'w-short', label(`That’s ${number(times)} times`, tall ? 22 : 34), name), { x: left + 2, y: tall ? 336 : 536, w: most, move: 'rise', delay: 2300 })
+      if (times > 1) s.fitLine(name, most, () => { name.style.maxWidth = `${most}px` }, tall ? 15 : 20)
     },
   }
 }
@@ -359,8 +364,8 @@ export const songQuiz = (item, wrong, record) => ({
     const reveal = (isStill) => {
       const { song } = record, text = h('div', 'w-middle', h('div', '', cutout(song.name, tall ? 34 : 50, roll, { color: YELLOW, step: 15, delay: isStill ? 0 : 250, wild: 0.6 }), label(`${song.by}, ${item.Name}`, tall ? 18 : 24, WHITE)))
       const ww = tall ? W - 20 : W - 560, hh = tall ? 116 : 138, tag = h('div', '', at(strip(ww, hh, INK, roll), 0, 0), at(text, 26, 0, ww - 52, hh))
-      s.fit(text.firstChild.firstChild, ww - 60, tall ? 74 : 60, 22)
       s.add(tag, { x: tall ? 10 : W - ww - 40, y: H - hh - (tall ? 26 : 34), w: ww, h: hh, move: 'up', delay: isStill ? 0 : 120 })
+      s.fit(text.firstChild.firstChild, ww - 60, 60, tall ? 18 : 22)
     }
     choices(s, { right: item, wrong, x: tall ? (W - columns * w - gap) / 2 : 470, y: tall ? 240 : 268, w, gap, columns, onAnswer: () => { reveal(); s.finish(4600) } })
     if (s.slide.answer) reveal(true)
