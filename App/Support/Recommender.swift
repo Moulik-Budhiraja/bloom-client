@@ -423,7 +423,7 @@ actor Recommender {
     func tastes(asked: [(TitleID, Date?)], shown: [TasteTile] = [], now: Date = .now) async -> [TasteTile] {
         await read()
         guard !isStarting else { return [] }
-        let own = Dictionary(shown.map { ($0.category, $0.backdrop) }) { a, _ in a }
+        let own = Dictionary(shown.compactMap { tile in tile.backdrop.map { (tile.category, $0) } }) { a, _ in a }
         var used = Set(shown.compactMap(\.backdrop))
         return Taste.apart(interests(profile(asked, now: now))).prefix(60).map { interest in
             // Every one has a picture of its own.
