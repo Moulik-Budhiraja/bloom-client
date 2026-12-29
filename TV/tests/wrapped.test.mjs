@@ -65,6 +65,15 @@ test('a question nobody answers goes on by itself, even if it had to be drawn an
   story.frame(story.last || 0)
   assert.equal(quiz.answer.Name, 'right')
 })
+test('the remote’s Play and Pause do what they say, and one button for both takes turns', async (t) => {
+  begin(t)
+  const page = open(new WrappedPage()), { story } = page, did = []
+  t.after(close)
+  await until(() => story.stage.choices)
+  story.enter({ ...hours({ seconds: 9 * 3600, longest: null }), silent: true })
+  for (const key of ['play', 'pause', 'pause', 'play', 'playpause', 'playpause']) { page.plays(key); did.push(story.isPaused) }
+  assert.deepEqual(did, [false, true, true, false, true, false])
+})
 test('big words fit their place while they count, when they come late, and after the screen was turned', async (t) => {
   begin(t)
   const all = (el) => [el, ...el.children.flatMap(all)], find = (el, name) => all(el).filter((x) => String(x.className).split(' ').includes(name)), letters = (el) => all(el).reduce((n, x) => n + (typeof x.words === 'string' ? x.words.length : 0), 0)
