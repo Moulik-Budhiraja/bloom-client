@@ -211,9 +211,7 @@ import SwiftUI
         XCTAssertTrue(isOn)
         XCTAssertEqual(requests.user?.id, 7)
         XCTAssertEqual(house.signIns, 1)
-        let line = model.parts(of: .account)[0].entries.first { $0.title == "Requests" }
-        try XCTUnwrap(line?.run)()
-        XCTAssertEqual(model.page.route, .requests)
+        XCTAssertNotNil(model.lookUp(for: .downloads))
         // The next time it goes on with the same session.
         let again = Requests(defaults: UserDefaults(suiteName: "tests.seerr.testItConnectsByItselfAndCanBeLeft()")!)
         again.port = requests.port
@@ -225,7 +223,7 @@ import SwiftUI
         requests.use(model.client, account: model.accounts.current)
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertFalse(requests.isOn)
-        XCTAssertFalse(model.parts(of: .account)[0].entries.contains { $0.title == "Requests" })
+        XCTAssertNil(model.lookUp(for: .downloads))
         XCTAssertEqual(house.signIns, 1)
     }
 
@@ -484,7 +482,7 @@ import SwiftUI
         XCTAssertEqual(requests.standing(film), .requested)
         XCTAssertEqual(Card(item: film).mark(model), .requested)
         XCTAssertNil(requests.failure(of: film.titleID))
-        let groups = RequestsPage.together(requests.currentRequests)
+        let groups = Wish.all(requests.currentRequests, [:])
         XCTAssertEqual(groups.first { $0.title == film.titleID }?.requests.map(\.id), [2])
         XCTAssertEqual(groups.first { $0.title == show.titleID }?.requests.map(\.id), [3, 4])
         XCTAssertEqual(requests.failure(of: show.titleID)?.id, 3)
@@ -1060,7 +1058,7 @@ import SwiftUI
         XCTAssertTrue(isOn)
         requests.request(show)
         XCTAssertEqual(requests.asking, show.titleID)
-        model.open(.requests)
+        model.open(.downloads)
         let isDone = await eventually { requests.asking == nil }
         XCTAssertTrue(isDone)
         XCTAssertNil(requests.seasons, "They have gone on to another page")
@@ -1121,16 +1119,17 @@ import SwiftUI
 
     func testAFilmWithTwoNumbersIsListedOnce() {
         let coco = Item(id: "coco", name: "Coco", type: "Movie"), dune = Item(id: "dune", name: "Dune", type: "Movie")
-        XCTAssertEqual(RequestsPage.once([coco, coco, dune]).map(\.id), ["coco", "dune"])
+        XCTAssertEqual(Wish.once([coco, coco, dune]).map(\.id), ["coco", "dune"])
     }
 
     func testTheRequestsOfAShowAreTogether() {
         func request(_ id: Int, _ title: Int, season: Int, status: Int = 2, _ left: Double? = nil) -> SeerrRequest {
             SeerrRequest(id: id, status: status, type: "tv", media: SeerrMedia(tmdbId: title, status: 3, downloadStatus: left.map { [SeerrDownload(size: 10, sizeLeft: $0)] }), seasons: [.init(seasonNumber: season)])
         }
-        let groups = RequestsPage.together([request(1, 1, season: 1), request(2, 2, season: 1, 5), request(3, 1, season: 2)])
-        XCTAssertEqual(groups.map(\.title.id), [2, 1])
-        XCTAssertEqual(groups[1].requests.map(\.id), [1, 3])
+        let groups = Wish.all([request(1, 1, season: 1), request(2, 2, season: 1, 5), request(3, 1, season: 2)], [:])
+        XCTAssertEqual(groups.map(\.title.id), [1, 2])
+        XCTAssertEqual(groups[0].requests.map(\.id), [1, 3])
+        XCTAssertEqual(groups[0].seasons, [1, 2])
     }
 
     func testWhatTheButtonSays() {
@@ -1141,7 +1140,7 @@ import SwiftUI
         XCTAssertFalse(Standing.requested.text(release: now.addingTimeInterval(86400 * 20), now: now).contains("2027"))
         XCTAssertEqual(Standing.downloading(0.426, until: now.addingTimeInterval(700)).text(now: now), "42%, 12 min left")
         XCTAssertEqual(Standing.downloading(0.426, until: now.addingTimeInterval(-5)).text(now: now), "42%")
-        XCTAssertEqual(Standing.downloading(1, until: nil).text(now: now), "Adding it to the library")
+        XCTAssertEqual(Standing.downloading(1, until: nil).text(now: now), "Adding to your library")
         XCTAssertEqual(CardMark(.downloading(0.42, until: nil)), .downloading(21))
         XCTAssertNil(CardMark(.there(nil)))
         XCTAssertNil(CardMark(nil))

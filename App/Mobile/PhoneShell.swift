@@ -99,7 +99,7 @@ struct TabBar: View {
         HStack(spacing: 0) {
             item(.home, "Home", "house.fill")
             item(.library, "Library", "square.stack.fill")
-            item(.search, "Search", "magnifyingglass")
+            item(.search, "Explore", "magnifyingglass")
             item(.downloads, "Downloads", "arrow.down.circle.fill")
         }
         .padding(.horizontal, 8)

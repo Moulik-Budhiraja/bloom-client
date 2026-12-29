@@ -23,6 +23,8 @@ struct CardFace: Equatable {
     var mark: CardMark?
     var isCurrent = false
     var isDim = false
+    /// What the card at the end of a row says.
+    var more: String?
     /// Nothing while nothing is being selected.
     var isSelected: Bool?
 
@@ -46,6 +48,7 @@ struct CardFace: Equatable {
         mark = card.mark(model)
         isCurrent = card.isCurrent
         isDim = card.isDim
+        if card.isMore { more = item.title; url = nil }
         isSelected = model.selection.isEmpty || !card.canSelect ? nil : card.isSelected(model)
     }
 }
@@ -99,6 +102,7 @@ final class CardCell: UICollectionViewCell {
     private var spinner: CAShapeLayer?
     private var mark: UIImageView?
     private var ring: CALayer?
+    private var more: UIStackView?
 
     private(set) var face: CardFace?
     private var size: CardSize?
@@ -185,8 +189,9 @@ final class CardCell: UICollectionViewCell {
         show(progress: face.progress)
         show(badge: face)
         show(selection: face)
-        picture.backgroundColor = UIColor(white: 0.13, alpha: 1).cgColor
-        accessibilityLabel = [face.title, face.overview ?? face.second].filter { !$0.isEmpty }.joined(separator: ", ")
+        show(more: face.more, size)
+        picture.backgroundColor = face.more == nil ? UIColor(white: 0.13, alpha: 1).cgColor : UIColor(white: 1, alpha: 0.06).cgColor
+        accessibilityLabel = [face.more ?? face.title, face.overview ?? face.second].filter { !$0.isEmpty }.joined(separator: ", ")
         accessibilityHint = face.plays ? "Plays" : "Opens"
         accessibilityValue = face.mark != nil ? face.mark?.label : face.isWatched ? "Watched" : face.progress.map { "\(Int($0 * 100)) percent watched" }
         accessibilityTraits = face.isSelected == true || face.isCurrent ? [.button, .selected] : .button
@@ -207,10 +212,26 @@ final class CardCell: UICollectionViewCell {
         second.attributedText = nil
         second.text = nil
         shade.isHidden = true
-        for view in [symbol, number, play, badge, mark] as [UIView?] { view?.isHidden = true }
+        for view in [symbol, number, play, badge, mark, more] as [UIView?] { view?.isHidden = true }
         for layer in [track, filled, spinner, ring] as [CALayer?] { layer?.isHidden = true }
         accessibilityLabel = nil
         setNeedsLayout()
+    }
+
+    private func show(more text: String?, _ size: CardSize) {
+        if let text, more == nil {
+            let arrow = UIImageView(image: UIImage(systemName: "arrow.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 21, weight: .semibold))), label = UILabel()
+            arrow.tintColor = .ink
+            label.text = text
+            label.textColor = .ink
+            label.font = Font.platformUI(size.text * 1.05, 600)
+            let stack = UIStackView(arrangedSubviews: [arrow, label])
+            stack.axis = .vertical
+            stack.alignment = .center
+            stack.spacing = 10
+            more = add(stack)
+        }
+        more?.isHidden = text == nil
     }
 
     private func add<View: UIView>(_ view: View) -> View { art.addSubview(view); return view }
@@ -296,7 +317,14 @@ final class CardCell: UICollectionViewCell {
     private func load(_ face: CardFace) {
         stopWaiting()
         needsPicture = false
-        guard let url = face.url else { shown = nil; put(nil); return missing(face) }
+        guard let url = face.url else {
+            shown = nil
+            put(nil)
+            guard face.more != nil else { return missing(face) }
+            symbol?.isHidden = true
+            number?.isHidden = true
+            return
+        }
         // The server is only reached at another address.
         if let shown, ImageLoader.isSame(shown, url) { return self.shown = url }
         symbol?.isHidden = true
@@ -400,6 +428,7 @@ final class CardCell: UICollectionViewCell {
         logo?.frame = box.insetBy(dx: 18, dy: 18)
         symbol?.frame = box
         number?.frame = box
+        if let more { let fits = more.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize); more.frame = CGRect(x: (box.width - fits.width) / 2, y: (box.height - fits.height) / 2, width: fits.width, height: fits.height) }
         ring?.frame = box
         ring?.cornerRadius = radius
         let hasPlay = face?.plays == true

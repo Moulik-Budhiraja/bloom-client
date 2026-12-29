@@ -742,15 +742,17 @@ struct FilterPanel: View {
     }
 }
 
-// MARK: - Search
+// MARK: - Explore
 
+/// Where someone looks around, or types what they're looking for.
 struct SearchPage: View {
     typealias Group = (title: String, items: [Item])
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
     @Environment(\.isActivePage) private var isActive
     @State private var text = ""
-    @State private var scope = SearchScope.library
+    /// What someone picked. Until then it's everything, as far as there's anything beyond the library.
+    @State private var chosen: SearchScope?
     @State private var results: [Group] = []
     /// What was found in either of them, for going back and forth.
     @State private var kept: [SearchScope: (words: String, results: [Group])] = [:]
@@ -760,7 +762,13 @@ struct SearchPage: View {
     @State private var searched: Search?
     @State private var failure: String?
     @State private var tries = 0
+    /// The words someone pressed Return for before anything was found.
+    @State private var returned: Search?
+    /// Whether the last searches are on the page. They come with the cursor and stay, so that nothing moves away when that leaves.
+    @State private var showsRecent = false
+    @State private var isNearEnd = false
     @FocusState private var focused: Bool
+    private var scope: SearchScope { chosen ?? (model.requests.isOn ? .everything : .library) }
     private var words: String { text.trimmingCharacters(in: .whitespaces) }
     /// At another address of the server it starts again, because the old one may never answer.
     private struct Search: Hashable { let words: String; let scope: SearchScope; let isOn: Bool; let tries: Int; let address: URL? }
@@ -784,16 +792,33 @@ struct SearchPage: View {
                 }
                 // On a phone it takes the line where the other places have their title.
                 .padding(.top, model.usesTabs ? -62 : 0)
-                if !words.isEmpty, wanted.isOn { found } else if scope == .everything { EverythingRows().transition(.opacity) } else { library.transition(.opacity) }
+                if !words.isEmpty, wanted.isOn { found } else if scope == .everything {
+                    VStack(alignment: .leading, spacing: metrics.rowSpacing) {
+                        if showsRecent, wanted.isOn { recent }
+                        EverythingRows(isNearEnd: isNearEnd && isActive)
+                    }
+                    .transition(.opacity)
+                } else { library.transition(.opacity) }
             }
             .animation(Motion.arrive, value: words.isEmpty)
         }
-        .task(id: isActive) { if isActive, !model.usesTabs { try? await Task.sleep(for: .milliseconds(150)); focused = true } }
+        .onScrollGeometryChange(for: Bool.self) { $0.contentSize.height - $0.visibleRect.maxY < $0.containerSize.height * 2 } action: { isNearEnd = $1 }
+        .task(id: isActive && model.wantsToType) {
+            guard isActive, model.wantsToType else { return }
+            // Not while the page is still coming in.
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            focused = true
+            model.wantsToType = false
+        }
+        .onChange(of: focused) { if focused, words.isEmpty { withAnimation(Motion.arrive) { showsRecent = true } } }
+        // What's being looked through doesn't change under someone who has begun to type.
+        .onChange(of: words.isEmpty) { if !words.isEmpty, chosen == nil { chosen = scope } }
         .onChange(of: model.topRequests) { if isActive, model.usesTabs { focused = true } }
         .onChange(of: isActive, initial: true) {
             model.requests.look(isActive)
             // Otherwise the keyboard comes back up along with the page.
-            if isActive { model.remembered.refresh() } else { focused = false }
+            if isActive { model.remembered.refresh() } else { focused = false; showsRecent = false }
         }
         .onDisappear { model.requests.look(false) }
         .loads(id: 0) {
@@ -824,8 +849,8 @@ struct SearchPage: View {
 
     private var library: some View {
         VStack(alignment: .leading, spacing: metrics.rowSpacing) {
-            let recent = model.remembered.memory.recent.prefix(metrics.isCompact ? 8 : Memory.mostRecent), suggested = model.requests.current(model.requests.suggested)
-            if !recent.isEmpty { RecentList(entries: Array(recent)) { text = $0 }.padding(.horizontal, metrics.margin).transition(.opacity) }
+            let suggested = model.requests.current(model.requests.suggested)
+            recent
             if !suggested.isEmpty {
                 VStack(alignment: .leading, spacing: 18) {
                     RowTitle("Suggested")
@@ -834,6 +859,11 @@ struct SearchPage: View {
                 .padding(.horizontal, metrics.margin)
             }
         }
+    }
+
+    @ViewBuilder private var recent: some View {
+        let entries = model.remembered.memory.recent.prefix(metrics.isCompact ? 8 : Memory.mostRecent)
+        if !entries.isEmpty { RecentList(entries: Array(entries)) { text = $0 }.padding(.horizontal, metrics.margin).transition(.opacity) }
     }
 
     // MARK: Results
@@ -846,7 +876,7 @@ struct SearchPage: View {
                 item.isProgram ? .program(item, width: width, model) : Card(item: item, shape: shape, width: width, plays: item.type == "Episode" || item.isChannel, context: { item.isAudio ? [item] : [] }, opened: { note(item) }, isFromTop: isPeople, isNamed: isPeople, hasMenu: !(isPeople && item.isListed))
             }
         }
-        if results.isEmpty, searched == wanted {
+        if searched == wanted, results.isEmpty || scope == .everything && failure != nil {
             // Not having it is the reason to look further.
             if let failure { EmptyMessage(text: failure, button: "Try again") { tries += 1 }.padding(.horizontal, metrics.margin) }
             else if scope == .library { EmptyMessage(text: "“\(words)” isn't in your library.", button: "Search everything") { choose(.everything) }.padding(.horizontal, metrics.margin) }
@@ -859,7 +889,7 @@ struct SearchPage: View {
         model.requests.look(isActive)
         withAnimation(Motion.arrive) {
             kept[scope] = (words, results)
-            scope = new
+            chosen = new
             results = kept[new].flatMap { $0.words == words ? $0.results : nil } ?? []
         }
     }
@@ -868,10 +898,17 @@ struct SearchPage: View {
         if !Platform.isMac {
             focused = false
             if !words.isEmpty, !results.isEmpty { model.remembered.change { $0.add(.init(words: words)) } }
-        } else if let first = results.first?.items.first {
-            if !first.isProgram { note(first) }
-            model.open(first)
-        }
+        } else if scope == .everything, searched != wanted, results.first?.title != Self.own {
+            // What's there is still for the words from before.
+            returned = wanted
+        } else { openFirst() }
+    }
+
+    private func openFirst() {
+        returned = nil
+        guard let first = results.first?.items.first else { return }
+        if !first.isProgram { note(first) }
+        model.open(first)
     }
 
     /// Keeps what was opened, which says more than the words that led to it. What isn't in the library can't be looked up by its ID later, so there the words have to do.
@@ -883,15 +920,38 @@ struct SearchPage: View {
 
     /// What matches among the titles that are already here, with the ones that start with it first.
     static func matches(_ term: String, in titles: [Item]) -> [(title: String, items: [Item])] {
+        [("Movies", "Movie"), ("Shows", "Series"), ("Collections", "BoxSet")].compactMap { title, type in
+            let found = matches(term, in: titles) { $0.type == type }
+            return found.isEmpty ? nil : (title, found)
+        }
+    }
+
+    private static func matches(_ term: String, in titles: [Item], where isWanted: (Item) -> Bool) -> [Item] {
         func place(_ name: String?) -> Int? {
             guard let name, let range = name.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
             return range.lowerBound == name.startIndex ? 0 : name[name.index(before: range.lowerBound)].isLetter ? 2 : 1
         }
-        return [("Movies", "Movie"), ("Shows", "Series"), ("Collections", "BoxSet")].compactMap { title, type in
-            let found = titles.enumerated().compactMap { index, item in item.type == type ? (place(item.name) ?? place(item.originalTitle)).map { (rank: $0, index: index, item: item) } : nil }
-                .sorted { ($0.rank, $0.index) < ($1.rank, $1.index) }.prefix(24)
-            return found.isEmpty ? nil : (title, found.map(\.item))
+        return titles.enumerated().compactMap { index, item in isWanted(item) ? (place(item.name) ?? place(item.originalTitle)).map { (rank: $0, index: index, item: item) } : nil }
+            .sorted { ($0.rank, $0.index) < ($1.rank, $1.index) }.prefix(24).map(\.item)
+    }
+
+    /// The row with what's there already, among everything.
+    private static let own = "In your library"
+
+    /// What's in the library comes first, and then the rest there is without it.
+    /// - Parameter copy: the library's own copy of a title, or the title itself.
+    static func everything(_ term: String, titles: [Item], beyond: [Group], copy: (Item) -> Item) -> [Group] {
+        var own = matches(term, in: titles) { ["Movie", "Series", "BoxSet"].contains($0.type) }, rest: [Group] = []
+        var seen = Set(own.map(\.id))
+        for group in beyond {
+            var new: [Item] = []
+            for item in group.items {
+                let now = copy(item)
+                if now.isListed { new.append(now) } else if seen.insert(now.id).inserted { own.append(now) }
+            }
+            if !new.isEmpty { rest.append((group.title, new)) }
         }
+        return (own.isEmpty ? [] : [(Self.own, own)]) + rest
     }
 
     /// From top to bottom.
@@ -925,11 +985,16 @@ struct SearchPage: View {
         withAnimation(Motion.arrive) { results = hasAnswers ? Self.arranged(found.rows, for: term) : Self.early(known, on: results, for: term) }
     }
 
+    private static func query(_ term: String, _ type: String) -> [String: String?] {
+        let isOnTV = type == "LiveTvProgram"
+        return ["searchTerm": term, "includeItemTypes": type, "recursive": "true", "limit": "24", "enableTotalRecordCount": "false", "minEndDate": isOnTV ? isoString(.now) : nil, "sortBy": isOnTV ? "StartDate" : nil, "fields": isOnTV ? "ChannelInfo,PrimaryImageAspectRatio" : nil]
+    }
+
     private func search() async {
         let search = wanted, term = search.words
         if searched != search { searched = nil; librarySearch = nil }
         guard !term.isEmpty, let client = model.client else { return results = [] }
-        if search.scope == .everything { return await searchEverything(search) }
+        if search.scope == .everything { return await searchEverything(search, client) }
         let found = librarySearch ?? LibrarySearch(search)
         librarySearch = found
         includeTitles(in: found)
@@ -942,7 +1007,7 @@ struct SearchPage: View {
         await withTaskGroup(of: (String, [Item]?)?.self) { group in
             for entry in groups {
                 group.addTask {
-                    let items = try? await client.items(["searchTerm": term, "includeItemTypes": entry.1, "recursive": "true", "limit": "24", "enableTotalRecordCount": "false", "minEndDate": entry.1 == "LiveTvProgram" ? isoString(.now) : nil, "sortBy": entry.1 == "LiveTvProgram" ? "StartDate" : nil, "fields": entry.1 == "LiveTvProgram" ? "ChannelInfo,PrimaryImageAspectRatio" : nil]).items
+                    let items = try? await client.items(Self.query(term, entry.1)).items
                     return (entry.0, items)
                 }
             }
@@ -970,20 +1035,61 @@ struct SearchPage: View {
         }
     }
 
-    private func searchEverything(_ search: Search) async {
-        guard let seerr = model.requests.client, search.isOn else { return }
+    private func searchEverything(_ search: Search, _ client: JellyfinClient) async {
+        let requests = model.requests, term = search.words
+        guard let seerr = requests.client, search.isOn else { return }
+        func all(_ beyond: [Group]) -> [Group] { Self.everything(term, titles: titles.value ?? requests.catalog, beyond: beyond, copy: requests.resolve) }
+        // What's in the library is known already. The rest of the last word's rows stay below it until the new ones are there.
+        withAnimation(Motion.arrive) { results = all([]) + results.filter { $0.title != Self.own } }
         try? await Task.sleep(for: .milliseconds(180))
         guard !Task.isCancelled else { return }
-        do {
-            async let ready: Void = model.requests.loadLibrary()
-            let found = try await seerr.everything(search.words)
-            await ready
-            guard !Task.isCancelled else { return }
-            model.requests.learn(found.found)
-            withAnimation(Motion.arrive) { failure = nil; results = found.groups; searched = search }
-        } catch {
-            guard !Task.isCancelled else { return }
-            withAnimation(Motion.arrive) { failure = error.localizedDescription; if searched != search { results = [] }; searched = search }
+        enum Part: Sendable { case beyond([SeerrTitle], [Group]), nothing(String), others([Group]), late }
+        var beyond: [Group]?, others: [Group]?, trouble: String?, isLate = false
+        await withTaskGroup(of: Part.self) { group in
+            group.addTask {
+                do {
+                    async let ready: Void = requests.loadLibrary()
+                    let found = try await seerr.everything(term)
+                    await ready
+                    return .beyond(found.found, found.groups)
+                } catch { return .nothing(error.localizedDescription) }
+            }
+            group.addTask { .others(await Self.others(term, client)) }
+            // Songs and episodes go below the rest, so they wait for it a little.
+            group.addTask { try? await Task.sleep(for: .seconds(2.5)); return .late }
+            for await part in group {
+                guard !Task.isCancelled else { break }
+                switch part {
+                case let .beyond(found, groups): requests.learn(found); beyond = groups
+                case let .nothing(message): trouble = message; beyond = []
+                case let .others(groups): others = groups
+                case .late: isLate = true
+                }
+                if beyond != nil || isLate { withAnimation(Motion.arrive) { failure = trouble; results = all(beyond ?? []) + (others ?? []) } }
+                if beyond != nil, others != nil { break }
+            }
+            group.cancelAll()
+        }
+        guard !Task.isCancelled else { return }
+        searched = search
+        if returned == search { openFirst() }
+    }
+
+    /// What only a library has, such as songs. What doesn't come within a few seconds is left out.
+    private static func others(_ term: String, _ client: JellyfinClient) async -> [Group] {
+        let kinds = [("Episodes", "Episode"), ("Videos", "Video,MusicVideo"), ("Albums", "MusicAlbum"), ("Songs", "Audio"), ("Playlists", "Playlist"), ("Books", "Book,AudioBook"), ("On TV", "LiveTvProgram"), ("Channels", "LiveTvChannel")]
+        return await withTaskGroup(of: Group?.self) { group in
+            for (title, type) in kinds { group.addTask { (title, await (try? client.items(query(term, type)).items) ?? []) } }
+            group.addTask { ("Artists", await (try? client.artists(parent: nil, albumArtistsOnly: false, query: ["searchTerm": term, "limit": "12"]).items) ?? []) }
+            group.addTask { try? await Task.sleep(for: .seconds(4)); return nil }
+            var found: [Group] = []
+            for await answer in group {
+                guard let answer else { break }
+                found.append(answer)
+                if found.count > kinds.count { break }
+            }
+            group.cancelAll()
+            return order.compactMap { title in found.first { $0.title == title && !$0.items.isEmpty } }
         }
     }
 }

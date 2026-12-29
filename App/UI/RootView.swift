@@ -204,7 +204,8 @@ struct PageView: View {
             case .search: SearchPage()
             case .favorites: FavoritesPage()
             case .downloads: DownloadsPage()
-            case .requests: RequestsPage()
+            case let .category(category): CategoryPage(category)
+            case .taste: TastePage()
             case .wrapped: WrappedPage()
             case .settings: SettingsPage()
             case let .library(item): LibraryPage(library: item)
@@ -270,16 +271,21 @@ struct TopBar: View {
             .frame(height: Theme.barHeight).background(WindowHandle()).touchRow().padding(.top, metrics.safe.top)
         }
         .frame(maxHeight: .infinity, alignment: .top)
+        // The arrow fills as things come in, whatever page someone is on.
+        .task(id: watches) { if watches { await model.requests.watch() } }
     }
+
+    private var watches: Bool { model.requests.isOn && !model.playback.showsPlayer }
 
     private var current: String? {
         if model.isAt(.home) { return "home" }
+        if model.isAt(.search) { return "explore" }
         if model.isAt(.favorites) { return "favorites" }
         return model.visibleLibraries.first { model.isAt(AppModel.place($0)) }?.id
     }
 }
 
-/// Home, the libraries and favourites. The bar says which one is current: a line that had to find out for itself kept the old one marked when it came back and the page changed at once.
+/// Home, Explore, the libraries and favourites. The bar says which one is current: a line that had to find out for itself kept the old one marked when it came back and the page changed at once.
 private struct Places: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
@@ -290,6 +296,7 @@ private struct Places: View {
             FadingLine {
                 HStack(spacing: 0) {
                     place("Home", "home", .home)
+                    place("Explore", "explore", .search)
                     ForEach(model.visibleLibraries) { library in place(library.title, library.id, AppModel.place(library)) }
                     place("Favorites", "favorites", .favorites)
                 }
@@ -354,8 +361,8 @@ extension AppModel {
 
     /// Whether the bar should mark a place as the one we're in, including pages opened from it.
     func isAt(_ route: Route) -> Bool {
-        // What was found by searching has no place in the bar.
-        if !usesTabs, stack.contains(where: { $0.route == .search }) { return false }
+        // What was found by searching belongs there, wherever the search began.
+        if !usesTabs, route == .search || stack.contains(where: { $0.route == .search }) { return route == .search && stack.contains { $0.route == .search } }
         if route == .home { return usesTabs ? tab == .home : stack.count == 1 }
         guard usesTabs ? tab == .library : stack.count > 1 else { return false }
         // A library's details change when it's scanned; it's still the same place.

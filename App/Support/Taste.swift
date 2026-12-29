@@ -233,7 +233,8 @@ enum Taste {
     }
 
     /// Puts titles that aren't in the library in the order someone would most likely ask for them.
-    static func ranked(_ pool: [SeerrTitle], links: [TitleID: [TitleID]], profile: Profile, now: Date = .now) -> [(title: SeerrTitle, score: Double)] {
+    /// - Parameter fondness: how much of what they like there is in each, as far as that's known.
+    static func ranked(_ pool: [SeerrTitle], links: [TitleID: [TitleID]], profile: Profile, fondness: [TitleID: Double] = [:], now: Date = .now) -> [(title: SeerrTitle, score: Double)] {
         var linked: [TitleID: Double] = [:]
         for title in profile.liked { for (place, id) in (links[title.id] ?? []).enumerated() { linked[id, default: 0] += title.weight * worth(place) } }
         // A genre counts for how much more of it there is than in what's offered.
@@ -244,7 +245,7 @@ enum Taste {
             let id = title.titleID ?? TitleID(isShow: false, id: title.id)
             // Votes establish confidence. Another ten thousand votes shouldn't outweigh a personal match.
             let votes = Double(title.voteCount ?? 0)
-            var score = 1.55 * log1p(linked[id] ?? 0) + 0.75 * log10(1 + min(votes, 15000)) + 0.5 * (quality(title) - 6.3)
+            var score = 1.55 * log1p(linked[id] ?? 0) + 2 * (fondness[id] ?? 0) + 0.75 * log10(1 + min(votes, 15000)) + 0.5 * (quality(title) - 6.3)
             if let release = title.year { score += 2.4 * (profile.years[release] ?? 0) }
             if !profile.genres.isEmpty, let genres = title.genreIds, !genres.isEmpty {
                 score += 0.65 * genres.reduce(0) { $0 + log(((profile.genres[$1] ?? 0) + 0.01) / ((usual[$1] ?? 0) / max(1, total) + 0.01)) } / Double(genres.count)

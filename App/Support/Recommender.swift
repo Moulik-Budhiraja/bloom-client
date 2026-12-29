@@ -4,7 +4,9 @@ import Foundation
 struct TitleRow: Codable, Equatable, Identifiable, Sendable {
     var title: String
     var items: [Item]
-    var id: String { title }
+    /// What it's the beginning of. A row without one has no more to it.
+    var category: Category?
+    var id: String { category?.id ?? title }
 }
 
 /// Collects what recommendations are made from and makes them, away from the main thread. Most of it changes slowly and is kept on the disk,
@@ -24,12 +26,19 @@ actor Recommender {
     /// What was watched, by the ID of the film or show.
     private var history: [String: Taste.Seen] = [:]
     private var pool = Pool()
+    /// What the titles that say something about someone are about.
+    private var facts: [TitleID: Facts] = [:]
+    /// What someone has said about their taste themselves.
+    private var choices = Choices()
     private var hasRead = false
-    private var reading: Task<Pool?, Never>?
+    private var reading: Task<(Pool?, [TitleID: Facts]?), Never>?
     private var hasChanged = false
+    private var hasLearned = false
     private var gathering: Task<Void, Never>?
     /// Who the running collection asks.
     private var source: SeerrClient?
+    /// Whether that has answered anything yet. One that can't get at TMDB refuses everything.
+    private var hasAnswered = false
     /// Answers about subjects, which many titles share.
     private var subjects: [Int: (total: Int, titles: [SeerrTitle])] = [:]
     /// Tells whoever shows the recommendations that there's more to go by.
@@ -43,9 +52,10 @@ actor Recommender {
         reading?.cancel()
         reading = nil
         self.account = account
-        shelf = Taste.Shelf([]); library = [:]; history = [:]; pool = Pool(); subjects = [:]
+        shelf = Taste.Shelf([]); library = [:]; history = [:]; pool = Pool(); subjects = [:]; facts = [:]; choices = Choices()
         hasRead = false
         hasChanged = false
+        hasLearned = false
     }
 
     func use(library items: [Item]) {
@@ -53,6 +63,8 @@ actor Recommender {
         library = Dictionary(shelf.items.compactMap { item in item.titleID.map { ($0, item) } }) { a, _ in a }
         tell()
     }
+
+    func use(choices new: Choices) { choices = new }
 
     /// What was played, the latest first.
     func use(history items: [Item]) {
@@ -75,18 +87,29 @@ actor Recommender {
         guard !hasRead else { return }
         let account = account
         // Whoever comes while it's being read waits for it too. Without it everything would look as if it had never been fetched.
-        let task = reading ?? Task { await DiskCache.shared.read("pool/" + account) }
+        let task = reading ?? Task {
+            async let pool: Pool? = DiskCache.shared.read("pool/" + account)
+            async let facts: [TitleID: Facts]? = DiskCache.shared.read("facts/" + account)
+            return await (pool, facts)
+        }
         reading = task
-        let saved = await task.value
+        let (saved, known) = await task.value
         guard self.account == account, !hasRead else { return }
         hasRead = true
         reading = nil
         if let saved { pool = saved }
+        if let known { facts = known }
     }
 
     private func save() async {
+        if hasLearned {
+            hasLearned = false
+            await DiskCache.shared.write(facts, "facts/" + account)
+        }
         guard hasChanged else { return }
         hasChanged = false
+        // A taste changes, and the lists for what someone no longer watches would stay forever.
+        pool.lists = pool.lists.filter { !$0.key.hasPrefix("in/") || Date.now.timeIntervalSince($0.value.date) < 45 * Self.day }
         // What no list names any more goes.
         let named = Set(pool.lists.values.flatMap(\.titles))
         pool.titles = pool.titles.filter { named.contains($0.key) }
@@ -95,9 +118,18 @@ actor Recommender {
 
     // MARK: Collecting
 
-    private struct Wanted { var key: String; var path: String; var query: [String: String] = [:]; var days: Double }
+    private struct Wanted: Sendable {
+        var key: String; var path: String; var query: [String: String] = [:]; var days: Double
+        /// Set when it's what this title is about that's wanted, and not a list.
+        var title: TitleID?
+    }
 
-    private func isOld(_ wanted: Wanted) -> Bool { pool.lists[wanted.key].map { Date.now.timeIntervalSince($0.date) > wanted.days * Self.day } ?? true }
+    private enum Answer: Sendable { case titles([SeerrTitle]), facts(Facts) }
+
+    private func isOld(_ wanted: Wanted) -> Bool {
+        let date = if let title = wanted.title { facts[title]?.date } else { pool.lists[wanted.key]?.date }
+        return date.map { Date.now.timeIntervalSince($0) > wanted.days * Self.day } ?? true
+    }
 
     private static func date(_ days: Double) -> String { dayString(Date.now.addingTimeInterval(days * day)) }
 
@@ -111,12 +143,23 @@ actor Recommender {
 
     private func recommended(with id: TitleID) -> Wanted { Wanted(key: "with" + id.path, path: id.path + "/recommendations", days: 21) }
 
+    /// The first pages of everything of one kind.
+    private func lists(of category: Category) -> [Wanted] {
+        if category.kind == .person { return [Wanted(key: "in/" + category.id, path: "/person/\(category.key)/combined_credits", days: 21)] }
+        return category.sources().flatMap { source in
+            // There are fewer shows about anything.
+            (1 ... (source.isShow == true ? 1 : 2)).map { page in Wanted(key: "in/\(category.id)/\(source.isShow == true ? "tv" : "movie")/\(page)", path: source.path, query: source.query.merging(["page": "\(page)"]) { $1 }, days: 14) }
+        }
+    }
+
     /// Fetches what's missing or old, what matters most first. What's on the screen can use it in between.
-    func gather(_ client: SeerrClient) async {
+    /// - Parameter asked: what they've requested themselves.
+    func gather(_ client: SeerrClient, asked: [(TitleID, Date?)] = []) async {
         if let gathering, source === client { return await gathering.value }
         // One that asks at an address that's no longer in use wouldn't get far.
         stop()
-        let task = Task { await collect(client) }
+        hasAnswered = false
+        let task = Task { await collect(client, asked) }
         gathering = task
         source = client
         await task.value
@@ -129,7 +172,7 @@ actor Recommender {
         source = nil
     }
 
-    private func collect(_ client: SeerrClient) async {
+    private func collect(_ client: SeerrClient, _ asked: [(TitleID, Date?)]) async {
         await read()
         guard !Task.isCancelled else { return }
         let liked = watched.compactMap(\.titleID)
@@ -145,9 +188,16 @@ actor Recommender {
         first += liked.prefix(24).map(recommended)
         guard await fetch(first, client, at: 6) else { return await save() }
 
+        // What someone's titles are about, and then what else is like that.
+        let own = profile(asked).liked.prefix(260).map { Wanted(key: "", path: $0.id.path, days: 120, title: $0.id) }
+        guard await fetch(Array(own), client, at: 6) else { return await save() }
+        let interests = interests(profile(asked)), shown = Taste.apart(interests).filter { [.genre, .decade, .language].contains($0.category.kind) }.prefix(6)
+        let made = interests.filter { $0.category.kind == .theme || $0.category.kind == .studio }.prefix(26), people = interests.filter { $0.category.kind == .person }.prefix(12)
+        guard await fetch((made + people + shown).map(\.category).flatMap(lists) + choices.disliked.flatMap(lists), client, at: 6) else { return await save() }
+
         var then = (1 ... 5).map { Wanted(key: "voted/movie/\($0)", path: "/discover/movies", query: ["sortBy": "vote_count.desc", "page": "\($0)"], days: 21) }
         then += (1 ... 3).map { Wanted(key: "voted/tv/\($0)", path: "/discover/tv", query: ["sortBy": "vote_count.desc", "page": "\($0)"], days: 21) }
-        for (genre, _) in profile([]).genres.sorted(by: { ($0.value, $1.key) > ($1.value, $0.key) }).prefix(6) {
+        for (genre, _) in profile(asked).genres.sorted(by: { ($0.value, $1.key) > ($1.value, $0.key) }).prefix(6) {
             let isShow = genre > 10758 && genre < 10769
             for page in 1 ... 2 { then.append(Wanted(key: "voted/\(genre)/\(page)", path: isShow ? "/discover/tv" : "/discover/movies", query: ["sortBy": "vote_count.desc", "genre": "\(genre)", "page": "\(page)"], days: 21)) }
         }
@@ -165,13 +215,15 @@ actor Recommender {
         guard !old.isEmpty else { return !Task.isCancelled }
         let account = account
         // A list that Seerr can't give, such as that of a film TMDB no longer has, only counts as one when others arrive.
-        var refused: [Wanted] = [], silent = 0, hasAny = false, isGone = false
-        await withTaskGroup(of: (Wanted, Result<[SeerrTitle], any Error>).self) { group in
+        var refused: [Wanted] = [], silent = 0, isGone = false
+        await withTaskGroup(of: (Wanted, Result<Answer, any Error>).self) { group in
             func ask(_ wanted: Wanted) {
                 group.addTask(priority: .utility) {
                     do {
-                        if wanted.key.hasPrefix("set/") { return (wanted, .success(try await client.parts(of: Int(wanted.key.dropFirst(4)) ?? 0))) }
-                        return (wanted, .success(try await client.titles(wanted.path, wanted.query)))
+                        if let title = wanted.title { return (wanted, .success(.facts(Facts(try await client.details(title), isShow: title.isShow)))) }
+                        if wanted.key.hasPrefix("set/") { return (wanted, .success(.titles(try await client.parts(of: Int(wanted.key.dropFirst(4)) ?? 0)))) }
+                        if wanted.key.hasPrefix("in/person/") { return (wanted, .success(.titles(Array(try await client.work(of: Int(wanted.key.dropFirst(10)) ?? 0).known.prefix(60))))) }
+                        return (wanted, .success(.titles(try await client.titles(wanted.path, wanted.query))))
                     } catch { return (wanted, .failure(error)) }
                 }
             }
@@ -180,13 +232,16 @@ actor Recommender {
             while let (wanted, answer) = await group.next() {
                 guard !Task.isCancelled, self.account == account else { group.cancelAll(); return }
                 switch answer {
-                case let .success(titles):
-                    keep(titles, wanted.key)
-                    hasAny = true; silent = 0
+                case let .success(answer):
+                    switch answer {
+                    case let .titles(titles): keep(titles, wanted.key)
+                    case let .facts(new): if let title = wanted.title { facts[title] = new; hasLearned = true }
+                    }
+                    hasAnswered = true; silent = 0
                 case let .failure(error):
                     if error as? SeerrError == .unreachable || error as? SeerrError == .signedOut { silent += 1 } else { refused.append(wanted) }
                     // It's gone or can't get at TMDB, so there's no use in asking for the rest.
-                    if silent > 2 || !hasAny && refused.count > 7 { isGone = true; group.cancelAll(); return }
+                    if silent > 2 || !hasAnswered && refused.count > 7 { isGone = true; group.cancelAll(); return }
                 }
                 arrived += 1
                 if arrived % 60 == 0 { await save() }
@@ -194,13 +249,20 @@ actor Recommender {
             }
         }
         guard !Task.isCancelled, self.account == account else { return false }
-        if hasAny { for wanted in refused { giveUp(on: wanted) } }
+        if hasAnswered { for wanted in refused { giveUp(on: wanted) } }
         tell()
         return !isGone
     }
 
     /// Leaves a list that can't be had as it was, and tries again in a day.
     private func giveUp(on wanted: Wanted) {
+        if let title = wanted.title {
+            var none = facts[title] ?? Facts()
+            none.date = .now.addingTimeInterval(-max(0, wanted.days - 7) * Self.day)
+            facts[title] = none
+            hasLearned = true
+            return
+        }
         pool.lists[wanted.key] = Pool.List(date: .now.addingTimeInterval(-max(0, wanted.days - 1) * Self.day), titles: pool.lists[wanted.key]?.titles ?? [])
         hasChanged = true
     }
@@ -263,34 +325,58 @@ actor Recommender {
         return Taste.Profile(all.values.sorted { ($0.weight, $1.id.id) > ($1.weight, $0.id.id) })
     }
 
-    /// Rows of titles that aren't in the library, each title only once.
+    private func interests(_ profile: Taste.Profile) -> [Interest] { Taste.interests(profile.liked, facts: facts, choices: choices) }
+
+    /// What a list that someone may have a taste for has, as far as it's been fetched.
+    private func collected(_ category: Category) -> [SeerrTitle] {
+        var seen = Set<TitleID>()
+        return lists(of: category).flatMap { pool.lists[$0.key]?.titles ?? [] }.filter { seen.insert($0).inserted }.compactMap { pool.titles[$0] }
+    }
+
+    /// Everything that's needed to put titles in order for someone.
+    private struct Judge {
+        let links: [TitleID: [TitleID]], profile: Taste.Profile, interests: [Interest], fondness: [TitleID: Double], avoided: Set<TitleID>, disliked: [Category], now: Date
+        func ranked(_ titles: [SeerrTitle]) -> [SeerrTitle] { scored(titles).map(\.title) }
+        func scored(_ titles: [SeerrTitle]) -> [(title: SeerrTitle, score: Double)] { Taste.ranked(titles, links: links, profile: profile, fondness: fondness, now: now) }
+        /// Whether it's something they've said isn't for them.
+        func avoids(_ title: SeerrTitle) -> Bool { title.titleID.map(avoided.contains) ?? false || disliked.contains { $0.holds(title) == true } }
+    }
+
+    private func judge(_ asked: [(TitleID, Date?)], now: Date) -> Judge {
+        let profile = profile(asked, now: now), interests = interests(profile)
+        let known = interests.filter { [.theme, .studio, .person].contains($0.category.kind) }.map { (strength: $0.strength, titles: Set(collected($0.category).compactMap(\.titleID))) }
+        return Judge(links: links, profile: profile, interests: interests, fondness: Taste.fondness(known), avoided: Set(choices.disliked.flatMap(collected).compactMap(\.titleID)), disliked: choices.disliked, now: now)
+    }
+
+    /// Whether a title can be recommended at all: with a cover, not there yet and not on its way.
+    private func isNew(_ title: SeerrTitle, _ skip: Set<TitleID>, _ dismissed: Set<String>) -> Bool {
+        guard let id = title.titleID, title.posterPath != nil, title.adult != true, !title.called.isEmpty, !Taste.isTaken(title) else { return false }
+        return library[id] == nil && !skip.contains(id) && !dismissed.contains(Item.listedID(id.kind, id.id))
+    }
+
+    /// The rows that everything starts with, with titles that aren't in the library, each only once.
     /// - Parameters:
     ///   - asked: what they've requested themselves.
     ///   - skip: what anyone has requested, which needs no recommending.
     func rows(asked: [(TitleID, Date?)], skip: Set<TitleID>, dismissed: Set<String>, now: Date = .now) async -> [TitleRow] {
         await read()
         guard !pool.lists.isEmpty else { return [] }
-        let profile = profile(asked, now: now), links = links, today = dayString(now), day = Taste.day(now)
+        let judge = judge(asked, now: now), links = judge.links, today = dayString(now), day = Taste.day(now)
         var used = Set<TitleID>()
-        func isNew(_ title: SeerrTitle) -> Bool {
-            guard let id = title.titleID, title.posterPath != nil, !title.called.isEmpty, !Taste.isTaken(title) else { return false }
-            return library[id] == nil && !skip.contains(id) && !used.contains(id) && !dismissed.contains(Item.listedID(id.kind, id.id))
-        }
+        func isNew(_ title: SeerrTitle) -> Bool { self.isNew(title, skip, dismissed) && !(title.titleID.map(used.contains) ?? true) }
         func isOut(_ title: SeerrTitle) -> Bool { title.date.map { $0 <= today } ?? false }
-        func row(_ name: String, _ titles: [SeerrTitle], atLeast fewest: Int = 5, _ most: Int = 24) -> TitleRow? {
+        func row(_ category: Category, _ titles: [SeerrTitle], atLeast fewest: Int = 5, _ most: Int = 24) -> TitleRow? {
             let titles = Array(titles.prefix(most))
             guard titles.count >= fewest else { return nil }
             used.formUnion(titles.compactMap(\.titleID))
-            return TitleRow(title: name, items: titles.compactMap { Item($0) })
+            return TitleRow(title: category.name, items: titles.compactMap { Item($0) }, category: category)
         }
 
         // The other parts of what's there already, the series that was watched last first.
-        var order: [String] = []
-        for item in watched + shelf.items { if let set = item.providerIds?["TmdbCollection"], !order.contains(set) { order.append(set) } }
-        let missing = row("Missing from your collections", order.flatMap { set in listed("set/" + set).filter { isNew($0) && isOut($0) } }, atLeast: 1)
+        let missing = row(.missing, missing().filter { isNew($0) && isOut($0) }, atLeast: 1)
 
-        let ranked = Taste.ranked(pool.titles.values.filter { isNew($0) && isOut($0) && ($0.voteCount ?? 0) >= 40 }, links: links, profile: profile, now: now)
-        let you = row("For you", Taste.forYou(ranked))
+        let ranked = judge.scored(pool.titles.values.filter { isNew($0) && isOut($0) && ($0.voteCount ?? 0) >= 40 && !judge.avoids($0) })
+        let you = row(.forYou, Taste.forYou(ranked))
 
         // The last thing they watched, and two from the days before that change from day to day.
         var because: [TitleRow] = [], featured: [Item] = []
@@ -298,28 +384,150 @@ actor Recommender {
         for item in recent.prefix(1) + turns where because.count < 3 {
             guard let id = item.titleID, !featured.contains(where: { Taste.isSameSeries($0, item) }) else { continue }
             let titles = (links[id] ?? []).compactMap { pool.titles[$0] }
-            let close = Taste.because(item, known: pool.titles[id], titles: titles).filter { isNew($0) && isOut($0) && Taste.quality($0) > 6 }
-            if let row = row("Because you watched \(item.title)", Taste.oneOfEach(close), atLeast: 6) {
+            let close = Taste.because(item, known: pool.titles[id], titles: titles).filter { isNew($0) && isOut($0) && Taste.quality($0) > 6 && !judge.avoids($0) }
+            if let row = row(.because(item, id), Taste.oneOfEach(close), atLeast: 6) {
                 featured.append(item)
                 because.append(row)
             }
         }
 
-        func best(_ titles: [SeerrTitle]) -> [SeerrTitle] { Taste.oneOfEach(Taste.ranked(titles, links: links, profile: profile, now: now).map(\.title)) }
-        let fresh = row("New", best(listed("new/movie", "new/movie/2", "new/tv").filter { isNew($0) && isOut($0) }))
-        let popular = row("Popular", listed("trending/1", "trending/2").filter { isNew($0) && isOut($0) })
+        func best(_ titles: [SeerrTitle]) -> [SeerrTitle] { Taste.oneOfEach(judge.ranked(titles)) }
+        let fresh = row(.new, best(listed("new/movie", "new/movie/2", "new/tv").filter { isNew($0) && isOut($0) }))
+        let popular = row(.popular, listed("trending/1", "trending/2").filter { isNew($0) && isOut($0) })
+        // Two of the things they like most. The rest come further down.
+        var liked: [TitleRow] = []
+        for interest in Taste.apart(judge.interests) where liked.count < 2 && interest.category.kind != .person {
+            if let row = row(interest.category, best(collected(interest.category).filter { isNew($0) && isOut($0) }), atLeast: 8) { liked.append(row) }
+        }
         let ahead = best(listed("coming/movie", "coming/movie/2", "coming/tv").filter { isNew($0) && !isOut($0) }).prefix(24)
-        let coming = row("Coming soon", ahead.sorted { ($0.date ?? "") < ($1.date ?? "") })
+        let coming = row(.coming, ahead.sorted { ($0.date ?? "") < ($1.date ?? "") })
         // The ones that are about what they watched stand between the others.
-        var all = [you, missing].compactMap { $0 }
-        all += because.prefix(1)
-        if let fresh { all.append(fresh) }
-        all += because.dropFirst().prefix(1)
-        if let popular { all.append(popular) }
-        all += because.dropFirst(2)
-        if let coming { all.append(coming) }
-        return all
+        return [[you], because.prefix(1).map(Optional.some), [fresh, liked.first], because.dropFirst().prefix(1).map(Optional.some), [popular, missing, liked.dropFirst().first], because.dropFirst(2).map(Optional.some), [coming]].flatMap { $0 }.compactMap { $0 }
     }
+
+    /// The parts of what's in the library, the series that was watched last first.
+    private func missing() -> [SeerrTitle] {
+        var order: [String] = []
+        for item in watched + shelf.items { if let set = item.providerIds?["TmdbCollection"], !order.contains(set) { order.append(set) } }
+        return order.flatMap { listed("set/" + $0) }
+    }
+
+    /// What someone likes, the strongest first and each about something else than those before it.
+    func tastes(asked: [(TitleID, Date?)], now: Date = .now) async -> [TasteTile] {
+        await read()
+        var used = Set<String>()
+        return Taste.apart(interests(profile(asked, now: now))).prefix(60).map { interest in
+            // Every one has a picture of its own.
+            let pictures = interest.titles.compactMap { facts[$0]?.backdrop } + collected(interest.category).compactMap(\.backdropPath)
+            let backdrop = pictures.first { !used.contains($0) } ?? pictures.first
+            if let backdrop { used.insert(backdrop) }
+            return TasteTile(category: interest.category, about: Taste.names(interest.titles.compactMap { facts[$0]?.name }), backdrop: backdrop)
+        }
+    }
+
+    // MARK: Without an end
+
+    /// What rows come after the first ones, for as long as someone scrolls: what else they like, what else they watched, and then everything there is.
+    func plan(asked: [(TitleID, Date?)], shown: Set<Category>, now: Date = .now) async -> [Category] {
+        await read()
+        let profile = profile(asked, now: now), day = Taste.day(now)
+        var featured: [Item] = []
+        let seen = watched.filter { item in
+            guard let id = item.titleID, !(pool.lists["with" + id.path]?.titles.isEmpty ?? true), !featured.contains(where: { Taste.isSameSeries($0, item) }) else { return false }
+            featured.append(item)
+            return true
+        }
+        return Taste.plan(Taste.apart(interests(profile)), watched: seen.compactMap { item in item.titleID.map { Category.because(item, $0) } }, profile: profile, day: day).filter { !shown.contains($0) && !choices.disliked.contains($0) }
+    }
+
+    /// Titles as Seerr has just sent them, with whether there are any more after them.
+    struct Batch: Sendable {
+        var titles: [SeerrTitle] = []
+        /// What Seerr has just said about titles, also those that were left out.
+        var fresh: [SeerrTitle] = []
+        var isLast = false
+    }
+
+    /// The beginning of a kind of titles, without what's there already.
+    func row(_ category: Category, asked: [(TitleID, Date?)], skip: Set<TitleID>, dismissed: Set<String>, _ client: SeerrClient, now: Date = .now) async throws -> Batch {
+        let today = dayString(now)
+        var batch: Batch
+        // One that Seerr can't give isn't worth waiting for. When it can't be reached at all, it is.
+        do { batch = try await page(1, of: category, asked: asked, skip: skip, dismissed: dismissed, client, now: now) } catch let SeerrError.refused(message) where !message.isEmpty { return Batch() }
+        let judge = judge(asked, now: now)
+        batch.titles = Taste.oneOfEach(Array(batch.titles.filter { isNew($0, skip, dismissed) && $0.date.map { $0 <= today } ?? false && !judge.avoids($0) }.prefix(60)))
+        return batch
+    }
+
+    /// One page of a kind of titles, in the order that suits someone best.
+    /// - Parameter shows: whether it's only shows or only films that are wanted.
+    func page(_ number: Int, of category: Category, shows: Bool? = nil, asked: [(TitleID, Date?)], skip: Set<TitleID>, dismissed: Set<String>, _ client: SeerrClient, now: Date = .now) async throws -> Batch {
+        await read()
+        func fits(_ title: SeerrTitle) -> Bool {
+            guard let id = title.titleID, title.posterPath != nil, title.adult != true, !title.called.isEmpty, shows == nil || id.isShow == shows else { return false }
+            return !dismissed.contains(Item.listedID(id.kind, id.id))
+        }
+        func pull(_ sources: [Category.Source], at page: Int) async throws -> Batch {
+            try await withThrowingTaskGroup(of: (Int, [SeerrTitle]).self) { group in
+                for (place, source) in sources.enumerated() where shows == nil || source.isShow == nil || source.isShow == shows {
+                    group.addTask {
+                        do { return (place, try await client.titles(source.path, source.query.merging(["page": "\(page)"]) { $1 })) }
+                        // TMDB has an end to everything, and calls it a mistake to ask further.
+                        catch SeerrError.refused where page > 1 { return (place, []) }
+                    }
+                }
+                var found: [Int: [SeerrTitle]] = [:]
+                for try await (place, titles) in group { found[place] = titles }
+                let all = found.sorted { $0.key < $1.key }.map(\.value)
+                // One of each in turn, so that neither films nor shows are all at the end.
+                let mixed = (0 ..< (all.map(\.count).max() ?? 0)).flatMap { place in all.compactMap { place < $0.count ? $0[place] : nil } }
+                return Batch(titles: mixed.filter(fits), fresh: mixed, isLast: mixed.isEmpty)
+            }
+        }
+
+        switch category.kind {
+        case .missing: return Batch(titles: missing().filter { fits($0) && isNew($0, skip, dismissed) }, isLast: true)
+        case .person:
+            let work = try await client.work(of: Int(category.key) ?? 0).known
+            return Batch(titles: work.filter(fits), fresh: work, isLast: true)
+        case .because:
+            let parts = category.key.split(separator: "/")
+            guard parts.count == 2, let id = Int(parts[1]) else { return Batch(isLast: true) }
+            let title = TitleID(isShow: parts[0] == "tv", id: id), item = library[title]
+            func close(_ batch: Batch) -> Batch { var batch = batch; if let item { batch.titles = Taste.because(item, known: pool.titles[title], titles: batch.titles) }; return batch }
+            // What goes with it comes to forty titles at most. After that it's whatever is about the same things.
+            if number == 1 {
+                var both = try await pull([Category.Source(isShow: title.isShow, path: title.path + "/recommendations")], at: 1)
+                let more = try await pull([Category.Source(isShow: title.isShow, path: title.path + "/recommendations")], at: 2)
+                both.titles += more.titles; both.fresh += more.fresh; both.isLast = false
+                return close(both)
+            }
+            if facts[title] == nil { facts[title] = Facts(try await client.details(title), isShow: title.isShow) }
+            let words = facts[title]?.words ?? [], genres = (facts[title]?.genres ?? []).prefix(2)
+            let query = words.isEmpty ? ["genre": genres.map(String.init).joined(separator: ",")] : ["keywords": words.map(String.init).joined(separator: "|")]
+            guard query.values.first?.isEmpty == false else { return Batch(isLast: true) }
+            let same = Category.Source(isShow: title.isShow, path: title.isShow ? "/discover/tv" : "/discover/movies", query: query.merging(["sortBy": "vote_count.desc"]) { $1 })
+            return close(try await pull([same], at: number - 1))
+        case .forYou:
+            let judge = judge(asked, now: now), today = dayString(now), size = 60, most = 8
+            func suits(_ title: SeerrTitle) -> Bool { fits(title) && isNew(title, skip, dismissed) && !judge.avoids(title) && title.date.map { $0 <= today } ?? false }
+            let known = judge.ranked(pool.titles.values.filter { suits($0) && ($0.voteCount ?? 0) >= 40 }), pages = min(most, (known.count + size - 1) / size)
+            if number <= pages { return Batch(titles: Array(known.dropFirst((number - 1) * size).prefix(size))) }
+            // What has been collected runs out, and what they like goes on.
+            var likes = judge.interests.map(\.category).filter { $0.kind != .person }.prefix(6).flatMap { $0.sources(now: now) }
+            if likes.isEmpty { likes = Category.popular.sources(now: now) + Category.genre(Genre.all[0]).sources(now: now) }
+            var batch = try await pull(likes, at: number - pages)
+            batch.titles = judge.ranked(once(batch.titles.filter(suits)))
+            return batch
+        case .new, .popular, .coming: return try await pull(category.sources(now: now), at: number)
+        default:
+            var batch = try await pull(category.sources(now: now), at: number)
+            batch.titles = judge(asked, now: now).ranked(batch.titles)
+            return batch
+        }
+    }
+
+    private func once(_ titles: [SeerrTitle]) -> [SeerrTitle] { var seen = Set<TitleID>(); return titles.filter { $0.titleID.map { seen.insert($0).inserted } ?? false } }
 
     // MARK: More like a title
 
