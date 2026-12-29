@@ -404,7 +404,7 @@ export class Story {
   clear() { this.stopFilm(); this.current = null; for (const el of Array.from(this.stage.children)) el.remove(); this.stage.choices = null }
   enter(slide) {
     const old = this.layer
-    this.stopFilm()
+    this.stopFilm(false)
     this.current = slide
     this.clock = 0
     slide.end = null
@@ -451,6 +451,7 @@ export class Story {
 
   startFilm(slide) {
     const { scene } = slide
+    this.stopFilm()
     this.filming = { scene, slide, since: Date.now() }
     // The sheet is still on its way.
     this.film.open(scene)
@@ -474,10 +475,13 @@ export class Story {
     setTimeout(() => { if (this.filming === filming && slide.shutter) slide.shutter.classList.add('w-open') }, wait)
   }
   filmFailed() { const { filming } = this; if (filming) { filming.scene.isBroken = true; if (!filming.isOn) this.go(this.at + 1); else this.current.end = this.clock } }
-  stopFilm() {
+  stopFilm(isCovered = true) {
     const { filming } = this
-    if (!filming) return
+    clearTimeout(this.emptying)
     this.filming = null
+    if (filming) this.film.pause()
+    // Its last picture stays until the next slide lies over it.
+    if (filming && !isCovered) { this.emptying = setTimeout(() => this.stopFilm(), 1500); return }
     this.film.close()
     this.root.classList.remove('w-filming')
   }
@@ -609,7 +613,6 @@ export class Story {
     clearTimeout(this.fetching)
     clearTimeout(this.looking)
     this.sound.close()
-    this.film.close()
   }
 }
 export { clip, INK, strip }
