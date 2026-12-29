@@ -7,7 +7,7 @@ const { Client, TICKS } = await import('../src/api.js')
 const { Page } = await import('../src/ui.js')
 const { SettingsPage } = await import('../src/settings.js')
 const { WrappedPage } = await import('../src/wrapped.js')
-const { songQuiz } = await import('../src/wrapped/slides.js')
+const { hours, songQuiz } = await import('../src/wrapped/slides.js')
 
 const account = { base: 'http://server', user: 'one', token: 'a', userName: 'Jo', version: '12.1.0' }
 const until = async (ready) => { for (let i = 0; i < 200 && !ready(); i++) await wait(5); assert.ok(ready()) }
@@ -64,6 +64,33 @@ test('a question nobody answers goes on by itself, even if it had to be drawn an
   story.clock = quiz.ms - 4400
   story.frame(story.last || 0)
   assert.equal(quiz.answer.Name, 'right')
+})
+test('big words fit their place while they count, when they come late, and after the screen was turned', async (t) => {
+  begin(t)
+  const all = (el) => [el, ...el.children.flatMap(all)], find = (el, name) => all(el).filter((x) => String(x.className).split(' ').includes(name)), letters = (el) => all(el).reduce((n, x) => n + (typeof x.words === 'string' ? x.words.length : 0), 0)
+  const kind = Object.getPrototypeOf(document.createElement('div')), { innerWidth } = window
+  Object.defineProperty(kind, 'scrollWidth', { configurable: true, get() { return letters(this) * parseFloat(this.style.fontSize) * 0.4 } })
+  t.after(() => { delete kind.scrollWidth; window.innerWidth = innerWidth; close() })
+  const { story } = open(new WrappedPage())
+  await until(() => story.stage.choices)
+  const number = () => find(find(story.layer, 'w-counting')[0], 'w-cutout')[0], size = () => Math.round(parseFloat(number().style.fontSize))
+  story.enter({ ...hours({ seconds: 12345 * 3600, longest: null }), silent: true })
+  const first = size(), draw = (ms) => story.stageOf.steps.forEach((run) => run(ms))
+  assert.ok(first > 100 && first < 350, String(first))
+  draw(700)
+  assert.ok(letters(number()) > 0)
+  assert.equal(size(), first)
+  draw(9000)
+  assert.equal(size(), first)
+  window.innerWidth = 1440
+  story.resized()
+  assert.ok(size() > 100, String(size()))
+  const item = (Id) => ({ Id, Name: Id, Type: 'Movie', ImageTags: { Primary: 'p' } }), quiz = songQuiz(item('right'), [item('one'), item('two')], { song: { name: 'A song with a name that goes on and on and on for much longer', by: 'Someone' } })
+  const name = () => find(story.layer, 'w-cutout').find((x) => letters(x) > 40)
+  story.enter(quiz)
+  story.clock = quiz.ms - 4400
+  story.frame(story.last || 0)
+  assert.ok(parseFloat(name().style.fontSize) < 50)
 })
 test('everything it asks for is asked in the name of the account', async (t) => {
   begin(t)

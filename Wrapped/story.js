@@ -510,6 +510,8 @@ export class Story {
   /** Makes a slide without showing it. */
   compose(slide, isStill) {
     const story = this, { W, H, tall, pad, stage } = this, el = h('div', `w-slide${isStill ? ' w-still' : ''}${slide.isScene ? ' w-has-hole' : ''}`), content = h('div', 'w-content'), fits = []
+    // Nothing can be measured before the slide is on the page.
+    const fitted = (run) => { if (el.parentNode) run(); else fits.push(run) }
     el.appendChild(content)
     const stageOf = {
       W, H, tall, pad, el: content, slide, isStill, sound: this.sound, isTV: this.host.isTV, isCalm: this.root.classList.contains('w-calm'), roll: dice(slide.seed || (slide.seed = Math.floor(this.roll() * 1e9) + 1)), pulses: [], events: [], steps: [],
@@ -518,8 +520,8 @@ export class Story {
       /** Runs with the time in ms on each frame until it says it's done. */
       each(run) { this.steps.push(run) },
       pulse(one, amount) { this.pulses.push([one, amount]) },
-      fit(one, w, height, least) { fits.push(() => fit(one, w, height, least)) },
-      fitLine(one, w, then, least = 20) { fits.push(() => { one.style.whiteSpace = 'nowrap'; one.style.display = 'inline-block'; let size = parseFloat(one.style.fontSize); while (one.offsetWidth > w && size > least) one.style.fontSize = `${size *= 0.94}px`; then() }) },
+      fit(one, w, height, least) { fitted(() => fit(one, w, height, least)) },
+      fitLine(one, w, then, least = 20) { fitted(() => { one.style.whiteSpace = 'nowrap'; one.style.display = 'inline-block'; let size = parseFloat(one.style.fontSize); while (one.offsetWidth > w && size > least) one.style.fontSize = `${size *= 0.94}px`; then() }) },
       /** Puts something on the slide: `move` is how it comes, `turn` how crooked it is, and `beat` how much it jumps with the song. */
       add(one, { x, y, w, h: height, move, delay = 0, turn, beat, boil, origin, fit: most }) {
         let inner = one
