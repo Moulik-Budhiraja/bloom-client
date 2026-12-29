@@ -39,7 +39,12 @@ struct EverythingRows: View {
                 else if requests.rows.isEmpty || !explorer.isDone { Spinner().frame(maxWidth: .infinity).padding(.top, 60) }
             }
             .loads(id: End(isNear: isNearEnd && !requests.rows.isEmpty, count: explorer.rows.count, isOn: requests.isOn)) {
-                if isNearEnd, !requests.rows.isEmpty { await explorer.more() }
+                guard isNearEnd, !requests.rows.isEmpty else { return }
+                for pause in [4, 15, 60] {
+                    await explorer.more()
+                    guard explorer.isStuck, !Task.isCancelled else { return }
+                    try? await Task.sleep(for: .seconds(pause))
+                }
             }
         }
     }

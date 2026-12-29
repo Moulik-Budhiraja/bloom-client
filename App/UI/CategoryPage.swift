@@ -33,9 +33,13 @@ struct CategoryPage: View {
                  header: { header(feed) }) { place in place < items.count ? Card(item: requests.resolve(items[place]), shape: .poster) : nil }
             .loads(id: Load(shows: shows, isNearEnd: isNearEnd, isOn: requests.isOn)) {
                 await requests.loadLibrary()
-                while !Task.isCancelled, !feed.isDone, feeds.end > feed.items.count - Self.ahead {
+                var pauses = [4, 15, 60]
+                while !Task.isCancelled, requests.isOn, requests.client != nil, !feed.isDone, feeds.end > feed.items.count - Self.ahead {
                     await feed.more(requests)
-                    if feed.failure != nil { return }
+                    guard feed.failure != nil else { continue }
+                    // Without any titles there's a button for that.
+                    if feed.items.isEmpty || pauses.isEmpty { return }
+                    try? await Task.sleep(for: .seconds(pauses.removeFirst()))
                 }
                 if !Task.isCancelled { look(feed) }
             }

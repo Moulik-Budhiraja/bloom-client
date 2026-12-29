@@ -55,7 +55,7 @@ actor Recommender {
         reading = nil
         self.account = account
         shelf = Taste.Shelf([]); library = [:]; history = [:]; pool = Pool(); subjects = [:]; facts = [:]; choices = Choices()
-        hasRead = false
+        hasRead = false; isStarting = false
         hasChanged = false
         hasLearned = false
     }
@@ -187,12 +187,14 @@ actor Recommender {
             Wanted(key: "coming/movie", path: "/discover/movies/upcoming", days: 1), Wanted(key: "coming/movie/2", path: "/discover/movies/upcoming", query: ["page": "2"], days: 1),
             Wanted(key: "coming/tv", path: "/discover/tv/upcoming", days: 1),
         ]
-        first += liked.prefix(24).map(recommended)
+        let close = liked.prefix(24).map(recommended)
+        first += close
         // What someone's titles are about, and then what else is like that. The ones that say most come along with the first.
         let own = profile(asked).liked.prefix(260).map { Wanted(key: "", path: $0.id.path, days: 120, title: $0.id) }
-        isStarting = pool.lists.isEmpty
+        isStarting = pool.lists.isEmpty || close.count(where: { pool.lists[$0.key] == nil }) * 2 > close.count
         let isThere = await fetch(first + own.prefix(12), client, at: isStarting ? 9 : 6)
-        isStarting = false
+        // Another one may have taken over, such as after connecting again.
+        if !Task.isCancelled { isStarting = false }
         guard isThere else { return await save() }
         guard await fetch(Array(own.dropFirst(12)), client, at: 6) else { return await save() }
         let interests = interests(profile(asked)), shown = Taste.apart(interests).filter { [.genre, .decade, .language].contains($0.category.kind) }.prefix(6)
@@ -456,9 +458,7 @@ actor Recommender {
     /// The beginning of a kind of titles, without what's there already.
     func row(_ category: Category, asked: [(TitleID, Date?)], skip: Set<TitleID>, dismissed: Set<String>, _ client: SeerrClient, now: Date = .now) async throws -> Batch {
         let today = dayString(now)
-        var batch: Batch
-        // One that Seerr can't give isn't worth waiting for. When it can't be reached at all, it is.
-        do { batch = try await page(1, of: category, asked: asked, skip: skip, dismissed: dismissed, client, now: now) } catch let SeerrError.refused(message) where !message.isEmpty { return Batch() }
+        var batch = try await page(1, of: category, asked: asked, skip: skip, dismissed: dismissed, client, now: now)
         let judge = judge(asked, now: now)
         batch.titles = Taste.oneOfEach(Array(batch.titles.filter { isNew($0, skip, dismissed) && $0.date.map { $0 <= today } ?? false && !judge.avoids($0) }.prefix(60)))
         return batch
@@ -477,8 +477,8 @@ actor Recommender {
                 for (place, source) in sources.enumerated() where shows == nil || source.isShow == nil || source.isShow == shows {
                     group.addTask {
                         do { return (place, try await client.titles(source.path, source.query.merging(["page": "\(page)"]) { $1 })) }
-                        // TMDB has an end to everything, and calls it a mistake to ask further.
-                        catch SeerrError.refused where page > 1 { return (place, []) }
+                        // A list that ends has empty pages after that, but asking TMDB for more than five hundred of them is a mistake.
+                        catch SeerrError.refused where page > 500 { return (place, []) }
                     }
                 }
                 var found: [Int: [SeerrTitle]] = [:]

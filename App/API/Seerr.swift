@@ -112,7 +112,7 @@ final class SeerrClient: Sendable {
         case 401, 403: throw path.hasPrefix("/auth/") ? SeerrError.signedOut : .refused(Self.message(data) ?? "Your account isn't allowed to do that.")
         default:
             // That's what something in between says while Seerr is away.
-            if (502 ... 504).contains(code) { Reach.note(SeerrError.unreachable) }
+            if (502 ... 504).contains(code) { Reach.note(SeerrError.unreachable); throw SeerrError.unreachable }
             throw SeerrError.refused(Self.message(data) ?? "Seerr returned error \(code).")
         }
     }

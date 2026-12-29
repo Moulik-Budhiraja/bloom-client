@@ -146,8 +146,7 @@ private func list(_ titles: [SeerrTitle]) -> String { #"{"results":\#(String(dec
         let (model, server) = try await connected { request in
             guard request.path == "/api/v1/discover/movies" || request.path == "/api/v1/discover/tv", request.query["keywords"] != nil else { return nil }
             let page = Int(request.query["page"] ?? "1")!, isShow = request.path.hasSuffix("tv")
-            // TMDB calls it a mistake to ask past the end.
-            if page > (isShow ? 1 : pages) { return .refusal(500, #"{"message":"Unable to retrieve"}"#) }
+            if page > (isShow ? 1 : pages) { return .json(list([])) }
             // Every page starts with the last title of the one before.
             return .json(list((0 ..< 20).map { title((isShow ? 5000 : 0) + (page - 1) * 19 + $0, show: isShow) }))
         }
@@ -199,6 +198,59 @@ private func list(_ titles: [SeerrTitle]) -> String { #"{"results":\#(String(dec
         XCTAssertEqual(model.notice?.answers.first?.title, "Undo")
         model.notice?.answers.first?.run()
         XCTAssertNil(model.requests.choices.value.likes(unwanted))
+    }
+
+    func testNothingIsSkippedWhileSeerrCantGetAnything() async throws {
+        let mood = Mood()
+        let (model, server) = try await connected { request in
+            guard request.path.hasPrefix("/api/v1/discover/") else { return nil }
+            if mood.isGone { return .refusal(500, #"{"message":"Unable to retrieve popular movies."}"#) }
+            let seed = abs(request.query.filter { $0.key != "page" }.description.hashValue % 100_000) * 1000 + (Int(request.query["page"] ?? "1")! - 1) * 20
+            return .json(list((0 ..< 20).map { title(seed + $0, show: request.path.hasSuffix("tv")) }))
+        }
+        let requests = model.requests, explorer = requests.explorer, feed = CategoryFeed(.popular)
+        await feed.more(requests)
+        let count = feed.items.count
+        XCTAssertGreaterThan(count, 0)
+        mood.isGone = true
+        await feed.more(requests)
+        XCTAssertNotNil(feed.failure)
+        XCTAssertFalse(feed.isDone, "A list that can't be had for a moment isn't over")
+        let before = server.requests(to: "/api/v1/discover/movies").count
+        await explorer.more()
+        XCTAssertTrue(explorer.isStuck)
+        XCTAssertFalse(explorer.isDone)
+        XCTAssertLessThan(server.requests(to: "/api/v1/discover/movies").count - before, 10, "It doesn't go through everything there is")
+        mood.isGone = false
+        await feed.more(requests)
+        XCTAssertNil(feed.failure)
+        XCTAssertGreaterThan(feed.items.count, count)
+        await explorer.more()
+        XCTAssertFalse(explorer.isStuck)
+        XCTAssertFalse(explorer.rows.isEmpty)
+    }
+
+    func testSomethingThatNeverComesDoesntHoldUpTheRest() async throws {
+        let (model, _) = try await connected { request in
+            guard request.path.hasPrefix("/api/v1/discover/") else { return nil }
+            return .refusal(500, #"{"message":"Unable to retrieve popular movies."}"#)
+        }
+        let explorer = model.requests.explorer
+        for _ in 0 ..< 1000 where !explorer.isDone { await explorer.more() }
+        XCTAssertTrue(explorer.isDone)
+    }
+
+    func testUndoLeavesTheNextAccountAlone() async throws {
+        let (model, server) = try await connected { _ in nil }, requests = model.requests, magic = Bloom.Category.subject(Subject.named["Magic"]!)
+        requests.say(true, magic)
+        requests.say(false, magic)
+        let undo = try XCTUnwrap(model.notice?.answers.first)
+        let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t2","User":{"Id":"y\#(UUID().uuidString)","Name":"Other"}}"#.utf8))
+        model.accounts.add(result, info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"explore","Version":"12.1.0"}"#.utf8)), url: server.url)
+        requests.use(model.client, account: model.accounts.current)
+        XCTAssertNil(requests.choices.value.likes(magic))
+        undo.run()
+        XCTAssertNil(requests.choices.value.likes(magic))
     }
 
     func testRowsWaitForSeerrToComeBack() async throws {

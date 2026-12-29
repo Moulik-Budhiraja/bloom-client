@@ -242,7 +242,7 @@ final class Requests {
             open = []; finished = []; failed = []; arrivals = [:]; known = [:]
             seasons = nil
             recommending?.cancel()
-            suggested = []; rows = []; tastes = []; fresh = nil
+            suggested = []; rows = []; tastes = []; fresh = nil; areEarly = false
             explorer.reset()
             hasLoaded = false; hasAll = false; hasGathered = false
             trouble = nil; isReached = false; knowsLibrary = false
@@ -966,11 +966,11 @@ final class Requests {
         }
     }
 
-    func answer(_ request: SeerrRequest, approves: Bool) {
+    func answer(_ requests: [SeerrRequest], approves: Bool) {
         guard let client else { return }
         Task {
-            do { try await client.answer(request.id, approves: approves) } catch { model?.show(error.localizedDescription) }
-            await refresh(all: hasLoaded, now: true)
+            do { for request in requests { try await client.answer(request.id, approves: approves) } } catch { if self.client === client { model?.show(error.localizedDescription) } }
+            if self.client === client { await refresh(all: hasLoaded, now: true) }
         }
     }
 
@@ -1056,7 +1056,7 @@ final class Requests {
                 // What someone has just said they like shows at once.
                 if tastes.isEmpty || !stays || choices.value.liked.contains(where: { !hasTile.contains($0) }) { tastes = new.tastes }
                 // The first time there are only a few to begin with. The others go after those, so that nothing moves.
-                else if !hasGathered { tastes += new.tastes.filter { !hasTile.contains($0.category) } }
+                else if areEarly { tastes += new.tastes.filter { !hasTile.contains($0.category) } }
                 if rows.isEmpty || !stays { rows = new.rows }
             }
             if !stays, hasGathered { areEarly = false }
@@ -1138,9 +1138,11 @@ final class Requests {
             }
         }
         guard likes == false else { return }
+        let account = account?.id
         model?.show("You'll see less of \(category.name)", answers: [.init(title: "Undo") { [weak self] in
-            self?.say(before, category)
             self?.model?.dismissNotice()
+            // Someone else may be signed in by now.
+            if let self, self.account?.id == account { say(before, category) }
         }], for: 6)
     }
 
@@ -1148,9 +1150,10 @@ final class Requests {
 
     func dismiss(_ item: Item) {
         withAnimation(Motion.arrive) { wishes.change { $0.dismiss(item.id) } }
+        let account = account?.id
         model?.show("You won't be recommended \(item.title) again", answers: [.init(title: "Undo") { [weak self] in
-            withAnimation(Motion.arrive) { self?.wishes.change { $0.dismissed.removeAll { $0 == item.id } } }
             self?.model?.dismissNotice()
+            if let self, self.account?.id == account { withAnimation(Motion.arrive) { self.wishes.change { $0.dismissed.removeAll { $0 == item.id } } } }
         }], for: 6)
     }
 

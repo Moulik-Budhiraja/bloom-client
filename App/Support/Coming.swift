@@ -97,6 +97,13 @@ struct Wish: Identifiable, Equatable {
     static func once(_ items: [Item]) -> [Item] { var seen = Set<String>(); return items.filter { seen.insert($0.id).inserted } }
     static func titles(_ all: [SeerrRequest]) -> [TitleID] { var seen = Set<TitleID>(); return all.compactMap(\.titleID).filter { seen.insert($0).inserted } }
 
+    /// The requests that someone still has to approve.
+    var undecided: [SeerrRequest] { requests.filter { $0.standing == .waiting } }
+    /// Whether that's only some of it, such as one season of a show that otherwise comes in already.
+    var isPartlyDecided: Bool { !undecided.isEmpty && (undecided.count < requests.count || !arrivals.isEmpty) }
+    /// The same without what still has to be approved.
+    var decided: Wish { var wish = self; wish.requests.removeAll { $0.standing == .waiting }; return wish }
+
     /// What comes in, with what moves at the top.
     static func coming(_ all: [Wish]) -> [Wish] {
         all.enumerated().filter { !$0.element.arrivals.isEmpty }.sorted { ($0.element.arrivals.state.rawValue, $0.offset) < ($1.element.arrivals.state.rawValue, $1.offset) }.map(\.element)

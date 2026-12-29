@@ -1129,6 +1129,15 @@ import SwiftUI
             SeerrRequest(id: id, status: status, type: "tv", media: SeerrMedia(tmdbId: title, status: 3, downloadStatus: left.map { [SeerrDownload(size: 10, sizeLeft: $0)] }), seasons: [.init(seasonNumber: season)])
         }
         let groups = Wish.all([request(1, 1, season: 1), request(2, 2, season: 1, 5), request(3, 1, season: 2)], [:])
+        // What still has to be approved is told apart from the rest of the show.
+        let partly = Wish.all([request(1, 5, season: 1), request(2, 5, season: 2), request(3, 5, season: 3)].enumerated().map { place, one in var one = one; one.status = place == 0 ? 2 : 1; return one }, [:])[0]
+        XCTAssertTrue(partly.isPartlyDecided)
+        XCTAssertEqual(partly.undecided.map(\.id), [2, 3])
+        XCTAssertEqual(partly.decided.seasons, [1])
+        XCTAssertEqual(partly.decided.standing, .requested)
+        let undecided = Wish(title: partly.title, requests: partly.undecided)
+        XCTAssertFalse(undecided.isPartlyDecided)
+        XCTAssertTrue(Wish(title: partly.title, requests: partly.undecided, arrivals: [Arrival(id: "a")]).isPartlyDecided)
         XCTAssertEqual(groups.map(\.title.id), [1, 2])
         XCTAssertEqual(groups[0].requests.map(\.id), [1, 3])
         XCTAssertEqual(groups[0].seasons, [1, 2])
@@ -1325,12 +1334,13 @@ import SwiftUI
         let (model, _) = try await connected(house), requests = model.requests
         quiet(house)
         house.set("/api/v1/discover/trending", list((20 ..< 50).map { title($0, "Name\($0)") }))
-        house.set("/api/v1/discover/movies", list((100 ..< 140).map { title($0, "Other\($0)") }))
         // What the later ones are about takes a while.
         for film in films {
-            house.set("/api/v1/movie/\(film)", #"{"id":\#(film),"title":"Film \#(film)","releaseDate":"2010-01-01","keywords":[{"id":50,"name":"\#(film < 25 ? "heist" : "robot")"}]}"#)
+            house.set("/api/v1/movie/\(film)", #"{"id":\#(film),"title":"Film \#(film)","releaseDate":"2010-01-01","keywords":[{"id":\#(film < 25 ? 10051 : 14544),"name":"Word"}]}"#)
             if film > 24 { house.delays["/api/v1/movie/\(film)"] = 1.5 }
         }
+        // One of the last to be asked about has something to recommend that nothing else has.
+        house.set("/api/v1/movie/9/recommendations", list((200 ..< 230).map { title($0, "Close\($0)") }))
         requests.look(true)
         let gathering = Task { await requests.prepare() }
         let isEarly = await eventually { !requests.tastes.isEmpty && !requests.rows.isEmpty }
@@ -1345,6 +1355,7 @@ import SwiftUI
         await requests.recommending?.value
 
         // Coming back leads to the proper ones, also after scrolling down. From then on they stay where they are.
+        house.set("/api/v1/discover/movies", list((700 ..< 760).map { title($0, "Other\($0)") }))
         await requests.explorer.more()
         XCTAssertFalse(requests.explorer.rows.isEmpty)
         requests.look(false)

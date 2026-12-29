@@ -9,7 +9,11 @@ final class Explorer {
     /// Whether there's nothing left to come, which takes hundreds of rows.
     private(set) var isDone = false
     @ObservationIgnored private weak var requests: Requests?
+    /// Whether the last few couldn't be had, though Seerr may be there. It gets those from somewhere else.
+    @ObservationIgnored private(set) var isStuck = false
     @ObservationIgnored private var plan: [Category]?
+    /// How often each was refused.
+    @ObservationIgnored private var refusals: [Category: Int] = [:]
     @ObservationIgnored private var running: Task<Void, Never>?
 
     init(_ requests: Requests) { self.requests = requests }
@@ -20,8 +24,9 @@ final class Explorer {
         running?.cancel()
         running = nil
         plan = nil
+        refusals = [:]
         rows = []
-        isDone = false
+        isDone = false; isStuck = false
     }
 
     /// Someone doesn't want to see any of it.
@@ -34,13 +39,14 @@ final class Explorer {
     func more() async {
         if let running { return await running.value }
         guard !isDone, let requests, let client = requests.client, requests.isOn else { return }
-        let task = Task { await add(client, requests) }
+        // It says itself that it's over, so that nobody who waits for it can ask again before that.
+        let task = Task { await add(client, requests); if !Task.isCancelled { running = nil } }
         running = task
         await task.value
-        if running == task { running = nil }
     }
 
     private func add(_ client: SeerrClient, _ requests: Requests) async {
+        isStuck = false
         let recommender = requests.recommender, asked = requests.mine, skip = requests.wantedTitles, dismissed = Set(requests.wishes.value.dismissed)
         if plan == nil {
             let new = await recommender.plan(asked: asked, shown: Set(requests.rows.compactMap(\.category)))
@@ -50,15 +56,26 @@ final class Explorer {
         // Some kinds have nothing that isn't there already.
         while !Task.isCancelled {
             guard let next = plan?.prefix(Self.atOnce), !next.isEmpty else { isDone = true; return }
-            var found: [Category: Recommender.Batch] = [:], isGone = false
-            await withTaskGroup(of: (Category, Recommender.Batch?).self) { group in
-                for category in next { group.addTask { (category, try? await recommender.row(category, asked: asked, skip: skip, dismissed: dismissed, client)) } }
-                for await (category, batch) in group { if let batch { found[category] = batch } else { isGone = true } }
+            var found: [Category: Recommender.Batch] = [:], refused: [Category] = []
+            await withTaskGroup(of: (Category, Result<Recommender.Batch, any Error>).self) { group in
+                for category in next {
+                    group.addTask { do { return (category, .success(try await recommender.row(category, asked: asked, skip: skip, dismissed: dismissed, client))) } catch { return (category, .failure(error)) } }
+                }
+                for await (category, answer) in group {
+                    switch answer {
+                    case let .success(batch): found[category] = batch
+                    case let .failure(error): if case SeerrError.refused = error { refused.append(category) }
+                    }
+                }
             }
             guard !Task.isCancelled, requests.client === client else { return }
-            // They're asked for again once Seerr is back.
-            if isGone, found.isEmpty { return }
-            plan?.removeAll { next.contains($0) }
+            for category in refused { refusals[category, default: 0] += 1 }
+            // The ones that didn't come are asked for again, and what's refused after the others. One that never comes isn't worth waiting for.
+            let again = refused.filter { refusals[$0]! < 3 }
+            plan?.removeAll { found[$0] != nil || refused.contains($0) }
+            plan? += again
+            isStuck = found.count < next.count
+            if found.isEmpty, !(plan?.isEmpty ?? true) { return }
             requests.learn(found.values.flatMap(\.fresh))
             var used = Set((requests.rows + rows).flatMap(\.items).map(\.id)), new: [TitleRow] = []
             for category in next {
@@ -67,7 +84,8 @@ final class Explorer {
                 used.formUnion(items.map(\.id))
                 new.append(TitleRow(title: category.name, items: Array(items), category: category))
             }
-            if !new.isEmpty { withAnimation(Motion.arrive) { rows += new }; return }
+            if !new.isEmpty { withAnimation(Motion.arrive) { rows += new }; isStuck = false; return }
+            if isStuck, !(plan?.isEmpty ?? true) { return }
         }
     }
 }
@@ -97,10 +115,9 @@ final class CategoryFeed {
     func more(_ requests: Requests) async {
         if let running { return await running.value }
         guard !isDone, let client = requests.client, requests.isOn else { return }
-        let task = Task { await add(client, requests) }
+        let task = Task { await add(client, requests); running = nil }
         running = task
         await task.value
-        if running == task { running = nil }
     }
 
     private func add(_ client: SeerrClient, _ requests: Requests) async {

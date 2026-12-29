@@ -171,7 +171,7 @@ private struct WishRow: View {
         let requests = model.requests, item = requests.item(wish.title), arrivals = wish.arrivals
         ComingRow(item: item, title: item?.title ?? "", about: about(item), cover: item.flatMap { item in model.client.flatMap { Artwork.poster(item, client: $0, width: 240) } }, share: arrivals.share.flatMap { $0 > 0 ? $0 : nil }) {
             TimelineView(.periodic(from: .now, by: 15)) { time in
-                Text(arrivals.isEmpty ? wish.reason(release: requests.release(of: wish.title), now: time.date) : arrivals.text(now: time.date)).monospacedDigit().contentTransition(.numericText())
+                Text(arrivals.isEmpty ? (wish.isPartlyDecided ? wish.decided : wish).reason(release: requests.release(of: wish.title), now: time.date) : arrivals.text(now: time.date)).monospacedDigit().contentTransition(.numericText())
             }
         } parts: {
             // One download says all there is to say above.
@@ -181,18 +181,39 @@ private struct WishRow: View {
                     .init(id: part.id, name: part.name(withSeason: isLong), share: part.share, text: part.state == .adding ? metrics.isCompact ? "Adding" : DownloadWords.adding : part.state == .moving ? DownloadWords.percent(part.share) : [part].text())
                 }, more: arrivals.filter { $0.state == .queued && $0.share == 0 }.reduce(0) { $0 + max(1, $1.episodes.count) })
             }
-        } buttons: { buttons }
+            if wish.isPartlyDecided {
+                HStack(spacing: 4) {
+                    Text(part(wish.undecided).map { $0 + " waiting for approval" } ?? "Waiting for approval").font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).lineLimit(1).padding(.trailing, 8)
+                    if manages { answers(size: 15, box: 36) } else { cancel(wish.undecided, size: 13, box: 36) }
+                }
+                .frame(minHeight: 36)
+            }
+        } buttons: {
+            if manages, !wish.undecided.isEmpty, !wish.isPartlyDecided { answers(size: 18, box: 42) } else {
+                let failed = wish.requests.filter { $0.standing == .failed }
+                if manages, !failed.isEmpty { IconButton("arrow.clockwise", "Try again", size: 17, box: 42) { for request in failed { model.requests.retry(request) } } }
+                cancel(wish.isPartlyDecided ? wish.decided.requests : wish.requests, size: 15, box: 42)
+            }
+        }
     }
 
-    @ViewBuilder private var buttons: some View {
-        let requests = model.requests, own = wish.requests.filter(requests.canCancel)
-        if requests.user?.manages == true, let waiting = wish.requests.first(where: { $0.standing == .waiting }) {
-            IconButton("checkmark", "Approve", size: 18, box: 42) { requests.answer(waiting, approves: true) }
-            IconButton("xmark", "Decline", size: 17, box: 42) { requests.answer(waiting, approves: false) }
-        } else {
-            if requests.user?.manages == true, let failed = wish.requests.first(where: { $0.standing == .failed }) { IconButton("arrow.clockwise", "Try again", size: 17, box: 42) { requests.retry(failed) } }
-            if !own.isEmpty { IconButton("xmark", "Cancel the request", size: 15, box: 42) { requests.cancel(own) }.opacity(0.7) }
-        }
+    private var manages: Bool { model.requests.user?.manages == true }
+
+    /// Which seasons some requests are for.
+    private func part(_ requests: [SeerrRequest]) -> String? {
+        let seasons = Set(requests.flatMap(\.seasonNumbers)).sorted()
+        return wish.title.isShow && !seasons.isEmpty ? Wish.name(seasons) : nil
+    }
+
+    @ViewBuilder private func answers(size: CGFloat, box: CGFloat) -> some View {
+        let all = wish.undecided, name = part(all).map { " " + $0.lowercasedFirst } ?? ""
+        IconButton("checkmark", "Approve" + name, size: size, box: box) { model.requests.answer(all, approves: true) }
+        IconButton("xmark", "Decline" + name, size: size - 1, box: box) { model.requests.answer(all, approves: false) }
+    }
+
+    @ViewBuilder private func cancel(_ all: [SeerrRequest], size: CGFloat, box: CGFloat) -> some View {
+        let own = all.filter(model.requests.canCancel)
+        if !own.isEmpty { IconButton("xmark", "Cancel " + (part(own)?.lowercasedFirst ?? "the request"), size: size, box: box) { model.requests.cancel(own) }.opacity(0.7) }
     }
 
     /// What was asked for, when it's from, and who asked if that was someone else.
@@ -305,7 +326,7 @@ extension AppModel {
                 BarEntry("\(Downloads.name(load.entries.map(\.item))): \(Downloads.shared.words(for: load, brief: true).joined(separator: ", "))", id: load.id) { self.jump(to: .downloads) }
             }))
         }
-        let waiting = requests.user?.manages == true ? wishes.filter { $0.requests.contains { $0.standing == .waiting } } : []
+        let waiting = requests.user?.manages == true ? wishes.filter { !$0.undecided.isEmpty }.map { Wish(title: $0.title, requests: $0.undecided) } : []
         if !waiting.isEmpty { parts.append(BarPart(title: "Waiting for approval", entries: waiting.prefix(most).map { BarEntry(name($0), id: "waiting/" + $0.title.path) { self.jump(to: .downloads) } })) }
         if parts.isEmpty { parts.append(BarPart(entries: [BarEntry("Nothing is downloading")])) }
         return parts + [BarPart(entries: [BarEntry("All downloads") { self.jump(to: .downloads) }])]

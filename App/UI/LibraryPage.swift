@@ -818,7 +818,11 @@ struct SearchPage: View {
         .onChange(of: isActive, initial: true) {
             model.requests.look(isActive)
             // Otherwise the keyboard comes back up along with the page.
-            if isActive { model.remembered.refresh() } else { focused = false; showsRecent = false }
+            if isActive { model.remembered.refresh() } else {
+                focused = false; showsRecent = false
+                // Whoever has gone somewhere else meanwhile isn't waiting for the first result any more.
+                returned = nil
+            }
         }
         .onDisappear { model.requests.look(false) }
         .loads(id: 0) {
