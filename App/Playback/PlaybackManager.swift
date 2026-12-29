@@ -618,13 +618,16 @@ final class PlaybackManager {
                 return try await QueueBuilder(client: client).build(for: item)
             }
             guard !Task.isCancelled, let (items, newStart) = built, items.indices.contains(newStart),
-                  !self.sync.isActive, !self.isShuffled, self.entry?.id == anchorID, self.queue.count == initialCount,
-                  let current = self.entry else { return }
+                  !self.sync.isActive, !self.isShuffled, self.queue.count == initialCount,
+                  let anchorIndex = self.queue.firstIndex(where: { $0.id == anchorID }),
+                  let currentID = self.entry?.id else { return }
+            let leadingIntros = self.queue[..<anchorIndex].filter(\.isIntro)
             var widened = items.map { QueueEntry(item: $0) }
-            widened[newStart] = current
-            self.queue = widened
+            widened[newStart] = self.queue[anchorIndex]
             self.originalOrder = widened
-            self.index = newStart
+            widened.insert(contentsOf: leadingIntros, at: newStart)
+            self.queue = widened
+            self.index = widened.firstIndex { $0.id == currentID } ?? (newStart + leadingIntros.count)
         }
     }
 
@@ -919,6 +922,7 @@ final class PlaybackManager {
         if isPreparing || !sync.isActive { reportStop() }
         let generation = loadGeneration
         var entries = items.map { QueueEntry(item: $0) }
+        let anchorID = entries[start].id
         // A song that's in the list twice has an entry for each time.
         var left = Dictionary(grouping: entries.reversed(), by: \.item.id)
         let order = original.map { $0.compactMap { left[$0.id]?.popLast() } } ?? entries
@@ -960,7 +964,7 @@ final class PlaybackManager {
         autoplayed = 0
         userTracks = nil
         if let widenFor, !sync.isActive, !shuffled, entries.indices.contains(first) {
-            startWidening(for: widenFor, anchorID: entries[first].id, initialCount: entries.count, knownQueue: knownQueue)
+            startWidening(for: widenFor, anchorID: anchorID, initialCount: entries.count, knownQueue: knownQueue)
         }
         await load(first, position: position, source: source, audio: audio, subtitle: subtitle, paused: isMeantToPause, since: pickedAt, again: again)
     }
@@ -3024,9 +3028,9 @@ final class PlaybackManager {
     }
 
     func subtitleURL(_ stream: MediaStream, source: MediaSource) -> URL? {
-        guard let client = streamClient, let id = entry?.item.id, let index = stream.index else { return nil }
-        if isOffline || isConverted, let file = Downloads.shared.subtitle(index, for: id) { return file }
-        if isOffline { return nil }
+        guard let id = entry?.item.id, let index = stream.index else { return nil }
+        if isOffline || isConverted || !isStreaming, let file = Downloads.shared.subtitle(index, for: id) { return file }
+        guard !isOffline, let client = streamClient else { return nil }
         if let path = stream.deliveryUrl, !path.isEmpty { return client.resolve(path) }
         return client.url("/Videos/\(id)/\(source.id ?? id)/Subtitles/\(index)/0/Stream.\(stream.fileFormat)", ["ApiKey": client.token])
     }

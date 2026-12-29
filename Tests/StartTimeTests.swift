@@ -287,4 +287,67 @@ final class StartTimeTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(tCached.startedMs, 0)
         XCTAssertLessThan(tCached.startedMs, 100)
     }
+
+    func testCinemaModeMultipartWideningPreservesIntroAndMainMovie() async throws {
+        let film = try await TestFilm.data(startsWithIndex: true)
+        let partsHold = FakeServer.Hold()
+        let server = try FakeServer { req in
+            if req.path.hasSuffix("/Intros") {
+                return .json(#"{"Items":[{"Id":"intro-1","Name":"Intro","Type":"Video","RunTimeTicks":400000000}]}"#)
+            }
+            if req.path.hasSuffix("/AdditionalParts") {
+                return .held(.json(#"{"Items":[{"Id":"part-2","Name":"Part 2","Type":"Movie","RunTimeTicks":400000000}]}"#), by: partsHold)
+            }
+            if req.path.hasSuffix("/PlaybackInfo") {
+                let id = req.path.split(separator: "/").dropLast().last.map(String.init) ?? "x"
+                return .json(#"{"MediaSources":[{"Id":"\#(id)","Container":"mp4","Size":\#(film.count),"RunTimeTicks":400000000,"SupportsDirectPlay":true,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":640,"Height":360}]}],"PlaySessionId":"s"}"#)
+            }
+            if req.path.contains("/stream") { return .part(film) }
+            if req.path.hasPrefix("/Sessions") || req.path.hasPrefix("/MediaSegments") { return .json(#"{"Items":[]}"#) }
+            return .json(#"{"Items":[]}"#)
+        }
+        try await setupApp(server: server)
+        model.preferences.cinemaMode = true
+
+        var multi = makeItem("movie-multi", "Multi Movie", "Movie")
+        multi.partCount = 2
+        manager.play(multi)
+        let playingIntro = await eventually { self.manager.openedID == "intro-1" && self.manager.queue.map(\.item.id) == ["intro-1", "movie-multi"] }
+        XCTAssertTrue(playingIntro)
+        partsHold.release()
+        let widened = await eventually { self.manager.queue.map(\.item.id) == ["intro-1", "movie-multi", "part-2"] }
+        XCTAssertTrue(widened, "Queue was \(manager.queue.map(\.item.id))")
+        XCTAssertEqual(manager.index, 0)
+        XCTAssertTrue(manager.queue[0].isIntro)
+        XCTAssertEqual(manager.entry?.item.id, "intro-1")
+    }
+
+    func testInstantDownloadUsesLocalSavedSubtitleImmediately() async throws {
+        let film = try await TestFilm.data(startsWithIndex: true)
+        let server = try FakeServer { req in
+            if req.path.hasSuffix("/Download") { return .data(film) }
+            if req.path.contains("/Subtitles/") { return .data(Data("1\n00:00:00,000 --> 00:00:05,000\nHello\n".utf8)) }
+            if req.path.hasSuffix("/PlaybackInfo") { return .gone }
+            return .json(#"{"Id":"dl-sub","Name":"DL Sub","Type":"Movie","RunTimeTicks":400000000,"MediaSources":[{"Id":"dl-sub","Container":"mp4","Size":\#(film.count),"DefaultSubtitleStreamIndex":3,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":640,"Height":360},{"Index":3,"Type":"Subtitle","Codec":"subrip","Language":"eng","IsExternal":true,"IsTextSubtitleStream":true,"DeliveryMethod":"External","DeliveryUrl":"/Videos/dl-sub/dl-sub/Subtitles/3/0/Stream.srt"}]}]}"#)
+        }
+        try await setupApp(server: server)
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "bloom-start-sub-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let downloads = Downloads(folder: folder), oldDownloads = Downloads.shared
+        Downloads.shared = downloads
+        defer { Downloads.shared = oldDownloads }
+
+        downloads.add([Item(id: "dl-sub")], client: JellyfinClient(base: server.url, token: "t", userID: "u", version: "12.4.0"))
+        let dlReady = await eventually { downloads.file(for: "dl-sub") != nil && downloads.subtitle(3, for: "dl-sub") != nil }
+        XCTAssertTrue(dlReady)
+        let dlItem = try XCTUnwrap(downloads.entry(for: "dl-sub")?.item)
+        let dlSource = try XCTUnwrap(downloads.entry(for: "dl-sub")?.source)
+        let subtitleStream = try XCTUnwrap(dlSource.mediaStreams?.first { $0.index == 3 })
+
+        let tDownload = await measureVideo("dl-sub") { manager.play(dlItem) }
+        XCTAssertLessThan(tDownload.startedMs, 100)
+        let resolvedURL = manager.subtitleURL(subtitleStream, source: dlSource)
+        XCTAssertEqual(resolvedURL?.isFileURL, true)
+    }
 }
