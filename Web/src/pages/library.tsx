@@ -3,11 +3,11 @@ import type { Query } from '../api/client'
 import { title } from '../api/item'
 import type { Filters, Item } from '../api/types'
 import { client, current } from '../state/accounts'
-import { libraries, libraryChanged, newestFirst, playFound, playFrom, showsBack } from '../state/app'
+import { libraries, libraryChanged, newestFirst, playFrom, showsBack } from '../state/app'
 import { fetchLetters, fetchLibrary, isByFolder, kindOf, lettersIn, listKey, MUSIC_TABS, queryKey, shapeIn, shuffleAgain, sortsFor, typesOf, usualOptions, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
 import { PagedItems, USUAL } from '../state/paged'
 import { keyFor, revision, store, useIsActive, useLoaded, usePageTitle } from '../state/pages'
-import { filterCount, libraryOptions, optionsQuery, saveLibraryOptions, SORTS, withoutFilters, type LibraryOptions } from '../state/preferences'
+import { filterCount, libraryOptions, saveLibraryOptions, SORTS, withoutFilters, type LibraryOptions } from '../state/preferences'
 import { lookUp, memoryOf, remember } from '../state/router'
 import { ahead } from '../ui/ahead'
 import { pixels, shapeOf } from '../ui/art'
@@ -72,10 +72,6 @@ function Library({ library, fixed }: { library: Item; fixed?: Query }) {
   const types = typesOf(library, tab)
   useEffect(() => { if (showsFilters || filterCount(options)) owner?.filters(fixed ? undefined : library.Id, types).then(setFilters, () => {}) }, [showsFilters, types])
 
-  const shuffle = () => {
-    const isShows = kind === 'tvshows', asked: Query = { ...optionsQuery(options), ...(isShows ? { genres: null, tags: null, years: null, officialRatings: null } : {}), parentId: library.Id, recursive: true, includeItemTypes: isShows ? 'Episode' : isMusic ? 'Audio' : types ?? 'Video', limit: 200, sortBy: 'Random', sortOrder: undefined, collapseBoxSetItems: false }
-    playFound(owner?.items(asked).then((result) => result.Items))
-  }
   const chosen = filterCount(options), hasTitle = !isCompact || showsBack.value, toggle = () => setShowsFilters(!showsFilters)
   const tabs = isMusic && <Choices options={MUSIC_TABS.map((one) => [one, one] as const)} value={tab} onChange={(next) => { setTab(next); remember(page, { tab: next }) }} size={isCompact ? undefined : all.nav} isTabs label="Music" />
   const top = (
@@ -88,7 +84,6 @@ function Library({ library, fixed }: { library: Item; fixed?: Query }) {
         {!isCompact && tabs}
         {!(isMusic && tab === 'Genres') && (
           <div class="tools">
-            {['movies', 'music', 'tvshows', 'musicvideos', 'homevideos'].includes(kind) && <TextOption title="Shuffle" size={all.nav} onClick={shuffle} />}
             <TextOption title={SORTS[options.sort][1]} label={`Sort: ${SORTS[options.sort][1]}`} size={all.nav} onClick={toggle} />
             <TextOption title={chosen ? `Filters, ${chosen}` : 'Filter'} isOn={showsFilters || chosen > 0} size={all.nav} onClick={toggle} />
           </div>

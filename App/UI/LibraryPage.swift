@@ -483,9 +483,6 @@ struct LibraryPage: View {
             Spacer(minLength: 12)
             if !(isMusic && tab == .genres) {
                 HStack(spacing: 0) {
-                    if ["movies", "music", "tvshows", "musicvideos", "homevideos"].contains(kind) {
-                        TextOption(title: "Shuffle", size: metrics.nav) { shuffle() }
-                    }
                     TextOption(title: options.sort.title, isOn: false, size: metrics.nav) { toggleFilters() }.help("Sort")
                     TextOption(title: options.filterCount > 0 ? "Filters, \(options.filterCount)" : "Filter", isOn: showsFilters || options.filterCount > 0, size: metrics.nav) { toggleFilters() }
                 }
@@ -495,18 +492,6 @@ struct LibraryPage: View {
     }
 
     private func toggleFilters() { withAnimation(.easeOut(duration: 0.22)) { showsFilters.toggle() } }
-
-    private func shuffle() {
-        guard let client = model.client else { return }
-        let types = kind == "tvshows" ? "Episode" : kind == "music" ? "Audio" : types ?? "Video"
-        Task {
-            var query = options.query
-            query["sortBy"] = "Random"
-            if kind == "tvshows" { for key in ["genres", "tags", "years", "officialRatings"] { query[key] = nil } }
-            query.merge(["parentId": library.id, "recursive": "true", "includeItemTypes": types, "limit": "200"]) { $1 }
-            if let items = try? await client.items(query).items, !items.isEmpty { model.play(items) } else { model.show("There's nothing to play here.") }
-        }
-    }
 
     // MARK: Content
 
