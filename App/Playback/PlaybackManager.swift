@@ -145,6 +145,8 @@ final class PlaybackManager {
     /// What the system is asked to keep awake.
     @ObservationIgnored private(set) var activity: (options: ProcessInfo.ActivityOptions, token: NSObjectProtocol)?
     @ObservationIgnored private var userTracks: UserTracks?
+    @ObservationIgnored private var audioPicks = 0
+    @ObservationIgnored private var subtitlePicks = 0
     /// Whether the server is on this network.
     @ObservationIgnored var isAtHome = true
     /// Finds that out after the server was found at another address.
@@ -838,7 +840,7 @@ final class PlaybackManager {
         if let widenFor, let anchorID = entry?.id {
             startWidening(for: widenFor, anchorID: anchorID, initialCount: queue.count, knownQueue: knownQueue)
         }
-        if let download { syncDownloadPlayback(target, download: download, start: start, generation: generation) }
+        if let download { syncDownloadPlayback(target, download: download, start: start, audio: nil, subtitle: nil, generation: generation) }
         Stopwatch.note("fast adopted")
         return true
     }
@@ -1316,7 +1318,7 @@ final class PlaybackManager {
             keepAwake()
             nowPlaying.itemChanged()
             loadExtras(target, full: full, generation: generation)
-            if let download, isInstantDownload { syncDownloadPlayback(target, download: download, start: start, generation: generation) }
+            if let download, isInstantDownload { syncDownloadPlayback(target, download: download, start: start, audio: audio, subtitle: subtitle, generation: generation) }
         } catch is CancellationError {
         } catch {
             guard generation == loadGeneration else { return }
@@ -1359,16 +1361,40 @@ final class PlaybackManager {
     @ObservationIgnored var detailTime: () -> Date = { Date() }
 
     /// Syncs a local download's playback session with the server in the background without blocking startup.
-    private func syncDownloadPlayback(_ target: Item, download: Downloads.Entry, start: Double, generation: Int) {
+    private func syncDownloadPlayback(_ target: Item, download: Downloads.Entry, start: Double, audio: Int?, subtitle: Int?, generation: Int) {
         guard client != nil else { isOffline = true; return }
+        let audioPicksBefore = audioPicks, subtitlePicksBefore = subtitlePicks
         Task { [weak self] in
             guard let self else { return }
             do {
-                let info = try await within(seconds: 3) { try await self.askHowToPlay(target, source: download.source?.id, start: start, audio: nil, subtitle: nil) }
+                let info = try await within(seconds: 3) { try await self.askHowToPlay(target, source: download.source?.id, start: start, audio: audio, subtitle: subtitle) }
                 guard generation == self.loadGeneration else { return }
                 if let session = info.playSessionId, self.playSession == nil { self.playSession = session }
                 if download.size == nil, let fresh = info.mediaSources?.first(where: { $0.id == self.source?.id }) ?? info.mediaSources?.first {
                     self.source = fresh
+                    let keepAudio = audio ?? (self.audioPicks != audioPicksBefore ? self.audioIndex : nil)
+                    let keepSubtitle = subtitle ?? (self.subtitlePicks != subtitlePicksBefore ? (self.subtitleIndex ?? -1) : nil)
+                    let resolved = Self.tracks(in: fresh, audio: keepAudio, subtitle: keepSubtitle, like: self.userTracks)
+                    let audioMoved = resolved.audio != self.audioIndex
+                    let subMoved = resolved.subtitle != self.subtitleIndex
+                    if audioMoved { self.audioIndex = resolved.audio }
+                    if subMoved { self.subtitleIndex = resolved.subtitle }
+                    if audioMoved || subMoved {
+                        if self.airPlay.isActive {
+                            self.reload()
+                        } else {
+                            if audioMoved, self.tracksApplied, self.method == .direct, let id = self.trackID(for: resolved.audio, type: .audio) {
+                                self.player?.selectTrack(id)
+                            }
+                            if subMoved, self.tracksApplied {
+                                self.applySubtitle(resolved.subtitle, role: .primary)
+                            }
+                            if !self.tracksApplied, let player = self.player, !self.isLive, self.method == .direct {
+                                self.name((self.audioIndex, self.subtitleIndex), of: fresh, to: player)
+                            }
+                            self.report()
+                        }
+                    }
                 }
             } catch let error where !(error is CancellationError) {
                 guard generation == self.loadGeneration else { return }
@@ -2989,6 +3015,7 @@ final class PlaybackManager {
     func selectAudio(_ index: Int) {
         guard index != audioIndex, let source else { return }
         audioIndex = index
+        audioPicks += 1
         if userTracks == nil { userTracks = UserTracks() }
         userTracks?.audio = source.audio.first { $0.index == index }
         if airPlay.isActive || method != .direct { reload() } else if let id = trackID(for: index, type: .audio) { player?.selectTrack(id) }
@@ -2999,6 +3026,7 @@ final class PlaybackManager {
         guard index != subtitleIndex, let source else { return }
         let old = source.subtitles.first { $0.index == subtitleIndex }
         subtitleIndex = index
+        subtitlePicks += 1
         if userTracks == nil { userTracks = UserTracks() }
         userTracks?.subtitle = source.subtitles.first { $0.index == index }
         userTracks?.subtitlesOff = index == nil

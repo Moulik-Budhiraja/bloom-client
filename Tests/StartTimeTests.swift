@@ -449,4 +449,65 @@ final class StartTimeTests: XCTestCase {
         let reconciledFast = await eventually { self.manager.item?.overview == "Fresh Fast" && self.manager.position >= 15 }
         XCTAssertTrue(reconciledFast, "overview=\(manager.item?.overview ?? "nil") pos=\(manager.position)")
     }
+
+    func testDownloadSyncReconcilesPreferredTracksAndPreservesUserSelection() async throws {
+        let film = try await TestFilm.data(startsWithIndex: true)
+        let firstHold = FakeServer.Hold()
+        let secondHold = FakeServer.Hold()
+        defer {
+            firstHold.release()
+            secondHold.release()
+        }
+        let streams = #"[{"Index":0,"Type":"Video","Codec":"h264","Width":640,"Height":360},{"Index":1,"Type":"Audio","Codec":"aac","Language":"eng"},{"Index":2,"Type":"Audio","Codec":"aac","Language":"jpn"},{"Index":3,"Type":"Subtitle","Codec":"subrip","Language":"eng","IsExternal":true,"IsTextSubtitleStream":true,"DeliveryMethod":"External","DeliveryUrl":"/Videos/dl-trk/dl-trk/Subtitles/3/0/Stream.srt"}]"#
+        let server = try FakeServer { req in
+            if req.path.hasSuffix("/Download") { return .data(film) }
+            if req.path.contains("/Subtitles/") { return .data(Data("1\n00:00:00,000 --> 00:00:05,000\nHello\n".utf8)) }
+            if req.path.hasSuffix("/PlaybackInfo") {
+                if req.path.contains("dl-trk-1") {
+                    return .held(.json(#"{"MediaSources":[{"Id":"dl-trk-1","Container":"mp4","Size":\#(film.count),"DefaultAudioStreamIndex":2,"DefaultSubtitleStreamIndex":3,"MediaStreams":\#(streams)}],"PlaySessionId":"s-1"}"#), by: firstHold)
+                }
+                return .held(.json(#"{"MediaSources":[{"Id":"dl-trk-2","Container":"mp4","Size":\#(film.count),"DefaultAudioStreamIndex":2,"DefaultSubtitleStreamIndex":3,"MediaStreams":\#(streams)}],"PlaySessionId":"s-2"}"#), by: secondHold)
+            }
+            if req.path.contains("dl-trk-1") {
+                return .json(#"{"Id":"dl-trk-1","Name":"DL Trk 1","Type":"Movie","RunTimeTicks":400000000,"MediaSources":[{"Id":"dl-trk-1","Container":"mp4","Size":\#(film.count),"DefaultAudioStreamIndex":1,"MediaStreams":\#(streams)}]}"#)
+            }
+            return .json(#"{"Id":"dl-trk-2","Name":"DL Trk 2","Type":"Movie","RunTimeTicks":400000000,"MediaSources":[{"Id":"dl-trk-2","Container":"mp4","Size":\#(film.count),"DefaultAudioStreamIndex":1,"MediaStreams":\#(streams)}]}"#)
+        }
+        try await setupApp(server: server)
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "bloom-start-trk-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let downloads = Downloads(folder: folder), oldDownloads = Downloads.shared
+        Downloads.shared = downloads
+        defer { Downloads.shared = oldDownloads }
+
+        let client = JellyfinClient(base: server.url, token: "t", userID: "u", version: "12.4.0")
+        downloads.add([Item(id: "dl-trk-1"), Item(id: "dl-trk-2")], client: client)
+        let ready = await eventually { downloads.file(for: "dl-trk-1") != nil && downloads.file(for: "dl-trk-2") != nil }
+        XCTAssertTrue(ready)
+
+        // 1. Fresh server defaults apply when background PlaybackInfo returns.
+        let item1 = try XCTUnwrap(downloads.entry(for: "dl-trk-1")?.item)
+        _ = await measureVideo("dl-trk-1") { manager.play(item1) }
+        XCTAssertEqual(manager.audioIndex, 1)
+        XCTAssertNil(manager.subtitleIndex)
+        firstHold.release()
+        let reconciled = await eventually { self.manager.audioIndex == 2 && self.manager.subtitleIndex == 3 }
+        XCTAssertTrue(reconciled, "audio=\(String(describing: manager.audioIndex)) sub=\(String(describing: manager.subtitleIndex))")
+        manager.stop()
+        try await Task.sleep(for: .milliseconds(200))
+
+        // 2. Explicit user selection made before PlaybackInfo arrives is preserved.
+        let item2 = try XCTUnwrap(downloads.entry(for: "dl-trk-2")?.item)
+        _ = await measureVideo("dl-trk-2") { manager.play(item2) }
+        manager.selectAudio(2)
+        manager.selectAudio(1)
+        manager.selectSubtitle(3)
+        manager.selectSubtitle(nil)
+        secondHold.release()
+        let synced = await eventually { self.manager.source?.defaultAudioStreamIndex == 2 }
+        XCTAssertTrue(synced)
+        XCTAssertEqual(manager.audioIndex, 1)
+        XCTAssertNil(manager.subtitleIndex)
+    }
 }
