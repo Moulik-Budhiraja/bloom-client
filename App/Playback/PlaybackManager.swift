@@ -896,8 +896,9 @@ final class PlaybackManager {
                 // There may be too few for the receiver to get another before this one is free.
                 await Task { await close(chosen, at: client) }.value
                 guard generation == loadGeneration else { return }
-                // Left meanwhile, so it's needed here after all.
-                guard airPlay.isActive else { return reload(source: chosen.id) }
+                // We left AirPlay while the spare tuner was closing. The local player can
+                // still report its handoff pause even after it was told to play again.
+                guard airPlay.isActive else { return reopen(chosen.id, paused: isMeantToPause) }
             }
             // A group starts everyone at once, whatever it said about the last one.
             let paused = changesItem && sync.isActive ? paused : isMeantToPause
