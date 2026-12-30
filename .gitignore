@@ -8,3 +8,7 @@ xcuserdata/
 .build/
 design/
 node_modules/
+TV/build-lg/
+TV/build-android/
+TV/android/.gradle/
+TV/android/local.properties

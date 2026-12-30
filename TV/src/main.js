@@ -8,11 +8,15 @@ import { isStarting } from './engines.js'
 import { drop, play } from './player.js'
 import { HomePage } from './pages.js'
 import { SignInPage } from './signin.js'
+import { usePointer } from './pointer.js'
+import { isLG, learn, quit, showKeyboard } from './tv.js'
 import './wrapped/wrapped.css'
 
 const KEYS = {
   13: 'ok', 37: 'left', 38: 'up', 39: 'right', 40: 'down', 10009: 'back', 27: 'back', 8: 'back', 65385: 'back', 65376: 'done',
   10252: 'playpause', 32: 'playpause', 415: 'play', 19: 'pause', 413: 'stop', 417: 'forward', 412: 'rewind', 10233: 'next', 10232: 'previous', 427: 'channelup', 428: 'channeldown',
+  // LG's own numbers, which the Android app sends too.
+  461: 'back', 33: 'channelup', 34: 'channeldown',
 }
 
 let held = null, times = 0, okTimer = 0, okWaits = false
@@ -33,7 +37,6 @@ function press(key, count) {
   if (count && (key === 'ok' || key === 'hold')) return
   if (['ok', 'hold', 'left', 'right', 'up', 'down'].includes(key)) page.key(key)
 }
-const quit = () => { try { window.tizen.application.getCurrentApplication().exit() } catch (e) { /* Not a TV. */ } }
 
 document.addEventListener('keydown', (event) => {
   const key = KEYS[event.keyCode], isTyping = document.activeElement && document.activeElement.tagName === 'INPUT'
@@ -43,7 +46,7 @@ document.addEventListener('keydown', (event) => {
   event.preventDefault()
   // Done on the TV's keyboard goes on to the next step.
   if (key === 'done') { const line = top() && top().line; document.activeElement.blur(); if (isTyping && line && line.done) line.done(); return }
-  if (isTyping && event.keyCode === 65385) { document.activeElement.blur(); return }
+  if (isTyping && (event.keyCode === 65385 || event.keyCode === 461)) { document.activeElement.blur(); return }
   if (held === key) times++; else { held = key; times = 0 }
   hold(times > 0)
   pause('held', times > 1)
@@ -69,6 +72,11 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) disconnect(); else { connect(); if (app.sync) app.sync.wake() }
 })
 
+// LG says when its keyboard goes.
+document.addEventListener('keyboardStateVisibilityChange', (event) => { if (event.detail && !event.detail.visibility && document.activeElement) document.activeElement.blur() })
+document.addEventListener('focusin', (event) => { if (event.target.tagName === 'INPUT') showKeyboard() })
+if (isLG()) usePointer(press)
+learn()
 if (window.tizen) document.documentElement.classList.add('tizen')
 try { window.tizen.tvinputdevice.registerKeyBatch(['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaStop', 'MediaFastForward', 'MediaRewind', 'MediaTrackNext', 'MediaTrackPrevious', 'ChannelUp', 'ChannelDown']) } catch (e) { /* Not a TV. */ }
 

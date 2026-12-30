@@ -1,0 +1,16 @@
+{
+  "id": "dev.moulik.bloom.tv",
+  "version": "0.0.0",
+  "vendor": "Moulik Budhiraja",
+  "type": "web",
+  "main": "index.html",
+  "title": "Bloom",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgColor": "#0d0e0f",
+  "iconColor": "#0d0e0f",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true,
+  "requiredACG": ["network.query", "systemconfig.query"],
+  "accessibility": { "supportsAudioGuidance": false }
+}

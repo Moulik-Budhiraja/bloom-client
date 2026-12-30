@@ -1,21 +1,40 @@
-// Makes build/tv, the folder that goes on a Samsung TV: one script that TVs from 2018 on can read, and the files in app/.
+// Makes the folder that goes on a TV: one script that TVs from 2018 on can read, and the files in app/. `node build.mjs lg` and `node build.mjs android` make the ones for LG's TVs and for the Android app, and without a name it's Samsung's.
 import { build } from 'esbuild'
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 
-const out = new URL('build/', import.meta.url).pathname
-const version = process.env.VERSION || JSON.parse(readFileSync(new URL('package.json', import.meta.url))).version
+const at = (path) => new URL(path, import.meta.url).pathname
+const make = process.argv[2] || 'samsung', name = { samsung: 'Samsung', lg: 'LG', android: 'Android' }[make]
+if (!name) throw new Error(`There's no build for ${make}. It's samsung, lg or android.`)
+const out = at(make === 'samsung' ? 'build/' : `build-${make}/`)
+const version = process.env.VERSION || JSON.parse(readFileSync(at('package.json'))).version
 rmSync(out, { recursive: true, force: true })
 mkdirSync(out, { recursive: true })
-cpSync(new URL('app/', import.meta.url).pathname, out, { recursive: true })
+cpSync(at('app/'), out, { recursive: true })
 await build({
-  entryPoints: [new URL('src/main.js', import.meta.url).pathname],
+  entryPoints: [at('src/main.js')],
   outfile: out + 'bloom.js',
   bundle: true,
   minify: true,
   format: 'iife',
-  target: 'chrome56',
+  // LG's sets from 2018 and 2019 have the oldest browser of all.
+  target: make === 'lg' ? 'chrome53' : 'chrome56',
   loader: { '.woff2': 'file' },
   define: { VERSION: JSON.stringify(version) },
 })
-writeFileSync(out + 'config.xml', readFileSync(out + 'config.xml', 'utf8').replace('version="0.0.0"', `version="${version}"`))
-console.log(`Bloom ${version} for Samsung TVs is in ${out}`)
+const change = (file, from, to) => {
+  const words = readFileSync(out + file, 'utf8')
+  if (!words.includes(from)) throw new Error(`${file} has no ${from}`)
+  writeFileSync(out + file, words.replace(from, to))
+}
+if (make === 'samsung') change('config.xml', 'version="0.0.0"', `version="${version}"`)
+else {
+  // Only Samsung's TVs have these.
+  rmSync(out + 'config.xml')
+  change('index.html', '<object id="plane" type="application/avplayer"></object>\n', '')
+  change('index.html', '<!-- The TV\'s player and the like, which the first screen does without. -->\n<script src="$WEBAPIS/webapis/webapis.js"></script>\n', '')
+}
+if (make === 'lg') {
+  for (const file of ['appinfo.json', 'icon.png', 'largeIcon.png']) copyFileSync(at(`lg/${file}`), out + file)
+  change('appinfo.json', '"version": "0.0.0"', `"version": "${version}"`)
+}
+console.log(`Bloom ${version} for ${name} TVs is in ${out}`)

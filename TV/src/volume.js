@@ -1,5 +1,7 @@
 // How loud the TV itself is. With a receiver connected it may stay where it is, whatever it's told.
-const audio = () => (window.tizen && window.tizen.tvaudiocontrol) || null
+import { speaker } from './shell.js'
+
+const audio = () => (window.tizen && window.tizen.tvaudiocontrol) || speaker()
 const ask = (run, none) => { try { const it = audio(); return it ? run(it) : none } catch (e) { return none } }
 
 export const canSet = () => ask((it) => it.getVolume() >= 0, false)
