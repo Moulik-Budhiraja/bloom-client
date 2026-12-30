@@ -18,7 +18,6 @@ html{font-size:10px;-webkit-text-size-adjust:100%;text-size-adjust:100%}
 :root{--ink:#eceae6;--soft:rgba(236,234,230,.64);--dark:#121212;--ground:#0d0e0f;--move:.24s cubic-bezier(.22,.61,.36,1)}
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:1920px;height:1080px;overflow:hidden;background:var(--ground);color:var(--ink);-webkit-user-select:none;cursor:default}
-/* Not on the page's root, whose size all the others go by. */
 body{font:500 2.6rem/3.4rem Instrument,sans-serif}
 html.plays,html.plays body{background:transparent}
 #plane,#video{position:absolute;left:0;top:0;width:1920px;height:1080px}
