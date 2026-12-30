@@ -48,7 +48,10 @@ test('a package carries every file with both signatures, the way TVs check them'
     assert.equal(found['#prop'], properties)
     delete found['#prop']
     assert.deepEqual(found, Object.fromEntries(covers.map(f => [f, createHash('sha256').update(files[f]).digest('base64')])))
-    const cert = new X509Certificate(Buffer.from(xml.match(/<X509Certificate>([^<]*)</)[1], 'base64'))
+    const chain = [...xml.matchAll(/<X509Certificate>([^<]*)</g)].map(m => m[1])
+    assert.equal(chain.length, 2)
+    for (const value of chain) assert.match(value, /^\n(?:[A-Za-z0-9+/=]{1,64}\n)+$/)
+    const cert = new X509Certificate(Buffer.from(chain[0], 'base64'))
     assert.equal(cert.subject, `CN=${by}`)
     const signed = xml.match(/<SignedInfo>.*<\/SignedInfo>/s)[0].replace('<SignedInfo>', '<SignedInfo xmlns="http://www.w3.org/2000/09/xmldsig#">')
     assert.ok(createVerify('RSA-SHA256').update(signed).verify(cert.publicKey, xml.match(/<SignatureValue>([^<]*)</)[1], 'base64'))

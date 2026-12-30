@@ -347,3 +347,28 @@ test('answers to words that were typed before are left out, and a row someone is
   assert.deepEqual([ids(page, 'Movies'), page.line], [['new'], page.rows.Movies])
   end(page)
 })
+
+test('sign-in retries when the server is away and shows a code once it answers', async t => {
+  const page = new SignInPage(), paths = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    paths.push(new URL(url).pathname)
+    if (paths.length === 1) throw new Error('offline')
+    return { ok: true, text: async () => paths.length === 2 ? 'true' : '{"Code":"123456","Secret":"test"}' }
+  })
+  const asking = page.ask({ base: account.base, name: 'Jellyfin' })
+  await wait(5)
+  assert.match(page.words.firstChild.words, /isn’t answering/)
+  await until(() => page.code.firstChild?.words === '123 456', 'received a sign-in code')
+  page.hidden()
+  await asking
+  assert.deepEqual(paths, ['/QuickConnect/Enabled', '/QuickConnect/Enabled', '/QuickConnect/Initiate'])
+})
+
+test('sign-in respects a server that has turned Quick Connect off', async t => {
+  const page = new SignInPage()
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, text: async () => 'false' }))
+  await page.ask({ base: account.base })
+  assert.match(page.words.firstChild.words, /Quick Connect is off/)
+  assert.equal(page.code.firstChild, null)
+  page.hidden()
+})

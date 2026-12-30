@@ -1,10 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import './setup.mjs'
 const { addresses, isAtLeast } = await import('../src/api.js')
 const text = await import('../src/text.js')
 const { withoutVersions } = await import('../src/pages.js')
 const { credits } = await import('../src/title.js')
+
+test('the welcome screen uses the default text scale before an account loads', () => {
+  const css = readFileSync(new URL('../app/style.css', import.meta.url), 'utf8').replace(/\/\*[^]*?\*\//g, '')
+  const root = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selectors]) => selectors.split(',').some(s => ['html', ':root'].includes(s.trim())))
+    .flatMap(([, , declarations]) => declarations.split(';').map(d => d.trim()))
+  // A font shorthand on html also resets the size used by every rem on the page.
+  assert.deepEqual(root.filter(d => /^font(?:-size)?\s*:/.test(d)), ['font-size:10px'])
+})
 
 test('an address can be typed in many ways', () => {
   assert.deepEqual(addresses('192.168.1.20'), ['http://192.168.1.20:8096', 'https://192.168.1.20', 'http://192.168.1.20'])
