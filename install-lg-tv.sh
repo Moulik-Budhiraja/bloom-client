@@ -16,7 +16,7 @@ if [[ -n $2 ]]; then
   $ares/ares-setup-device --add $name --info "{'host':'$1','port':'9922','username':'prisoner'}"
   $ares/ares-novacom --device $name --getkey --passphrase $2
 fi
-rm -f build/*.ipk
+rm -f build/*.ipk(N)
 $ares/ares-package --no-minify build/tv-lg --outdir build
 $ares/ares-install --device $name build/dev.moulik.bloom.tv_*_all.ipk
 $ares/ares-launch --device $name dev.moulik.bloom.tv
