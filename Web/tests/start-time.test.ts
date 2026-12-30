@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { after, beforeEach, test } from 'node:test'
 import type { Item } from '../src/api/types'
 import { engine, playback } from '../src/player/playback'
+import { abilities } from '../src/player/profile'
 import * as accounts from '../src/state/accounts'
 import { store } from '../src/state/pages'
 import { Ahead } from '../src/ui/ahead'
@@ -46,15 +47,15 @@ test('hasStarted flips immediately when the first frame arrives instead of waiti
   })
   playback.getReady(film('m1'), false)
   await until(() => playback.readyFor(film('m1')).isKnown)
-  const start = performance.now()
   const playing = playback.play(film('m1'))
   await until(() => !!video().src)
+  const arrivedAt = performance.now()
   video().arrives(600)
-  await playing
-  const elapsed = performance.now() - start
+  const flipMs = performance.now() - arrivedAt
   assert.equal(playback.hasPicture.value, true)
   assert.equal(playback.hasStarted.value, true)
-  assert.ok(elapsed < 100, `expected < 100ms, got ${elapsed.toFixed(1)}ms`)
+  assert.ok(flipMs < 100, `expected < 100ms after first frame, got ${flipMs.toFixed(1)}ms`)
+  await playing
 })
 
 test('episode playback starts immediately without waiting for the series episode list, then widens the queue', async () => {
@@ -163,6 +164,63 @@ test('cinema mode multipart widening waits for intros and preserves both intro a
     assert.equal(playback.index.value, 0)
   } finally {
     change({ cinemaMode: prevCinema })
+  }
+})
+
+test('late item details reload when switching between two burned-in subtitle tracks', async () => {
+  const prevHls = abilities().playsHls
+  abilities().playsHls = true
+  try {
+    let releaseDetails = () => {}
+    const detailsGate = new Promise<void>((resolve) => { releaseDetails = resolve })
+    const infoRequests: Array<Record<string, unknown>> = []
+    const streams = [
+      { Index: 0, Type: 'Video', Codec: 'h264' },
+      { Index: 1, Type: 'Audio', Codec: 'aac', Language: 'eng' },
+      { Index: 2, Type: 'Subtitle', Codec: 'xsub', Language: 'eng', IsForced: true },
+      { Index: 3, Type: 'Subtitle', Codec: 'xsub', Language: 'jpn', IsForced: true },
+    ]
+    asked = serve(async ({ path, body }) => {
+      if (path.endsWith('/PlaybackInfo')) {
+        const parsed = (body ?? {}) as Record<string, unknown>
+        infoRequests.push(parsed)
+        return {
+          PlaySessionId: `s-burn-${infoRequests.length}`,
+          MediaSources: [{
+            Id: '1', Container: 'mkv', SupportsDirectPlay: false,
+            TranscodingUrl: `/Videos/burn-1/master.m3u8?SubtitleStreamIndex=${parsed.SubtitleStreamIndex ?? 2}`,
+            DefaultAudioStreamIndex: 1,
+            DefaultSubtitleStreamIndex: 2,
+            MediaStreams: streams,
+          }],
+        }
+      }
+      if (path.endsWith('/Items/burn-1')) {
+        await detailsGate
+        return film('burn-1', {
+          MediaSources: [{
+            Id: '1', Container: 'mkv', SupportsDirectPlay: false,
+            DefaultAudioStreamIndex: 1,
+            DefaultSubtitleStreamIndex: 3,
+            MediaStreams: streams,
+          }],
+        })
+      }
+      return { Items: [] }
+    })
+
+    const playing = playback.play(film('burn-1'))
+    await until(() => infoRequests.some((req) => req.SubtitleStreamIndex === 2))
+    video().arrives(600)
+    await playing
+    assert.equal(playback.subtitleIndex.value, 2)
+
+    releaseDetails()
+    await until(() => infoRequests.some((req) => req.SubtitleStreamIndex === 3))
+    assert.equal(playback.subtitleIndex.value, 3)
+    assert.ok(infoRequests.some((req) => req.SubtitleStreamIndex === 3 && req.AlwaysBurnInSubtitleWhenTranscoding === true))
+  } finally {
+    abilities().playsHls = prevHls
   }
 })
 

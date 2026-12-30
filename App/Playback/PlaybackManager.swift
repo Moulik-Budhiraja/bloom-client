@@ -541,9 +541,11 @@ final class PlaybackManager {
     func play(_ item: Item, from position: Double? = nil, source: String? = nil, audio: Int? = nil, subtitle: Int? = nil, shuffled: Bool = false) {
         guard let client else { return }
         Stopwatch.begin("play")
-        // For a series whose detail page already knows the next episode, start that episode right away and widen the series queue in the background.
+        // For a series whose fresh detail page already knows the next episode, start that episode right away and widen the series queue in the background.
+        let detailKey = "detail/\(client.userID)\(item.id)"
         let quickTarget: Item = if !shuffled, !sync.isActive, item.type == "Series",
-                                   let upNext = PageStore.shared.value("detail/\(client.userID)\(item.id)", as: DetailData.self)?.upNext {
+                                   PageStore.shared.isFresh(detailKey, within: 300),
+                                   let upNext = PageStore.shared.value(detailKey, as: DetailData.self)?.upNext {
             upNext
         } else {
             item

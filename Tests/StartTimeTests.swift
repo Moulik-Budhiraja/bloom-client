@@ -510,4 +510,24 @@ final class StartTimeTests: XCTestCase {
         XCTAssertEqual(manager.audioIndex, 1)
         XCTAssertNil(manager.subtitleIndex)
     }
+
+    func testExpiredCachedSeriesUpNextIsIgnoredInFavorOfFreshServerNextUp() async throws {
+        let film = try await TestFilm.data(startsWithIndex: true)
+        let server = try makeServer(film: film, rttMs: 10)
+        try await setupApp(server: server)
+        let userID = try XCTUnwrap(model.client?.userID)
+
+        // Seed an expired DetailData whose cached upNext points to ep-1, while the server's NextUp is ep-2.
+        let show = makeItem("show-1", "Show", "Series")
+        let oldUpNext = makeItem("ep-1", "Episode 1", "Episode", seriesId: "show-1", season: 1, ep: 1)
+        var cached = DetailData(item: show)
+        cached.upNext = oldUpNext
+        let key = "detail/\(userID)show-1"
+        PageStore.shared.set(cached, key)
+        PageStore.shared.expire(key)
+
+        manager.play(show)
+        let openedFresh = await eventually { self.manager.openedID == "ep-2" }
+        XCTAssertTrue(openedFresh, "openedID was \(manager.openedID ?? "nil")")
+    }
 }

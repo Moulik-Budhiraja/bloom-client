@@ -340,7 +340,7 @@ async function load(at: number, options: LoadOptions = {}) {
           }
           if (subChanged) {
             subtitleIndex.value = resolved.tracks.subtitle
-            if (resolved.burns !== burnt) {
+            if (resolved.burns || burnt) {
               reload(undefined, movedTo ?? undefined)
               return
             }
