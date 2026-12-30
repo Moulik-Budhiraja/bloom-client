@@ -582,8 +582,8 @@ final class FilmIndexCache: @unchecked Sendable {
     private var uses = 0
     private let limit = 64
 
-    static func key(source: String, size: Int64, tag: String?) -> String {
-        "film-index/\(source)/\(size)/\(tag ?? "")"
+    static func key(server: String, source: String, size: Int64, tag: String?) -> String {
+        "film-index/\(server)/\(source)/\(size)/\(tag ?? "")"
     }
 
     func get(_ key: String) -> FilmIndex? {

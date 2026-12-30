@@ -137,6 +137,35 @@ test('late item details preserve user seeks and reconcile preferred tracks', asy
   assert.equal(playback.position.value, 240)
 })
 
+test('cinema mode multipart widening waits for intros and preserves both intro and additional parts', async () => {
+  let releaseIntros = () => {}
+  const introsGate = new Promise<void>((resolve) => { releaseIntros = resolve })
+  const { change, settings } = await import('../src/state/preferences')
+  const prevCinema = settings.value.cinemaMode
+  change({ cinemaMode: true })
+  try {
+    asked = serve(async ({ path }) => {
+      if (path.endsWith('/Intros')) { await introsGate; return { Items: [film('intro-1', { Type: 'Video' })] } }
+      if (path.endsWith('/AdditionalParts')) return { Items: [film('part-2')] }
+      if (path.endsWith('/PlaybackInfo')) return { PlaySessionId: 's6', MediaSources: [{ Id: '1', Container: 'mp4', SupportsDirectPlay: true, MediaStreams: [{ Index: 0, Type: 'Video', Codec: 'h264' }] }] }
+      return { Items: [] }
+    })
+    const playing = playback.play(film('multi-1', { PartCount: 2 }))
+    // AdditionalParts resolves immediately while Intros is still held.
+    await until(() => asked.some((one) => one.path.endsWith('/AdditionalParts')))
+    await wait(20)
+    releaseIntros()
+    await until(() => !!video().src)
+    video().arrives(600)
+    await playing
+    await until(() => playback.queue.value.map((one) => one.item.Id).join(',') === 'intro-1,multi-1,part-2')
+    assert.deepEqual(playback.queue.value.map((one) => one.item.Id), ['intro-1', 'multi-1', 'part-2'])
+    assert.equal(playback.index.value, 0)
+  } finally {
+    change({ cinemaMode: prevCinema })
+  }
+})
+
 test('mouse press on a direct-play card and hover on an audio item prewarm immediately', async () => {
   asked = serve(({ path }) => {
     if (path.endsWith('/PlaybackInfo')) return { PlaySessionId: 's4', MediaSources: [{ Id: '1', Container: 'mp4', SupportsDirectPlay: true, MediaStreams: [] }] }

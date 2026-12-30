@@ -518,44 +518,51 @@ final class ResumeTests: XCTestCase {
         return film
     }
 
-    /// Same 10-second key frames as `film(keyFrameEvery: 100)`, with enough bytes in the opening ten seconds that the 10s key frame sits past 64 KB.
+    /// Same 10-second key frames as `film(keyFrameEvery: 100)`, with enough bytes in the opening ten seconds that the 10s key frame sits well past 64 KB on every encoder.
     private func largeFilm() async throws -> Data {
         if let made = Self.madeLarge { return made }
         let url = FileManager.default.temporaryDirectory.appending(path: "film-large-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: url) }
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 180,
-            AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: 100, AVVideoAllowFrameReorderingKey: false, AVVideoAverageBitRateKey: 300_000],
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 640, AVVideoHeightKey: 360,
+            AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: 100, AVVideoAllowFrameReorderingKey: false, AVVideoAverageBitRateKey: 2_000_000],
         ])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 180,
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelBufferPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 640, kCVPixelBufferHeightKey as String: 360,
         ])
         writer.shouldOptimizeForNetworkUse = true
         writer.add(input)
         XCTAssertTrue(writer.startWriting())
         writer.startSession(atSourceTime: .zero)
-        var noiseBuffer: CVPixelBuffer?
-        CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &noiseBuffer)
-        let noisy = try XCTUnwrap(noiseBuffer)
-        CVPixelBufferLockBaseAddress(noisy, [])
-        if let base = CVPixelBufferGetBaseAddress(noisy) {
-            var state: UInt64 = 0x1234_5678_9ABC_DEF0
-            let count = CVPixelBufferGetBytesPerRow(noisy) * CVPixelBufferGetHeight(noisy)
-            let bytes = base.assumingMemoryBound(to: UInt8.self)
-            for i in 0 ..< count {
-                state = state &* 6364136223846793005 &+ 1
-                bytes[i] = UInt8(truncatingIfNeeded: state >> 56)
-            }
-        }
-        CVPixelBufferUnlockBaseAddress(noisy, [])
+        var state: UInt64 = 0x1234_5678_9ABC_DEF0
         var grayBuffer: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &grayBuffer)
         let gray = try XCTUnwrap(grayBuffer)
-        CIContext().render(CIImage(color: .gray).cropped(to: CGRect(x: 0, y: 0, width: 320, height: 180)), to: gray)
+        CIContext().render(CIImage(color: .gray).cropped(to: CGRect(x: 0, y: 0, width: 640, height: 360)), to: gray)
         for frame in 0 ..< 300 {
             while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
-            adaptor.append(frame < 100 && frame % 4 == 0 ? noisy : gray, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 10))
+            let chosen: CVPixelBuffer
+            if frame < 100, frame % 5 == 0 {
+                var noiseBuffer: CVPixelBuffer?
+                CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &noiseBuffer)
+                let noisy = try XCTUnwrap(noiseBuffer)
+                CVPixelBufferLockBaseAddress(noisy, [])
+                if let base = CVPixelBufferGetBaseAddress(noisy) {
+                    let count = CVPixelBufferGetBytesPerRow(noisy) * CVPixelBufferGetHeight(noisy)
+                    let bytes = base.assumingMemoryBound(to: UInt8.self)
+                    for i in stride(from: 0, to: count, by: 4) {
+                        state = state &* 6364136223846793005 &+ 1
+                        let v = UInt8(truncatingIfNeeded: state >> 56)
+                        bytes[i] = v; bytes[i + 1] = v ^ 0x5A; bytes[i + 2] = v ^ 0xA5; bytes[i + 3] = 255
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(noisy, [])
+                chosen = noisy
+            } else {
+                chosen = gray
+            }
+            adaptor.append(chosen, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 10))
         }
         input.markAsFinished()
         await writer.finishWriting()

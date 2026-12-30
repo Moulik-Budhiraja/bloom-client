@@ -157,14 +157,8 @@ async function play(chosen: Item, { from, source: version, shuffled = false }: P
     const needsWiden = chosen.Type === 'Episode' && !!chosen.SeriesId || isChannel(chosen) || isProgram(chosen) || ((chosen.Type === 'Movie' || chosen.Type === 'Video') && (chosen.PartCount ?? 1) > 1)
     if (isDirect && !known?.resolvedQueue) {
       const alone: Item = isProgram(chosen) && chosen.ChannelId ? { Id: chosen.ChannelId, Name: chosen.ChannelName, Type: 'TvChannel' } as Item : chosen
-      const started = begin([alone], 0, { position: from, source: version }, false)
-      const here = lists
-      if (needsWiden) {
-        (known?.queue ?? build(owner, chosen, false)).then((built) => {
-          if (built && built.items.length > 1 && here === lists && !sync.isActive.value && !isShuffled.value) widen([alone], built.items)
-        }, () => {})
-      }
-      await started
+      const widening = needsWiden ? (known?.queue ?? build(owner, chosen, false)) : undefined
+      await begin([alone], 0, { position: from, source: version }, false, undefined, widening)
       return
     }
     const { items, start } = known?.resolvedQueue || (!shuffled && await known?.queue) || await build(owner, chosen, shuffled)
@@ -204,8 +198,9 @@ function prepare(chosen: Item) {
 
 /** Goes up with every new list, and when what comes next is cleared. */
 let lists = 0
-async function begin(items: Item[], at: number, options: LoadOptions, shuffled: boolean, inOrder?: Item[]) {
+async function begin(items: Item[], at: number, options: LoadOptions, shuffled: boolean, inOrder?: Item[], widening?: Promise<{ items: Item[]; start: number } | null>) {
   lists++
+  const here = lists
   reportStop()
   const mine = generation, entries = items.map((one) => entryOf(one)), film = items[at]
   original = inOrder ? inOrder.flatMap((one) => entries.find((other) => other.item.Id === one.Id) ?? []) : entries
@@ -218,6 +213,11 @@ async function begin(items: Item[], at: number, options: LoadOptions, shuffled: 
   if (sync.isActive.value && await sync.setQueue(entries.map((one) => one.item.Id), at, options.position ?? resumePosition(entries[at].item))) return
   if (mine !== generation) return
   queue.value = entries
+  if (widening) {
+    widening.then((built) => {
+      if (built && built.items.length > 1 && here === lists && !sync.isActive.value && !isShuffled.value) widen(items, built.items)
+    }, () => {})
+  }
   autoplayed = 0
   picked = null
   // Music goes on repeating from one album to the next. Anything else ends unless someone says otherwise, and a book has no button to say it with.

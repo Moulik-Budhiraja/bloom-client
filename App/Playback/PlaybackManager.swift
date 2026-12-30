@@ -622,12 +622,20 @@ final class PlaybackManager {
                   let anchorIndex = self.queue.firstIndex(where: { $0.id == anchorID }),
                   let currentID = self.entry?.id else { return }
             let leadingIntros = self.queue[..<anchorIndex].filter(\.isIntro)
-            var widened = items.map { QueueEntry(item: $0) }
-            widened[newStart] = self.queue[anchorIndex]
+            var existingByItem: [String: [QueueEntry]] = [:]
+            for existing in self.queue where !existing.isIntro && existing.id != anchorID {
+                existingByItem[existing.item.id, default: []].append(existing)
+            }
+            var widened = items.enumerated().map { offset, entryItem in
+                if offset == newStart { return self.queue[anchorIndex] }
+                if existingByItem[entryItem.id]?.isEmpty == false { return existingByItem[entryItem.id]!.removeFirst() }
+                return QueueEntry(item: entryItem)
+            }
             self.originalOrder = widened
             widened.insert(contentsOf: leadingIntros, at: newStart)
+            guard let newIndex = widened.firstIndex(where: { $0.id == currentID }) else { return }
             self.queue = widened
-            self.index = widened.firstIndex { $0.id == currentID } ?? (newStart + leadingIntros.count)
+            self.index = newIndex
         }
     }
 
@@ -1442,7 +1450,7 @@ final class PlaybackManager {
         let length = source.runTimeTicks.map { Double($0) / ticksPerSecond } ?? item.runtime
         guard method == .direct, item.isVideo, !item.isChannel, source.isInfiniteStream != true, source.liveStreamId == nil, source.isRemote != true, !url.isFileURL,
               [".mkv", ".webm", ".mp4", ".m4v", ".mov"].contains(source.fileExtension.lowercased()), let size = source.size, size > 0, length > 0, let client else { return nil }
-        let indexKey = FilmIndexCache.key(source: source.id ?? item.id, size: size, tag: source.eTag)
+        let indexKey = FilmIndexCache.key(server: client.base.absoluteString, source: source.id ?? item.id, size: size, tag: source.eTag)
         let cached = FilmIndexCache.shared.get(indexKey)
         let new = Reserve(url: url, headers: Self.headers(client), size: size, duration: length, start: start, reach: reach, index: cached) { parsed in
             FilmIndexCache.shared.set(parsed, for: indexKey)
