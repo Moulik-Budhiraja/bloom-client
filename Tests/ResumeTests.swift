@@ -529,7 +529,7 @@ final class ResumeTests: XCTestCase {
             AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: 100, AVVideoAllowFrameReorderingKey: false, AVVideoAverageBitRateKey: 2_000_000],
         ])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelBufferPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 640, kCVPixelBufferHeightKey as String: 360,
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 640, kCVPixelBufferHeightKey as String: 360,
         ])
         writer.shouldOptimizeForNetworkUse = true
         writer.add(input)

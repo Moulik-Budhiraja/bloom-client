@@ -690,7 +690,9 @@ final class PlaybackManager {
             guard let intros = ready.resolvedIntros, intros.isEmpty else { return false }
         }
         let download = Downloads.shared.file(for: target.id) == nil ? nil : Downloads.shared.entry(for: target.id)
-        let detail = ready.resolvedFull ?? PageStore.shared.value("detail/\(client.userID)\(target.id)", as: DetailData.self)?.item ?? download?.item
+        let cachedDetail = PageStore.shared.value("detail/\(client.userID)\(target.id)", as: DetailData.self)?.item
+        let detail = ready.resolvedFull ?? cachedDetail ?? download?.item
+        var detailBaseline = target
         let answer = ready.resolvedAnswer
         let chosen: MediaSource
         let playSessionID: String?
@@ -713,6 +715,7 @@ final class PlaybackManager {
             start = requested ?? target.resumePosition
             if requested == nil, !target.isChannel, let detail, hasMoved(target, to: detail) {
                 start = detail.resumePosition
+                detailBaseline = detail
             }
             if requested == nil, start > 0 { start = max(0, start - Double(preferences.resumeRewind)) }
             if target.isChannel { start = 0 }
@@ -768,12 +771,17 @@ final class PlaybackManager {
 
         item = detail ?? target
         let fullForExtras: Task<Item?, Never>
-        if detail == nil || (download != nil && ready.resolvedFull == nil) {
-            let fullTask: Task<Item?, Never> = ready.full ?? Task { generation == self.loadGeneration ? try? await self.ask { try await $0.item(target.id) } : nil }
-            addDetails(from: fullTask, to: target, generation: generation, moves: requested == nil && !target.isChannel)
+        if ready.resolvedFull == nil {
+            let known = ready.full
+            let fullTask: Task<Item?, Never> = Task {
+                if let resolved = await known?.value { return resolved }
+                guard generation == self.loadGeneration else { return nil }
+                return try? await self.ask { try await $0.item(target.id) }
+            }
+            addDetails(from: fullTask, to: detailBaseline, generation: generation, moves: requested == nil && !target.isChannel)
             fullForExtras = fullTask
         } else {
-            fullForExtras = ready.full ?? Task { detail }
+            fullForExtras = ready.full ?? Task { ready.resolvedFull }
         }
         source = chosen
         isOffline = false
@@ -1100,12 +1108,13 @@ final class PlaybackManager {
             if let version = download?.source?.id { if wanted == nil { wanted = version } else if wanted != version { download = nil } }
             // Lists carry partial items, so fetch the full one in parallel without delaying playback start.
             let known = answer == nil ? nil : ready?.full
-            var resolvedFull: Item? = ready?.resolvedFull ?? client.flatMap { PageStore.shared.value("detail/\($0.userID)\(target.id)", as: DetailData.self)?.item }
+            let cachedFull = client.flatMap { PageStore.shared.value("detail/\($0.userID)\(target.id)", as: DetailData.self)?.item }
+            var freshFull: Item? = ready?.resolvedFull
             let full: Task<Item?, Never> = Task {
-                if let detail = await known?.value { resolvedFull = detail; return detail }
+                if let detail = await known?.value { freshFull = detail; return detail }
                 guard generation == loadGeneration else { return nil }
                 let fetched = try? await ask { try await $0.item(target.id) }
-                if let fetched { resolvedFull = fetched }
+                if let fetched { freshFull = fetched }
                 return fetched
             }
             var isOffline = false
@@ -1152,12 +1161,20 @@ final class PlaybackManager {
                 if isInstantDownload, !isOffline {
                     addDetails(from: full, to: target, generation: generation, moves: requested == nil && !target.isChannel)
                 }
-            } else if let detail = resolvedFull {
+            } else if let detail = freshFull {
                 item = detail
                 if requested == nil, !target.isChannel, hasMoved(target, to: detail) { start = max(0, detail.resumePosition - Double(preferences.resumeRewind)) }
             } else {
-                // Never stall playback start waiting for the detail item; it updates in place when it arrives.
-                addDetails(from: full, to: target, generation: generation, moves: requested == nil && !target.isChannel)
+                // Never stall playback start waiting for the detail item; show cached detail if present and reconcile when fresh details arrive.
+                var baseline = target
+                if let cached = cachedFull {
+                    item = cached
+                    if requested == nil, !target.isChannel, hasMoved(target, to: cached) {
+                        start = max(0, cached.resumePosition - Double(preferences.resumeRewind))
+                        baseline = cached
+                    }
+                }
+                addDetails(from: full, to: baseline, generation: generation, moves: requested == nil && !target.isChannel)
             }
             guard isWanted(), let client = streamClient else { return }
             // What was open has begun after all. A channel's first stream was closed, though.
