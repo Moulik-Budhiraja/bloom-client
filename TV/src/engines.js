@@ -1,5 +1,8 @@
-// The two things that can show a video: the TV's own player, which draws under the page, and a video element, for trying Bloom in a browser.
+// The two things that can show a video: Samsung's own player, which draws under the page, and a video element, which is LG's player too. On an Android TV the app around the page stands in for the element.
 import { read, remove, write } from './store.js'
+import { abilities as shellAbilities, shell, ShellVideo } from './shell.js'
+import { language } from './text.js'
+import { isLG, lgVersion, lgWidth } from './tv.js'
 
 const avplay = () => window.webapis && window.webapis.avplay
 export const isTV = () => !!avplay()
@@ -12,6 +15,9 @@ export const system = () => attempt(() => parseFloat(window.tizen.systeminfo.get
 
 /** What can be played as it is. The server changes only what's left. */
 export function abilities() {
+  const android = shell() && shellAbilities()
+  if (android) return Object.assign({ containers: 'mkv,mp4,m4v,mov,ts,mpegts,m2ts,avi,webm,flv,3gp' }, android)
+  if (isLG()) return lgAbilities(lgVersion())
   if (!isTV()) return { containers: 'mp4,m4v,mov,mkv,webm', video: 'h264,hevc,vp9,av1', audio: 'aac,mp3,opus,flac', width: 3840, streamAudio: 'aac,mp3' }
   const version = system()
   return {
@@ -24,6 +30,15 @@ export function abilities() {
     streamAudio: 'ac3,eac3,aac,mp3',
   }
 }
+
+/** LG has never played TrueHD, and left out DTS from 2020 to 2022. Anything it turns out not to read after all is sent by the server. */
+export const lgAbilities = (version) => ({
+  containers: 'mkv,mp4,m4v,mov,ts,mpegts,m2ts,avi,webm,mpg,mpeg,vob,wmv,asf,3gp',
+  video: `h264,hevc,vp8,vp9,mpeg2video,mpeg4,vc1${version >= 5 ? ',av1' : ''}`,
+  audio: `aac,ac3,eac3,mp3,mp2,pcm_s16le,pcm_s24le${version >= 24 ? ',opus' : ''}${version < 5 || version >= 23 ? ',dts,dca' : ''}`,
+  width: lgWidth(),
+  streamAudio: 'ac3,eac3,aac,mp3',
+})
 
 function wait(engine, waiting) {
   if (engine.waiting === waiting) return
@@ -160,11 +175,13 @@ export class ElementEngine {
   constructor(on) { this.on = on; this.state = 'closed'; this.last = 0 }
   open(url, { start = 0 }) {
     this.close()
-    const video = this.video = document.createElement('video')
+    const video = this.video = shell() ? new ShellVideo() : document.createElement('video')
     video.id = 'video'
     video.muted = !!window.TEST_MUTED
     video.preload = 'auto'
-    this.start = this.last = start
+    this.last = start
+    // The Android player begins at the right place by itself.
+    this.start = shell() ? 0 : start
     this.state = 'opening'
     this.waiting = true
     const mine = (work) => () => { if (this.video === video && this.state !== 'ended' && this.state !== 'failed') work() }
@@ -189,6 +206,7 @@ export class ElementEngine {
     video.onwaiting = video.onseeking = mine(() => wait(this, true))
     video.onended = mine(() => { this.state = 'ended'; this.on.ended() })
     video.onerror = mine(() => { this.state = 'failed'; this.on.failed(video.error ? video.error.message : '') })
+    if (shell()) { video.open(url, start); return }
     document.body.insertBefore(video, document.getElementById('pages'))
     video.src = url
   }
@@ -209,11 +227,25 @@ export class ElementEngine {
   get time() { if (this.video && this.video.readyState > 0 && !this.isSeeking) this.last = this.video.currentTime; return this.last }
   get length() { return this.video && isFinite(this.video.duration) ? this.video.duration : 0 }
   adjustRate(rate) {
-    if (!this.video || !('playbackRate' in this.video)) return false
+    // LG's and Android's leave the speed alone while a receiver gets the sound.
+    if (!this.video || isLG() || !('playbackRate' in this.video)) return false
     return attempt(() => { this.video.playbackRate = rate; return Math.abs(this.video.playbackRate - rate) < 0.00001 }, false)
   }
-  pickAudio(place, streams) { return streams.length < 2 || place === 0 }
-  close() { this.wantsPlay = false; this.state = 'closed'; const { video } = this; this.video = null; if (video) { video.removeAttribute('src'); video.load(); video.remove() } }
-  sleep() {}
-  wake() {}
+  /** Goes to one of the file's audio tracks, where they can be switched. The TV leaves out those it can't read, and then only a language that's there once is sure to be the right one. */
+  pickAudio(place, streams) {
+    if (streams.length < 2) return true
+    const tracks = Array.from((this.video && this.video.audioTracks) || [])
+    if (!tracks.length) return place === 0
+    // Some languages have two codes, such as “ger” and “deu”.
+    const spoken = (code) => language({ Language: code }), wanted = spoken(streams[place].Language)
+    const same = tracks.filter((x) => spoken(x.language) === wanted)
+    const track = tracks.length === streams.length ? tracks[place] : wanted && same.length === 1 && streams.filter((x) => spoken(x.Language) === wanted).length === 1 ? same[0] : null
+    if (!track) return false
+    if (!track.enabled) { tracks.forEach((x) => { if (x !== track) x.enabled = false }); track.enabled = true }
+    return true
+  }
+  close() { this.wantsPlay = false; this.state = 'closed'; const { video } = this; this.video = null; if (video) { if (video.close) { video.close(); return } video.removeAttribute('src'); video.load(); video.remove() } }
+  /** The TV is going to another app, and back. */
+  sleep() { this.wasOn = this.wantsPlay; if (this.wantsPlay) this.pause() }
+  wake() { if (this.wasOn) this.play(); this.wasOn = false }
 }

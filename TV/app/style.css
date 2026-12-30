@@ -14,10 +14,12 @@
 @font-face{font-family:"Courier Prime";src:url(fonts/CourierPrime.woff2) format("woff2");font-weight:500}
 @font-face{font-family:"Courier Prime";src:url(fonts/CourierPrime-Bold.woff2) format("woff2");font-weight:700}
 /* Words are in tenths of what they are at 100%. The setting for their size changes this one. */
-html{font-size:10px}
+html{font-size:10px;-webkit-text-size-adjust:100%;text-size-adjust:100%}
 :root{--ink:#eceae6;--soft:rgba(236,234,230,.64);--dark:#121212;--ground:#0d0e0f;--move:.24s cubic-bezier(.22,.61,.36,1)}
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{width:1920px;height:1080px;overflow:hidden;background:var(--ground);color:var(--ink);font:500 2.6rem/3.4rem Instrument,sans-serif;-webkit-user-select:none;cursor:default}
+html,body{width:1920px;height:1080px;overflow:hidden;background:var(--ground);color:var(--ink);-webkit-user-select:none;cursor:default}
+/* Not on the page's root, whose size all the others go by. */
+body{font:500 2.6rem/3.4rem Instrument,sans-serif}
 html.plays,html.plays body{background:transparent}
 #plane,#video{position:absolute;left:0;top:0;width:1920px;height:1080px}
 #plane{display:none}html.tizen #plane{display:block}
@@ -63,7 +65,7 @@ h2{font-size:3.4rem;line-height:4.2rem;font-weight:600;letter-spacing:-.012em}
 /* A layer for each row, or the TV draws all of them again whenever one comes or goes. */
 .grid .cards{position:absolute;left:0;top:0;width:1740px;will-change:transform}
 .card{position:absolute;top:0;left:0;contain:layout style}
-.ring{position:absolute;left:0;top:0;border:4px solid var(--ink);border-radius:18px;display:none;will-change:transform;-webkit-transition:-webkit-transform var(--move);transition:transform var(--move)}.ring.on{display:block}.ring.still{-webkit-transition:none;transition:none}
+.ring{pointer-events:none;position:absolute;left:0;top:0;border:4px solid var(--ink);border-radius:18px;display:none;will-change:transform;-webkit-transition:-webkit-transform var(--move);transition:transform var(--move)}.ring.on{display:block}.ring.still{-webkit-transition:none;transition:none}
 .picture{position:relative;width:100%;border-radius:10px;background:#1b1c1e}
 .picture img,.picture .soft{position:absolute;left:0;top:0;width:100%;height:100%;border-radius:10px}
 .picture img{object-fit:cover;opacity:0;-webkit-transition:opacity .32s ease-out;transition:opacity .32s ease-out}

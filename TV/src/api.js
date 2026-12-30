@@ -1,5 +1,6 @@
 // Talks to one Jellyfin server as one user.
 import { read, write } from './store.js'
+import { deviceName } from './tv.js'
 
 export const TICKS = 10000000
 const ROW = 'PrimaryImageAspectRatio'
@@ -310,4 +311,4 @@ export class Client {
     return this.url(`/Items/${id}/Images/${kind === 'Sign' ? 'Primary' : kind}${index == null ? '' : `/${index}`}`, width ? { tag, quality: kind === 'Logo' ? 100 : 90, maxWidth: width, format } : { tag })
   }
 }
-Client.device = 'Samsung TV'
+Client.device = deviceName()

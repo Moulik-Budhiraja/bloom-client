@@ -1,8 +1,8 @@
 # Bloom
 
-A Jellyfin client for the Mac, iPhone, iPad, web browsers and Samsung TVs. The Mac and iOS apps are written in Swift and SwiftUI and play files with mpv through the system's own video output. The web version looks like the Mac app and plays files with the browser's own player. The TV app is a small web app that plays files with the TV's own player. All of them ask the server to convert a file only when they can't play it or you pick a lower quality.
+A Jellyfin client for the Mac, iPhone, iPad, web browsers, and Samsung, LG and Sony TVs. The Mac and iOS apps are written in Swift and SwiftUI and play files with mpv through the system's own video output. The web version looks like the Mac app and plays files with the browser's own player. The TV app is a small web app that plays files with the TV's own player, or with ExoPlayer on Sony's and other Android TVs. All of them ask the server to convert a file only when they can't play it or you pick a lower quality.
 
-It needs macOS 15 on an Apple silicon Mac, iOS 18, or a Samsung TV from 2018 or later. It works with Jellyfin 10.8 and later, and I tested it against 10.8.10 and 12.4.0. The web version needs Jellyfin 10.9 or later, and I tested that one against 12.1.0. Requests need Seerr, which I tested at 3.4.1.
+It needs macOS 15 on an Apple silicon Mac, iOS 18, a Samsung TV from 2018 or later, an LG TV from 2020 or later, or a Sony or other TV with Android TV or Google TV 6 or later. It works with Jellyfin 10.8 and later, and I tested it against 10.8.10 and 12.4.0. The web version needs Jellyfin 10.9 or later, and I tested that one against 12.1.0. Requests need Seerr, which I tested at 3.4.1.
 
 ## What it does
 
@@ -84,6 +84,26 @@ On the remote, left and right move through a film, down goes to the subtitles an
 
 I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 
+## LG TV
+
+    ./build-tv.sh lg
+    ./install-lg-tv.sh 192.168.1.20 PASSPHRASE
+
+The first makes `build/tv-lg`, and the second packages it and puts it on the TV at that address. The TV first needs LG's Developer Mode app: install it from the TV's app store, sign in with an LG developer account, turn on Dev Mode and, after the restart, Key Server. The passphrase is in that app and only needed the first time. Dev Mode runs out after a while, and LG then removes the app, so extend it there now and then.
+
+The remote's pointer works too. It highlights what it's on, a click opens it, holding it opens the menu, and the wheel scrolls. In a film, click the timeline to go to a place.
+
+I haven't had it on an LG TV yet. I tested it in Chromium 68, the browser in LG's TVs from 2020, with a stand-in for the TV's own functions.
+
+## Sony TV
+
+    ./build-tv.sh sony
+    ./install-sony-tv.sh 192.168.1.20
+
+This needs Android's SDK and Java 17. It makes `build/tv-sony/Bloom.apk`, which also runs on other TVs with Android TV or Google TV. The TV first needs USB debugging: in Settings, open System, then About, press OK on the build number seven times, and turn it on in the developer options. The script keeps the key it signs with in `~/Library/Application Support/Bloom TV`, because the TV only updates an app that was signed with the same one.
+
+I haven't had it on a Sony TV yet. I tested it on Google's Android TV 14 emulator.
+
 ## Code
 
 - `App/API` talks to Jellyfin and Seerr.
@@ -94,7 +114,7 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 - `App/Convert` makes smaller copies of videos while they download.
 - `App/Support` has accounts, settings, recent searches, requests, recommendations, downloads, the artwork cache and what is fetched ahead of time.
 - `Web/src` is the web version, and `Web/server` is what serves it. Its folders have the same parts as the apps: `api`, `player`, `pages`, `ui`, and `state` for accounts and settings. `Web/src/viewers` opens books, photos and trailers.
-- `TV/src` is the TV app, and `TV/install` signs it and puts it on a TV.
+- `TV/src` is the TV app, and `TV/install` signs it and puts it on a Samsung TV. `TV/lg` has what LG's package needs, and `TV/android` is the Android app around the same pages, with the player.
 - `Wrapped` is the year in review. The apps, the web version and the TV app all show this one, and `moments.json` has its scenes and songs.
 - `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, seeks that replace the one before, and a way to take single pictures from a file.
 
@@ -102,6 +122,6 @@ I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 
 MPVUI is under the MIT licence. The Mac app uses a [replaceable build of libmpv](MacRelease/Player/README.md) with GPL features disabled in mpv and FFmpeg. The iOS app still uses MPVUI's GPL build. Instrument Sans and Londrina Solid are under the SIL Open Font License.
 
-The TV app comes with Arimo, Nunito Sans, Gelasio and Courier Prime for subtitles, which are under the SIL Open Font License, and with DejaVu Sans, which has [its own licence](TV/app/fonts/LICENSES.txt).
+The Android TV app contains ExoPlayer from AndroidX Media3, which is under the Apache License 2.0. The TV app comes with Arimo, Nunito Sans, Gelasio and Courier Prime for subtitles, which are under the SIL Open Font License, and with DejaVu Sans, which has [its own licence](TV/app/fonts/LICENSES.txt).
 
 The web version contains hls.js and PDF.js, which are under the Apache License 2.0, Preact, fflate and libarchive.js, which are under the MIT licence, and libass as JASSUB builds it, which is under the LGPL 2.1 or later. Its decoders for Dolby and DTS sound come from Mediabunny, which is under the Mozilla Public License 2.0, and contain FFmpeg's, which are under the LGPL 2.1 or later. The Liberation Sans font that comes with it is under the SIL Open Font License.
