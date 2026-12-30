@@ -10,6 +10,7 @@ import { stopTheme } from './theme.js'
 import * as text from './text.js'
 import { Buttons, button, h, icon, Message, picture, put } from './ui.js'
 import { ElementEngine, isStarting, isTV, PlaneEngine } from './engines.js'
+import { isLG, keepAwake } from './tv.js'
 import { carryOn, isPGS, isText, makeSession, neighbours, pick, pickedFor, report, startOf } from './session.js'
 import { readAhead, Subtitles } from './subtitles.js'
 import { Behind } from './title.js'
@@ -35,7 +36,8 @@ function answerFor(item) {
 export function ready(item, opens, isQuiet) {
   if (!item || !app.client || app.player || item.Type === 'TvChannel' || isStarting()) return
   const key = keyOf(item), start = startOf(item), answer = answerFor(item).catch(() => null)
-  if (!opens || (warm && warm.key === key && warm.start === start)) return
+  // LG's TVs have one decoder for everything, and the music on a title's page needs it.
+  if (!opens || isLG() || (warm && warm.key === key && warm.start === start)) return
   drop()
   const mine = warm = { key, start, engine: null, session: null, words: null }
   answer.then(async (session) => {
@@ -697,8 +699,3 @@ export class Player {
   }
 }
 const add = (el, ...children) => { children.forEach((x) => el.appendChild(x)); return el }
-
-/** The TV puts up its screen saver when nothing is pressed, unless it's told that something is on. */
-function keepAwake(is) {
-  try { const { appcommon } = window.webapis; appcommon.setScreenSaver(is ? appcommon.AppCommonScreenSaverState.SCREEN_SAVER_OFF : appcommon.AppCommonScreenSaverState.SCREEN_SAVER_ON) } catch (e) { /* Not a TV. */ }
-}

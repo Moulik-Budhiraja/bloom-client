@@ -4,6 +4,7 @@ import { addresses, Client } from './api.js'
 import { read, write } from './store.js'
 import { Buttons, button, h, Page, put } from './ui.js'
 import { HomePage, Input } from './pages.js'
+import { ownAddress } from './tv.js'
 
 /** Looks for Jellyfin on every address next to the TV's own. Calls `found` for each one it hears from. */
 export async function lookAround(ip, found, isWanted = () => true) {
@@ -18,7 +19,6 @@ export async function lookAround(ip, found, isWanted = () => true) {
   }
   await Promise.all(Array.from({ length: 32 }, look))
 }
-const ownAddress = () => { try { return window.webapis.network.getIp() } catch (e) { return window.TEST_IP || '' } }
 
 /** Asks who's at an address someone typed. */
 export async function findServer(typed) {
@@ -63,7 +63,7 @@ export class SignInPage extends Page {
       if (this.isShown) this.focus(this.buttons)
     }
     draw()
-    lookAround(ownAddress(), (server) => { servers.push(server); this.buttons.at = 0; put(this.words, 'Choose your server'); draw() }, () => this.round === round).then(() => {
+    ownAddress().then((ip) => lookAround(ip, (server) => { servers.push(server); this.buttons.at = 0; put(this.words, 'Choose your server'); draw() }, () => this.round === round)).then(() => {
       if (this.round !== round) return
       if (servers.length === 1) this.ask(servers[0])
       else if (!servers.length) put(this.words, 'No server answered nearby')

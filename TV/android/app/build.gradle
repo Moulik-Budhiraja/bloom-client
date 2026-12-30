@@ -1,0 +1,36 @@
+// Bloom for Sony's and other Android TVs: the TV pages in a WebView, over ExoPlayer. build-tv.sh gives the version and where the pages and the key are.
+plugins { id 'com.android.application' }
+
+def named = (findProperty('bloomVersion') ?: '0.0.0').toString()
+def numbers = named.tokenize('.').collect { it.toInteger() }
+
+android {
+    namespace 'dev.moulik.bloom.tv'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'dev.moulik.bloom.tv'
+        minSdk 23
+        targetSdk 35
+        versionName named
+        versionCode Math.max(1, numbers[0] * 1000000 + numbers[1] * 1000 + numbers[2])
+    }
+    sourceSets { main { if (findProperty('bloomPages')) assets.srcDirs = [findProperty('bloomPages')] } }
+    signingConfigs {
+        release {
+            if (findProperty('bloomKey')) {
+                storeFile file(findProperty('bloomKey'))
+                storePassword System.getenv('BLOOM_KEY_PASSWORD')
+                keyAlias 'bloom'
+                keyPassword System.getenv('BLOOM_KEY_PASSWORD')
+            }
+        }
+    }
+    buildTypes { release { minifyEnabled true; proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'keep.pro'; if (findProperty('bloomKey')) signingConfig signingConfigs.release } }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    lint { checkReleaseBuilds false }
+}
+
+dependencies {
+    implementation 'androidx.media3:media3-exoplayer:1.6.1'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.6.1'
+}

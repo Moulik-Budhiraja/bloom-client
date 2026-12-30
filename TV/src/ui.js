@@ -507,7 +507,7 @@ export class Page {
   /** Brings the line with focus into view. With `isAtOnce` it doesn't glide. That's for after lines have come or gone above it, also while the page was hidden. */
   reveal(isAtOnce) {
     const line = this.line
-    if (!line || !this.el.parentNode) return
+    if (!line || !this.el.parentNode || this.isPointed) return
     const place = this.placeOf(line)
     if (!place.height) return
     let top = place.top, bottom = top + place.height
