@@ -1,7 +1,7 @@
 // Plays a queue of videos or music, and keeps the server informed.
 import { batch, computed, effect, signal } from '@preact/signals'
 import { ServerError, type Client } from '../api/client'
-import { audioOf, date, isAudio, isChannel, isMissing, isProgram, isVideo, resumePosition, runtime, subtitlesOf, videoOf } from '../api/item'
+import { audioOf, date, isAudio, isChannel, isMissing, isPlayableFolder, isProgram, isVideo, resumePosition, runtime, subtitlesOf, videoOf } from '../api/item'
 import { TICKS, type Chapter, type Item, type Lyrics, type MediaSource, type MediaStream, type PlaybackInfo, type Segment, type UserConfiguration } from '../api/types'
 import { client } from '../state/accounts'
 import { change, settings } from '../state/preferences'
@@ -105,7 +105,7 @@ interface Held { owner: Client; session: string | null; /** A channel, which eve
 let held: Held | null = null
 /** The last thing that was said about something that stopped. */
 let told: Promise<unknown> = Promise.resolve()
-let generation = 0, openedId: string | null = null, openedAt = 0
+let generation = 0, seeks = 0, openedId: string | null = null, openedAt = 0
 let autoplayed = 0, hasReported = false, lastReport = 0, lastPosition = 0
 /** It was paused for so long that the server took it for closed, and kept the place itself. */
 let isForgotten = false
@@ -152,7 +152,16 @@ async function play(chosen: Item, { from, source: version, shuffled = false }: P
   const mine = ++generation
   if (isVideo(chosen) || isChannel(chosen) || ['Series', 'Season'].includes(chosen.Type ?? '')) prepare(chosen)
   try {
-    const { items, start } = (!shuffled && await readiness.known(owner, chosen)?.queue) || await build(owner, chosen, shuffled)
+    const known = !shuffled ? readiness.known(owner, chosen) : undefined
+    const isDirect = !shuffled && !sync.isActive.value && !chosen.IsFolder && !isPlayableFolder(chosen)
+    const needsWiden = chosen.Type === 'Episode' && !!chosen.SeriesId || isChannel(chosen) || isProgram(chosen) || ((chosen.Type === 'Movie' || chosen.Type === 'Video') && (chosen.PartCount ?? 1) > 1)
+    if (isDirect && !known?.resolvedQueue) {
+      const alone: Item = isProgram(chosen) && chosen.ChannelId ? { Id: chosen.ChannelId, Name: chosen.ChannelName, Type: 'TvChannel' } as Item : chosen
+      const widening = needsWiden ? (known?.queue ?? build(owner, chosen, false)) : undefined
+      await begin([alone], 0, { position: from, source: version }, false, undefined, widening)
+      return
+    }
+    const { items, start } = known?.resolvedQueue || (!shuffled && await known?.queue) || await build(owner, chosen, shuffled)
     if (mine !== generation) return
     if (!items.length) return failBefore("There's nothing to play here.")
     await begin(items, start, { position: from, source: version }, shuffled)
@@ -189,8 +198,9 @@ function prepare(chosen: Item) {
 
 /** Goes up with every new list, and when what comes next is cleared. */
 let lists = 0
-async function begin(items: Item[], at: number, options: LoadOptions, shuffled: boolean, inOrder?: Item[]) {
+async function begin(items: Item[], at: number, options: LoadOptions, shuffled: boolean, inOrder?: Item[], widening?: Promise<{ items: Item[]; start: number } | null>) {
   lists++
+  const here = lists
   reportStop()
   const mine = generation, entries = items.map((one) => entryOf(one)), film = items[at]
   original = inOrder ? inOrder.flatMap((one) => entries.find((other) => other.item.Id === one.Id) ?? []) : entries
@@ -203,6 +213,11 @@ async function begin(items: Item[], at: number, options: LoadOptions, shuffled: 
   if (sync.isActive.value && await sync.setQueue(entries.map((one) => one.item.Id), at, options.position ?? resumePosition(entries[at].item))) return
   if (mine !== generation) return
   queue.value = entries
+  if (widening) {
+    widening.then((built) => {
+      if (built && built.items.length > 1 && here === lists && !sync.isActive.value && !isShuffled.value) widen(items, built.items)
+    }, () => {})
+  }
   autoplayed = 0
   picked = null
   // Music goes on repeating from one album to the next. Anything else ends unless someone says otherwise, and a book has no button to say it with.
@@ -257,8 +272,9 @@ async function load(at: number, options: LoadOptions = {}) {
     return info
   }
   try {
-    // Lists carry parts of items, so the whole one is fetched while asking how to play it.
-    const asked = ready?.full.then((full) => full ?? owner.item(target.Id)).catch(() => null) ?? owner.item(target.Id).catch(() => null)
+    // Lists carry parts of items, so the whole one is fetched in parallel without stalling playback start.
+    let full: Item | null | undefined = ready?.resolvedFull ?? undefined
+    const asked = (ready?.full.then((detail) => detail ?? owner.item(target.Id)).catch(() => null) ?? owner.item(target.Id).catch(() => null)).then((detail) => { full = detail; return detail })
     let from = wanted ?? placeOf(target)
     const chosen = version ?? (changes ? undefined : source.value?.Id)
     let info = (!chosen && await ready?.info) || await ask({ version: chosen, from, audio })
@@ -267,14 +283,19 @@ async function load(at: number, options: LoadOptions = {}) {
       await wait(1000)
       info = await ask({ from, audio })
     }
-    const full = await asked
+    if (full === undefined) {
+      // Give an already-settled promise one microtask turn, otherwise don't block startup.
+      await Promise.race([asked, Promise.resolve()])
+    }
     if (mine !== generation) return
     if (info.ErrorCode) throw new Error(describe(info.ErrorCode))
     let found = info.MediaSources?.find((one) => one.Id === chosen) ?? info.MediaSources?.[0]
     if (!found) throw new Error('This item has no playable file.')
 
-    if (wanted == null) from = placeOf(target, full)
-    const { tracks, burns } = tracksOf(found, full, audio, subtitle)
+    const detail = full ?? null
+    if (wanted == null) from = placeOf(target, detail)
+    const { tracks, burns } = tracksOf(found, detail, audio, subtitle)
+    const seeksBefore = seeks, pickedBefore = picked, askedAt = Date.now(), hadWanted = wanted != null
     // Songs don't say which sound is theirs, as there's only one.
     let isOther = (audio == null && tracks.audio != null && tracks.audio !== (found.DefaultAudioStreamIndex ?? audioOf(found)[0]?.Index) && !isRead(found, tracks.audio)) || burns
     for (let asks = 0; asks < 2; asks++) {
@@ -296,6 +317,39 @@ async function load(at: number, options: LoadOptions = {}) {
       minute.value = Date.now()
     })
     burnt = burns
+    // If full details arrive after playback opens, update item metadata, reconcile saved tracks, and adjust resume position unless the user has sought.
+    if (detail == null) {
+      asked.then((late) => {
+        if (!late || mine !== generation) return
+        item.value = late
+        let movedTo: number | null = null
+        if (!hadWanted && !isChannel(target) && seeks === seeksBefore && Date.now() - askedAt < 5000 && hasMoved(target, late)) {
+          const place = placeOf(target, late)
+          if (Math.abs(place - now()) > 1) movedTo = place
+        }
+        const active = source.value
+        if (active && picked === pickedBefore && (audio == null || subtitle == null)) {
+          const resolved = tracksOf(active, late, audio, subtitle)
+          const audioChanged = audio == null && resolved.tracks.audio != null && resolved.tracks.audio !== audioIndex.value
+          const subChanged = subtitle == null && (resolved.tracks.subtitle !== subtitleIndex.value || resolved.burns !== burnt)
+          if (audioChanged) {
+            audioIndex.value = resolved.tracks.audio
+            if (subtitle == null) subtitleIndex.value = resolved.tracks.subtitle
+            reload(undefined, movedTo ?? undefined)
+            return
+          }
+          if (subChanged) {
+            subtitleIndex.value = resolved.tracks.subtitle
+            if (resolved.burns || burnt) {
+              reload(undefined, movedTo ?? undefined)
+              return
+            }
+            report()
+          }
+        }
+        if (movedTo != null) applySeek(movedTo)
+      })
+    }
     session = info.PlaySessionId ?? null
     opener = owner
     const before = held
@@ -420,7 +474,7 @@ const readiness = new Readiness({
  *  `afterThis` is for what comes after what's playing now. */
 function getReady(target: Item, opens: boolean, afterThis = false): Promise<void> | undefined {
   const owner = client.peek()
-  if (!owner || (!afterThis && (isActive.peek() || isPreparing.peek())) || sync.isActive.peek() || !isVideo(target) || isChannel(target) || isProgram(target) || isMissing(target)) return
+  if (!owner || (!afterThis && (isActive.peek() || isPreparing.peek())) || sync.isActive.peek() || (!isVideo(target) && !isAudio(target)) || isChannel(target) || isProgram(target) || isMissing(target)) return
   return readiness.prepare(owner, target, opens)
 }
 
@@ -607,6 +661,7 @@ function seek(time: number) {
   applySeek(target)
 }
 function applySeek(target: number) {
+  seeks += 1
   goesOnAt = null
   lastPosition = target
   position.value = target
@@ -698,10 +753,10 @@ function toggleShuffle() {
 function setBitrate(limit: number | null) { bitrateLimit.value = limit; reload() }
 
 /** Opens the stream again at the same place, after a change that needs a new one. */
-function reload(version?: string) {
+function reload(version?: string, at?: number) {
   if (!isActive.value) return
   // Until something new has opened, the player still has the place of what was on before.
-  const place = openedId !== item.value?.Id ? undefined : error.value == null && now() > 0 ? now() : lastPosition
+  const place = at ?? (openedId !== item.value?.Id ? undefined : error.value == null && now() > 0 ? now() : lastPosition)
   const keeps = !version || version === source.value?.Id, wasPaused = isPaused.value && error.value == null && hasStarted.value
   // What went wrong with a channel may be the channel, so it's opened anew.
   if (error.value != null) letGo(); else stopEncoding()
@@ -835,12 +890,18 @@ function setSleepTimer(timer: SleepTimer) {
 
 // MARK: Moving on
 
+function noteStarted() {
+  if (!hasStarted.value && !isPreparing.value && (isMusic.value ? (now() > 0 || !engine.isPaused) : hasPicture.value)) hasStarted.value = true
+}
+
 engine.on.ready = () => {
   hasPicture.value = true
-  if (!engine.isPaused) return
-  isPreparing.value = false
-  // Nothing begins to play here, and the server still has to know what's open and where.
-  if (opensPaused && !isForgotten) reportStart()
+  if (engine.isPaused) {
+    isPreparing.value = false
+    // Nothing begins to play here, and the server still has to know what's open and where.
+    if (opensPaused && !isForgotten) reportStart()
+  }
+  noteStarted()
 }
 engine.on.playing = () => {
   isPaused.value = engine.isPaused
@@ -848,6 +909,7 @@ engine.on.playing = () => {
   isPreparing.value = false
   isBlocked.value = false
   isHeld.value = false
+  noteStarted()
   if (!hasReported) reportStart(); else report()
 }
 engine.on.paused = () => { isPaused.value = true; if (!engine.isEnded && hasReported) report() }
@@ -909,7 +971,12 @@ function finished() {
   if (current.item.Type === 'Episode') {
     if (!settings.value.playNext) return closeAfterEnd()
     autoplayed++
-    if (settings.value.stillWatchingAfter > 0 && autoplayed >= settings.value.stillWatchingAfter) { reportStop(); asksStillWatching.value = true; return }
+    if (settings.value.stillWatchingAfter > 0 && autoplayed >= settings.value.stillWatchingAfter) {
+      reportStop()
+      asksStillWatching.value = true
+      if (next.value) getReady(next.value.item, !isSmall.value, true)
+      return
+    }
   }
   advance(isLast ? 0 : index.value + 1, true)
 }
@@ -938,10 +1005,11 @@ function tick() {
   if (openedId === item.value?.Id && !engine.element.seeking && !engine.isEnded && time > 0) lastPosition = time
   batch(() => {
     if (openedId === item.value?.Id && engine.isOpen) { position.value = time; loadedTo.value = engine.loadedTo; measured.value = engine.length }
-    if (!hasStarted.value && !isPreparing.value && (isMusic.value ? time > 0 : hasPicture.value)) hasStarted.value = true
+    noteStarted()
     currentSegment.value = segments.value.find((one) => time >= start(one) && time < end(one) - 1 && settings.value.segmentActions[one.Type ?? ''] === 'ask') ?? null
     const isNear = isUpNext(time)
     if (isNear && !showsUpNext.value) getReady(next.value!.item, !isSmall.value, true)
+    else if (isFilm.value && hasStarted.value && !isPreparing.value && !sync.isActive.value && next.value && engine.loadedTo - time > 20) getReady(next.value.item, false, true)
     showsUpNext.value = isNear
     if (isLive.value && Date.now() - minute.value > 15_000) { minute.value = Date.now(); if ((date(program.value?.EndDate)?.getTime() ?? Infinity) < Date.now()) refreshProgram() }
   })

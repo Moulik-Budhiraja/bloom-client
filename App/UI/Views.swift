@@ -177,7 +177,7 @@ struct CardView: View {
                 .scaleEffect(hovering ? 1.036 : 1)
                 .animation(.spring(response: 0.36, dampingFraction: 0.82), value: hovering)
             }
-            .buttonStyle(PlainPress(scale: 0.985) { if card.plays { model.prefetcher.press(item) } })
+            .buttonStyle(PlainPress(scale: 0.985) { if card.plays || item.isAudio || (item.type == "Video" && item.extraType != nil) { model.prefetcher.press(item, whilePlaying: item.isAudio) } })
             .accessibilityLabel(card.name)
             .accessibilityValue(card.state(model))
             .accessibilityHint(card.plays ? "Plays" : "Opens")
@@ -199,7 +199,7 @@ struct CardView: View {
         }
         .frame(width: card.width)
         .opacity(card.isDim ? 0.5 : 1)
-        .onHover { hovering = $0; model.prefetcher.point(at: item, $0) }
+        .onHover { hovering = $0; model.prefetcher.point(at: item, $0, plays: card.plays || item.isAudio || (item.type == "Video" && item.extraType != nil)) }
         .onAppear { titles.set(item, at: place) }
         .onDisappear { titles.set(nil, at: place) }
         .onChange(of: item.id) { titles.set(item, at: place) }

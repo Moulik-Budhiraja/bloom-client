@@ -93,7 +93,10 @@ struct RequestButton: View {
             switch standing {
             case .missing: SolidButton(title: "Request", symbol: "plus", isEnabled: requests.asking == nil || requests.asking != item.titleID, isWide: isWide) { requests.request(item) }
             case .sending: SolidButton(title: standing.text(), isEnabled: false, isWide: isWide) {}
-            case .there: SolidButton(title: "Play", symbol: "play.fill", isWide: isWide) { play(owned, standing) }
+            case .there:
+                SolidButton(title: "Play", symbol: "play.fill", isWide: isWide,
+                            hovered: { if !owned.isListed, owned.type != "Series" { model.prefetcher.hoverPlay(owned, $0) } },
+                            pressed: { if !owned.isListed, owned.type != "Series" { model.prefetcher.press(owned) } }) { play(owned, standing) }
             case .failed:
                 // Seerr counts the one that failed as asked for, so only someone who may have it tried again can do something.
                 if let failure = requests.failure(of: item.titleID) { SolidButton(title: "Request failed, try again", symbol: "arrow.clockwise", isWide: isWide) { requests.retry(failure) } } else { state(standing) }

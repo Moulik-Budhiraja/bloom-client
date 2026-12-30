@@ -14,6 +14,8 @@ struct Foresight: Sendable {
     struct Slack: Equatable, Sendable { var before = 0.0, after = 0.0 }
     /// How much may be fetched on a guess.
     enum Reach: Int, Sendable {
+        /// Just the header and first couple of seconds of a secondary film that may be clicked next.
+        case peek
         /// Only the start of a film that may never be played.
         case start
         /// The film itself, and one step each way once somebody skips. For connections that are paid for by the byte.
@@ -210,7 +212,7 @@ struct Foresight: Sendable {
     /// During uninterrupted playback, one request can cover two round trips to the server.
     /// Keep the smaller requests while finding a picture or jumping around.
     func forwardBytes(at now: TimeInterval, limit: Int64) -> Int64 {
-        guard isPlaying, !isArriving, reach != .start, !isSkipping(at: now) else { return 0 }
+        guard isPlaying, !isArriving, reach != .start, reach != .peek, !isSkipping(at: now) else { return 0 }
         return min(limit, Int64(rate * min(1, 2 * delay)))
     }
 
@@ -249,6 +251,8 @@ struct Foresight: Sendable {
 
         stay(first)
         if isArriving { line(at: here, .place) }
+        // Just enough for an instant first frame on secondary cards without saturating the line.
+        if reach == .peek { stay(min(3, max(1.5, 4_000_000 / film.bytesPerSecond))); return list }
         // Enough to begin with, but no more than that of a film with a very sharp picture.
         if reach == .start { stay(min(12, max(3, 25_000_000 / film.bytesPerSecond))); return list }
 

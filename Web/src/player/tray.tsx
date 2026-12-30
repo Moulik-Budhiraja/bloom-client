@@ -215,8 +215,12 @@ function Strip({ width, count, current, card }: { width: number; count: number; 
 interface TrayCardProps { item?: Item; url?: string; /** Chapters without a picture use the one that the timeline shows at their start. */ time?: number; hasPicture?: boolean; width: number; title: string; subtitle: string; isCurrent: boolean; progress?: number | null; onClick: () => void }
 function TrayCard({ item, url: given, time, hasPicture = true, width, title: name, subtitle: line, isCurrent, progress, onClick }: TrayCardProps) {
   const owner = client.value, isLogo = !!item && isChannel(item), { url: found } = useArt(item && owner ? (isLogo ? poster : wide)(item, owner, pixels(width)) : null), url = given ?? found
+  const warm = item && !isCurrent && !isLogo ? {
+    onPointerEnter: (event: PointerEvent) => { if (event.pointerType === 'mouse') playback.getReady(item, !playback.isSmall.peek(), true) },
+    onPointerDown: () => playback.getReady(item, !playback.isSmall.peek(), true),
+  } : {}
   return (
-    <button type="button" class={`tray-card ${isCurrent ? 'current' : ''}`} style={{ width }} aria-current={isCurrent || undefined} onClick={onClick}>
+    <button type="button" class={`tray-card ${isCurrent ? 'current' : ''}`} style={{ width }} aria-current={isCurrent || undefined} {...warm} onClick={onClick}>
       {hasPicture && (
         <span class={`frame ${isLogo ? 'logo' : ''}`} style={{ height: width * 9 / 16 }}>
           {!url && isLogo && <em>{item!.ChannelNumber ?? item!.Number ?? name}</em>}

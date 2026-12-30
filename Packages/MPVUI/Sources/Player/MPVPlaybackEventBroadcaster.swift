@@ -54,6 +54,9 @@ final class MPVPlaybackEventBroadcaster {
         if previous.state != value.state {
             publish(.stateChanged(value.state))
         }
+        if previous.hasPlaybackFrame != value.hasPlaybackFrame {
+            publish(.snapshot(value))
+        }
         // Timeline and frame-rate samples must not trigger track reconciliation.
         var previousMetadata = previous.mediaInformation
         previousMetadata.duration = value.mediaInformation.duration

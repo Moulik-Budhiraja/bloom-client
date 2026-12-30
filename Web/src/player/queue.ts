@@ -24,9 +24,13 @@ export async function build(client: Client, item: Item, isShuffled = false): Pro
       return withoutCopies(list, list.findIndex((one) => one.Id === item.Id))
     }
     case 'Series': {
-      const episodes = (await client.episodes(item.Id)).filter((one) => !isMissing(one) && one.ParentIndexNumber !== 0)
+      const [all, nextList] = await Promise.all([
+        client.episodes(item.Id),
+        isShuffled ? Promise.resolve([] as Item[]) : client.nextUp({ series: item.Id, limit: 1 }).catch(() => [] as Item[]),
+      ])
+      const episodes = all.filter((one) => !isMissing(one) && one.ParentIndexNumber !== 0)
       if (isShuffled) return from(shuffled(withoutCopies(episodes, 0).items))
-      const next = (await client.nextUp({ series: item.Id, limit: 1 }).catch(() => []))[0]
+      const next = nextList[0]
       return withoutCopies(episodes, first(episodes.findIndex((one) => resumePosition(one) > 0), next ? episodes.findIndex((one) => one.Id === next.Id) : -1, episodes.findIndex((one) => !isPlayed(one))))
     }
     case 'Season': {

@@ -299,12 +299,12 @@ private struct KeptRow: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(PlainPress(scale: 1))
+            .buttonStyle(PlainPress(scale: 1) { model.prefetcher.press(item) })
             if metrics.isCompact { IconButton("trash", "Remove", size: 17, box: 44) { Downloads.shared.remove(entry) }.padding(.trailing, -12) }
             else { TextOption(title: "Remove", size: metrics.body) { Downloads.shared.remove(entry) }.padding(.trailing, -11) }
         }
         .frame(height: metrics.isCompact ? 80 : 96)
-        .onHover { hovering = $0 }
+        .onHover { hovering = $0; model.prefetcher.hoverPlay(item, $0) }
     }
 
     /// The rest of the show or album follows, as far as it's downloaded.

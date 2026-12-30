@@ -313,7 +313,7 @@ private struct BrowseTray: View {
                 strip(playback.queue.filter { !$0.isIntro }, current: playback.entry?.id, cardWidth: width) { entry in
                     TrayCard(url: model.client.flatMap { Artwork.wide(entry.item, client: $0, width: 600) }, hash: Artwork.hash(entry.item, .wide), width: width,
                              title: (entry.item.type == "Episode" ? entry.item.indexNumber.map { "\($0). " } ?? "" : "") + entry.item.title,
-                             subtitle: entry.item.type == "Episode" ? "Season \(entry.item.parentIndexNumber ?? 1)" : entry.item.subtitle, isCurrent: entry.id == playback.entry?.id, progress: model.progress(entry.item)) { playback.jump(to: entry) }
+                             subtitle: entry.item.type == "Episode" ? "Season \(entry.item.parentIndexNumber ?? 1)" : entry.item.subtitle, isCurrent: entry.id == playback.entry?.id, progress: model.progress(entry.item), item: entry.item) { playback.jump(to: entry) }
                 }
             case .channels:
                 strip(playback.queue, current: playback.entry?.id, cardWidth: width * 0.8) { entry in
@@ -378,6 +378,7 @@ private struct TrayCard: View {
     let subtitle: String
     let isCurrent: Bool
     var progress: Double?
+    var item: Item?
     let action: () -> Void
     @State private var hovering = false
     @State private var still: CGImage?
@@ -402,7 +403,8 @@ private struct TrayCard: View {
             }
             .frame(width: width, alignment: .leading)
         }
-        .buttonStyle(PlainPress()).onHover { hovering = $0 }
+        .buttonStyle(PlainPress { if let item, !isCurrent { model.prefetcher.press(item, whilePlaying: true) } })
+        .onHover { hovering = $0; if let item, !isCurrent { model.prefetcher.hoverPlay(item, $0, whilePlaying: true) } }
         // The previews can take a moment longer than the list.
         .task(id: model.playback.previews == nil) { if url == nil, let time { still = await model.playback.previews?.image(ofChapterAt: time) } }
     }

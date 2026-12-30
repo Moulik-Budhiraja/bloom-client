@@ -321,8 +321,18 @@ final class Devices {
     func playHere(_ player: RemotePlayer) {
         guard let model, let client = model.client, let item = player.item else { return }
         handover?.cancel()
+        let ids = item.isAudio ? (player.session.nowPlayingQueue ?? []).compactMap(\.id) : []
+        // If this item is already prewarmed (from opening or hovering ElsewherePage), start immediately without another round trip.
+        if ids.count <= 1, model.playback.isReady(for: item).known {
+            let now = playing.first { $0.id == player.id } ?? player
+            let time = now.position()
+            if target?.id == player.id { target = nil }
+            if player.canControl { stop(player) } else { hidden[player.id] = .now; gone(player) }
+            model.leave(.elsewhere)
+            model.playback.play(item, from: time)
+            return
+        }
         handover = Task {
-            let ids = item.isAudio ? (player.session.nowPlayingQueue ?? []).compactMap(\.id) : []
             var list: [Item] = []
             if ids.count > 1 {
                 let around = max(0, (ids.firstIndex(of: item.id) ?? 0) - 20), some = Array(ids[around...].prefix(100))

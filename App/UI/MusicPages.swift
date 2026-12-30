@@ -49,9 +49,9 @@ struct SongRow: View {
             .background(Color.white.opacity(hovering ? 0.06 : 0), in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
             .contentShape(Rectangle())
         }
-        .buttonStyle(PlainPress(scale: 1))
+        .buttonStyle(PlainPress(scale: 1) { if let item { model.prefetcher.press(item, whilePlaying: true) } })
         .padding(.horizontal, -12)
-        .onHover { hovering = $0 }
+        .onHover { hovering = $0; if let item { model.prefetcher.hoverPlay(item, $0, whilePlaying: true) } }
         .contextMenu { if let item { ItemMenu(items: [item], extra: extra) } }
     }
 
@@ -124,7 +124,9 @@ struct AlbumPage: View {
                     }
                     .font(.ui(metrics.body * 1.1, 550)).padding(.top, 8)
                     HStack(spacing: 6) {
-                        SolidButton(title: "Play", symbol: "play.fill", isEnabled: !songs.isEmpty) { model.play(songs) }.padding(.trailing, 10)
+                        SolidButton(title: "Play", symbol: "play.fill", isEnabled: !songs.isEmpty,
+                                    hovered: { if let first = songs.first { model.prefetcher.hoverPlay(first, $0, whilePlaying: true) } },
+                                    pressed: { if let first = songs.first { model.prefetcher.press(first, whilePlaying: true) } }) { model.play(songs) }.padding(.trailing, 10)
                         IconButton("shuffle", "Shuffle", size: 19, box: 48) { model.play(songs, shuffled: true) }
                         IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
                         ActionMenu(item: item, skips: ["Play", "Shuffle", "Add to favorites", "Remove from favorites"])
@@ -140,6 +142,9 @@ struct AlbumPage: View {
         .loads(id: model.revision) {
             guard let client = model.client else { return }
             await data.load(.album(initial, user: client.userID), from: client)
+        }
+        .onChange(of: songs.first?.id, initial: true) { _, _ in
+            if let first = songs.first { model.playback.getReady(for: first, opens: false, afterThis: true) }
         }
     }
 
@@ -220,6 +225,8 @@ struct ArtistPage: View {
     @Environment(\.metrics) private var metrics
     let initial: Item
     @State private var data: Loaded<Music>
+    @State private var tracks: [Item]?
+    @State private var loadingTracks = false
 
     init(initial: Item) {
         self.initial = initial
@@ -227,6 +234,23 @@ struct ArtistPage: View {
     }
 
     struct Music: Codable, Equatable, Sendable { var item: Item; var albums: [Item]; var songs: [Item]; var similar: [Item] }
+
+    private func prepareTracks(open: Bool) {
+        if let first = tracks?.first {
+            if open { model.prefetcher.press(first, whilePlaying: true) } else { model.prefetcher.hoverPlay(first, true, whilePlaying: true) }
+            return
+        }
+        guard !loadingTracks, let client = model.client else { return }
+        loadingTracks = true
+        Task {
+            defer { loadingTracks = false }
+            guard let list = try? await QueueBuilder(client: client).contents(of: initial), !list.isEmpty else { return }
+            tracks = list
+            if let first = list.first {
+                if open { model.prefetcher.press(first, whilePlaying: true) } else { model.prefetcher.hoverPlay(first, true, whilePlaying: true) }
+            }
+        }
+    }
 
     var body: some View {
         let item = data.value?.item ?? initial
@@ -240,8 +264,14 @@ struct ArtistPage: View {
                     VStack(alignment: .leading, spacing: 18) {
                         PageTitle(item.title).textSelection(.enabled)
                         HStack(spacing: 6) {
-                            SolidButton(title: "Play", symbol: "play.fill") { model.play(item) }.padding(.trailing, 10)
-                            IconButton("shuffle", "Shuffle", size: 19, box: 48) { model.play(item, shuffled: true) }
+                            SolidButton(title: "Play", symbol: "play.fill",
+                                        hovered: { on in if on { prepareTracks(open: false) } else if let first = tracks?.first { model.prefetcher.hoverPlay(first, false, whilePlaying: true) } },
+                                        pressed: { prepareTracks(open: true) }) {
+                                if let tracks, !tracks.isEmpty { model.play(tracks) } else { model.play(item) }
+                            }.padding(.trailing, 10)
+                            IconButton("shuffle", "Shuffle", size: 19, box: 48) {
+                                if let tracks, !tracks.isEmpty { model.play(tracks, shuffled: true) } else { model.play(item, shuffled: true) }
+                            }
                             IconButton(model.isFavorite(item) ? "heart.fill" : "heart", "Favorite", size: 20, box: 48, isOn: model.isFavorite(item)) { model.setFavorite(!model.isFavorite(item), item) }
                             ActionMenu(item: item, skips: ["Play", "Shuffle", "Add to favorites", "Remove from favorites"])
                         }
@@ -320,10 +350,18 @@ struct PlayingBar: View {
             HStack(spacing: 0) {
                 let back = model.preferences.skipBack, forward = model.preferences.skipForward
                 if playback.isAudiobook { IconButton(PlayerView.symbol("gobackward", back), "Back \(back) seconds", size: 20) { playback.skip(-Double(back)) } }
-                else if !metrics.isCompact { IconButton("backward.fill", "Previous", size: 17) { playback.previous() } }
+                else if !metrics.isCompact {
+                    IconButton("backward.fill", "Previous", size: 17,
+                               hovered: { if $0, playback.hasPrevious { playback.getReady(for: playback.queue[playback.index - 1].item, opens: true, afterThis: true) } },
+                               pressed: { if playback.hasPrevious { playback.getReady(for: playback.queue[playback.index - 1].item, opens: true, afterThis: true) } }) { playback.previous() }
+                }
                 IconButton(playback.offersPlay ? "play.fill" : "pause.fill", playback.offersPlay ? "Play" : "Pause", size: 23, box: 46) { playback.togglePlay() }
                 if playback.isAudiobook { IconButton(PlayerView.symbol("goforward", forward), "Forward \(forward) seconds", size: 20) { playback.skip(Double(forward)) } }
-                else { IconButton("forward.fill", "Next", size: 17) { playback.next() } }
+                else {
+                    IconButton("forward.fill", "Next", size: 17,
+                               hovered: { if $0, let next = playback.nextEntry?.item { playback.getReady(for: next, opens: true, afterThis: true) } },
+                               pressed: { if let next = playback.nextEntry?.item { playback.getReady(for: next, opens: true, afterThis: true) } }) { playback.next() }
+                }
             }
             if !metrics.isCompact { Scrubber(position: playback.position, duration: playback.duration) { playback.seek(to: $0) } }
             if Platform.isMac, metrics.width > 1000 { VolumeControl(volume: playback.volume, isMuted: playback.isMuted, set: playback.setVolume, mute: { playback.setMuted(!playback.isMuted) }) }

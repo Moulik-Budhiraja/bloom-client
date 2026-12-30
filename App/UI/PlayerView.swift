@@ -326,16 +326,30 @@ struct PlayerView: View {
         return HStack(spacing: 4) {
             #if os(macOS)
             IconButton(playback.offersPlay ? "play.fill" : "pause.fill", playback.offersPlay ? "Play" : "Pause", size: size * 1.25, box: box + 6) { playback.togglePlay() }
-            if playback.hasPrevious { IconButton("backward.end.fill", "Previous", size: size * 0.86, box: box) { playback.goPrevious() } }
-            if playback.hasNext { IconButton("forward.end.fill", "Next", size: size * 0.86, box: box) { playback.next() } }
+            if playback.hasPrevious {
+                IconButton("backward.end.fill", "Previous", size: size * 0.86, box: box,
+                           hovered: { if $0, playback.hasPrevious { playback.getReady(for: playback.queue[playback.index - 1].item, opens: !playback.isInPictureInPicture, afterThis: true) } },
+                           pressed: { if playback.hasPrevious { playback.getReady(for: playback.queue[playback.index - 1].item, opens: !playback.isInPictureInPicture, afterThis: true) } }) { playback.goPrevious() }
+            }
+            if playback.hasNext {
+                IconButton("forward.end.fill", "Next", size: size * 0.86, box: box,
+                           hovered: { if $0, let next = playback.nextEntry?.item { playback.getReady(for: next, opens: !playback.isInPictureInPicture, afterThis: true) } },
+                           pressed: { if let next = playback.nextEntry?.item { playback.getReady(for: next, opens: !playback.isInPictureInPicture, afterThis: true) } }) { playback.next() }
+            }
             VolumeControl(volume: playback.volume, isMuted: playback.isMuted, iconSize: size * 0.9, box: box, showsSlider: metrics.width > 1000, set: playback.setVolume, mute: { playback.setMuted(!playback.isMuted) })
             #endif
             PlayerClock(controls: controls).padding(.leading, Platform.isMac ? 12 : 9)
             Spacer()
             #if os(iOS)
             // An upright phone only has room for the next one. The one before is in the list of episodes.
-            if playback.hasPrevious, metrics.width >= 500 { IconButton("backward.end.fill", "Previous", size: size * 0.82, box: box) { playback.goPrevious(); controls.wake() } }
-            if playback.hasNext { IconButton("forward.end.fill", "Next", size: size * 0.82, box: box) { playback.next() } }
+            if playback.hasPrevious, metrics.width >= 500 {
+                IconButton("backward.end.fill", "Previous", size: size * 0.82, box: box,
+                           pressed: { if playback.hasPrevious { playback.getReady(for: playback.queue[playback.index - 1].item, opens: !playback.isInPictureInPicture, afterThis: true) } }) { playback.goPrevious(); controls.wake() }
+            }
+            if playback.hasNext {
+                IconButton("forward.end.fill", "Next", size: size * 0.82, box: box,
+                           pressed: { if let next = playback.nextEntry?.item { playback.getReady(for: next, opens: !playback.isInPictureInPicture, afterThis: true) } }) { playback.next() }
+            }
             #endif
             IconButton("rectangle.stack", playback.isLive ? "Channels" : "Episodes and chapters", size: size * 0.9, box: box, isOn: controls.tray == .browse) { controls.toggle(.browse) }
             IconButton("captions.bubble", "Audio and subtitles", size: size * 0.92, box: box, isOn: controls.tray?.isAboutTracks == true) {
@@ -392,7 +406,8 @@ struct PlayerView: View {
                     Text(title).font(.ui(19, 640)).foregroundStyle(Theme.ink).lineLimit(1).artShadow(0.8)
                 }
                 .padding(.trailing, 10)
-                SolidButton(title: "Play now", symbol: "play.fill") { playback.next() }
+                SolidButton(title: "Play now", symbol: "play.fill",
+                            pressed: { playback.getReady(for: next, opens: !playback.isInPictureInPicture, afterThis: true) }) { playback.next() }
                 TextOption(title: "Dismiss", dim: 0.85) { playback.dismissedUpNext = true }.padding(.trailing, -10)
             }
             .background { RadialGradient(colors: [.black.opacity(0.6), .clear], center: .center, startRadius: 0, endRadius: 300).frame(width: 700, height: 300).allowsHitTesting(false) }
@@ -405,7 +420,8 @@ struct PlayerView: View {
                 NextIn()
                 Text(title).font(.ui(metrics.heading, 640)).foregroundStyle(Theme.ink).lineLimit(2).artShadow(0.8)
                 HStack(spacing: 6) {
-                    SolidButton(title: "Play now", symbol: "play.fill") { playback.next() }
+                    SolidButton(title: "Play now", symbol: "play.fill",
+                                pressed: { playback.getReady(for: next, opens: !playback.isInPictureInPicture, afterThis: true) }) { playback.next() }
                     TextOption(title: "Dismiss", dim: 0.85) { playback.dismissedUpNext = true }
                 }
                 .padding(.top, 8)
@@ -413,7 +429,7 @@ struct PlayerView: View {
             .frame(width: 280, alignment: .leading)
             if min(metrics.width, metrics.height) > 500, let client = model.client {
                 Button { playback.next() } label: { Picture(url: Artwork.wide(next, client: client, width: 600), hash: Artwork.hash(next, .wide)).frame(width: 248, height: 139.5).clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)) }
-                    .buttonStyle(PlainPress())
+                    .buttonStyle(PlainPress { playback.getReady(for: next, opens: !playback.isInPictureInPicture, afterThis: true) })
             }
         }
         .background { RadialGradient(colors: [.black.opacity(0.6), .clear], center: .center, startRadius: 0, endRadius: 440).frame(width: 900, height: 620).allowsHitTesting(false) }
@@ -425,7 +441,8 @@ struct PlayerView: View {
             VStack(spacing: 26) {
                 Text("Still watching?").font(.ui(metrics.title, 640)).foregroundStyle(Theme.ink)
                 HStack(spacing: 10) {
-                    SolidButton(title: "Keep watching", symbol: "play.fill") { playback.keepWatching() }
+                    SolidButton(title: "Keep watching", symbol: "play.fill",
+                                pressed: { if let next = playback.nextEntry?.item { playback.getReady(for: next, opens: !playback.isInPictureInPicture, afterThis: true) } }) { playback.keepWatching() }
                     TextOption(title: "Stop", dim: 0.85) { model.closePlayer() }
                 }
             }

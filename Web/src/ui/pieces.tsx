@@ -8,26 +8,27 @@ import { Icon, type IconName } from './icons'
 import { metrics } from './metrics'
 import { Picture } from './picture'
 
-interface IconButtonProps { icon: IconName; label: string; size?: number; box?: number; isOn?: boolean; isDisabled?: boolean; seconds?: number; class?: string; expanded?: boolean; hasMenu?: boolean; onClick: (event: JSX.TargetedMouseEvent<HTMLButtonElement>) => void }
-export function IconButton({ icon, label, size = 23, box = 40, isOn = false, isDisabled = false, seconds, class: extra = '', expanded, hasMenu, onClick }: IconButtonProps) {
+interface PointerHooks { onPointerEnter?: (event: PointerEvent) => void; onPointerLeave?: (event: PointerEvent) => void; onPointerDown?: (event: PointerEvent) => void }
+interface IconButtonProps extends PointerHooks { icon: IconName; label: string; size?: number; box?: number; isOn?: boolean; isDisabled?: boolean; seconds?: number; class?: string; expanded?: boolean; hasMenu?: boolean; onClick: (event: JSX.TargetedMouseEvent<HTMLButtonElement>) => void }
+export function IconButton({ icon, label, size = 23, box = 40, isOn = false, isDisabled = false, seconds, class: extra = '', expanded, hasMenu, onPointerEnter, onPointerLeave, onPointerDown, onClick }: IconButtonProps) {
   return (
-    <button type="button" class={`icon-button ${isOn ? 'on' : ''} ${extra}`} style={{ width: box, height: box }} title={label} aria-label={label} aria-pressed={isOn || undefined} aria-expanded={expanded} aria-haspopup={hasMenu ? 'menu' : undefined} disabled={isDisabled} onClick={onClick}>
+    <button type="button" class={`icon-button ${isOn ? 'on' : ''} ${extra}`} style={{ width: box, height: box }} title={label} aria-label={label} aria-pressed={isOn || undefined} aria-expanded={expanded} aria-haspopup={hasMenu ? 'menu' : undefined} disabled={isDisabled} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave} onPointerDown={onPointerDown} onClick={onClick}>
       <Icon name={icon} size={size} seconds={seconds} />
     </button>
   )
 }
 
 /** The one solid button: the main thing to do on a page. */
-export function SolidButton({ title, icon, isDisabled = false, isWide = false, type = 'button', onClick }: { title: string; icon?: IconName; isDisabled?: boolean; isWide?: boolean; type?: 'button' | 'submit'; onClick?: () => void }) {
-  return <button type={type} class={`solid ${isWide ? 'full' : ''} ${icon ? 'has-icon' : ''}`} disabled={isDisabled} onClick={onClick}>{icon && <Icon name={icon} />}<span>{title}</span></button>
+export function SolidButton({ title, icon, isDisabled = false, isWide = false, type = 'button', onPointerEnter, onPointerLeave, onPointerDown, onClick }: { title: string; icon?: IconName; isDisabled?: boolean; isWide?: boolean; type?: 'button' | 'submit'; onClick?: () => void } & PointerHooks) {
+  return <button type={type} class={`solid ${isWide ? 'full' : ''} ${icon ? 'has-icon' : ''}`} disabled={isDisabled} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave} onPointerDown={onPointerDown} onClick={onClick}>{icon && <Icon name={icon} />}<span>{title}</span></button>
 }
 
-interface TextOptionProps { title: string; isOn?: boolean; size?: number; dim?: number; padding?: number; isDisabled?: boolean; role?: 'tab' | 'radio'; label?: string; onClick: (event: JSX.TargetedMouseEvent<HTMLButtonElement>) => void }
+interface TextOptionProps extends PointerHooks { title: string; isOn?: boolean; size?: number; dim?: number; padding?: number; isDisabled?: boolean; role?: 'tab' | 'radio'; label?: string; onClick: (event: JSX.TargetedMouseEvent<HTMLButtonElement>) => void }
 /** A choice written as text. Chosen ones are brighter and heavier; nothing is boxed. The heavier copy holds the width, so choosing something doesn't move its neighbours. */
-export function TextOption({ title, isOn = false, size, dim = 0.68, padding = 11, isDisabled = false, role, label, onClick }: TextOptionProps) {
+export function TextOption({ title, isOn = false, size, dim = 0.68, padding = 11, isDisabled = false, role, label, onPointerEnter, onPointerLeave, onPointerDown, onClick }: TextOptionProps) {
   const chosen = role === 'tab' ? { 'aria-selected': isOn } : role === 'radio' ? { 'aria-checked': isOn } : {}
   return (
-    <button type="button" class={`option ${isOn ? 'on' : ''}`} data-text={title} role={role} {...chosen} aria-label={label} disabled={isDisabled} style={{ fontSize: size, paddingInline: padding, '--dim': dim }} onClick={onClick}><span>{title}</span></button>
+    <button type="button" class={`option ${isOn ? 'on' : ''}`} data-text={title} role={role} {...chosen} aria-label={label} disabled={isDisabled} style={{ fontSize: size, paddingInline: padding, '--dim': dim }} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave} onPointerDown={onPointerDown} onClick={onClick}><span>{title}</span></button>
   )
 }
 /** Leads back out of a line of options that opened from another. */

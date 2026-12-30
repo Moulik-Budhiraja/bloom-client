@@ -18,9 +18,11 @@ struct QueueBuilder: Sendable {
             }
             return Self.withoutCopies(episodes, start: index)
         case "Series":
-            let episodes = try await client.episodes(of: item.id).filter { !$0.isMissing && $0.parentIndexNumber != 0 }
+            async let episodesTask = client.episodes(of: item.id)
+            async let nextTask = shuffled ? nil : (try? await client.nextUp(series: item.id, limit: 1).first)
+            let episodes = try await episodesTask.filter { !$0.isMissing && $0.parentIndexNumber != 0 }
             if shuffled { return (Self.withoutCopies(episodes, start: 0).0.shuffled(), 0) }
-            let next = try? await client.nextUp(series: item.id, limit: 1).first
+            let next = await nextTask
             let resuming = episodes.firstIndex { $0.resumePosition > 0 }
             let start = resuming ?? next.flatMap { next in episodes.firstIndex { $0.id == next.id } } ?? episodes.firstIndex { !$0.isPlayed } ?? 0
             return Self.withoutCopies(episodes, start: start)

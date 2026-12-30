@@ -208,6 +208,8 @@ final class MovingTests: XCTestCase {
             try await settle()
             answer.release()
             await plays(picked.id)
+            let widened = await eventually { self.manager.queue.count == 3 }
+            XCTAssertTrue(widened)
             XCTAssertEqual(manager.queue.count, 3)
             XCTAssertEqual(manager.index, 1)
             manager.stop()
@@ -1310,6 +1312,8 @@ final class MovingTests: XCTestCase {
         manager.patience = 60
         answer.release()
         await plays("episode-2")
+        let widened = await eventually { self.manager.queue.count == 3 }
+        XCTAssertTrue(widened)
         XCTAssertEqual(manager.queue.count, 3)
         XCTAssertEqual(asked(home, "/song-1/PlaybackInfo").count, 1)
     }
@@ -1334,11 +1338,11 @@ final class MovingTests: XCTestCase {
 
     /// The lid was closed before there was even an error, while the server was asked for the show, the trailers, the film or a channel. That may still end the next day, with an answer or without.
     func testWhatWasLookedUpLongAgoDoesNotStartByItself() async throws {
-        for (id, path, answers) in [("movie-1", "/PlaybackInfo", false), ("movie-1", "/PlaybackInfo", true), ("channel-1", "/PlaybackInfo", true), ("episode-1", "/Episodes", false), ("episode-1", "/Episodes", true), ("movie-1", "/Intros", false), ("movie-1", "/Intros", true)] {
+        for (id, path, answers) in [("movie-1", "/PlaybackInfo", false), ("movie-1", "/PlaybackInfo", true), ("channel-1", "/PlaybackInfo", true), ("show", "/Episodes", false), ("show", "/Episodes", true), ("movie-1", "/Intros", false), ("movie-1", "/Intros", true)] {
             let end = FakeServer.Hold(), home = try address("home", instead: answers ? [:] : [path: .gone], held: [path: end]), away = try address("away"), other = try address("other")
             start(at: home)
             manager.preferences.cinemaMode = path == "/Intros"
-            manager.play(item(id, ["movie-1": "Movie", "channel-1": "TvChannel"][id] ?? "Episode"))
+            manager.play(item(id, ["movie-1": "Movie", "channel-1": "TvChannel", "show": "Series"][id] ?? "Episode"))
             await wait(for: home, path)
             sleeps()
             manager.use(client(away))
@@ -1358,7 +1362,7 @@ final class MovingTests: XCTestCase {
             // Whoever still wants it gets it.
             sleeps(false)
             manager.reload()
-            await plays(path == "/Intros" ? "intro-1" : id)
+            await plays(path == "/Intros" ? "intro-1" : id == "show" ? "episode-1" : id)
             manager.stop()
         }
     }

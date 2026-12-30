@@ -172,7 +172,7 @@ export class Ahead {
   // MARK: What someone reaches for
 
   /** The pointer rests on a title. What's needed to open it comes before everything else, and playing it is next. */
-  point(item: Item) {
+  point(item: Item, plays = false) {
     if (this.isResting || this.pointed?.id === item.Id) return
     this.pointed?.stop.abort()
     const stop = new AbortController()
@@ -180,13 +180,20 @@ export class Ahead {
     ;(async () => {
       // Passing over it on the way to something else isn't interest. A pointer that's about to click slows down.
       let from
-      do { from = spot; await wait(60); if (stop.signal.aborted) return } while (Math.hypot(spot.x - from.x, spot.y - from.y) > 40)
+      do { from = spot; await wait(55); if (stop.signal.aborted) return } while (Math.hypot(spot.x - from.x, spot.y - from.y) > 40)
+      const knownTarget = this.targetOf(item)
+      if (plays && knownTarget) {
+        // Direct-play card: start opening immediately in parallel with page prep.
+        this.getReady(knownTarget, true)
+        await this.next(item)
+        return
+      }
       const page = this.next(item)
       if (item.Type === 'Series') await page
       const target = this.targetOf(item)
       if (!target || stop.signal.aborted) return
       this.getReady(target, false)
-      await wait(220)
+      await wait(70)
       if (!stop.signal.aborted) this.getReady(target, true)
     })()
   }
@@ -197,12 +204,48 @@ export class Ahead {
     // Back to what the page's own button plays, or to nothing.
     this.settle(1000)
   }
-  /** A finger is on a title, which opens it or plays it when it's let go. */
-  press(item: Item, plays: boolean) {
+  /** The pointer is over an explicit Play control (button, song row, tray card). */
+  hoverPlay(item: Item, isOver: boolean, whilePlaying = false) {
+    const key = `play/${item.Id}`
+    if (!isOver) {
+      if (this.pointed?.id === key) { this.pointed.stop.abort(); this.pointed = null }
+      if (!whilePlaying) this.settle(1000)
+      return
+    }
+    if ((!whilePlaying && this.isResting) || this.pointed?.id === key) return
+    const target = this.targetOf(item)
+    if (!target || !this.canPlayHere) return
+    this.pointed?.stop.abort()
+    const stop = new AbortController()
+    this.pointed = { id: key, stop }
+    ;(async () => {
+      await wait(40)
+      if (stop.signal.aborted || !this.canPlayHere) return
+      if (!whilePlaying) { clearTimeout(this.leaving); this.keeping.abort() }
+      this.prepare(target, !this.isSaving, whilePlaying)
+    })()
+  }
+  /** A pointer or finger is down on an explicit Play control. */
+  pressPlay(item: Item, whilePlaying = false) {
+    if ((!whilePlaying && this.isResting) || !this.canPlayHere) return
+    const target = this.targetOf(item)
+    if (!target) return
+    if (!whilePlaying) { clearTimeout(this.leaving); this.keeping.abort() }
+    this.prepare(target, !this.isSaving, whilePlaying)
+    if (!whilePlaying) this.settle(5000)
+  }
+  /** A finger or mouse is down on a title, which opens it or plays it when it's let go. */
+  press(item: Item, plays: boolean, pointerType = 'touch') {
     if (this.isResting) return
     this.release()
-    this.next(item, new Promise((resolve) => { this.sure = resolve }))
     const target = plays ? this.targetOf(item) : null
+    if (plays && pointerType === 'mouse' && target) {
+      // A mouse click-down on a direct-play card is unambiguous intent — open immediately.
+      this.getReady(target, true)
+      this.settle(5000)
+      return
+    }
+    this.next(item, new Promise((resolve) => { this.sure = resolve }))
     if (target) this.getReady(target, false)
     // Scrolling begins with a finger on something as well.
     this.pressing = window.setTimeout(() => { this.sure(true); if (target) { this.getReady(target, true); this.settle(5000) } }, 70)
@@ -215,7 +258,8 @@ export class Ahead {
   open(item: Item): () => void {
     const mine = this.opened = { item }
     clearTimeout(this.leaving)
-    this.keep(SETTLED)
+    if (SETTLED > 0 && this.canPlayHere && !this.isResting && !this.isAway) this.prepare(item, false)
+    this.keep(SETTLED ? 150 : 0)
     return () => { if (this.opened === mine) { this.opened = null; this.settle(1000) } }
   }
   /** The home page came to the front with these to carry on with, or went away. */
@@ -230,8 +274,8 @@ export class Ahead {
     if (opens && !this.isSaving) { clearTimeout(this.leaving); this.keeping.abort() }
     this.prepare(target, opens && !this.isSaving)
   }
-  private async prepare(target: Item, opens: boolean) {
-    const job = playback.getReady(target, opens)
+  private async prepare(target: Item, opens: boolean, afterThis = false) {
+    const job = playback.getReady(target, opens, afterThis)
     if (!opens || !job) return
     this.opening++
     await Promise.race([job, wait(4000)])
@@ -248,7 +292,7 @@ export class Ahead {
       if (signal.aborted || !target || this.isResting || this.isAway || !this.canPlayHere) return
       // On the home page nobody has shown any interest yet, so away from home its film isn't read.
       this.prepare(target, !this.isSaving && (!!this.opened || playback.isAtHome()))
-      if (!this.opened) { await wait(800); if (signal.aborted) return; for (const other of this.offered.slice(1)) playback.getReady(other, false) }
+      if (!this.opened) { await wait(300); if (signal.aborted) return; for (const other of this.offered.slice(1)) playback.getReady(other, false) }
       await wait(EVERY)
     }
     if (!signal.aborted) playback.closeReady()
