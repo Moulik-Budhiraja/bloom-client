@@ -16,6 +16,7 @@ struct BloomApp: App {
         .windowBackgroundDragBehavior(.disabled)
         .defaultSize(width: 1440, height: 900)
         .windowResizability(.contentMinSize)
+        .defaultLaunchBehavior(Self.isTesting ? .suppressed : .automatic)
         .commands { BloomCommands(model: model, updates: delegate.updates) }
     }
 }
@@ -27,7 +28,10 @@ struct BloomApp: App {
     /// Tests wait for the reply without quitting the app.
     var reply: @MainActor () -> Void = { NSApp.reply(toApplicationShouldTerminate: true) }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { true }
+    /// The tests run where someone may be working, so they stay out of the Dock and never come to the front.
+    func applicationWillFinishLaunching(_: Notification) { if BloomApp.isTesting { NSApp.setActivationPolicy(.prohibited) } }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { !BloomApp.isTesting }
 
     /// Hidden, minimized, behind other windows or with the screen off.
     func applicationDidChangeOcclusionState(_: Notification) {

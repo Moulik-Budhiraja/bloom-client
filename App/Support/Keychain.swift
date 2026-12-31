@@ -1,16 +1,23 @@
 import Foundation
+import os
 import Security
 
 /// Access tokens and app passcodes, kept in the login keychain.
 enum Keychain {
     #if DEBUG
-    /// Every run of the tests has a place of its own, emptied at the end. macOS asks before a build may read what another one left there,
-    /// and the tests would stand still until someone answers.
     static let service: String = {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil else { return "dev.moulik.Bloom.debug" }
+        guard isTesting else { return "dev.moulik.Bloom.debug" }
+        #if os(iOS)
+        // Every run of the tests has a place of its own, emptied at the end.
         atexit { while SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Keychain.service] as CFDictionary) == errSecSuccess {} }
+        #endif
         return "dev.moulik.Bloom.debug.test." + UUID().uuidString
     }()
+    private static let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    #if os(macOS)
+    /// The tests never touch the login keychain. macOS asks for its password when a build it doesn't recognise does, on the screen of whoever is working there.
+    private static let memory = OSAllocatedUnfairLock(initialState: [String: String]())
+    #endif
     #else
     private static let service = "dev.moulik.Bloom"
     #endif
@@ -23,6 +30,9 @@ enum Keychain {
 
     /// What's kept, or whether it can't be read just now because the phone is locked.
     static func find(_ account: String) -> (value: String?, isLocked: Bool) {
+        #if DEBUG && os(macOS)
+        if isTesting { return (memory.withLock { $0[account] }, false) }
+        #endif
         var query = query(account)
         query[kSecReturnData as String] = true
         var result: CFTypeRef?
@@ -37,6 +47,9 @@ enum Keychain {
 
     @discardableResult
     static func write(_ value: String?, _ account: String) -> Bool {
+        #if DEBUG && os(macOS)
+        if isTesting { return memory.withLock { kept in defer { kept[account] = value }; return value != nil || kept[account] != nil } }
+        #endif
         guard let value else { return SecItemDelete(query(account) as CFDictionary) == errSecSuccess }
         let data = [kSecValueData as String: Data(value.utf8)]
         let status = SecItemUpdate(query(account) as CFDictionary, data as CFDictionary)

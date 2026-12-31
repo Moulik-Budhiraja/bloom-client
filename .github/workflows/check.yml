@@ -8,38 +8,32 @@ permissions:
 concurrency:
   group: check-${{ github.ref }}
   cancel-in-progress: true
+# Each of these should take less than 10 minutes. The tests mostly wait, so they run in several copies of the app at once.
 jobs:
-  check:
+  mac:
+    name: Mac, web and TV
     runs-on: [self-hosted, macos-ephemeral]
-    # Mac tests alone can take 100 minutes before the simulator tests and builds.
-    timeout-minutes: 240
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install xcodegen
-        run: command -v xcodegen >/dev/null || brew install xcodegen
-      - name: Mac tests
-        run: |
-          set -o pipefail
-          ./test.sh | tee test.log | grep --line-buffered -E "error:|Test Suite .* started|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)"
-          grep -q "TEST SUCCEEDED" test.log
-      - name: iPhone and iPad tests
-        run: |
-          set -o pipefail
-          ./build-ios.sh test | tee ios.log | grep --line-buffered -E "error:|Test Suite .* started|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)"
-          grep -q "TEST SUCCEEDED" ios.log
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Check the web, TV and public Mac builds in parallel
+      - name: Install xcodegen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Mac, web and TV tests, and their builds
         shell: bash
         run: |
-          # The Apple scripts regenerate the same Xcode project. Only run one at a time.
-          UPDATE_FEED='https://example.invalid/private?key=test' ./MacRelease/build.sh &
-          mac=$!
-          (./build-web.sh test && ./build-web.sh) &
+          (./build-web.sh test && ./build-web.sh) > web.log 2>&1 &
           web=$!
-          (./build-tv.sh test && ./build-tv.sh) &
+          (./build-tv.sh test && ./build-tv.sh) > tv.log 2>&1 &
           tv=$!
+          # The public build regenerates the project that the tests are built from, so it starts once they are.
+          ./test.sh build
+          UPDATE_FEED='https://example.invalid/private?key=test' nice ./MacRelease/build.sh > release.log 2>&1 &
+          release=$!
+          ./run-tests.py ~/Library/Caches/Bloom-tests &
+          mac=$!
 
           failed=0
           check_result() {
@@ -49,8 +43,34 @@ jobs:
               echo "::error::$2 failed"
               failed=1
             fi
+            if [ -n "$3" ]; then cat "$3"; fi
           }
-          check_result "$web" Web
-          check_result "$tv" TV
-          check_result "$mac" "Public Mac build"
+          check_result "$mac" "Mac tests" ""
+          check_result "$release" "Public Mac build" release.log
+          check_result "$web" Web web.log
+          check_result "$tv" TV tv.log
           exit "$failed"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: mac-test-logs
+          path: ~/Library/Caches/Bloom-tests/Logs/Copies/*.log
+  ios:
+    name: iPhone and iPad
+    runs-on: [self-hosted, macos-ephemeral]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install xcodegen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+      # The slow ones that the Mac job has too run every night, in nightly.yml.
+      - name: iPhone and iPad tests
+        run: |
+          set -o pipefail
+          ./build-ios.sh test quick | tee ios.log | grep --line-buffered -E "error:|Test Suite .* started|Executed [0-9]+ tests|TEST (SUCCEEDED|FAILED)"
+          grep -q "TEST SUCCEEDED" ios.log
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: ios-test-logs
+          path: ios.log

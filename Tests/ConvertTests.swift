@@ -209,17 +209,21 @@ final class ConvertTests: XCTestCase {
         }
     }
 
+    /// Most tests are about which pictures come through, and small ones are made much sooner without video hardware.
+    private static let small = (width: 320, height: 180), large = (width: 1280, height: 720)
+
     /// Pictures that keep changing, with a tone, as an MP4.
     /// - Parameter keys: After how many pictures one comes that needs no other.
-    private func video(seconds: Int, rate: Int32 = 24, isIndexFirst: Bool = false, keys: Int? = nil) async throws -> Data {
+    private func video(seconds: Int, rate: Int32 = 24, isIndexFirst: Bool = false, keys: Int? = nil, isLarge: Bool = false) async throws -> Data {
+        let (width, height) = isLarge ? Self.large : Self.small
         let url = folder.appending(path: "original.mp4")
         // It doesn't write over the one before.
         try? FileManager.default.removeItem(at: url)
         let writer = try AVAssetWriter(url: url, fileType: .mp4)
-        var settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 1280, AVVideoHeightKey: 720]
+        var settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height]
         if let keys { settings[AVVideoCompressionPropertiesKey] = [AVVideoMaxKeyFrameIntervalKey: keys, AVVideoAllowFrameReorderingKey: false] }
         let picture = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
-        let pixels = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: picture, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720])
+        let pixels = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: picture, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height])
         let sound = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64000])
         writer.shouldOptimizeForNetworkUse = isIndexFirst
         picture.expectsMediaDataInRealTime = true
@@ -235,7 +239,7 @@ final class ConvertTests: XCTestCase {
             CVPixelBufferPoolCreatePixelBuffer(nil, pixels.pixelBufferPool!, &buffer)
             CVPixelBufferLockBaseAddress(buffer!, [])
             let row = CVPixelBufferGetBytesPerRow(buffer!)
-            for line in 0 ..< 720 { memset(CVPixelBufferGetBaseAddress(buffer!)! + line * row, Int32((line + number * 5) & 0xFF), row) }
+            for line in 0 ..< height { memset(CVPixelBufferGetBaseAddress(buffer!)! + line * row, Int32((line + number * 5) & 0xFF), row) }
             CVPixelBufferUnlockBaseAddress(buffer!, [])
             pixels.append(buffer!, withPresentationTime: CMTime(value: Int64(number), timescale: rate))
             guard number % Int(rate) == 0 else { continue }
@@ -281,6 +285,8 @@ final class ConvertTests: XCTestCase {
         writer.add(picture)
         writer.startWriting()
         writer.startSession(atSourceTime: .zero)
+        // All of them are the same, and working one out takes a while.
+        var drawn: [Data] = []
         for number in 0 ..< 48 {
             while !picture.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(2)) }
             var buffer: CVPixelBuffer?
@@ -289,14 +295,15 @@ final class ConvertTests: XCTestCase {
             CVPixelBufferLockBaseAddress(buffer!, [])
             for plane in 0 ..< 2 {
                 let base = CVPixelBufferGetBaseAddressOfPlane(buffer!, plane)!, row = CVPixelBufferGetBytesPerRowOfPlane(buffer!, plane)
-                for y in 0 ..< 720 >> plane {
-                    let line = (base + y * row).assumingMemoryBound(to: UInt16.self)
-                    for x in 0 ..< 1280 {
+                if drawn.count == plane {
+                    let line = (0 ..< 1280).map { x in
                         let color = colors[x / 320], gray = 0.2627 * color.x + 0.678 * color.y + 0.0593 * color.z
                         let value = plane == 0 ? 64 + 876 * gray : 512 + 896 * (x % 2 == 0 ? (color.z - gray) / 1.8814 : (color.x - gray) / 1.4746)
-                        line[x] = UInt16(value.rounded()) << 6
+                        return UInt16(value.rounded()) << 6
                     }
+                    drawn.append(line.withUnsafeBytes { Data($0) })
                 }
+                drawn[plane].withUnsafeBytes { line in for y in 0 ..< 720 >> plane { memcpy(base + y * row, line.baseAddress!, line.count) } }
             }
             CVPixelBufferUnlockBaseAddress(buffer!, [])
             pixels.append(buffer!, withPresentationTime: CMTime(value: Int64(number), timescale: 24))
@@ -428,10 +435,13 @@ final class ConvertTests: XCTestCase {
 
     // MARK: Who does the work
 
-    private func job(_ url: URL, _ name: String, seconds: Double, size: DownloadSize = .sd) throws -> Converter.Job {
+    private func job(_ url: URL, _ name: String, seconds: Double, isLarge: Bool = false) throws -> Converter.Job {
+        let (width, height) = isLarge ? Self.large : Self.small
         let original = MediaSource(id: "f", container: "mp4", size: 900_000_000, runTimeTicks: Int64(seconds * ticksPerSecond), mediaStreams: [
-            MediaStream(index: 0, type: "Video", codec: "h264", width: 1280, height: 720, bitDepth: 8, averageFrameRate: 24, videoRange: "SDR"), MediaStream(index: 1, type: "Audio", codec: "aac", channels: 1)])
-        let conversion = try XCTUnwrap(Conversion(size, of: original))
+            MediaStream(index: 0, type: "Video", codec: "h264", width: width, height: height, bitDepth: 8, averageFrameRate: 24, videoRange: "SDR"), MediaStream(index: 1, type: "Audio", codec: "aac", channels: 1)])
+        let conversion = try XCTUnwrap(Conversion(.sd, of: original))
+        // A large one is also made smaller.
+        XCTAssertEqual(conversion.isScaled, isLarge)
         return .init(url: url, conversion: conversion, track: conversion.track(in: original), file: folder.appending(path: name), seconds: seconds, waits: [1, 1])
     }
 
@@ -459,7 +469,7 @@ final class ConvertTests: XCTestCase {
         // Its times are whole milliseconds.
         XCTAssertLessThanOrEqual(zip(again.filter(\.isPicture), pictures).map { abs($0.time - $1.time) }.max() ?? 100, 45)
         XCTAssertEqual(again.count, parts.count)
-        XCTAssertEqual(CMVideoFormatDescriptionGetDimensions(second.format).width, 1280)
+        XCTAssertEqual(CMVideoFormatDescriptionGetDimensions(second.format).width, Int32(Self.small.width))
         // The file says more about its colours than its pictures do.
         XCTAssertEqual(CMFormatDescriptionGetExtension(second.format, extensionKey: kCMFormatDescriptionExtension_MasteringDisplayColorVolume) as? Data, Matroska.screen)
 
@@ -679,13 +689,13 @@ final class ConvertTests: XCTestCase {
 
     func testTheHardwareTakesBothKindsOfFile() async throws {
         try needsAnEncoder()
-        _ = try await video(seconds: 6)
+        _ = try await video(seconds: 6, isLarge: true)
         let url = folder.appending(path: "original.mp4"), other = folder.appending(path: "original.mkv"), film = try Film.open(FilmSource(url), sound: 1)
         var parts: [FilmPart] = []
         while let part = try film.next() { parts.append(part) }
         try Matroska.write(parts.filter(\.isPicture), format: film.format, sound: parts.filter { !$0.isPicture }, head: XCTUnwrap(film.soundHead), to: other)
         for url in [url, other] {
-            let job = try job(url, url.pathExtension + ".ts", seconds: 6)
+            let job = try job(url, url.pathExtension + ".ts", seconds: 6, isLarge: true)
             try await useHardware(job)
             XCTAssertEqual(try pictures(job.file).count, 144)
             let ends = TransportFile.ends(job.file)
@@ -697,7 +707,7 @@ final class ConvertTests: XCTestCase {
     /// Some servers only send a file from the start to the end. mpv can do with that.
     func testMpvTakesWhatTheHardwareCannot() async throws {
         try needsAnEncoder()
-        let film = try await video(seconds: 6), server = try FakeServer { _ in .whole(film) }, job = try job(server.url.appending(path: "stream.mp4"), "whole.ts", seconds: 6)
+        let film = try await video(seconds: 6, isLarge: true), server = try FakeServer { _ in .whole(film) }, job = try job(server.url.appending(path: "stream.mp4"), "whole.ts", seconds: 6, isLarge: true)
         do { try await FilmConverter(job, from: 0, adding: nil).run(); XCTFail("It has nothing to read from") } catch FilmError.unsupported {}
         let end = await Converter().run(job) { _ in }
         XCTAssertEqual(end, .finished)
@@ -1482,10 +1492,11 @@ final class ConvertTests: XCTestCase {
         XCTAssertEqual(next(3, taken: true), .ends)
     }
 
-    private let streams = #""MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":1280,"Height":720,"AverageFrameRate":24},{"Index":1,"Type":"Audio","Codec":"aac","Channels":1},{"Index":2,"Type":"Subtitle","Codec":"subrip","IsTextSubtitleStream":true}]"#
+    private let streams = #""MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":320,"Height":180,"AverageFrameRate":24},{"Index":1,"Type":"Audio","Codec":"aac","Channels":1},{"Index":2,"Type":"Subtitle","Codec":"subrip","IsTextSubtitleStream":true}]"#
 
-    private func server(_ film: Data, seconds: Int, claims: Int? = nil) throws -> FakeServer {
-        try FakeServer { [streams] request in
+    private func server(_ film: Data, seconds: Int, claims: Int? = nil, isLarge: Bool = false) throws -> FakeServer {
+        let streams = isLarge ? streams.replacing(#""Width":320,"Height":180"#, with: #""Width":1280,"Height":720"#) : streams
+        return try FakeServer { request in
             if request.path.contains("/Subtitles/") { return .data(Data("1\n00:00:01,000 --> 00:00:02,000\nHello\n".utf8)) }
             if request.path.contains("/stream") { return .data(film) }
             if request.path.contains("/Images/") { return .status(404) }
@@ -1577,7 +1588,7 @@ final class ConvertTests: XCTestCase {
         XCTAssertGreaterThan(downloads.steps, 1, "that it gets on is what keeps the system's permission")
         let file = try XCTUnwrap(downloads.file(for: "film"))
         let entry = try XCTUnwrap(downloads.entry(for: "film"))
-        XCTAssertEqual(entry.kept?.video?.height, 480)
+        XCTAssertEqual(entry.kept?.video?.height, 180)
         XCTAssertEqual(Int64(try Data(contentsOf: file).count), entry.bytes)
         let whole = try pictures(file)
         XCTAssertEqual(whole.count, 960)
@@ -1631,12 +1642,13 @@ final class ConvertTests: XCTestCase {
     /// Some files end before their time. The rest will never come, so what there is counts.
     func testAFileThatEndsEarlyIsFinished() async throws {
         try needsAnEncoder()
-        let server = try server(try await video(seconds: 12), seconds: 12, claims: 60), downloads = Downloads(folder: folder.appending(path: "downloads"))
+        let server = try server(try await video(seconds: 5, isLarge: true), seconds: 5, claims: 60, isLarge: true), downloads = Downloads(folder: folder.appending(path: "downloads"))
         downloads.account = "one"
         downloads.add([Item(id: "film", type: "Movie")], size: .sd, client: client(server))
         let isDone = await inTime(downloads) { downloads.file(for: "film") != nil }
         XCTAssertTrue(isDone, standing(downloads, server))
-        XCTAssertEqual(try pictures(try XCTUnwrap(downloads.file(for: "film"))).count, 288)
+        XCTAssertEqual(try pictures(try XCTUnwrap(downloads.file(for: "film"))).count, 120)
+        XCTAssertEqual(downloads.entry(for: "film")?.kept?.video?.height, 480)
     }
 
     func testTracksThatChangedPlacesAreSetRight() async throws {
@@ -1716,7 +1728,8 @@ enum Matroska {
         let atoms = try XCTUnwrap(CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any]), setup = try XCTUnwrap(atoms["avcC"] as? Data)
         let screen: [Double] = [0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.329, 1000, 0.005]
         let places = Data(screen.enumerated().flatMap { real(0x55D1 + UInt32($0.offset), $0.element) })
-        var details = number(0xB0, 1280) + number(0xBA, 720) + element(0x55B0, number(0x55B1, 1) + number(0x55BA, 1) + number(0x55BB, 1) + element(0x55D0, places))
+        let size = CMVideoFormatDescriptionGetDimensions(format)
+        var details = number(0xB0, Int64(size.width)) + number(0xBA, Int64(size.height)) + element(0x55B0, number(0x55B1, 1) + number(0x55BA, 1) + number(0x55BB, 1) + element(0x55D0, places))
         if let turned { details += element(0x7670, real(0x7675, turned)) }
         let picture = element(0xAE, number(0xD7, 2) + number(0x73C5, 2) + number(0x83, 1) + element(0x86, Data("V_MPEG4/ISO/AVC".utf8)) + element(0x63A2, setup) + element(0xE0, details))
         // What was made for mpv has the sound's own track in it.
