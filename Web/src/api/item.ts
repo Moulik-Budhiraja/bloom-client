@@ -105,7 +105,8 @@ export function resolution(stream?: MediaStream): string | null {
 }
 
 export function rangeLabel(stream?: MediaStream): string | null {
-  if (!stream) return null
+  // Some films were made ordinary again and still say that they have Dolby Vision, which is only meant for the picture they had before.
+  if (!stream || (stream.DvProfile && stream.DvProfile !== 5 && stream.ColorTransfer === 'bt709' && stream.VideoRangeType !== 'DOVIWithSDR')) return null
   const kind = stream.VideoRangeType ?? ''
   if (kind.startsWith('DOVI') || stream.VideoDoViTitle) return 'Dolby Vision'
   if (kind === 'HDR10Plus') return 'HDR10+'

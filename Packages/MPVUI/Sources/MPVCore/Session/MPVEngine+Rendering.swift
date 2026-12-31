@@ -23,6 +23,22 @@ package extension MPVSession {
         return options + [("target-contrast", target.usesExtendedDynamicRange ? "inf" : "auto")]
     }
 
+    /// The caller's shaders, and after them the gain that the surface needs.
+    static func shaderPaths(_ paths: [String], for target: MPVRenderTarget?) -> [String] {
+        guard let gain = target?.colorConfiguration?.gain, gain != 1 else { return paths }
+
+        return paths + ["""
+        memory:////!HOOK OUTPUT
+        //!BIND HOOKED
+        //!DESC surface gain
+        vec4 hook() {
+            vec4 color = HOOKED_tex(HOOKED_pos);
+            return vec4(color.rgb * \(gain), color.a);
+        }
+
+        """]
+    }
+
     static func colorTargetOptions(
         usesExtendedDynamicRange: Bool,
         outputHeadroom: Double
@@ -72,7 +88,7 @@ package extension MPVSession {
                 return
             }
             if let handle = self.handle {
-                let status = self.setShaderPaths(chain.paths, on: handle)
+                let status = self.setShaderPaths(Self.shaderPaths(chain.paths, for: self.renderTarget), on: handle)
                 guard status >= 0 else {
                     self.publishShaderError(status, message: self.mpvErrorMessage(status))
                     return
@@ -325,6 +341,15 @@ package extension MPVSession {
                     }
                 }
 
+                if let handle, previous.colorConfiguration?.gain != target.colorConfiguration?.gain {
+                    let status = setShaderPaths(Self.shaderPaths(renderingResolution?.shaderPaths ?? [], for: target), on: handle)
+
+                    if status < 0 {
+                        liveConfigurationFailure = "glsl-shaders"
+                        publishCommandError(status, context: "Update render gain")
+                    }
+                }
+
                 lifecycleDiagnostics.liveColorUpdates &+= 1
             }
 
@@ -521,6 +546,10 @@ package extension MPVSession {
 
                 for (name, value) in Self.colorTargetOptions(for: target) {
                     try check(setPropertyImmediately(name, to: value), context: "Set render color target \(name)")
+                }
+                if let handle {
+                    let paths = Self.shaderPaths(renderingResolution?.shaderPaths ?? [], for: target)
+                    try check(setShaderPaths(paths, on: handle), context: "Set render gain")
                 }
             }
 

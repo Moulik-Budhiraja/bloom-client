@@ -2000,16 +2000,16 @@ final class PlaybackManager {
         return makeConfiguration(output: output, width: 0, client: client)
     }
 
-    private func configuration(for source: MediaSource, client: JellyfinClient) -> MPVPlayerConfiguration {
+    func configuration(for source: MediaSource, client: JellyfinClient) -> MPVPlayerConfiguration {
         let output: MPVPlayerConfiguration.VideoOutput = switch preferences.renderer {
         case .metal: .metal
         case .native: .sampleBuffer
         case .automatic: fallback == .none && !(source.video?.rangeLabel == "Dolby Vision" && Self.lacksNativeDolbyVision) ? .sampleBuffer : .metal
         }
-        return makeConfiguration(output: output, width: source.video?.width ?? 0, client: client)
+        return makeConfiguration(output: output, width: source.video?.width ?? 0, isFormerlyDolby: source.video?.isFormerlyDolby == true, client: client)
     }
 
-    private func makeConfiguration(output: MPVPlayerConfiguration.VideoOutput, width: Int, client: JellyfinClient) -> MPVPlayerConfiguration {
+    private func makeConfiguration(output: MPVPlayerConfiguration.VideoOutput, width: Int, isFormerlyDolby: Bool = false, client: JellyfinClient) -> MPVPlayerConfiguration {
         var options = [
             // The header keeps the token out of URLs and logs.
             "http-header-fields": "Authorization: MediaBrowser Token=\"\(client.token ?? "")\"",
@@ -2026,6 +2026,8 @@ final class PlaybackManager {
         options["ytdl"] = "no"
         for script in ["scripts", "console", "stats-overlay", "select", "positioning", "commands", "auto-profiles", "context-menu"] { options["load-" + script] = "no" }
         #endif
+        // The system's own decoder believes a film that says it has Dolby Vision, and stops when there is none. It doesn't look when mpv copies the pictures.
+        if isFormerlyDolby, output == .sampleBuffer, preferences.hardwareDecoding { options["hwdec"] = "videotoolbox-copy" }
         if preferences.audioChannels == 2 { options["audio-channels"] = "stereo" }
         if preferences.audioChannels == 6 { options["audio-channels"] = "5.1,stereo" }
         if preferences.passthrough { options["audio-spdif"] = "ac3,eac3,dts-hd,truehd" }
@@ -2041,6 +2043,8 @@ final class PlaybackManager {
             networkCacheDuration: .seconds(60),
             // Only matters where mpv draws the picture itself. The best scaling is more than a phone can do 24 times a second in 4K.
             renderingQuality: .init(preset: Platform.isMac ? .highQuality : output == .sampleBuffer ? .balanced : width > 2000 ? .battery : .balanced),
+            // In picture in picture they're part of the film's picture, whose 100 nits are as bright as white elsewhere on the screen.
+            subtitleLuminance: 100,
             videoOutput: output
         )
     }

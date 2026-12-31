@@ -8,11 +8,21 @@ struct MPVRenderColorConfiguration: @unchecked Sendable {
 
     // MARK: - Boolean options
 
+    /// Whether the system fits HDR to the screen. mpv then hands over the film's own brightness.
+    let isMappedBySystem: Bool
     let usesExtendedDynamicRange: Bool
 
     // MARK: - Numeric options
 
+    /// How bright white is on the screen in the film's own nits. The system shows its own videos this way.
+    static let systemWhite = 100.0
+    /// The brightest highlights in a film that doesn't say, in nits. Browsers assume the same.
+    static let assumedPeak = 1000.0
+
+    /// The film's headroom when the system maps it, and the display's otherwise.
     let outputHeadroom: Double
+    /// What mpv's linear output, where white is 203 nits, is multiplied by.
+    var gain: Double { isMappedBySystem ? 203 / Self.systemWhite : 1 }
 
     // MARK: - Display and color
 
@@ -25,6 +35,7 @@ struct MPVRenderColorConfiguration: @unchecked Sendable {
     /// Explicitly clear ICC state when automatic system conversion owns output.
     var options: [(String, String)] {
         let referenceWhite = status.referenceWhite ?? 203
+        let targetPeak = isMappedBySystem ? 10000 : min(1_000_000, referenceWhite * outputHeadroom)
 
         let calibrated = status.conversionOwner == .libplaceboCalibratedICC
             || status.conversionOwner == .libplaceboCalibratedLUT
@@ -32,7 +43,7 @@ struct MPVRenderColorConfiguration: @unchecked Sendable {
         return [
             ("target-prim", status.targetPrimaries ?? "auto"),
             ("target-trc", status.targetTransfer ?? "auto"),
-            ("target-peak", usesExtendedDynamicRange ? String(Int(min(1_000_000, referenceWhite * outputHeadroom).rounded())) : "auto"),
+            ("target-peak", usesExtendedDynamicRange ? String(Int(targetPeak.rounded())) : "auto"),
             ("hdr-reference-white", String(Int(referenceWhite))),
             ("icc-profile-auto", "no"),
             ("icc-profile", status.calibratedProfileURL?.path ?? ""),
@@ -56,8 +67,10 @@ struct MPVRenderColorConfiguration: @unchecked Sendable {
         outputHeadroom: Double,
         pixelFormat: MTLPixelFormat,
         status: MPVRenderColorStatus,
-        usesExtendedDynamicRange: Bool
+        usesExtendedDynamicRange: Bool,
+        isMappedBySystem: Bool = false
     ) {
+        self.isMappedBySystem = isMappedBySystem
         self.iccIntent = iccIntent
         self.layerColorSpace = layerColorSpace
         self.outputHeadroom = outputHeadroom
@@ -71,6 +84,7 @@ struct MPVRenderColorConfiguration: @unchecked Sendable {
         native: Bool,
         usesExtendedDynamicRange: Bool,
         outputHeadroom: Double,
+        filmPeak: Double? = nil,
         supportsWideGamut: Bool,
         systemDisplayProfile: CGColorSpace?,
         displayProfileName: String?,
@@ -160,6 +174,8 @@ struct MPVRenderColorConfiguration: @unchecked Sendable {
         // surface storage while retaining the display's supported gamut.
         let batterySDR = configuration.renderingQuality.preset == .battery && configuration.sdrOutput == .automatic
         let float = usesExtendedDynamicRange || (wide && !batterySDR) || configuration.sdrOutput == .highPrecision
+        let filmHeadroom = usesExtendedDynamicRange && configuration.hdrPolicy == .automatic
+            ? filmPeak.map { max(assumedPeak, min(10000, $0)) / systemWhite } : nil
         let primaries = wide ? "display-p3" : "bt.709"
         let transfer = float ? "linear" : "srgb"
 
@@ -169,7 +185,7 @@ struct MPVRenderColorConfiguration: @unchecked Sendable {
         return Self(
             iccIntent: .relativeColorimetric,
             layerColorSpace: CGColorSpace(name: spaceName)!,
-            outputHeadroom: usesExtendedDynamicRange ? headroom : 1,
+            outputHeadroom: filmHeadroom ?? (usesExtendedDynamicRange ? headroom : 1),
             pixelFormat: float ? .rgba16Float : .bgra8Unorm,
             status: MPVRenderColorStatus(
                 conversionOwner: .colorSync,
@@ -181,7 +197,8 @@ struct MPVRenderColorConfiguration: @unchecked Sendable {
                 sdrViewing: management.sdrViewing,
                 fallbackReason: fallback
             ),
-            usesExtendedDynamicRange: usesExtendedDynamicRange
+            usesExtendedDynamicRange: usesExtendedDynamicRange,
+            isMappedBySystem: filmHeadroom != nil
         )
     }
 }
@@ -190,6 +207,7 @@ extension MPVRenderColorConfiguration: Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.usesExtendedDynamicRange == rhs.usesExtendedDynamicRange
+            && lhs.isMappedBySystem == rhs.isMappedBySystem
             && lhs.outputHeadroom == rhs.outputHeadroom
             && lhs.status == rhs.status
             && lhs.pixelFormat == rhs.pixelFormat

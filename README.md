@@ -116,7 +116,7 @@ I haven't had it on a Sony TV yet. I tested it on Google's Android TV 14 emulato
 - `Web/src` is the web version, and `Web/server` is what serves it. Its folders have the same parts as the apps: `api`, `player`, `pages`, `ui`, and `state` for accounts and settings. `Web/src/viewers` opens books, photos and trailers.
 - `TV/src` is the TV app, and `TV/install` signs it and puts it on a Samsung TV. `TV/lg` has what LG's package needs, and `TV/android` is the Android app around the same pages, with the player.
 - `Wrapped` is the year in review. The apps, the web version and the TV app all show this one, and `moments.json` has its scenes and songs.
-- `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to Dolby audio seeking, audio sessions and subtitle placement, seeks that replace the one before, and a way to take single pictures from a file.
+- `Packages/MPVUI` is a copy of [MPVUI](https://github.com/LePips/MPVUI) with changes to HDR brightness, Dolby audio seeking, audio sessions and subtitle placement, seeks that replace the one before, and a way to take single pictures from a file.
 
 ## Licences
 

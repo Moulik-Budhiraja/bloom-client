@@ -1,5 +1,8 @@
+import AVFoundation
 import ImageIO
+import MPVUI
 import os
+import SwiftUI
 import XCTest
 @testable import Bloom
 
@@ -62,6 +65,45 @@ final class PlaybackTests: XCTestCase {
     }
 
     private func ids(_ requests: [FakeServer.Request]) -> [String] { requests.compactMap { $0.json["ItemId"] as? String } }
+
+    #if os(macOS)
+    /// Left to choose, the system shows films in HDR at half their brightness, and browsers show them at all of it.
+    func testFilmsInHDRGetAllThatTheScreenHas() async throws {
+        guard #available(macOS 26, *) else { throw XCTSkip("Older systems have no such setting.") }
+        for (policy, range) in [(MPVPlayerConfiguration.HDRPolicy.automatic, CALayer.DynamicRange.high), (.disabled, .standard)] {
+            let player = MPVPlayer(configuration: .init(hdrPolicy: policy, videoOutput: .sampleBuffer))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 180), styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: MPVVideoPlayer(player: player).frame(width: 320, height: 180))
+            window.contentView?.layoutSubtreeIfNeeded()
+            /// The one for the film, which is under the one for the subtitles.
+            func film(in view: NSView) -> AVSampleBufferDisplayLayer? {
+                (view.layer?.sublayers ?? []).lazy.compactMap { $0 as? AVSampleBufferDisplayLayer }.first ?? view.subviews.lazy.compactMap { film(in: $0) }.first
+            }
+            let isThere = await eventually { film(in: window.contentView!) != nil }
+            XCTAssertTrue(isThere)
+            XCTAssertEqual(film(in: window.contentView!)?.preferredDynamicRange, range)
+            window.contentView = nil
+            window.close()
+        }
+    }
+    #endif
+
+    /// The system's decoder stops when a film says that it has Dolby Vision and doesn't.
+    func testOnlyFilmsThatLostDolbyVisionAreCopied() throws {
+        let server = try server()
+        start(server)
+        let client = JellyfinClient(base: server.url, token: "t", userID: "user", version: "12.4.0")
+        func decoder(_ picture: String) throws -> String? {
+            let source = try JSONDecoder.jellyfin.decode(MediaSource.self, from: Data(#"{"Id":"f","MediaStreams":[{"Type":"Video","Codec":"hevc",\#(picture)}]}"#.utf8))
+            return manager.configuration(for: source, client: client).additionalOptions["hwdec"]
+        }
+        XCTAssertEqual(try decoder(#""DvProfile":8,"VideoRangeType":"DOVIWithHDR10","ColorTransfer":"bt709""#), "videotoolbox-copy")
+        XCTAssertEqual(try decoder(#""DvProfile":7,"VideoRangeType":"DOVIInvalid","ColorTransfer":"bt709""#), "videotoolbox-copy")
+        XCTAssertNil(try decoder(#""DvProfile":8,"VideoRangeType":"DOVIWithHDR10","ColorTransfer":"smpte2084""#))
+        XCTAssertNil(try decoder(#""VideoRangeType":"HDR10","ColorTransfer":"smpte2084""#))
+        XCTAssertNil(try decoder(#""VideoRangeType":"SDR","ColorTransfer":"bt709""#))
+    }
 
     func testWhenAFilmNeedsTheConnection() {
         func needs(_ now: Bool, _ ahead: Double, left: Double = 5000, room: Double = 200) -> Bool { PlaybackManager.needsConnection(now, ahead: ahead, left: left, room: room) }

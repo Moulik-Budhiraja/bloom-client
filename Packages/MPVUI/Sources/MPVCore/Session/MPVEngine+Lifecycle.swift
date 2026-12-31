@@ -124,7 +124,8 @@ package extension MPVSession {
                 try setInitialOption(name, value: value)
             }
 
-            if let paths = renderingResolution?.shaderPaths, !paths.isEmpty {
+            let paths = Self.shaderPaths(renderingResolution?.shaderPaths ?? [], for: videoOutput == .metal ? renderTarget : nil)
+            if !paths.isEmpty {
                 try check(setShaderPaths(paths, on: newHandle), context: "Set shader paths")
             }
 

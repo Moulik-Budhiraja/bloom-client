@@ -69,6 +69,13 @@ final class ConvertTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(Conversion(.fhd, of: source(3840, 2160, gigabytes: 60))).dropped)
     }
 
+    /// Its colours would be changed as if it were still in HDR.
+    func testAnOrdinaryPictureThatSaysDolbyVisionKeepsItsColours() throws {
+        let made = try XCTUnwrap(Conversion(.fhd, of: source(3840, 2160, gigabytes: 60, range: "DOVIWithHDR10", transfer: "bt709", profile: 8)))
+        XCTAssertNil(made.dropped)
+        XCTAssertEqual(made.range, .standard)
+    }
+
     /// 0.1.7 kept HDR at every size. One of those that's half done has to go on the way it began.
     func testWhatWasMadeInHDRStaysThatWay() throws {
         var entry = Downloads.Entry(item: film("f", source(3840, 2160, gigabytes: 60, range: "HDR10", transfer: "smpte2084")), fileName: "f.ts")
