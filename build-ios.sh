@@ -11,7 +11,7 @@ if [[ $1 == test ]]; then
   [[ $2 == quick ]] && skipped=(-skip-testing:BloomMobileTests/${^${(f)"$(<Tests/nightly.txt)"}})
   # It takes most of a minute to start, which it can do while the tests are built.
   xcrun simctl boot $simulator 2>/dev/null &
-  xcodebuild -project Bloom.xcodeproj -scheme "Bloom iOS" -configuration Debug -derivedDataPath $build ARCHS=arm64 CODE_SIGN_IDENTITY=- \
+  xcodebuild -project Bloom.xcodeproj -scheme "Bloom iOS" -configuration Debug -derivedDataPath $build ARCHS=arm64 CODE_SIGN_IDENTITY=- COMPILER_INDEX_STORE_ENABLE=NO \
     -destination "platform=iOS Simulator,name=$simulator" -parallel-testing-enabled NO -collect-test-diagnostics never $skipped test
 else
   xcodebuild -project Bloom.xcodeproj -scheme "Bloom iOS" -configuration Debug -derivedDataPath $build ARCHS=arm64 CODE_SIGN_IDENTITY=- \

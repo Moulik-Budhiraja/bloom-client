@@ -77,6 +77,8 @@ final class MovingTests: XCTestCase {
     override func tearDown() async throws {
         manager?.stop()
         manager = nil
+        // One of them leaves the app, and pictures would wait for it to come back in every test after this.
+        ImageLoader.shared.away(false)
     }
 
     private func item(_ id: String, _ type: String = "Movie") -> Item {

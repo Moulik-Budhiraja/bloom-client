@@ -28,8 +28,11 @@ jobs:
           web=$!
           (./build-tv.sh test && ./build-tv.sh) > tv.log 2>&1 &
           tv=$!
-          # The Mac scripts regenerate the same Xcode project. Only run one at a time.
-          (./test.sh && UPDATE_FEED='https://example.invalid/private?key=test' ./MacRelease/build.sh) &
+          # The public build regenerates the project that the tests are built from, so it starts once they are.
+          ./test.sh build
+          UPDATE_FEED='https://example.invalid/private?key=test' nice ./MacRelease/build.sh > release.log 2>&1 &
+          release=$!
+          ./run-tests.py ~/Library/Caches/Bloom-tests &
           mac=$!
 
           failed=0
@@ -42,7 +45,8 @@ jobs:
             fi
             if [ -n "$3" ]; then cat "$3"; fi
           }
-          check_result "$mac" Mac ""
+          check_result "$mac" "Mac tests" ""
+          check_result "$release" "Public Mac build" release.log
           check_result "$web" Web web.log
           check_result "$tv" TV tv.log
           exit "$failed"

@@ -1642,12 +1642,12 @@ final class ConvertTests: XCTestCase {
     /// Some files end before their time. The rest will never come, so what there is counts.
     func testAFileThatEndsEarlyIsFinished() async throws {
         try needsAnEncoder()
-        let server = try server(try await video(seconds: 12, isLarge: true), seconds: 12, claims: 60, isLarge: true), downloads = Downloads(folder: folder.appending(path: "downloads"))
+        let server = try server(try await video(seconds: 5, isLarge: true), seconds: 5, claims: 60, isLarge: true), downloads = Downloads(folder: folder.appending(path: "downloads"))
         downloads.account = "one"
         downloads.add([Item(id: "film", type: "Movie")], size: .sd, client: client(server))
         let isDone = await inTime(downloads) { downloads.file(for: "film") != nil }
         XCTAssertTrue(isDone, standing(downloads, server))
-        XCTAssertEqual(try pictures(try XCTUnwrap(downloads.file(for: "film"))).count, 288)
+        XCTAssertEqual(try pictures(try XCTUnwrap(downloads.file(for: "film"))).count, 120)
         XCTAssertEqual(downloads.entry(for: "film")?.kept?.video?.height, 480)
     }
 

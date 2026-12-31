@@ -2,7 +2,7 @@
 """Runs the Mac's tests, once they're built, in several copies of the app at once.
 
 Nearly all of their time goes by waiting for what the app does after a few seconds, so many of them can wait together.
-Usage: run-tests.py DERIVED_DATA COPIES
+Usage: run-tests.py DERIVED_DATA [COPIES]
 """
 import json, os, re, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +11,7 @@ from pathlib import Path
 # These measure how fast something is, and need the machine to themselves.
 ALONE = ("StartTimeTests",)
 
-data, copies = Path(sys.argv[1]).expanduser(), int(sys.argv[2])
+data, copies = Path(sys.argv[1]).expanduser(), int((sys.argv + [10])[2])
 run = max((data / "Build/Products").glob("*macosx*.xctestrun"), key=lambda file: file.stat().st_mtime)
 folder = data / "Logs/Copies"
 shutil.rmtree(folder, ignore_errors=True)
@@ -46,6 +46,7 @@ print(f"{len(tests)} tests in {copies} copies of the app", flush=True)
 # Neighbours are often alike and take about as long, so each copy gets every so many.
 with ThreadPoolExecutor(copies) as pool:
     results = list(pool.map(lambda number: test(f"copy{number + 1}", together[number::copies]), range(copies)))
+while subprocess.run(["pgrep", "-qf", "xcodebuild archive"]).returncode == 0: time.sleep(1)
 results.append(test("alone", alone))
 
 failed, times = not tests, []
