@@ -187,7 +187,8 @@ import XCTest
         // Old enough for a page that's opened now.
         let titles = PageStore.shared.value("catalog/" + user, as: [Item].self)
         PageStore.shared.set(try XCTUnwrap(titles), "catalog/" + user, date: .now.addingTimeInterval(-120))
-        let before = library(), tries = asked("movie/1")
+        // On a slow machine a page can still be opening here.
+        let before = await settled(library), tries = asked("movie/1")
         let haveTried = await eventually(within: 60) { asked("movie/1") > tries + 1 && asked("person/2") > 3 && asked("search") > 3 && self.model.requests.trouble != nil }
         XCTAssertTrue(haveTried, "\(seerr.requests.map(\.path))")
         XCTAssertEqual([film, someone].filter { has("detail/" + user + $0.id) || has("person/" + user + $0.id) }, [])
