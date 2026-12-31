@@ -900,12 +900,7 @@ struct SearchPage: View {
         model.open(first)
     }
 
-    /// Keeps what was opened, which says more than the words that led to it. What isn't in the library can't be looked up by its ID later, so there the words have to do.
-    private func note(_ item: Item) {
-        let item = model.requests.resolve(item), words = words
-        if item.isListed { if !words.isEmpty { model.remembered.change { $0.add(.init(words: words)) } }; return }
-        model.remembered.change { $0.add(.init(item), replacing: words) }
-    }
+    private func note(_ item: Item) { model.rememberSearch(item, words: words) }
 
     /// What matches among the titles that are already here, with the ones that start with it first.
     static func matches(_ term: String, in titles: [Item]) -> [(title: String, items: [Item])] {
@@ -915,13 +910,21 @@ struct SearchPage: View {
         }
     }
 
-    private static func matches(_ term: String, in titles: [Item], where isWanted: (Item) -> Bool) -> [Item] {
+    nonisolated static func matches(_ term: String, in titles: [Item], where isWanted: (Item) -> Bool) -> [Item] {
         func place(_ name: String?) -> Int? {
             guard let name, let range = name.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
             return range.lowerBound == name.startIndex ? 0 : name[name.index(before: range.lowerBound)].isLetter ? 2 : 1
         }
-        return titles.enumerated().compactMap { index, item in isWanted(item) ? (place(item.name) ?? place(item.originalTitle)).map { (rank: $0, index: index, item: item) } : nil }
-            .sorted { ($0.rank, $0.index) < ($1.rank, $1.index) }.prefix(24).map(\.item)
+        // Keep just the first page of each rank. Sorting copies of every match stalls short queries on large libraries.
+        var ranks = [[Int]](repeating: [], count: 3)
+        for index in titles.indices {
+            if index.isMultiple(of: 128), Task.isCancelled { return [] }
+            let item = titles[index]
+            guard isWanted(item), let rank = place(item.name) ?? place(item.originalTitle), ranks[rank].count < 24 else { continue }
+            ranks[rank].append(index)
+            if ranks[0].count == 24 { break }
+        }
+        return ranks.joined().prefix(24).map { titles[$0] }
     }
 
     /// The row with what's there already, among everything.
@@ -1128,7 +1131,7 @@ private struct RecentLine: View {
                     picture.frame(width: 50, height: 70)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(entry.words ?? item?.title ?? "").font(.ui(metrics.body, 600)).foregroundStyle(Theme.ink).lineLimit(1)
-                        if let line { Text(line).font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).lineLimit(1) }
+                        if let item { Text(item.searchDetail).font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).lineLimit(1) }
                     }
                     Spacer(minLength: 0)
                 }
@@ -1152,28 +1155,6 @@ private struct RecentLine: View {
         }
     }
 
-    private var line: String? {
-        guard let item else { return nil }
-        let kind: String? = switch item.type {
-        case "Movie": "Movie"
-        case "Series": "Show"
-        case "Episode": item.seriesName ?? "Episode"
-        case "Person": "Person"
-        case "BoxSet": "Collection"
-        case "MusicAlbum": item.albumArtist ?? "Album"
-        case "MusicArtist": "Artist"
-        case "Audio": item.albumArtist ?? "Song"
-        case "Playlist": "Playlist"
-        case "Book": "Book"
-        case "AudioBook": "Audiobook"
-        case "TvChannel", "LiveTvChannel": "Channel"
-        case "Video", "MusicVideo": "Video"
-        default: nil
-        }
-        let detail: String? = item.type == "Episode" ? item.episodeCode : ["Movie", "Series"].contains(item.type ?? "") ? item.productionYear.map(String.init) : nil
-        return [kind, detail].compactMap { $0 }.joined(separator: " · ")
-    }
-
     private func open() {
         if let words = entry.words {
             model.remembered.change { $0.add(.init(words: words)) }
@@ -1186,4 +1167,36 @@ private struct RecentLine: View {
     }
 
     private func remove() { withAnimation(Motion.arrive) { model.remembered.change { memory in memory.recent.removeAll { $0.id == entry.id } } } }
+}
+
+extension AppModel {
+    /// Keeps what was opened, which says more than the words that led to it. What isn't in the library can't be looked up by its ID later, so there the words have to do.
+    func rememberSearch(_ item: Item, words: String) {
+        let item = requests.resolve(item)
+        if item.isListed { if !words.isEmpty { remembered.change { $0.add(.init(words: words)) } }; return }
+        remembered.change { $0.add(.init(item), replacing: words) }
+    }
+}
+
+extension Item {
+    var searchDetail: String {
+        let kind: String? = switch type {
+        case "Movie": "Movie"
+        case "Series": "Show"
+        case "Episode": seriesName ?? "Episode"
+        case "Person": "Person"
+        case "BoxSet": "Collection"
+        case "MusicAlbum": albumArtist ?? "Album"
+        case "MusicArtist": "Artist"
+        case "Audio": albumArtist ?? "Song"
+        case "Playlist": "Playlist"
+        case "Book": "Book"
+        case "AudioBook": "Audiobook"
+        case "TvChannel", "LiveTvChannel": "Channel"
+        case "Video", "MusicVideo": "Video"
+        default: nil
+        }
+        let detail: String? = type == "Episode" ? episodeCode : ["Movie", "Series"].contains(type ?? "") ? productionYear.map(String.init) : nil
+        return [kind, detail].compactMap { $0 }.joined(separator: " · ")
+    }
 }

@@ -26,6 +26,25 @@ import XCTest
         NSApp.sendEvent(event)
     }
 
+    func testQuickSearchTakesTheArrowsAndEscapeBeforeThePage() throws {
+        model.toggleQuickSearch()
+        XCTAssertNil(model.quickSearch, "Sign in first")
+        model.open(.favorites)
+        let search = QuickSearch()
+        model.quickSearch = search
+        search.recent = ["One", "Two"].map { QuickSearch.Row(title: $0, item: nil) }
+        try press(125)
+        try press(125)
+        XCTAssertEqual(search.choice?.title, "Two")
+        try press(126)
+        XCTAssertEqual(search.choice?.title, "One")
+        try press(53)
+        XCTAssertNil(model.quickSearch)
+        XCTAssertEqual(model.page.route, .favorites)
+        try press(53)
+        XCTAssertEqual(model.page.route, .home)
+    }
+
     func testEscapeClosesWhatsOpenBeforeItLeavesThePage() throws {
         model.open(.detail(Item(id: "1", name: "Alien", type: "Movie")))
         var closed: [String] = []

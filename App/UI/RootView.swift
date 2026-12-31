@@ -20,6 +20,17 @@ struct RootView: View {
                 else if model.client == nil { SignInPage() }
                 else {
                     browsing(metrics).id(model.accounts.current?.id)
+                    #if os(macOS)
+                        .allowsHitTesting(model.quickSearch == nil)
+                        .accessibilityHidden(model.quickSearch != nil)
+                        .overlay {
+                            if let search = model.quickSearch {
+                                QuickSearchMenu(search: search)
+                                    .onChange(of: model.page.id) { model.quickSearch = nil }
+                                    .onChange(of: model.canQuickSearch) { if !model.canQuickSearch { model.quickSearch = nil } }
+                            }
+                        }
+                    #endif
                 }
                 SizesPanel()
                 SeasonsPanel()

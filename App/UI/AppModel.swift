@@ -77,6 +77,9 @@ final class AppModel {
     private(set) var topRequests = 0
     /// Whether someone wants to type what they're looking for, and not only to look around. The page that takes the cursor there sets it back.
     var wantsToType = false
+    #if os(macOS)
+    var quickSearch: QuickSearch?
+    #endif
     /// What the system keeps for itself at the foot of the screen.
     var bottomInset: CGFloat = 0
     private(set) var playlists: [Item] = []
@@ -317,6 +320,9 @@ final class AppModel {
             return
         }
         openAccount = accounts.current?.id
+        #if os(macOS)
+        quickSearch = nil
+        #endif
         wrapped = nil
         PageStore.shared.user = client?.userID ?? ""
         let hasStarted = startedWith != nil && startedWith == openAccount
