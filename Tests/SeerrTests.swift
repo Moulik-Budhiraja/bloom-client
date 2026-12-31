@@ -1378,15 +1378,23 @@ import SwiftUI
 
         // Coming back leads to the proper ones, also after scrolling down. From then on they stay where they are.
         house.set("/api/v1/discover/movies", list((700 ..< 760).map { title($0, "Other\($0)") }))
-        await requests.explorer.more()
-        XCTAssertFalse(requests.explorer.rows.isEmpty)
+        func scrollDown() async {
+            // Like Explore, ask again if Seerr couldn't supply the next rows.
+            for _ in 0 ..< 3 {
+                await requests.explorer.more()
+                if !requests.explorer.isStuck { break }
+            }
+            XCTAssertFalse(requests.explorer.rows.isEmpty, "Scrolling should load rows before leaving Explore")
+        }
+        await scrollDown()
         requests.look(false)
         requests.look(true)
         XCTAssertTrue(requests.explorer.rows.isEmpty)
-        await requests.explorer.more()
+        await scrollDown()
+        let scrolled = requests.explorer.rows
         requests.look(false)
         requests.look(true)
-        XCTAssertFalse(requests.explorer.rows.isEmpty)
+        XCTAssertEqual(requests.explorer.rows, scrolled)
     }
 
     func testTheVeryFirstRowsWaitForWhatGoesWithSomeonesTitles() async throws {
