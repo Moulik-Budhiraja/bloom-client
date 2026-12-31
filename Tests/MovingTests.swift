@@ -135,11 +135,9 @@ final class MovingTests: XCTestCase {
         let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"\#(UUID().uuidString)","Name":"Test"}}"#.utf8))
         let info = try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"server","Version":"12.4.0"}"#.utf8))
         Accounts(defaults: defaults).add(result, info: info, url: home.url, others: [away.url])
-        let model = AppModel(defaults: defaults)
+        let model = AppModel(defaults: defaults, monitorsNetwork: false)
         model.requests.port = 9
         addTeardownBlock { @MainActor in if let account = model.accounts.current { model.accounts.signOut(account) } }
-        // A change of this device's own network would have it look once more.
-        model.network.cancel()
         model.preferences.muted = true
         manager = model.playback
         manager.use(model.client)

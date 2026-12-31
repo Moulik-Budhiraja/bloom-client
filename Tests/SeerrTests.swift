@@ -201,10 +201,8 @@ import SwiftUI
     }
 
     private func signedIn(_ server: FakeServer, _ name: String = #function) throws -> AppModel {
-        let model = AppModel(defaults: defaults(name))
+        let model = AppModel(defaults: defaults(name), monitorsNetwork: false)
         model.requests.port = server.url.port!
-        // It connects to Seerr anew a second after the start, which breaks off what a test on a busy machine is still waiting for.
-        model.network.cancel()
         let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"u\#(name.hashValue)","Name":"Test"}}"#.utf8))
         model.accounts.add(result, info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"seerr","Version":"10.10.0"}"#.utf8)), url: server.url)
         model.user = owner
@@ -1378,23 +1376,18 @@ import SwiftUI
 
         // Coming back leads to the proper ones, also after scrolling down. From then on they stay where they are.
         house.set("/api/v1/discover/movies", list((700 ..< 760).map { title($0, "Other\($0)") }))
-        func scrollDown() async {
-            // Like Explore, ask again if Seerr couldn't supply the next rows.
-            for _ in 0 ..< 3 {
-                await requests.explorer.more()
-                if !requests.explorer.isStuck { break }
-            }
-            XCTAssertFalse(requests.explorer.rows.isEmpty, "Scrolling should load rows before leaving Explore")
-        }
-        await scrollDown()
+        await requests.explorer.more()
+        XCTAssertFalse(requests.explorer.rows.isEmpty)
         requests.look(false)
         requests.look(true)
         XCTAssertTrue(requests.explorer.rows.isEmpty)
-        await scrollDown()
+        await requests.explorer.more()
         let scrolled = requests.explorer.rows
+        XCTAssertFalse(scrolled.isEmpty)
         requests.look(false)
         requests.look(true)
         XCTAssertEqual(requests.explorer.rows, scrolled)
+        XCTAssertEqual(model.reconnections, 0)
     }
 
     func testTheVeryFirstRowsWaitForWhatGoesWithSomeonesTitles() async throws {

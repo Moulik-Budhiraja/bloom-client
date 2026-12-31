@@ -771,14 +771,14 @@ import XCTest
 
         static let library: Item = { var library = Item(id: "films", name: "Films", type: "CollectionFolder"); library.collectionType = "movies"; return library }()
 
-        @MainActor init(_ server: FakeServer, _ name: String) throws {
+        @MainActor init(_ server: FakeServer, _ name: String, monitorsNetwork: Bool = true) throws {
             let defaults = UserDefaults(suiteName: "tests.library." + name)!
             defaults.removePersistentDomain(forName: "tests.library." + name)
             let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"mine","User":{"Id":"\#(UUID().uuidString)","Name":"Test"}}"#.utf8))
             let info = try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"tests.library","Version":"10.10.7"}"#.utf8))
             Accounts(defaults: defaults).add(result, info: info, url: server.url, others: [])
             self.server = server
-            model = AppModel(defaults: defaults)
+            model = AppModel(defaults: defaults, monitorsNetwork: monitorsNetwork)
             // There's no Seerr beside this server, whatever else runs on this machine.
             model.requests.port = 9
             #if os(macOS)
@@ -1034,9 +1034,8 @@ import XCTest
     }
 
     func testAnOfflineRefreshChecksUnseenLettersWhenTheServerAnswers() async throws {
-        let films = longList, rig = try Rig(FakeServer { films.answer($0) }, "offline-refresh")
+        let films = longList, rig = try Rig(FakeServer { films.answer($0) }, "offline-refresh", monitorsNetwork: false)
         defer { rig.close() }
-        rig.model.network.cancel()
         rig.open()
         _ = await eventually { rig.offsets?["Z"] == 2101 }
         XCTAssertEqual(rig.offsets?["Y"], 2100)

@@ -157,9 +157,9 @@ final class AppModel {
     @ObservationIgnored private var startedWith: String?
     /// Where to go once someone is signed in.
     @ObservationIgnored private var landing: Route?
-    @ObservationIgnored let network = NWPathMonitor()
+    @ObservationIgnored private let network = NWPathMonitor()
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, monitorsNetwork: Bool = true) {
         Stopwatch.launch("app starts")
         preferences = Preferences(defaults: defaults)
         accounts = Accounts(defaults: defaults)
@@ -179,7 +179,8 @@ final class AppModel {
             guard path.status == .satisfied else { return }
             Task { @MainActor in self?.networkChanged() }
         }
-        network.start(queue: .main)
+        // Cancelling after start can still deliver the initial path and reconnect during a test.
+        if monitorsNetwork { network.start(queue: .main) }
         #if os(iOS)
         if let account = accounts.current?.id {
             HeadStart.begin(account: account) { [weak self] saved in

@@ -128,9 +128,8 @@ private func list(_ titles: [SeerrTitle]) -> String { #"{"results":\#(String(dec
         }
         let defaults = UserDefaults(suiteName: "tests.explore." + name)!
         defaults.removePersistentDomain(forName: "tests.explore." + name)
-        let model = AppModel(defaults: defaults)
+        let model = AppModel(defaults: defaults, monitorsNetwork: false)
         model.requests.port = server.url.port!
-        model.network.cancel()
         let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"x\#(UUID().uuidString)","Name":"Test"}}"#.utf8))
         model.accounts.add(result, info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"explore","Version":"12.1.0"}"#.utf8)), url: server.url)
         model.user = User(id: "u", policy: UserPolicy(isAdministrator: true, enableAllFolders: true))
