@@ -97,6 +97,91 @@ import XCTest
     private var page: [String] { elements.map(\.text) }
     private func shows(_ texts: String...) async -> Bool { await eventually { Set(texts).isSubset(of: self.page) } }
 
+    func testQuickSearchKeepsTheChosenTitleAsMatchesArrive() async throws {
+        let server = try Self.server { kind, _ in .json(kind == "People" || kind == "Artists" ? Self.nothing : Self.titles) }
+        try await open(server)
+        defer { close() }
+        model.toggleQuickSearch()
+        let search = try XCTUnwrap(model.quickSearch)
+        search.recent = [.init(title: "silent", item: nil)]
+        search.open(search.choice, in: model)
+        XCTAssertEqual(search.text, "silent")
+        await search.search(in: model)
+        search.move(1)
+        XCTAssertEqual(search.choice?.id, "c")
+        await search.match([Item(id: "new", name: "Silent"), Item(id: "f", name: "Silent River")], in: model)
+        XCTAssertEqual(search.rows.map(\.id), ["new", "f", "c"])
+        XCTAssertEqual(search.choice?.id, "c")
+        search.open(search.choice, in: model)
+        XCTAssertNil(model.quickSearch)
+        guard case let .collection(item) = model.page.route else { return XCTFail("Expected the collection") }
+        XCTAssertEqual(item.id, "c")
+        XCTAssertEqual(model.remembered.memory.recent.first?.item, "c")
+    }
+
+    func testQuickSearchDiscardsOldRepliesAndPendingReturn() async throws {
+        let hold = FakeServer.Hold()
+        let server = try Self.server { _, _ in .held(.json(Self.titles), by: hold) }
+        try await open(server)
+        defer { hold.release(); close() }
+        model.toggleQuickSearch()
+        let search = try XCTUnwrap(model.quickSearch)
+        search.text = "silent"
+        search.open(search.choice, in: model)
+        let pending = Task { await search.search(in: model) }
+        let asked = await eventually { server.requests.contains { $0.query["searchTerm"] == "silent" } }
+        XCTAssertTrue(asked)
+        search.text = "  amelie "
+        await search.match([Item(id: "movie", name: "Amélie")], in: model)
+        hold.release()
+        await pending.value
+        XCTAssertEqual(search.rows.map(\.id), ["movie"])
+        XCTAssertTrue(model.quickSearch === search)
+        search.text = "silent"
+        XCTAssertNil(search.choice)
+        search.open(nil, in: model)
+        model.toggleQuickSearch()
+        await search.match([Item(id: "late", name: "Silent")], in: model)
+        XCTAssertEqual(model.page.route, .home)
+        XCTAssertNil(model.quickSearch)
+    }
+
+    func testQuickSearchReturnBeforeAnAnswerOpensTheFirstResult() async throws {
+        let server = try Self.server { kind, _ in .json(kind == "People" || kind == "Artists" ? Self.nothing : Self.titles) }
+        try await open(server)
+        defer { close() }
+        model.toggleQuickSearch()
+        let search = try XCTUnwrap(model.quickSearch)
+        search.text = "silent"
+        search.open(nil, in: model)
+        await search.search(in: model)
+        guard case let .detail(item) = model.page.route else { return XCTFail("Expected the movie") }
+        XCTAssertEqual(item.id, "f")
+        XCTAssertNil(model.quickSearch)
+    }
+
+    func testQuickSearchReturnDoesNotWaitForAnUnrelatedArtistLookup() async throws {
+        let hold = FakeServer.Hold()
+        let server = try Self.server { kind, _ in
+            if kind == "Artists" { return .held(.json(Self.nothing), by: hold) }
+            if kind == "People" { return .json(#"{"Items":[{"Id":"person","Name":"Cate","Type":"Person"}]}"#) }
+            return .json(Self.nothing)
+        }
+        try await open(server)
+        defer { hold.release(); close() }
+        model.toggleQuickSearch()
+        let search = try XCTUnwrap(model.quickSearch)
+        search.text = "cate"
+        search.open(nil, in: model)
+        let pending = Task { await search.search(in: model) }
+        let opened = await eventually(within: 3) { self.model.quickSearch == nil }
+        hold.release()
+        await pending.value
+        XCTAssertTrue(opened)
+        guard case let .person(item) = model.page.route else { return XCTFail("Expected the person") }
+        XCTAssertEqual(item.id, "person")
+    }
+
     func testTitlesThatArriveWhileTypingAreSearchedWithoutAskingAgain() async throws {
         let titles = FakeServer.Hold(), search = FakeServer.Hold()
         let server = try FakeServer { request in

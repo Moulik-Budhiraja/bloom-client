@@ -472,10 +472,8 @@ final class ServerTests: XCTestCase {
         let id = serverID, info = #"{"Id":"\#(id)","Version":"12.1.0","ServerName":"Home"}"#, me = #"{"Id":"u","Name":"Test"}"#
         let home = try FakeServer { request in isAwake.withLock { $0 } ? .json(request.path == "/Users/Me" ? me : info) : .late(info, seconds: 60) }
         let away = try FakeServer { request in .late(request.path == "/Users/Me" ? me : info, seconds: seconds) }
-        let model = AppModel(defaults: try account(home.url, [away.url], in: name))
+        let model = AppModel(defaults: try account(home.url, [away.url], in: name), monitorsNetwork: false)
         model.secondLook = 1.5
-        // A change of this Mac's own network would have it look once more.
-        model.network.cancel()
         return (model, home, away)
     }
 

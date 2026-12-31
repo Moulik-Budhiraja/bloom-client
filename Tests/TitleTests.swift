@@ -213,8 +213,7 @@ import XCTest
     private func signedIn(_ server: FakeServer, monitorsNetwork: Bool = true) async throws -> AppModel {
         let defaults = UserDefaults(suiteName: "tests.title")!
         defaults.removePersistentDomain(forName: "tests.title")
-        let model = AppModel(defaults: defaults)
-        if !monitorsNetwork { model.network.cancel() }
+        let model = AppModel(defaults: defaults, monitorsNetwork: monitorsNetwork)
         model.requests.port = 9
         let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"\#(user)","Name":"Test"}}"#.utf8))
         model.accounts.add(result, info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"title","Version":"12.4.0"}"#.utf8)), url: server.url, others: [])

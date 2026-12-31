@@ -77,6 +77,9 @@ final class AppModel {
     private(set) var topRequests = 0
     /// Whether someone wants to type what they're looking for, and not only to look around. The page that takes the cursor there sets it back.
     var wantsToType = false
+    #if os(macOS)
+    var quickSearch: QuickSearch?
+    #endif
     /// What the system keeps for itself at the foot of the screen.
     var bottomInset: CGFloat = 0
     private(set) var playlists: [Item] = []
@@ -154,9 +157,9 @@ final class AppModel {
     @ObservationIgnored private var startedWith: String?
     /// Where to go once someone is signed in.
     @ObservationIgnored private var landing: Route?
-    @ObservationIgnored let network = NWPathMonitor()
+    @ObservationIgnored private let network = NWPathMonitor()
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, monitorsNetwork: Bool = true) {
         Stopwatch.launch("app starts")
         preferences = Preferences(defaults: defaults)
         accounts = Accounts(defaults: defaults)
@@ -176,7 +179,8 @@ final class AppModel {
             guard path.status == .satisfied else { return }
             Task { @MainActor in self?.networkChanged() }
         }
-        network.start(queue: .main)
+        // Cancelling after start can still deliver the initial path and reconnect during a test.
+        if monitorsNetwork { network.start(queue: .main) }
         #if os(iOS)
         if let account = accounts.current?.id {
             HeadStart.begin(account: account) { [weak self] saved in
@@ -317,6 +321,9 @@ final class AppModel {
             return
         }
         openAccount = accounts.current?.id
+        #if os(macOS)
+        quickSearch = nil
+        #endif
         wrapped = nil
         PageStore.shared.user = client?.userID ?? ""
         let hasStarted = startedWith != nil && startedWith == openAccount

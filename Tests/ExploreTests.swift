@@ -128,9 +128,8 @@ private func list(_ titles: [SeerrTitle]) -> String { #"{"results":\#(String(dec
         }
         let defaults = UserDefaults(suiteName: "tests.explore." + name)!
         defaults.removePersistentDomain(forName: "tests.explore." + name)
-        let model = AppModel(defaults: defaults)
+        let model = AppModel(defaults: defaults, monitorsNetwork: false)
         model.requests.port = server.url.port!
-        model.network.cancel()
         let result = try JSONDecoder.jellyfin.decode(AuthResult.self, from: Data(#"{"AccessToken":"t","User":{"Id":"x\#(UUID().uuidString)","Name":"Test"}}"#.utf8))
         model.accounts.add(result, info: try JSONDecoder.jellyfin.decode(PublicInfo.self, from: Data(#"{"Id":"explore","Version":"12.1.0"}"#.utf8)), url: server.url)
         model.user = User(id: "u", policy: UserPolicy(isAdministrator: true, enableAllFolders: true))
@@ -283,6 +282,28 @@ private func list(_ titles: [SeerrTitle]) -> String { #"{"results":\#(String(dec
     }
 
     // MARK: Searching everything
+
+    #if os(macOS)
+    func testQuickSearchKeepsASelectedListingWhenItsLibraryCopyArrives() async throws {
+        let (model, _) = try await connected { request in
+            guard request.path == "/api/v1/search" else { return nil }
+            return .json(list([title(1, "Alien"), title(2, "Aliens")]))
+        }
+        model.toggleQuickSearch()
+        let search = try XCTUnwrap(model.quickSearch)
+        search.text = "alien"
+        await search.search(in: model)
+        search.move(1)
+        XCTAssertEqual(search.choice?.title, "Aliens")
+        var catalog = [Item(id: "a", name: "Alien", type: "Movie"), Item(id: "b", name: "Aliens", type: "Movie")]
+        catalog[0].providerIds = ["Tmdb": "1"]
+        catalog[1].providerIds = ["Tmdb": "2"]
+        await model.requests.use(catalog)
+        await search.match(catalog, in: model)
+        XCTAssertEqual(search.rows.map(\.id), ["a", "b"])
+        XCTAssertEqual(search.choice?.id, "b")
+    }
+    #endif
 
     func testWhatIsInTheLibraryComesFirstAndOnlyOnce() {
         let own = Item(id: "own", name: "Alien", type: "Movie"), set = Item(id: "set", name: "Alien Collection", type: "BoxSet"), other = Item(id: "other", name: "Heat", type: "Movie"), foreign = Item(id: "foreign", name: "Le huitième passager", type: "Movie")

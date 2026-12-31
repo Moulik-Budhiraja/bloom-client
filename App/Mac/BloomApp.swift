@@ -76,7 +76,8 @@ struct BloomCommands: Commands {
         CommandGroup(replacing: .newItem) {}
         CommandGroup(after: .toolbar) {
             Button("Back") { model.back() }.keyboardShortcut("[").disabled(!model.canGoBack)
-            Button("Search") { model.search() }.keyboardShortcut("f").disabled(model.client == nil)
+            Button("Quick Search") { model.toggleQuickSearch() }.keyboardShortcut("k").disabled(!model.canQuickSearch)
+            Button("Search") { model.quickSearch = nil; model.search() }.keyboardShortcut("f").disabled(model.client == nil)
             Button("Refresh") { Task { await model.loadLibraries() }; model.refreshLibrary() }.keyboardShortcut("r").disabled(model.client == nil)
             Divider()
             Button("Home") { model.jump(to: .home) }.keyboardShortcut("1").disabled(model.client == nil)
@@ -194,6 +195,21 @@ struct WindowSetup: NSViewRepresentable {
         }
 
         private func handle(_ event: NSEvent) -> Bool {
+            if let search = model.quickSearch, event.window === window {
+                if event.type == .swipe || event.type == .otherMouseDown && event.buttonNumber == 3 {
+                    model.quickSearch = nil
+                    return true
+                }
+                guard event.type == .keyDown, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+                      (window?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+                switch event.keyCode {
+                case 53: model.quickSearch = nil
+                case 125: search.move(1)
+                case 126: search.move(-1)
+                default: return false
+                }
+                return true
+            }
             if event.type == .mouseMoved || event.type == .leftMouseDragged {
                 if event.window === window, model.playback.showsPlayer { controls.wake() }
                 return false

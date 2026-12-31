@@ -1081,6 +1081,34 @@ final class AirPlayTests: XCTestCase {
         await stopFreesEachOnce()
     }
 
+    func testReturningToTheChannelWhileTheLocalPlayerStillReportsPaused() async throws {
+        let free = await waitForSpare()
+        defer { free.release() }
+        await leave()
+        // Keep the local player in its AirPlay state until the replacement stream arrives.
+        manager.player?.pause()
+        await manager.player?.waitForPendingUpdates()
+        XCTAssertTrue(manager.isPaused)
+        free.release()
+        await plays("film-live")
+        await isOpen(["here3"], of: ["here1", "there1", "here2", "here3"])
+        await stopFreesEachOnce()
+    }
+
+    func testPausingBeforeLeavingTheReceiverKeepsTheReplacementChannelPaused() async throws {
+        let free = await waitForSpare()
+        defer { free.release() }
+        manager.pause()
+        await leave()
+        free.release()
+        let opened = await eventually { self.refused.tuners.last == "here3" && !self.manager.isPreparing }
+        XCTAssertTrue(opened)
+        XCTAssertTrue(manager.isPaused)
+        manager.resume()
+        await plays("film-live")
+        await stopFreesEachOnce()
+    }
+
     func testStoppingDuringAReloadFreesEachTunerOnce() async throws {
         await showChannel()
         let answer = FakeServer.Hold()
