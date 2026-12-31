@@ -12,6 +12,9 @@ export class ShellVideo {
   open(url, start) { current = this; this.aim = start; shell().open(this.number, url, Math.round(start * 1000)) }
   play() { this.paused = false; shell().play(this.number) }
   pause() { this.paused = true; shell().pause(this.number) }
+  audioDelay(seconds) { shell().audioDelay(this.number, seconds) }
+  speed(rate) { return ask((it) => { it.speed(this.number, rate); return true }, false) }
+  picture(mode) { return ask((it) => { it.picture(this.number, mode); return true }, false) }
   get currentTime() { return this.seeking ? this.aim : shell().position(this.number) / 1000 }
   set currentTime(to) {
     this.aim = to
@@ -56,7 +59,18 @@ export const speaker = () => shell() && {
   isMute: () => shell().isMute(), setMute: (is) => shell().setMute(is), setVolumeChangeListener: (run) => { loudness = run },
 }
 
+let request = 0, received
+export const canOpenSubtitles = () => !!shell() && typeof shell().chooseSubtitle === 'function'
+export function openSubtitles(done) {
+  received = done
+  shell().chooseSubtitle(++request)
+}
+
 window.bloomShell = (id, news) => {
+  if (news.name === 'subtitle') {
+    if (received && news.request === request) { const done = received; received = null; done(news.text) }
+    return
+  }
   if (news.name === 'volume') { if (loudness) loudness(); return }
   if (current && current.number === id) current.hear(news)
 }

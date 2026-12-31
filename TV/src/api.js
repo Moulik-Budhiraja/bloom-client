@@ -61,8 +61,9 @@ export function addresses(text) {
 
 // What pages use of a title. Servers send several times as much, and all of it is compared and kept.
 const KEPT = ['Id', 'Name', 'Type', 'CollectionType', 'SeriesId', 'SeriesName', 'SeasonId', 'IndexNumber', 'ParentIndexNumber', 'ProductionYear', 'EndDate', 'Status', 'Overview', 'RunTimeTicks', 'LocationType', 'ExtraType', 'OfficialRating', 'Taglines', 'Role',
+  'PremiereDate', 'CommunityRating', 'ProviderIds', 'Album', 'AlbumId', 'AlbumPrimaryImageTag', 'AlbumArtist', 'Artists', 'ArtistItems', 'AlbumArtists', 'MediaType', 'PlaylistItemId', 'IsFolder', 'CanDownload', 'Container', 'Number', 'ChannelNumber',
   'ImageTags', 'PrimaryImageTag', 'SeriesPrimaryImageTag', 'ParentPrimaryImageItemId', 'ParentPrimaryImageTag', 'ParentBackdropItemId', 'ParentThumbItemId', 'ParentThumbImageTag', 'ParentLogoItemId', 'ParentLogoImageTag']
-const MARKS = ['Played', 'IsFavorite', 'PlaybackPositionTicks', 'UnplayedItemCount']
+const MARKS = ['Played', 'IsFavorite', 'PlaybackPositionTicks', 'UnplayedItemCount', 'PlayedPercentage']
 function pick(from, keys) {
   const to = {}
   for (const key of keys) if (from[key] != null) to[key] = from[key]
@@ -84,18 +85,22 @@ export class Client {
   /** `account` has the server's address and version, and the user's id and token once there is one. */
   constructor(account) {
     this.base = account.base
-    this.token = account.token || ''
+    this.accessToken = account.token || ''
     this.user = account.user || ''
     this.version = account.version || '10.8.0'
     // 10.9 moved what belongs to a user from /Users/{id}/… to paths of its own.
     this.isModern = isAtLeast(this.version, '10.9')
-    this.deviceId = deviceId
+    this.deviceId = account.deviceId || deviceId
     this.asked = new Map()
     /** How many times the server has answered, if only to say no. */
     this.answers = 0
   }
 
+  // Network changes can put another server at the same address. This covers the socket
+  // and stream URLs as well as requests that use the Authorization header.
+  get token() { return this.offline || this.verifying ? '' : this.accessToken }
   get authorization() {
+    if (this.offline || this.verifying) throw new ServerError(0)
     // Jellyfin knows the device from sign-in. The socket uses that same session.
     if (this.token) return `MediaBrowser Token="${this.token}"`
     return `MediaBrowser Client="Bloom", Device="${Client.device}", DeviceId="${this.deviceId}", Version="${VERSION}"`
@@ -118,7 +123,7 @@ export class Client {
       if (stop) stop.abort()
       return Object.assign(new ServerError(0), { since })
     }
-    try { answer = await within(wait, fetch(this.url(path, query), { method, headers, cache: path === '/GetUtcTime' ? 'no-store' : 'default', body: body === undefined ? undefined : JSON.stringify(body), signal: stop ? stop.signal : undefined })) } catch (e) { throw lost() }
+    try { answer = await within(wait, fetch(this.url(path, query), { method, headers, cache: ['/GetUtcTime', '/System/Info/Public', '/Users/Me'].includes(path) ? 'no-store' : 'default', body: body === undefined ? undefined : JSON.stringify(body), signal: stop ? stop.signal : undefined })) } catch (e) { throw lost() }
     if (!answer.ok) {
       const no = new ServerError(answer.status, answer.status === 401 ? 'Your sign-in has expired.' : '')
       if (!no.isAway) this.answers++
@@ -149,7 +154,11 @@ export class Client {
   signOut() { return this.post('/Sessions/Logout') }
   /** Lets another device in with the code that it shows. */
   approveQuickConnect(code) { return this.send('POST', '/QuickConnect/Authorize', { code, userId: this.user }) }
-  me() { return this.get('/Users/Me') }
+  async me() {
+    const user = await this.get('/Users/Me')
+    this.canEditCollections = !!(user.Policy && (user.Policy.EnableCollectionManagement || user.Policy.IsAdministrator))
+    return user
+  }
   saveConfiguration(configuration) { return this.isModern ? this.post('/Users/Configuration', configuration, { userId: this.user }) : this.post(`/Users/${this.user}/Configuration`, configuration) }
   changePassword(now, next) { const body = { CurrentPw: now, NewPw: next }; return this.isModern ? this.post('/Users/Password', body, { userId: this.user }) : this.post(`/Users/${this.user}/Password`, body) }
 
@@ -161,7 +170,7 @@ export class Client {
   }
   announce(commands = []) {
     return this.post('/Sessions/Capabilities/Full', {
-      PlayableMediaTypes: ['Video'], SupportsPersistentIdentifier: true, SupportsMediaControl: true, SupportedCommands: commands,
+      PlayableMediaTypes: typeof Audio === 'undefined' ? ['Video'] : ['Video', 'Audio'], SupportsPersistentIdentifier: true, SupportsMediaControl: true, SupportedCommands: commands,
     })
   }
   syncGroups() { return this.get('/SyncPlay/List') }
@@ -185,8 +194,8 @@ export class Client {
   // Browsing
 
   async views() { return trimAll((await (this.isModern ? this.get('/UserViews', { userId: this.user }) : this.get(`/Users/${this.user}/Views`))).Items) }
-  async resume() {
-    const query = { limit: 20, mediaTypes: 'Video', fields: ROW, enableImageTypes: IMAGES, recursive: true, userId: this.isModern ? this.user : null }
+  async resume(mediaTypes = 'Video') {
+    const query = { limit: 20, mediaTypes, fields: ROW, enableImageTypes: IMAGES, recursive: true, userId: this.isModern ? this.user : null }
     return trimAll((await this.get(this.isModern ? '/UserItems/Resume' : `/Users/${this.user}/Items/Resume`, query)).Items)
   }
   /** `days` leaves out shows that were last watched longer ago. */
@@ -209,7 +218,10 @@ export class Client {
   /** A few titles to choose from, other ones each time. The server has an address for this that makes the same choice, but it always looks up everything about each title, which takes it seconds. */
   async suggestions() { return (await this.items({ includeItemTypes: 'Movie,Series', recursive: true, sortBy: 'Random', limit: 24, excludeLocationTypes: 'Virtual', collapseBoxSetItems: false, enableTotalRecordCount: false })).Items }
   async items(query) {
-    const all = await this.get('/Items', Object.assign({ userId: this.user, enableImageTypes: IMAGES, fields: GRID }, query))
+    const fields = Object.assign({ userId: this.user, enableImageTypes: IMAGES, fields: GRID }, query)
+    const artists = fields.includeItemTypes === 'MusicArtist'
+    if (artists) delete fields.includeItemTypes
+    const all = await this.get(artists ? '/Artists' : '/Items', fields)
     return { Items: trimAll(all.Items), TotalRecordCount: all.TotalRecordCount }
   }
   /** A title's page and its player both ask for this at about the same time, so they share one answer. */
@@ -237,8 +249,12 @@ export class Client {
     return list
   }
   async similar(id) { return trimAll((await this.get(`/Items/${id}/Similar`, { userId: this.user, limit: 16, fields: GRID })).Items) }
-  async extras(id) {
-    const list = await (this.isModern ? this.get(`/Items/${id}/SpecialFeatures`, { userId: this.user }) : this.get(`/Users/${this.user}/Items/${id}/SpecialFeatures`))
+  async collections(id) {
+    if (!this.isModern) return []
+    return trimAll((await this.get(`/Items/${id}/Collections`, { userId: this.user })).Items)
+  }
+  async extras(id, kind = 'SpecialFeatures') {
+    const list = await (this.isModern ? this.get(`/Items/${id}/${kind}`, { userId: this.user }) : this.get(`/Users/${this.user}/Items/${id}/${kind}`))
     return trimAll(Array.isArray(list) ? list : list.Items)
   }
   async genres(parentId, types) { return (await this.get('/Genres', { userId: this.user, parentId, includeItemTypes: types, sortBy: 'SortName', enableTotalRecordCount: false })).Items }

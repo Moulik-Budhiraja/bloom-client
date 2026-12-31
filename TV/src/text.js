@@ -73,3 +73,16 @@ export function track(stream, isAudio) {
   const name = parts.join(', '), channels = { 1: 'mono', 2: 'stereo', 6: '5.1', 7: '6.1', 8: '7.1' }[stream.Channels]
   return isAudio && channels ? `${name} ${channels}` : name
 }
+
+export function versionName(source, index = 0) {
+  const video = (source.MediaStreams || []).find((x) => x.Type === 'Video') || {}
+  const size = video.Width >= 3800 ? '4K' : video.Height ? video.Height + 'p' : ''
+  const label = [size, (video.Codec || '').toUpperCase(), video.VideoRangeType || video.VideoRange].filter(Boolean).join(' · ')
+  return [source.Name || 'Version ' + (index + 1), label].filter(Boolean).join(' · ')
+}
+
+export function date(value) {
+  if (!value) return ''
+  const day = new Date(value)
+  return isNaN(day.getTime()) ? '' : day.toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })
+}

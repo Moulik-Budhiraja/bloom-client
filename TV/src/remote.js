@@ -2,6 +2,8 @@
 import { app, close, open, trouble } from './app.js'
 import { TICKS } from './api.js'
 import { play, someoneIsThere } from './player.js'
+import { listen } from './listen.js'
+import { canListen, isTrack } from './listen-player.js'
 import { prefs } from './preferences.js'
 import { button } from './ui.js'
 import * as volume from './volume.js'
@@ -25,34 +27,37 @@ export function hear({ type, data }) {
 }
 
 let starts = 0
+const current = () => app.player || app.listener
 async function startFrom({ ItemIds: ids, StartIndex: first, StartPositionTicks: ticks, PlayCommand: how }) {
   const { client } = app, isAdded = how === 'PlayNext' || how === 'PlayLast', mine = isAdded ? starts : ++starts, at = isAdded ? 0 : first || 0
   if (!ids || !ids.length) return
   const all = await client.byId(ids.slice(at, at + 100)).catch(() => null)
-  if (client !== app.client || mine !== starts) return
-  const items = (all || []).filter((x) => x.MediaType === 'Video' || x.Type === 'TvChannel'), { player } = app
-  if (!items.length) { if (!player) open(trouble(!all ? 'Couldn’t reach the server.' : 'This TV only plays videos.', [button('Back', close)])); return }
+  if (client !== app.client || mine !== starts || document.hidden) return
+  const player = current(), audio = canListen() && (isAdded && player ? player === app.listener : all && all.length && isTrack(all[0]))
+  const items = (all || []).filter((x) => audio ? isTrack(x) : x.MediaType === 'Video' || x.Type === 'TvChannel')
+  if (!items.length) { if (!player) open(trouble(!all ? 'Couldn’t reach the server.' : canListen() ? 'This TV can’t play that.' : 'This TV only plays videos.', [button('Back', close)])); return }
   if (isAdded && player && player.group) { player.group.send('Queue', { ItemIds: items.map((x) => x.Id), Mode: how === 'PlayNext' ? 'QueueNext' : 'Queue' }); return }
   if (isAdded && player) { player.enqueue(items, how === 'PlayNext'); return }
   // The keyboard would stay in front of the video.
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur()
   app.pressedAt = Date.now()
-  play(items[0], { from: (ticks || 0) / TICKS, queue: items.slice(1) })
+  const start = audio ? listen : play
+  start(items[0], { from: (ticks || 0) / TICKS, queue: items.slice(1), local: true })
 }
 
 let line = Promise.resolve()
 /** A title that's still opening can't be steered yet. What's asked meanwhile is done in that order once it's open. */
 function whenOpen(run) {
-  const { player } = app
+  const player = current()
   if (!player) return
   line = line.then(async () => {
-    for (let i = 0; i < 150 && app.player === player && player.isOpening; i++) await new Promise((resolve) => setTimeout(resolve, 200))
-    if (app.player === player && !player.isGone) run(player)
+    for (let i = 0; i < 150 && current() === player && player.isOpening; i++) await new Promise((resolve) => setTimeout(resolve, 200))
+    if (current() === player && !player.isGone) run(player)
   }).catch(() => {})
 }
 
 function steer({ Command: command, SeekPositionTicks: ticks }) {
-  if (command === 'Stop') { starts++; if (app.player) app.player.leave(); return }
+  if (command === 'Stop') { starts++; if (current()) current().leave(); return }
   // The other device shows what came of it, so the controls here stay as they are.
   const steps = {
     Pause: (player) => player.toggle(false), Unpause: (player) => player.toggle(true), PlayPause: (player) => player.toggle(),
@@ -72,9 +77,9 @@ function obey(name, values) {
     case 'Mute': volume.mute(true); break
     case 'Unmute': volume.mute(false); break
     case 'ToggleMute': volume.mute(!volume.isMuted()); break
-    case 'SetAudioStreamIndex': whenOpen((player) => { const found = player.session && track(player.session.audios); if (found) { player.pickAudio(found); player.drawOptions() } }); return
-    case 'SetSubtitleStreamIndex': whenOpen((player) => { const found = player.session && track(player.session.subtitles); if (found || number < 0) { player.pickSubtitle(found || null); player.drawOptions() } }); return
+    case 'SetAudioStreamIndex': if (app.player) whenOpen((player) => { const found = player.session && track(player.session.audios); if (found) { player.pickAudio(found); player.drawOptions() } }); return
+    case 'SetSubtitleStreamIndex': if (app.player) whenOpen((player) => { const found = player.session && track(player.session.subtitles); if (found || number < 0) { player.pickSubtitle(found || null); player.drawOptions() } }); return
     default: return
   }
-  if (app.player) app.player.tellSoon()
+  if (current()) current().tellSoon()
 }

@@ -41,12 +41,13 @@ async function find(session, stream, turn, isLong) {
 }
 
 export class Subtitles {
-  constructor(el, canvas) { this.el = el; this.canvas = canvas; this.delay = 0 }
+  constructor(el, canvas) { this.el = el; this.canvas = canvas; this.delay = 0; this.isSecond = !canvas }
 
   /** Shows a track, or none. `failed` hears about one that can't be read. `early` is what `readAhead` gave, and `time` where the film is. */
   async use(session, stream, failed, early, time = 0) {
     this.stop()
     if (!stream) return
+    if (stream.localLines) { this.lines = stream.localLines; return }
     const mine = this.turn = { file: early, time, isOver: false }
     // A line that's gone says nothing about the track, so it's tried again for as long as the film is on.
     for (let tries = 0; !mine.isOver; tries++) {
@@ -85,15 +86,48 @@ export class Subtitles {
   draw(picture) {
     if (picture === this.picture) return
     this.picture = picture
+    if (!this.canvas) {
+      if (!picture) return
+      // A second picture track is rare. Only then does it need a second full-size canvas.
+      this.canvas = h('canvas')
+      this.canvas.width = 1920
+      this.canvas.height = 1080
+      this.canvas.style.cssText = 'position:absolute;left:-160px;top:0'
+      this.el.parentNode.appendChild(this.canvas)
+    }
     const pen = this.canvas.getContext('2d')
     pen.clearRect(0, 0, 1920, 1080)
     if (!picture) return
     const scale = Math.min(1920 / picture.width, 1080 / picture.height), x = (1920 - picture.width * scale) / 2, y = (1080 - picture.height * scale) / 2
+    const top = this.isSecond ? Math.min(...picture.parts.map((part) => part.y)) : 0
     for (const part of picture.parts) {
       const small = h('canvas')
       small.width = part.width; small.height = part.height
       small.getContext('2d').putImageData(new ImageData(part.pixels, part.width, part.height), 0, 0)
-      pen.drawImage(small, x + part.x * scale, y + part.y * scale, part.width * scale, part.height * scale)
+      pen.drawImage(small, x + part.x * scale, y + (part.y - top) * scale, part.width * scale, part.height * scale)
     }
   }
+}
+
+/** A local text track can be SRT, WebVTT or a set of ASS/SSA dialogue events. */
+export function subtitleFile(text) {
+  const lines = [], content = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+  const seconds = (value) => value.replace(',', '.').split(':').reduce((sum, n) => sum * 60 + Number(n), 0)
+  const add = (from, to, words) => {
+    const start = seconds(from), end = seconds(to)
+    words = clean(words)
+    if (words && end > start && Number.isFinite(end) && start >= 0) lines.push({ start, end, words })
+  }
+  if (/^Dialogue:/im.test(content)) {
+    for (const row of content.split('\n')) {
+      const event = /^Dialogue:\s*[^,]*,([^,]+),([^,]+),(?:[^,]*,){6}(.+)$/i.exec(row)
+      if (event) add(event[1], event[2], event[3])
+    }
+  } else {
+    for (const block of content.split(/\n[ \t]*\n/)) {
+      const cue = /^([\d:.,]+)[ \t]*-->[ \t]*([\d:.,]+)[^\n]*\n([\s\S]+)$/m.exec(block)
+      if (cue) add(cue[1], cue[2], cue[3])
+    }
+  }
+  return lines.sort((a, b) => a.start - b.start)
 }

@@ -8,7 +8,7 @@ const { HomePage, LibraryPage } = await import('../src/pages.js')
 const { SettingsPage } = await import('../src/settings.js')
 const { TitlePage } = await import('../src/title.js')
 const { cardSize, Grid, Page, Row } = await import('../src/ui.js')
-const { forgetPages, remove, write } = await import('../src/store.js')
+const { accountKey, forgetPages, remove, write } = await import('../src/store.js')
 
 const LIBRARIES = [{ Id: 'films', Name: 'Films', CollectionType: 'movies' }, { Id: 'shows', Name: 'Shows', CollectionType: 'tvshows' }, { Id: 'tv', Name: 'Live', CollectionType: 'livetv' }, { Id: 'songs', Name: 'Songs', CollectionType: 'music' }]
 const ImageTags = { Primary: 'p' }
@@ -37,8 +37,8 @@ async function begin(t, { settings = {}, configuration = {}, answers = {} } = {}
     return { ok: true, text: async () => JSON.stringify(known(path)), arrayBuffer: async () => new ArrayBuffer(1000) }
   }
   forgetPages()
-  for (const page of ['views', 'home']) remove(`page ${page} ${account.user}`)
-  write(`page views ${account.user}`, LIBRARIES)
+  for (const page of ['views', 'home']) remove(`page ${page} ${accountKey(account)}`)
+  write(`page views ${accountKey(account)}`, LIBRARIES)
   useAccount(account)
   await refreshPreferences()
   t.after(async () => {
@@ -106,12 +106,12 @@ test('the remote gets to every setting, and everything a line offers does what i
     press(page, 'right')
   }
   assert.deepEqual(seen, {
-    Playback: ['At home', 'Away from home', 'Largest picture', 'Connection', 'HDR', 'Play the next episode', 'Ask if you’re still watching', 'Skip back', 'Skip forward', 'Rewind when resuming', 'Show time left', 'Hide the controls after', 'Trailers before movies', 'Intros', 'Recaps', 'Credits', 'Previews', 'Ads'],
-    Sound: ['Channels', 'Preferred audio', 'Use the file’s own default', 'Remember what you pick', 'Theme music on show pages'],
+    Playback: ['At home', 'Away from home', 'Largest picture', 'Connection', 'HDR', 'Play the next episode', 'Ask if you’re still watching', 'Skip back', 'Skip forward', 'Rewind when resuming', 'Remember the speed', 'Show time left', 'Hide the controls after', 'Trailers before movies', 'Intros', 'Recaps', 'Credits', 'Previews', 'Ads'],
+    Sound: ['Channels', 'Preferred audio', 'Use the file’s own default', 'Remember what you pick', 'Quality', 'Theme music on show pages'],
     Subtitles: ['Subtitles', 'Preferred language', 'Remember what you pick', 'Size', 'Height', 'Font', 'Color', 'Bold', 'Outline', 'Text strength', 'Background', 'Burn in when converting'],
     Look: ['Posters', 'Text', 'Names underneath', 'Mark what’s watched', 'Titles'],
-    Home: ['Continue watching and next up', 'Recording now', 'Recently added', 'On now', 'Forget shows after', 'Include shows you’re rewatching', 'Films', 'Shows', 'Live', 'Show missing episodes'],
-    Account: ['Wrapped', 'Password', 'Quick Connect', ''],
+    Home: ['Continue watching and next up', 'Recording now', 'Recently added', 'Continue listening', 'On now', 'Forget shows after', 'Include shows you’re rewatching', 'Films', 'Shows', 'Live', 'Songs', 'Show missing episodes'],
+    Account: ['Other addresses', 'Accounts', 'Passcode', 'Wrapped', 'Password', 'Quick Connect', 'Requests', '', 'Saved artwork'],
   })
 })
 
@@ -163,12 +163,12 @@ test('shares go up and down in steps, stop at their ends and can be put back', a
   assert.equal(value(), '60%')
 })
 
-test('the rows of the home page are put in order and turned off, and what the TV has no row for keeps its place', async (t) => {
+test('the rows of the home page are put in order and turned off, including continue listening', async (t) => {
   await begin(t)
   const page = open(), order = () => page.lines.filter((x) => x.section).map((x) => x.section)
   go(page, 'Home', 'Recently added')
   choose(page, 'up')
-  assert.deepEqual(order(), ['continueWatching', 'latest', 'recordings', 'liveTV'])
+  assert.deepEqual(order(), ['continueWatching', 'latest', 'recordings', 'resumeAudio', 'liveTV'])
   assert.deepEqual([label(page), at(page).name], ['Recently added', 'up'])
   press(page, 'ok')
   // It can't go any further, so the other arrow has focus.
@@ -177,7 +177,7 @@ test('the rows of the home page are put in order and turned off, and what the TV
   go(page, 'Home', 'Continue watching and next up')
   choose(page, 'Off')
   assert.deepEqual(prefs.homeSections, ['latest', 'recordings', 'resumeAudio', 'liveTV'])
-  assert.deepEqual([label(page), order()], ['Continue watching and next up', ['latest', 'recordings', 'liveTV', 'continueWatching']])
+  assert.deepEqual([label(page), order()], ['Continue watching and next up', ['latest', 'recordings', 'resumeAudio', 'liveTV', 'continueWatching']])
   assert.deepEqual(page.line.list.map((x) => words(x.el)), ['On', 'Off', 'All devices'])
   choose(page, 'On')
   assert.deepEqual(prefs.homeSections, ['latest', 'recordings', 'resumeAudio', 'liveTV', 'continueWatching'])
@@ -249,14 +249,14 @@ test('the connection is measured and can be measured again', async (t) => {
 
 test('the home page has the rows that are on, in their order, and only the libraries that are shown', async (t) => {
   const it = await begin(t, { answers: {
-    '/UserItems/Resume': () => ({ Items: [film('half')] }), '/Shows/NextUp': () => ({ Items: [episode('next', 2)] }), '/LiveTv/Channels': () => ({ Items: [{ Id: 'one', Name: 'One', Type: 'TvChannel', ImageTags }] }),
-    '/LiveTv/Recordings': () => ({ Items: [{ Id: 'taped', Name: 'Taped', Type: 'Recording', ImageTags }] }), '/Items?': (path) => ({ Items: /parentId=films/.test(path) ? [film('new')] : [{ ...film('series'), Type: 'Series' }] }),
+    '/UserItems/Resume': (path) => ({ Items: /mediaTypes=Audio/.test(path) ? [{ Id: 'music', Type: 'Audio', Name: 'Music' }] : [film('half')] }), '/Shows/NextUp': () => ({ Items: [episode('next', 2)] }), '/LiveTv/Channels': () => ({ Items: [{ Id: 'one', Name: 'One', Type: 'TvChannel', ImageTags }] }),
+    '/LiveTv/Recordings': () => ({ Items: [{ Id: 'taped', Name: 'Taped', Type: 'Recording', ImageTags }] }), '/Items?': (path) => ({ Items: /parentId=songs/.test(path) ? [] : /parentId=films/.test(path) ? [film('new')] : [{ ...film('series'), Type: 'Series' }] }),
   } })
   const home = new HomePage(), rows = () => home.lines.slice(1).map((x) => Object.keys(home.rows).find((y) => home.rows[y] === x)), bar = () => home.bar.list.map((x) => words(x.el)).filter(Boolean)
   start(home)
-  await until(() => rows().length === 6, 'all of the rows')
-  assert.deepEqual(rows(), ['resume', 'next', 'recordings', 'films', 'shows', 'live'])
-  assert.deepEqual(bar(), ['Home', 'Films', 'Shows', 'Live', 'SyncPlay', 'S'])
+  await until(() => rows().length === 7, 'all of the rows')
+  assert.deepEqual(rows(), ['resume', 'next', 'recordings', 'films', 'shows', 'audio', 'live'])
+  assert.deepEqual(bar(), ['Home', 'Films', 'Shows', 'Live', 'Songs', 'Explore', 'Downloads', 'SyncPlay', 'S'])
   assert.match(it.asked.find((x) => /NextUp/.test(x)), /nextUpDateCutoff=/)
   assert.doesNotMatch(it.asked.find((x) => /NextUp/.test(x)), /enableRewatching/)
   const { line } = home
@@ -265,7 +265,7 @@ test('the home page has the rows that are on, in their order, and only the libra
   assert.equal(home.line, line)
   setPref('hiddenLibraries.films', true)
   setPref('hiddenLibraries.tv', true)
-  assert.deepEqual([rows(), bar()], [['shows', 'resume', 'next'], ['Home', 'Shows', 'SyncPlay', 'S']])
+  assert.deepEqual([rows(), bar()], [['shows', 'resume', 'next'], ['Home', 'Shows', 'Songs', 'Explore', 'Downloads', 'SyncPlay', 'S']])
   it.asked.length = 0
   setPref('nextUpRewatching', true)
   setPref('nextUpDays', 30)
@@ -279,8 +279,8 @@ test('the home page has the rows that are on, in their order, and only the libra
   assert.equal(it.asked.some((x) => /LiveTv|parentId/.test(x)), false)
   setPref('hiddenLibraries.films', false)
   setPref('homeSections', usual.homeSections)
-  await until(() => rows().length === 4, 'what was hidden')
-  assert.deepEqual(rows(), ['resume', 'next', 'films', 'shows'])
+  await until(() => rows().length === 5, 'what was hidden')
+  assert.deepEqual(rows(), ['resume', 'next', 'films', 'shows', 'audio'])
 })
 
 test('the page a library was opened from has the new bar too, with focus where it was', async (t) => {
@@ -291,7 +291,7 @@ test('the page a library was opened from has the new bar too, with focus where i
   page.focus(page.bar)
   while (page.bar.at < page.bar.list.length - 1) page.key('right')
   setPref('hiddenLibraries.shows', true)
-  assert.deepEqual(page.bar.list.map((x) => words(x.el)).filter(Boolean), ['Home', 'Films', 'Live', 'SyncPlay', 'S'])
+  assert.deepEqual(page.bar.list.map((x) => words(x.el)).filter(Boolean), ['Home', 'Films', 'Live', 'Songs', 'Explore', 'Downloads', 'SyncPlay', 'S'])
   assert.deepEqual([page.line, page.bar.at, page.lines.filter((x) => x.isBar).length], [page.bar, page.bar.list.length - 1, 1])
 })
 

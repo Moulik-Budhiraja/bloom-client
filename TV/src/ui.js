@@ -551,7 +551,13 @@ export class Menu extends Page {
     // The page is back before anything on it changes.
     for (const [name, run] of list.filter(Boolean)) this.add(new Buttons([button(name, () => { close(); run() })]))
   }
-  reveal() { /* All of it is on the screen. */ }
+  reveal(immediate) {
+    // Chapter, queue and track lists can be taller than the screen.
+    if (this.lines.length > 8 || this.scroll.scrollHeight > 1080) {
+      this.el.classList.add('long')
+      super.reveal(immediate)
+    }
+  }
 }
 
 /** A few words in the middle of the screen, with what can be done about it. */

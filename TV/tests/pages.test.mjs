@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FakePlane, pictures, wait } from './setup.mjs'
-const { app, changed, load, start, useAccount } = await import('../src/app.js')
+const { app, changed, close, load, start, useAccount } = await import('../src/app.js')
 const art = await import('../src/art.js')
-const { HomePage, LibraryPage, SearchPage } = await import('../src/pages.js')
+const { buildLibraries, HomePage, LibraryPage, SearchPage } = await import('../src/pages.js')
 const { titleData, TitlePage } = await import('../src/title.js')
 const { Page, picture, Row, Grid } = await import('../src/ui.js')
 const { dots } = await import('../src/blur.js')
@@ -417,14 +417,15 @@ test('suggestions are asked for without everything the server knows, and stay wh
   many = 2
   const page = opened()
   await wait(80)
-  assert.deepEqual(shownIn(page, 'Suggested'), ['m0', 'm1'])
+  const ranked = shownIn(page, 'Suggested')
+  assert.deepEqual(ranked.slice().sort(), ['m0', 'm1'])
   // An hour later the server doesn't answer, and what was there still is.
   many = 0
   changed()
   const later = opened()
-  assert.deepEqual(shownIn(later, 'Suggested'), ['m0', 'm1'])
+  assert.deepEqual(shownIn(later, 'Suggested'), ranked)
   await wait(120)
-  assert.deepEqual(shownIn(later, 'Suggested'), ['m0', 'm1'])
+  assert.deepEqual(shownIn(later, 'Suggested'), ranked)
   start(new Page())
   useAccount(null)
 })
@@ -443,7 +444,7 @@ test('search opens on what was looked for before, and only brings the keyboard w
   changed()
   const page = opened()
   assert.equal(typed, 1)
-  assert.deepEqual(shownIn(page, 'Recent'), ['a'])
+  assert.deepEqual(shownIn(page, 'Recent'), ['a', 'song'])
   assert.equal(page.wordLine.list.length, 1)
   await wait(120)
   assert.equal(page.rows.Recent.items[0].ProductionYear, 2020)
@@ -454,7 +455,7 @@ test('search opens on what was looked for before, and only brings the keyboard w
   assert.equal(typed, 2)
   page.ask(page.rows.Recent.items[0])
   choose('Remove from Recent')
-  assert.deepEqual(shownIn(page, 'Recent'), [])
+  assert.deepEqual(shownIn(page, 'Recent'), ['song'])
   await wait(40)
   assert.deepEqual(kept.memory.recent.map(remembered.idOf), ['words/alien', 'song'])
   page.focus(page.wordLine)
@@ -472,4 +473,117 @@ test('what\u2019s been watched is still in recently added', async () => {
   await app.client.latest({ Id: 'l', CollectionType: 'tvshows' })
   assert.match(asked[1], /sortBy=DateLastContentAdded/)
   assert.deepEqual((await app.client.latest({ Id: 'l', CollectionType: 'homevideos' })).map((x) => x.Id), ['new', 'old'])
+})
+
+test('OK on Continue watching or Next up opens that exact title, with a separate Play shortcut', async () => {
+  const a = film('title-a'), b = episode('title-b', 2)
+  server({ resume: [a], next: [b], more: { '/Items/title-a?': () => a, '/Items/title-b?': () => b } })
+  const home = new HomePage()
+  start(home)
+  await wait(100)
+  for (const [row, item] of [[home.rows.resume, a], [home.rows.next, b]]) {
+    assert.equal(typeof row.play, 'function')
+    home.focus(row)
+    home.key('ok')
+    const title = app.pages.at(-1)
+    assert.ok(title instanceof TitlePage)
+    assert.equal(title.item.Id, item.Id)
+    assert.equal(app.player, null)
+    assert.equal(title.actions.list[0].key, 'play')
+    assert.ok(title.actions.list.some((x) => x.key === 'Details'))
+    if (item === b) assert.ok(title.actions.list.some((x) => x.key === 'Go to show'))
+    close()
+  }
+  start(new Page())
+  useAccount(null)
+})
+
+test('filters combine, reverse the sort and stay scoped to this account and library', async () => {
+  server({ more: { '/Items/Filters': () => ({ Years: [2021, 2024], Tags: ['A', 'B'], OfficialRatings: ['PG'] }) } })
+  const library = { Id: 'narrow', Name: 'Movies', CollectionType: 'movies' }
+  const page = new LibraryPage(library)
+  start(page)
+  await page.filters()
+  choose('Year')
+  choose('2024')
+  await page.filters()
+  choose('4K')
+  page.pick({ sort: 0, descending: true, keep: 4 })
+  assert.equal(page.query.years, '2024')
+  assert.equal(page.query.is4K, true)
+  assert.equal(page.query.filters, 'IsResumable')
+  assert.equal(page.query.sortOrder, 'Descending')
+  assert.deepEqual(new LibraryPage(library).query, page.query)
+  assert.equal(new LibraryPage({ ...library, Id: 'other' }).query.years, undefined)
+  await page.filters()
+  choose('Clear filters')
+  assert.equal(page.query.is4K, undefined)
+  assert.equal(page.query.filters, undefined)
+  start(new Page())
+  useAccount({ ...account, user: 'other' })
+  assert.equal(new LibraryPage(library).query.sortOrder, undefined)
+  useAccount(null)
+})
+
+test('prebuilt library grids, paging and bar previews share the restored query even when refresh fails', async () => {
+  const films = { Id: 'saved-films', Name: 'Films', CollectionType: 'movies' }
+  const music = { Id: 'saved-music', Name: 'Music', CollectionType: 'music' }
+  useAccount(account)
+  start(new Page())
+  app.libraries = [films, music]
+  write('library options ' + account.user + '/' + films.Id, { sort: 1, keep: 3, filters: { years: [2025] } })
+  write('library options ' + account.user + '/' + music.Id, { type: 'MusicArtist' })
+  const calls = []
+  app.client.items = async (query) => {
+    calls.push(query)
+    if (query.includeItemTypes === 'MusicArtist') return { Items: [{ Id: 'artist', Type: 'MusicArtist', Name: 'Artist' }], TotalRecordCount: 1 }
+    if (query.filters === 'IsFavorite' && query.years === '2025' && query.sortBy === 'DateCreated,SortName' && query.sortOrder === 'Descending') {
+      return { Items: movies(query.startIndex ? 1 : 100), TotalRecordCount: 101 }
+    }
+    return { Items: movies(2), TotalRecordCount: 2 }
+  }
+  const home = new HomePage()
+  home.bar.list[2].focused()
+  await buildLibraries()
+  assert.equal(calls.length, 2)
+  home.bar.list[1].run()
+  const page = app.pages.at(-1)
+  assert.equal(page.grid.count, 101)
+  page.grid.need(100)
+  await wait(1)
+  assert.deepEqual(calls[2], { ...calls[1], startIndex: 100 })
+  changed()
+  app.client.items = async () => { throw Error('offline') }
+  page.bar.list[2].run()
+  await wait(1)
+  const artists = app.pages.at(-1)
+  assert.equal(artists.query.includeItemTypes, 'MusicArtist')
+  assert.deepEqual(artists.grid.items.map((x) => x.Id), ['artist'])
+  home.bar.release()
+  start(new Page())
+  useAccount(null)
+})
+
+test('an old first page cannot seed a library after its options change during prefetch', async () => {
+  const library = { Id: 'racing', Name: 'Saved', CollectionType: 'movies' }
+  useAccount(account)
+  start(new Page())
+  app.libraries = [library]
+  let finish
+  app.client.items = () => new Promise((resolve) => { finish = resolve })
+  const building = buildLibraries()
+  write('library options ' + account.user + '/' + library.Id, { keep: 3 })
+  finish({ Items: movies(3), TotalRecordCount: 3 })
+  await building
+  const home = new HomePage()
+  home.bar.list[1].run()
+  const page = app.pages.at(-1)
+  assert.equal(page.query.filters, 'IsFavorite')
+  assert.ok(!page.grid)
+  finish({ Items: movies(1), TotalRecordCount: 1 })
+  await wait(1)
+  assert.equal(page.grid.count, 1)
+  home.bar.release()
+  start(new Page())
+  useAccount(null)
 })

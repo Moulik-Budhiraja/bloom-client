@@ -8,6 +8,7 @@ let running = 0
 let saving = 0
 
 export function useClient(next) {
+  clearTimeout(saving)
   client = next
   found = next ? read(`art ${next.base}`) || {} : {}
   waiting = []
@@ -43,6 +44,10 @@ function primary(item, width) {
 
 /** Each of these gives an address, or what to look for: a list of [title, kind] with the best first. */
 export function poster(item, width) {
+  if (item.Seerr) {
+    const path = item.Seerr.posterPath || item.Seerr.profilePath
+    return path ? 'https://image.tmdb.org/t/p/w500' + path : null
+  }
   if (item.Type === 'Episode' && item.SeriesPrimaryImageTag) return image(item, item.SeriesId, 'Primary', item.SeriesPrimaryImageTag, width)
   const own = primary(item, width)
   if (own) return own
@@ -56,6 +61,7 @@ export function poster(item, width) {
 }
 
 export function backdrop(item, width) {
+  if (item.Seerr) return item.Seerr.backdropPath ? 'https://image.tmdb.org/t/p/w1280' + item.Seerr.backdropPath : null
   if (!isEmpty(item.BackdropImageTags)) return image(item, item.Id, 'Backdrop', item.BackdropImageTags[0], width, 0)
   if (item.ParentBackdropItemId && !isEmpty(item.ParentBackdropImageTags)) return image(item, item.ParentBackdropItemId, 'Backdrop', item.ParentBackdropImageTags[0], width, 0)
   return hasNoPicture(item) ? [[item.SeriesId || item.Id, 'Backdrop']] : null
@@ -73,6 +79,7 @@ export function wide(item, width) {
 }
 
 export function logo(item, width) {
+  if (item.Seerr) return null
   if (item.ImageTags && item.ImageTags.Logo) return image(item, item.Id, 'Logo', item.ImageTags.Logo, width)
   if (item.ParentLogoItemId && item.ParentLogoImageTag) return image(item, item.ParentLogoItemId, 'Logo', item.ParentLogoImageTag, width)
   return hasNoPicture(item) ? [[item.SeriesId || item.Id, 'Logo']] : null

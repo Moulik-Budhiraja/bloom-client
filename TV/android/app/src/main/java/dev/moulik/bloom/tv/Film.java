@@ -22,6 +22,8 @@ import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.ForwardingAudioSink;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import java.util.ArrayList;
 import java.util.List;
@@ -44,10 +46,12 @@ final class Film implements Player.Listener {
     private ExoPlayer player;
     private int id, serial;
     private boolean isAsleep;
+    private String picture = "Fit";
+    private volatile long audioDelayUs;
 
     /** Where it was, when that was, and whether it's moving. The page asks many times a second, from its own thread. */
-    private static final class Place { final int id; final long at, when; final boolean moves; Place(int id, long at, boolean moves) { this.id = id; this.at = at; this.moves = moves; when = SystemClock.elapsedRealtime(); } }
-    private volatile Place place = new Place(0, 0, false);
+    private static final class Place { final int id; final long at, when; final float rate; Place(int id, long at, float rate) { this.id = id; this.at = at; this.rate = rate; when = SystemClock.elapsedRealtime(); } }
+    private volatile Place place = new Place(0, 0, 0);
     private final Runnable look = new Runnable() { @Override public void run() { if (player != null) { mark(); main.postDelayed(this, 250); } } };
 
     Film(Context context, FrameLayout root, SurfaceView screen, Listener listener) { this.context = context; this.root = root; this.screen = screen; this.listener = listener; }
@@ -56,8 +60,22 @@ final class Film implements Player.Listener {
         close();
         this.id = id;
         serial = 0;
+        picture = "Fit";
+        audioDelayUs = 0;
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true).setConnectTimeoutMs(15000).setReadTimeoutMs(30000);
-        player = new ExoPlayer.Builder(context, new DefaultRenderersFactory(context).setEnableDecoderFallback(true))
+        // The audio sink is the playback clock. Advance the picture against it to
+        // hear the sound later, without modifying the samples sent to a receiver.
+        DefaultRenderersFactory renderers = new DefaultRenderersFactory(context) {
+            @Override protected AudioSink buildAudioSink(Context context, boolean floatOutput, boolean playbackParams) {
+                return new ForwardingAudioSink(super.buildAudioSink(context, floatOutput, playbackParams)) {
+                    @Override public long getCurrentPositionUs(boolean ended) {
+                        long position = super.getCurrentPositionUs(ended);
+                        return position == CURRENT_POSITION_NOT_SET ? position : position + audioDelayUs;
+                    }
+                };
+            }
+        };
+        player = new ExoPlayer.Builder(context, renderers.setEnableDecoderFallback(true))
             .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(context, http)))
             .setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             .build();
@@ -71,6 +89,19 @@ final class Film implements Player.Listener {
         main.postDelayed(look, 250);
     }
     void play(int id, boolean is) { if (player != null && id == this.id) player.setPlayWhenReady(is); }
+    void speed(int id, float rate) {
+        if (player == null || id != this.id || !(rate >= 0.25f && rate <= 4f)) return;
+        player.setPlaybackSpeed(rate);
+        mark();
+    }
+    void audioDelay(int id, double seconds) {
+        if (player != null && id == this.id && Math.abs(seconds) <= 5) audioDelayUs = Math.round(seconds * 1000000);
+    }
+    void picture(int id, String mode) {
+        if (player == null || id != this.id) return;
+        picture = mode;
+        onVideoSizeChanged(player.getVideoSize());
+    }
     void seek(int id, int serial, long to) {
         if (player == null || id != this.id) return;
         this.serial = serial;
@@ -93,9 +124,9 @@ final class Film implements Player.Listener {
     double position(int id) {
         Place now = place;
         if (now.id != id) return 0;
-        return now.moves ? now.at + SystemClock.elapsedRealtime() - now.when : now.at;
+        return now.at + (SystemClock.elapsedRealtime() - now.when) * (double) now.rate;
     }
-    private void mark() { if (player != null) place = new Place(id, player.getCurrentPosition(), player.isPlaying()); }
+    private void mark() { if (player != null) place = new Place(id, player.getCurrentPosition(), player.isPlaying() ? player.getPlaybackParameters().speed : 0); }
 
     private List<Tracks.Group> sounds() {
         List<Tracks.Group> list = new ArrayList<>();
@@ -121,11 +152,13 @@ final class Film implements Player.Listener {
         if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) { player.seekToDefaultPosition(); player.prepare(); return; }
         tell("error", error.getErrorCodeName());
     }
-    /** The picture keeps its shape, as large as fits. */
+    /** Fit and Fill keep the picture's shape. Fill lets the edges go off screen. */
     @Override public void onVideoSizeChanged(VideoSize size) {
         if (size.width == 0 || size.height == 0 || root.getWidth() == 0) return;
         float shape = size.width * size.pixelWidthHeightRatio / size.height, all = (float) root.getWidth() / root.getHeight();
-        int width = shape >= all ? root.getWidth() : Math.round(root.getHeight() * shape), height = shape >= all ? Math.round(root.getWidth() / shape) : root.getHeight();
+        boolean byWidth = "Fill".equals(picture) ? shape < all : shape >= all;
+        int width = byWidth || "Stretch".equals(picture) ? root.getWidth() : Math.round(root.getHeight() * shape);
+        int height = !byWidth || "Stretch".equals(picture) ? root.getHeight() : Math.round(root.getWidth() / shape);
         screen.setLayoutParams(new FrameLayout.LayoutParams(width, height, Gravity.CENTER));
     }
 

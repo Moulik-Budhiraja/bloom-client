@@ -1,46 +1,57 @@
 // What Bloom keeps with the account on the server, so that it's the same on the TV, the Mac and the phone: what was opened from search, and episodes taken out of Next up.
 import { app } from './app.js'
-import { read, write } from './store.js'
+import { accountKey, read, remove, write } from './store.js'
 
 const MOST_RECENT = 12, MOST_HIDDEN = 200
-const key = () => `remembered ${app.account.user}`
+const key = () => `remembered ${accountKey(app.account)}`
 const tidy = (kept) => ({ recent: (kept && kept.recent) || [], hidden: (kept && kept.hidden) || [] })
 export const memory = () => tidy(read(key()))
 export const idOf = (entry) => (entry.words ? `words/${entry.words.toLowerCase()}` : entry.item)
 
 // Changes the server hasn't been told of yet. They're made again on top of whatever another device left there.
-let pending = [], sending = null, owner = ''
+const changes = new Map()
+function pending() {
+  const id = key()
+  if (!changes.has(id)) changes.set(id, { edits: [] })
+  return changes.get(id)
+}
+export function forgetAccount() { changes.delete(key()); remove(key()) }
 
 export function change(edit) {
-  if (owner !== app.account.user) { owner = app.account.user; pending = []; sending = null }
+  if (!app.account) return
   const now = memory(), next = edit(now)
   if (JSON.stringify(next) === JSON.stringify(now)) return
   write(key(), next)
-  pending.push(edit)
+  pending().edits.push(edit)
   refresh()
 }
 
 /** Gets what other devices have changed, and passes on what changed here. */
 export function refresh() {
-  const { client } = app, { user } = app.account
-  if (owner !== user) { owner = user; pending = []; sending = null }
-  if (sending) return sending
-  const isMine = () => sending === job && app.account && app.account.user === user
-  const job = sending = (async () => {
+  const { client } = app, state = pending()
+  if (state.sending && state.client === client) return state.sending
+  state.client = client
+  const isMine = () => app.client === client && state.sending === job
+  const job = state.sending = (async () => {
     await null
     try {
       do {
-        const edits = pending.slice(), theirs = tidy(await client.memory())
+        const edits = state.edits.slice(), theirs = tidy(await client.memory())
         let next = edits.reduce((x, edit) => edit(x), theirs)
         if (!isMine()) return
         if (JSON.stringify(next) !== JSON.stringify(theirs)) await client.saveMemory(next)
         if (!isMine()) return
-        pending = pending.slice(edits.length)
-        next = pending.reduce((x, edit) => edit(x), next)
+        state.edits.splice(0, edits.length)
+        next = state.edits.reduce((x, edit) => edit(x), next)
         write(key(), next)
-      } while (pending.length)
+      } while (state.edits.length)
     } catch (e) { /* It's tried again with the next change. */ }
-    if (sending === job) sending = null
+    finally {
+      if (state.sending === job) {
+        state.sending = state.client = null
+        if (!state.edits.length && app.client === client) changes.delete(key())
+      }
+    }
   })()
   return job
 }

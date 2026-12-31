@@ -12,6 +12,7 @@ export class WrappedPage extends Page {
     const { client, account } = app
     pause('wrapped', true)
     // A TV plays one video at a time, so what a title's page had ready goes first.
+    if (app.listener) app.listener.leave()
     drop(true)
     this.story = new Story(this.el, {
       user: client.user, name: account.userName, device: client.deviceId, moments, isTV: true,
