@@ -45,7 +45,7 @@ To watch together, open SyncPlay beside Search and start or join a group. Bloom 
     ./build-ios.sh
     ./build-ios.sh test
 
-`build.sh` signs the debug build with the identity in `SIGN_IDENTITY`, and the app it makes has its own settings and accounts. `test.sh` runs the unit tests, including playback against a small server that runs inside them. `build-ios.sh` does the same for the iPhone and iPad app in the simulator. To put that app on a device, open `Bloom.xcodeproj`, pick your team for the `BloomMobile` target and run the `Bloom iOS` scheme. `release.sh` leaves an unsigned release build of the Mac app in `build`.
+`build.sh` signs the debug build with the identity in `SIGN_IDENTITY`, and the app it makes has its own settings and accounts. `test.sh` runs the unit tests in several copies of the app at once, including playback against a small server that runs inside them. `build-ios.sh` does the same for the iPhone and iPad app in the simulator, one test at a time. With `test quick` it leaves out the ones in `Tests/nightly.txt`, which are slow and run on the Mac too. Pull requests do that, and all of them run every night. To put that app on a device, open `Bloom.xcodeproj`, pick your team for the `BloomMobile` target and run the `Bloom iOS` scheme. `release.sh` leaves an unsigned release build of the Mac app in `build`.
 
 Pushing a tag like `v1.2.3` on `main` releases both apps. A tag like `v-mac-1.2.3` releases just the Mac app. The tag's message is the release notes.
 
