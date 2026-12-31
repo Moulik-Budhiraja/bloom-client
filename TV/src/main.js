@@ -1,13 +1,11 @@
 // Starts Bloom, and turns the remote's buttons into what pages understand.
-import { app, close, connect, disconnect, start, top, useAccount } from './app.js'
+import { app, close, disconnect, top } from './app.js'
 import { pause, waitWhile } from './art.js'
 import { hold } from './motion.js'
-import { read } from './store.js'
-import { refreshPreferences } from './preferences.js'
+import { accounts } from './accounts.js'
+import { refreshAddress, resumeAccount } from './accountPages.js'
 import { isStarting } from './engines.js'
 import { drop, play } from './player.js'
-import { HomePage } from './pages.js'
-import { SignInPage } from './signin.js'
 import { usePointer } from './pointer.js'
 import { isLG, learn, quit, showKeyboard } from './tv.js'
 import './wrapped/wrapped.css'
@@ -25,12 +23,15 @@ function press(key, count) {
   app.pressedAt = Date.now()
   if (app.player) return app.player.key(key, count)
   const page = top()
+  if (page && page.mediaKey && page.mediaKey(key, count)) return
+  if (app.listener && ['play', 'pause', 'playpause', 'next', 'previous', 'forward', 'rewind', 'stop'].includes(key)) return app.listener.key(key, count)
   if (!page) return
   if (key === 'back') { if (!(page.back && page.back()) && !close()) quit(); return }
   if (key === 'play' || key === 'pause' || key === 'playpause') {
     if (count) return
     // A page that plays something itself takes these as they are.
     if (page.plays) return page.plays(key)
+    if (key !== 'pause' && page.line && page.line.play) return page.line.play()
     if (key !== 'pause') key = 'ok'
   }
   // Only what moves the focus repeats.
@@ -65,11 +66,15 @@ document.addEventListener('keyup', (event) => {
   pause('held', false)
   if (KEYS[event.keyCode] === 'ok' && okWaits) { okWaits = false; clearTimeout(okTimer); press('ok', 0) }
 })
-window.addEventListener('online', refreshPreferences)
+const reconnect = () => refreshAddress()
+window.addEventListener('online', reconnect)
+if (navigator.connection && navigator.connection.addEventListener) navigator.connection.addEventListener('change', reconnect)
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) refreshPreferences()
-  if (document.hidden) { if (app.player) app.player.sleep(); else drop(true) } else if (app.player) app.player.wake(); else if (top() && top().shown) top().shown(false)
-  if (document.hidden) disconnect(); else { connect(); if (app.sync) app.sync.wake() }
+  if (document.hidden) {
+    if (app.player) app.player.sleep(); else drop(true)
+    disconnect()
+  } else if (app.client) refreshAddress(true)
+  else if (top() && top().shown) top().shown(false)
 })
 
 // LG says when its keyboard goes.
@@ -81,10 +86,8 @@ if (window.tizen) document.documentElement.classList.add('tizen')
 try { window.tizen.tvinputdevice.registerKeyBatch(['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaStop', 'MediaFastForward', 'MediaRewind', 'MediaTrackNext', 'MediaTrackPrevious', 'ChannelUp', 'ChannelDown']) } catch (e) { /* Not a TV. */ }
 
 waitWhile(() => app.player || document.hidden || Date.now() - app.pressedAt < 1500)
-const account = read('account')
-if (account && account.token) { useAccount(account); start(new HomePage()) }
 // Looking for servers needs the TV's own scripts.
-else if (isStarting()) window.onload = () => start(new SignInPage())
-else start(new SignInPage())
+if (!accounts().list.length && isStarting()) window.onload = resumeAccount
+else resumeAccount()
 // For the web inspector.
 window.bloom = { app, play, press, pause }

@@ -24,7 +24,7 @@ test('the remote opens Wrapped from Account, and Back ends it', async (t) => {
   const settings = open(new SettingsPage())
   settings.key('up')
   while (settings.tab !== 'Account') settings.key('right')
-  settings.key('down')
+  for (let i = 0; i < settings.lines.length && settings.line.el.firstChild.children[0]?.words !== 'Wrapped'; i++) settings.key('down')
   settings.key('ok')
   await until(() => top() !== settings)
   const page = top(), { story } = page

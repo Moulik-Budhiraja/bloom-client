@@ -2,13 +2,16 @@ package dev.moulik.bloom.tv;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
+import android.content.Intent;
 import android.database.ContentObserver;
 import android.graphics.Color;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -26,7 +29,11 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.Inet4Address;
+import org.json.JSONObject;
 
 /** The TV pages, with the video under them. The page's side of this is in TV/src/shell.js. */
 public class MainActivity extends Activity {
@@ -35,6 +42,8 @@ public class MainActivity extends Activity {
     private Film film;
     private AudioManager audio;
     private ContentObserver loudness;
+    private static final int SUBTITLE = 20;
+    private int subtitleRequest;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override protected void onCreate(Bundle saved) {
@@ -78,6 +87,43 @@ public class MainActivity extends Activity {
     }
 
     private void tell(int id, String news) { if (page != null) page.evaluateJavascript("window.bloomShell&&bloomShell(" + id + "," + news + ")", null); }
+
+    /** Use the system picker where installed. No permission to browse storage is needed. */
+    private void chooseSubtitle(int request) {
+        if (subtitleRequest != 0) { subtitle(request, null); return; }
+        subtitleRequest = request;
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), SUBTITLE);
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            subtitleRequest = 0;
+            subtitle(request, null);
+        }
+    }
+    private void subtitle(int request, String text) {
+        tell(0, "{name:'subtitle',request:" + request + ",text:" + (text == null ? "null" : JSONObject.quote(text)) + "}");
+    }
+    @Override protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (code != SUBTITLE || subtitleRequest == 0) return;
+        int request = subtitleRequest;
+        subtitleRequest = 0;
+        Uri uri = data == null ? null : data.getData();
+        if (result != RESULT_OK) { subtitle(request, ""); return; }
+        if (uri == null || !"content".equals(uri.getScheme())) { subtitle(request, null); return; }
+        new Thread(() -> {
+            try (InputStream stream = getContentResolver().openInputStream(uri)) {
+                if (stream == null) throw new IOException();
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                byte[] part = new byte[8192];
+                for (int n; (n = stream.read(part)) != -1; ) {
+                    if (bytes.size() + n > 2 * 1024 * 1024) throw new IOException();
+                    bytes.write(part, 0, n);
+                }
+                String text = bytes.toString("UTF-8");
+                main.post(() -> subtitle(request, text.isEmpty() ? null : text));
+            } catch (IOException | SecurityException error) { main.post(() -> subtitle(request, null)); }
+        }).start();
+    }
 
     @Override protected void onStart() { super.onStart(); film.wake(); }
     /** Other apps need the TV's decoders. */
@@ -123,6 +169,10 @@ public class MainActivity extends Activity {
         @JavascriptInterface public void open(int id, String url, double start) { main.post(() -> film.open(id, url, (long) start)); }
         @JavascriptInterface public void play(int id) { main.post(() -> film.play(id, true)); }
         @JavascriptInterface public void pause(int id) { main.post(() -> film.play(id, false)); }
+        @JavascriptInterface public void speed(int id, double rate) { main.post(() -> film.speed(id, (float) rate)); }
+        @JavascriptInterface public void audioDelay(int id, double seconds) { main.post(() -> film.audioDelay(id, seconds)); }
+        @JavascriptInterface public void chooseSubtitle(int request) { main.post(() -> MainActivity.this.chooseSubtitle(request)); }
+        @JavascriptInterface public void picture(int id, String mode) { main.post(() -> film.picture(id, mode)); }
         @JavascriptInterface public void seek(int id, int serial, double to) { main.post(() -> film.seek(id, serial, (long) to)); }
         @JavascriptInterface public void pickAudio(int id, int place) { main.post(() -> film.pickAudio(id, place)); }
         @JavascriptInterface public void close(int id) { main.post(() -> film.close(id)); }

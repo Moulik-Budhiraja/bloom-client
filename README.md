@@ -29,9 +29,11 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, a Samsung TV from 2018 or lat
 
 The web version has everything here except requests, several servers, more than one address, and downloads that play without a connection. Download saves the original file there. It reads MKV and MP4 films by itself and decodes the Dolby and DTS sound that browsers don't know, so most films play from the original file. The server repackages or converts the rest, such as a film whose picture the browser can't decode.
 
-The TV app has films, shows, collections, live TV and recordings, but no music, books or photos. It doesn't offer downloads or a choice of playback speed. You can choose the TV in "Play on" in the other apps and control it from them. When another device is playing, the TV shows its name beside Search. Select it to continue on the TV, or to pause or stop that device. It has the same settings as the other apps, except the ones for what it lacks, for touch screens, for the Mac's renderer, for passcodes and for a second server address.
+On a TV, press OK on a movie or an episode to open its page. Details shows the full description, genres, studios and the picture, sound and subtitles of each version. Press Down for seasons, cast, extras, collections and similar titles. The Play button on the remote starts a video straight from its row. Choose Play on to send it to another device.
 
-The web version and the TV app don't use Seerr, so they search only your library, and their suggestions are the server's own.
+The TV app also plays music and audiobooks, opens books, comics and photos, and has a guide for live TV. Downloads saves the original file when the TV has room and can play it offline. Smaller copies, AirPlay and picture in picture are available on Apple devices. Supported speeds, passcodes, subtitle files and book formats depend on the TV. Samsung's player offers 2× and 4× on compatible direct streams. Links and online trailers open by scanning a code, and local trailers play on the TV.
+
+TVs can use Seerr through Bloom’s web server for Explore, search, related titles, requests and their progress. The web client itself searches Jellyfin only.
 
 To watch together, open SyncPlay beside Search and start or join a group. Bloom uses the Jellyfin server's clock to keep the players together. Play, pause and seeking affect everyone. To step away, select the arrow or title above the video, swipe down from the middle on a phone or tablet, or press Back on the TV. The others can keep watching. Open SyncPlay again to return to the video or leave the group.
 
@@ -68,6 +70,8 @@ You can override these for a single deploy or rollback with `BLOOM_WEB_SSH`, `BL
 
 The web version has to be on the same address as the Jellyfin server. `Web/server` has an nginx server for that, which runs beside the reverse proxy in Docker. The proxy sends it `/`, `/bloom/` and the first page of `/web/`, and sends everything else to Jellyfin as before. `Web/server/proxy.conf` is what goes into the proxy for that. While Bloom's server is off, Jellyfin's own pages come up instead. `deploy-web.sh` builds the pages, puts them on that machine and checks that they come up, and `deploy-web.sh back` returns to the version before.
 
+To enable Seerr on TVs, set `BLOOM_WEB_SEERR` to the Seerr address reachable from the web server when you run `./deploy-web.sh`. It remembers the address for later deployments. Set it to `off` to disable requests. Add the address that serves Bloom to the Jellyfin account on the TV, even if the TV usually connects over a local address. Each viewer signs in to Seerr through Jellyfin Quick Connect.
+
 People sign in with their Jellyfin account. Administrators find "Admin dashboard" in the menu under their picture, which opens Jellyfin's own dashboard at `/web/`. Everything else at `/web/` leads to Bloom, so old bookmarks and links still work. `/web/?native` opens Jellyfin's own pages until the tab is closed. Jellyfin's apps, TVs and browsers that are too old for Bloom get Jellyfin's pages too.
 
 I tested it in Chrome, in Safari on the iPhone simulator, and in the WebKit and Firefox builds that Playwright has. In the iPhone's own full screen player, picture subtitles don't show and styled ones lose their styles.
@@ -80,7 +84,7 @@ I tested it in Chrome, in Safari on the iPhone simulator, and in the WebKit and 
 
 These need Node. `install-tv.sh` signs the app and puts it on the TV at that address. The TV first needs Developer mode: open Apps, press 1 2 3 4 5, turn it on, enter the address of the Mac you install from, and hold the power button until the TV restarts. TVs from 2023 on only accept a certificate from Samsung, so the script asks you to sign in to a Samsung account in a browser on that Mac. It keeps the certificates in `~/Library/Application Support/Bloom TV`, because the TV only updates an app that the same author signed.
 
-On the remote, left and right move through a film, down goes to the subtitles and other options, and Back goes one step back. Hold OK on something in Continue watching or Next up to open its page, start it over, mark it as watched or take it out of the row. Hold it on an episode to mark it as watched, or on a recent search to remove it. Channel up and down change the channel in live TV.
+On the remote, left and right move through a film, down goes to the subtitles and other options, and Back goes one step back. Hold OK on something in Continue watching or Next up to start it over, mark it as watched or take it out of the row. Hold it on an episode to mark it as watched, or on a recent search to remove it. Channel up and down change the channel in live TV.
 
 I tested it on a 2021 QN90A and on Samsung's Tizen 10 emulator.
 
