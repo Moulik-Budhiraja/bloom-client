@@ -119,6 +119,58 @@ import XCTest
         XCTAssertEqual(model.remembered.memory.recent.first?.item, "c")
     }
 
+    func testQuickSearchKeepsTheListInPlaceBetweenKeystrokes() async throws {
+        let server = try Self.server { _, _ in .json(Self.nothing) }
+        try await open(server)
+        defer { close() }
+        model.remembered.change { $0.add(.init(words: "silent")) }
+        model.toggleQuickSearch()
+        let search = try XCTUnwrap(model.quickSearch)
+        XCTAssertEqual(search.displayedRows.first?.title, "silent")
+
+        let titles = [Item(id: "f", name: "Silent River", type: "Movie"), Item(id: "c", name: "Silent Films", type: "BoxSet")]
+        search.text = "s"
+        XCTAssertEqual(search.displayedRows.first?.title, "silent")
+        await search.match(titles, in: model)
+        search.move(1)
+        let old = try XCTUnwrap(search.choice)
+        for term in ["si", "sil", "si", "river"] {
+            search.text = term
+            XCTAssertEqual(search.displayedRows.map(\.id), ["f", "c"])
+            XCTAssertEqual(search.highlightedID, old.id)
+            XCTAssertNil(search.choice)
+        }
+        search.open(old, in: model)
+        XCTAssertTrue(model.quickSearch === search)
+        search.open(search.choice, in: model)
+        await search.match(titles, in: model)
+        guard case let .detail(item) = model.page.route else { return XCTFail("Return should wait for the new match") }
+        XCTAssertEqual(item.id, "f")
+    }
+
+    func testQuickSearchRetiresThePreviousListWhenAnEmptySearchFinishes() async throws {
+        let server = try Self.server { _, _ in .json(Self.nothing) }
+        try await open(server)
+        defer { close() }
+        model.toggleQuickSearch()
+        let search = try XCTUnwrap(model.quickSearch)
+        search.recent = [.init(title: "recent", item: nil)]
+        search.text = "river"
+        await search.match([Item(id: "f", name: "Silent River")], in: model)
+        search.text = "nothing"
+        await search.match([], in: model)
+        XCTAssertEqual(search.displayedRows.map(\.id), ["f"])
+        await search.search(in: model)
+        XCTAssertTrue(search.displayedRows.isEmpty)
+        XCTAssertEqual(search.emptyMessage, "No results")
+        search.text = "another"
+        XCTAssertTrue(search.displayedRows.isEmpty)
+        XCTAssertEqual(search.emptyMessage, "No results")
+        search.text = ""
+        XCTAssertNil(search.emptyMessage)
+        XCTAssertEqual(search.choice?.title, "recent")
+    }
+
     func testQuickSearchDiscardsOldRepliesAndPendingReturn() async throws {
         let hold = FakeServer.Hold()
         let server = try Self.server { _, _ in .held(.json(Self.titles), by: hold) }
