@@ -21,17 +21,16 @@ jobs:
           node-version: 24
       - name: Install xcodegen
         run: command -v xcodegen >/dev/null || brew install xcodegen
-      - name: Mac tests
-        run: ./test.sh
-      - name: Check the web, TV and public Mac builds in parallel
+      - name: Mac, web and TV tests, and their builds
         shell: bash
         run: |
-          UPDATE_FEED='https://example.invalid/private?key=test' ./MacRelease/build.sh &
-          mac=$!
-          (./build-web.sh test && ./build-web.sh) &
+          (./build-web.sh test && ./build-web.sh) > web.log 2>&1 &
           web=$!
-          (./build-tv.sh test && ./build-tv.sh) &
+          (./build-tv.sh test && ./build-tv.sh) > tv.log 2>&1 &
           tv=$!
+          # The Mac scripts regenerate the same Xcode project. Only run one at a time.
+          (./test.sh && UPDATE_FEED='https://example.invalid/private?key=test' ./MacRelease/build.sh) &
+          mac=$!
 
           failed=0
           check_result() {
@@ -41,10 +40,11 @@ jobs:
               echo "::error::$2 failed"
               failed=1
             fi
+            if [ -n "$3" ]; then cat "$3"; fi
           }
-          check_result "$web" Web
-          check_result "$tv" TV
-          check_result "$mac" "Public Mac build"
+          check_result "$mac" Mac ""
+          check_result "$web" Web web.log
+          check_result "$tv" TV tv.log
           exit "$failed"
       - uses: actions/upload-artifact@v4
         if: failure()
@@ -60,7 +60,9 @@ jobs:
       - name: Install xcodegen
         run: command -v xcodegen >/dev/null || brew install xcodegen
       - name: iPhone and iPad tests
-        run: ./build-ios.sh test
+        run: |
+          (while sleep 20; do echo "MEM $(memory_pressure | tail -1 | grep -o '[0-9]*%') free, $(sysctl -n vm.swapusage), load $(sysctl -n vm.loadavg)"; done) &
+          ./build-ios.sh test
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

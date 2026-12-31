@@ -2,24 +2,38 @@
 """Runs tests that are already built in several copies of the app at once.
 
 Nearly all of their time goes by waiting for what the app does after a few seconds, so many of them can wait together.
-Usage: run-tests.py DERIVED_DATA TARGET COPIES [SIMULATOR]
+Usage: run-tests.py DERIVED_DATA TARGET COPIES [--simulators]
+       run-tests.py --prepare DERIVED_DATA SIMULATOR
 """
 import json, os, re, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+
+
+def simctl(*words, check=True):
+    return subprocess.run(["xcrun", "simctl", *words], check=check, capture_output=True, text=True).stdout.strip()
+
+
+# The first start of a simulator takes most of a minute of setting up. The others are copies of one that's been through it, and that happens while the tests are built.
+if sys.argv[1] == "--prepare":
+    file = Path(sys.argv[2]).expanduser() / "simulator"
+    file.parent.mkdir(parents=True, exist_ok=True)
+    first = simctl("create", "Bloom tests 1", sys.argv[3])
+    file.write_text(first)
+    simctl("boot", first)
+    simctl("bootstatus", first)
+    simctl("shutdown", first)
+    sys.exit()
+
 data, target, copies = Path(sys.argv[1]).expanduser(), sys.argv[2], int(sys.argv[3])
-simulator = sys.argv[4] if len(sys.argv) > 4 else None
+simulator = len(sys.argv) > 4
 kind = "iphonesimulator" if simulator else "macosx"
 run = max((data / "Build/Products").glob(f"*{kind}*.xctestrun"), key=lambda file: file.stat().st_mtime)
 folder = data / "Logs/Copies"
 shutil.rmtree(folder, ignore_errors=True)
 folder.mkdir(parents=True)
 started = time.time()
-
-
-def simctl(*words, check=True):
-    return subprocess.run(["xcrun", "simctl", *words], check=check, capture_output=True, text=True).stdout.strip()
 
 
 def xcodebuild(place, *words, **options):
@@ -50,9 +64,13 @@ def test(number):
 devices = []
 try:
     if simulator:
-        devices = [simctl("create", f"Bloom tests {number + 1}", simulator) for number in range(copies)]
-        for device in devices: simctl("boot", device)
-        for device in devices: simctl("bootstatus", device)
+        devices = [(data / "simulator").read_text()]
+        for number in range(1, copies): devices.append(simctl("clone", devices[0], f"Bloom tests {number + 1}"))
+        # All at once they'd fight over the memory.
+        for device in devices:
+            simctl("boot", device)
+            simctl("bootstatus", device)
+            print(f"A simulator is up after {time.time() - started:.0f} s", flush=True)
         places = [f"id={device}" for device in devices]
     else:
         places = ["platform=macOS,arch=arm64"] * copies

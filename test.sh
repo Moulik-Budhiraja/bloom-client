@@ -12,4 +12,4 @@ build() {
     -destination 'platform=macOS,arch=arm64' CODE_SIGN_IDENTITY="${SIGN_IDENTITY:--}" DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual ENABLE_HARDENED_RUNTIME=NO \
     -collect-test-diagnostics never $@
 }
-if (( $# )); then build $@ test; else build -quiet build-for-testing; ./run-tests.py $data BloomTests ${COPIES:-8}; fi
+if (( $# )); then build $@ test; else build -quiet build-for-testing; ./run-tests.py $data BloomTests ${COPIES:-10}; fi
