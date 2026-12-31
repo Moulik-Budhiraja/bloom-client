@@ -32,18 +32,21 @@ package protocol MPVNativeSurfaceOwner: AnyObject {
 /// Copied color settings; graphics framework objects remain in the platform adapter.
 package struct MPVSurfaceColorConfiguration: Equatable, Sendable {
 
+    /// What the finished picture is multiplied by, before subtitles are drawn over it.
+    package let gain: Double
     package let options: [(String, String)]
     package let pixelFormat: UInt
     package let status: MPVRenderColorStatus
 
-    package init(options: [(String, String)], pixelFormat: UInt, status: MPVRenderColorStatus) {
+    package init(options: [(String, String)], pixelFormat: UInt, status: MPVRenderColorStatus, gain: Double = 1) {
+        self.gain = gain
         self.options = options
         self.pixelFormat = pixelFormat
         self.status = status
     }
 
     package static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.pixelFormat == rhs.pixelFormat && lhs.status == rhs.status
+        lhs.gain == rhs.gain && lhs.pixelFormat == rhs.pixelFormat && lhs.status == rhs.status
             && lhs.options.elementsEqual(rhs.options, by: { $0.0 == $1.0 && $0.1 == $1.1 })
     }
 }

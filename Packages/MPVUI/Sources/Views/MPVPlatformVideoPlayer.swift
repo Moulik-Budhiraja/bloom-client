@@ -608,7 +608,8 @@ extension MPVPlatformVideoPlayer {
                 metalLayer.contentsHeadroom = CGFloat(effectiveHDR ? max(outputHeadroom, 1) : 1)
 
                 metalLayer.toneMapMode = effectiveHDR
-                    && player.configuration.hdrPolicy == .constrained ? .ifSupported : .never
+                    && (player.configuration.hdrPolicy == .constrained || colorConfiguration?.isMappedBySystem == true)
+                    ? .ifSupported : .never
             }
         }
     }
@@ -691,10 +692,11 @@ extension MPVPlatformVideoPlayer {
 
     private func configureNativeLayerPolicy(_ displayLayer: AVSampleBufferDisplayLayer) {
         if #available(macOS 26.0, iOS 26.0, tvOS 26.0, *) {
+            // Left to itself, the system holds a video's highlights at about one and a half times white and
+            // darkens everything below them. Browsers ask for the full range, which changes nothing in SDR.
             let dynamicRange: CALayer.DynamicRange = switch player.configuration.hdrPolicy {
-            case .automatic: .automatic
+            case .automatic, .always: .high
             case .disabled: .standard
-            case .always: .high
             case .constrained: .constrainedHigh
             }
 
@@ -1052,11 +1054,17 @@ private extension MPVPlatformVideoPlayer {
             displayProfileName: displayProfileName
         )
 
+        // The system fits PQ to the screen by itself, the way it does for native output and in browsers.
+        let hdr = player.mediaInformation.hdr
+        let filmPeak = supportsLayerPolicy && hdr.transferFunction == .pq
+            ? hdr.maximumLuminance ?? MPVRenderColorConfiguration.assumedPeak : nil
+
         let colorConfiguration = MPVRenderColorConfiguration.resolve(
             configuration: player.configuration,
             native: player.videoOutput == .sampleBuffer,
             usesExtendedDynamicRange: policy.usesExtendedDynamicRange,
             outputHeadroom: capabilities.currentEDRHeadroom ?? 1,
+            filmPeak: filmPeak,
             supportsWideGamut: supportsWideGamut,
             systemDisplayProfile: systemDisplayProfile,
             displayProfileName: displayProfileName,
@@ -1070,7 +1078,7 @@ private extension MPVPlatformVideoPlayer {
             displayCapabilities: capabilities,
             displaySupportsExtendedDynamicRange: supportsHDR,
             drawableSize: drawableSize(for: scale),
-            outputHeadroom: policy.usesExtendedDynamicRange ? currentHeadroom : 1,
+            outputHeadroom: policy.usesExtendedDynamicRange ? colorConfiguration.outputHeadroom : 1,
             policyFallbackReason: policy.fallbackReason,
             scale: scale,
             usesExtendedDynamicRange: policy.usesExtendedDynamicRange

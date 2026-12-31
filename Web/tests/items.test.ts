@@ -38,6 +38,10 @@ test('files and tracks are named by what sets them apart', () => {
   const video = (Width: number, Height: number, VideoRangeType = 'SDR'): MediaSource => ({ Id: `${Width}`, MediaStreams: [{ Index: 0, Type: 'Video', Width, Height, VideoRangeType }] }) as MediaSource
   assert.deepEqual(item.versionNames([video(3840, 1600, 'HDR10'), video(1920, 800)]), ['4K HDR10', '1080p'])
   assert.deepEqual(item.versionNames([{ ...video(1920, 1080), Name: 'Cut' }, { ...video(1920, 1080), Name: 'Cut' }, { ...video(1920, 1080), Name: 'Long' }]), ['Cut (1)', 'Cut (2)', 'Long'])
+  // An ordinary picture that kept the name of what it was made from.
+  const former = { Index: 0, Type: 'Video', DvProfile: 8, VideoRange: 'HDR', VideoRangeType: 'DOVIWithHDR10', ColorTransfer: 'bt709' } as MediaStream
+  assert.equal(item.rangeLabel(former), null)
+  assert.equal(item.rangeLabel({ ...former, ColorTransfer: 'smpte2084' }), 'Dolby Vision')
   const track = (about: Partial<MediaStream>) => item.trackTitle({ Index: 2, Type: 'Subtitle', ...about } as MediaStream)
   assert.equal(track({ Language: 'eng', Title: 'English' }), 'English')
   assert.equal(track({ Language: 'ger', Title: 'Signs', IsForced: true }), 'German, Signs, Forced')

@@ -72,6 +72,13 @@ final class ModelTests: XCTestCase {
         // 10.8 has no range type, only the transfer curve.
         XCTAssertEqual(try stream(#"{"Type":"Video","ColorTransfer":"smpte2084"}"#).rangeLabel, "HDR10")
         XCTAssertNil(try stream(#"{"Type":"Video","VideoRange":"SDR","VideoRangeType":"SDR"}"#).rangeLabel)
+        // An ordinary picture that kept the name of what it was made from.
+        let former = try stream(#"{"Type":"Video","DvProfile":8,"VideoRange":"HDR","VideoRangeType":"DOVIWithHDR10","ColorTransfer":"bt709"}"#)
+        XCTAssertNil(former.rangeLabel)
+        XCTAssertFalse(former.isHDR)
+        // These have it, over an ordinary picture and over none.
+        XCTAssertEqual(try stream(#"{"Type":"Video","DvProfile":8,"VideoRangeType":"DOVIWithSDR","ColorTransfer":"bt709"}"#).rangeLabel, "Dolby Vision")
+        XCTAssertEqual(try stream(#"{"Type":"Video","DvProfile":5,"VideoRangeType":"DOVI"}"#).rangeLabel, "Dolby Vision")
     }
 
     @MainActor func testVersionNames() throws {

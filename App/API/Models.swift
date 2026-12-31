@@ -571,7 +571,10 @@ extension Item {
 }
 
 extension MediaStream {
-    var isHDR: Bool { videoRange == "HDR" || ["smpte2084", "arib-std-b67"].contains(colorTransfer ?? "") }
+    /// Some films were made ordinary again and still say that they have Dolby Vision, which is only meant for the picture they had before.
+    var isFormerlyDolby: Bool { dvProfile != nil && dvProfile != 5 && colorTransfer == "bt709" && videoRangeType != "DOVIWithSDR" }
+
+    var isHDR: Bool { !isFormerlyDolby && (videoRange == "HDR" || ["smpte2084", "arib-std-b67"].contains(colorTransfer ?? "")) }
 
     /// "4K", "1080p" and so on, from the frame's width as well as height so that wide films aren't mislabelled.
     var resolution: String? {
@@ -585,6 +588,7 @@ extension MediaStream {
     }
 
     var rangeLabel: String? {
+        if isFormerlyDolby { return nil }
         let kind = videoRangeType ?? ""
         if kind.hasPrefix("DOVI") || videoDoViTitle != nil { return "Dolby Vision" }
         if kind == "HDR10Plus" { return "HDR10+" }

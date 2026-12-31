@@ -83,7 +83,7 @@ extension MPVMetalLayer: MPVNativeSurfaceOwner {}
 extension MPVRenderColorConfiguration {
 
     var sessionConfiguration: MPVSurfaceColorConfiguration {
-        MPVSurfaceColorConfiguration(options: options, pixelFormat: pixelFormat.rawValue, status: status)
+        MPVSurfaceColorConfiguration(options: options, pixelFormat: pixelFormat.rawValue, status: status, gain: gain)
     }
 }
 
