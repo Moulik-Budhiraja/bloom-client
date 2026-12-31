@@ -11,11 +11,11 @@ export const MODES = [['Default', 'Default'], ['Always', 'Always'], ['OnlyForced
 /** What each setting is until someone changes it, on this TV or elsewhere. */
 export const usual = {
   homeBitrate: 0, awayBitrate: 0, maxHeight: 0, hdr: 'automatic',
-  playNext: true, stillWatchingAfter: 3, skipBack: 10, resumeRewind: 0, cinemaMode: false,
+  playNext: true, stillWatchingAfter: 3, skipBack: 10, resumeRewind: 0, rememberSpeed: false, cinemaMode: false,
   // Here the TV did something else than the other devices before it had these settings, and it stays that way until someone chooses.
   skipForward: 10, showsRemainingTime: true, controlsSeconds: 4,
   'segmentActions.Intro': 'ask', 'segmentActions.Recap': 'ask', 'segmentActions.Outro': 'ask', 'segmentActions.Preview': 'ask', 'segmentActions.Commercial': 'ask',
-  audioChannels: 0, showBackdropMusic: false, backdropMusicVolume: 40,
+  audioChannels: 0, musicBitrate: 0, showBackdropMusic: false, backdropMusicVolume: 40,
   subtitleSize: 100, subtitlePosition: 0, subtitleFont: '', subtitleColor: '#FFFFFF', subtitleBold: false, subtitleOutline: true, subtitleOpacity: 100, subtitleBackground: 0, burnInSubtitles: false,
   cardSize: 100, textSize: 100, showsNames: true, showsWatchedMarks: true, showsLogos: true,
   homeSections: Object.keys(HOME_SECTIONS), nextUpDays: 365, nextUpRewatching: false,
@@ -26,7 +26,7 @@ const isServers = (name) => name in server
 
 const choices = {
   homeBitrate: RATES, awayBitrate: RATES, maxHeight: [0, 2160, 1080, 720], hdr: ['automatic', 'off'], stillWatchingAfter: [0, 2, 3, 5], skipBack: [5, 10, 15, 30], skipForward: [5, 10, 15, 30, 60], resumeRewind: [0, 5, 10, 20],
-  controlsSeconds: [2, 3, 4, 6, 10], audioChannels: [0, 2, 6], backdropMusicVolume: [20, 40, 75], nextUpDays: [30, 90, 365, 36500], subtitleFont: FONTS.map((x) => x[0]), SubtitleMode: MODES.map((x) => x[0]),
+  controlsSeconds: [2, 3, 4, 6, 10], audioChannels: [0, 2, 6], musicBitrate: [0, 320000, 192000, 128000], backdropMusicVolume: [20, 40, 75], nextUpDays: [30, 90, 365, 36500], subtitleFont: FONTS.map((x) => x[0]), SubtitleMode: MODES.map((x) => x[0]),
 }
 /** From the least to the most, and how far each step goes. */
 export const ranges = { cardSize: [60, 180, 10], textSize: [80, 140, 5], subtitleSize: [30, 300, 10], subtitlePosition: [0, 60, 4], subtitleOpacity: [30, 100, 10], subtitleBackground: [0, 100, 10] }

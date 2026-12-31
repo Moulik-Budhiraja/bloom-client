@@ -5,6 +5,7 @@ import { language } from './text.js'
 import { isLG, lgVersion, lgWidth } from './tv.js'
 
 const avplay = () => window.webapis && window.webapis.avplay
+const speeds = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4]
 export const isTV = () => !!avplay()
 /** The TV's own scripts come after the first screen, so for a moment there's no player yet. */
 export const isStarting = () => !!window.tizen && !avplay() && document.readyState !== 'complete'
@@ -136,6 +137,11 @@ export class PlaneEngine {
   get length() { if (!this.isSeeking) this.duration = attempt(() => avplay().getDuration() / 1000, 0); return this.duration }
   // AVPlay's trick-play speeds cannot make a fractional correction.
   adjustRate() { return false }
+  // Jellyfin's HLS playlists don't have the separate I-frame stream AVPlay needs.
+  speeds(session) { return session.isDirect && typeof avplay().setSpeed === 'function' ? [1, 2, 4] : [] }
+  speed(rate) { return attempt(() => { avplay().setSpeed(rate); return true }, false) }
+  get pictures() { return ['Fit', 'Stretch'] }
+  picture(mode) { return attempt(() => { avplay().setDisplayMethod(mode === 'Fit' ? 'PLAYER_DISPLAY_MODE_LETTER_BOX' : 'PLAYER_DISPLAY_MODE_FULL_SCREEN'); return true }, false) }
   /** Goes to one of the file's audio tracks. The TV leaves out those it can't read, so they're matched by language when the numbers differ. */
   pickAudio(place, streams) {
     const tracks = attempt(() => avplay().getTotalTrackInfo(), []).filter((x) => x.type === 'AUDIO')
@@ -173,15 +179,17 @@ export class PlaneEngine {
 
 export class ElementEngine {
   constructor(on) { this.on = on; this.state = 'closed'; this.last = 0 }
-  open(url, { start = 0 }) {
+  open(url, { start = 0, offline = false }) {
     this.close()
-    const video = this.video = shell() ? new ShellVideo() : document.createElement('video')
+    // A blob URL belongs to this page. An external player can't open it.
+    this.native = !offline && !!shell()
+    const video = this.video = this.native ? new ShellVideo() : document.createElement('video')
     video.id = 'video'
     video.muted = !!window.TEST_MUTED
     video.preload = 'auto'
     this.last = start
     // The Android player begins at the right place by itself.
-    this.start = shell() ? 0 : start
+    this.start = this.native ? 0 : start
     this.state = 'opening'
     this.waiting = true
     const mine = (work) => () => { if (this.video === video && this.state !== 'ended' && this.state !== 'failed') work() }
@@ -206,7 +214,7 @@ export class ElementEngine {
     video.onwaiting = video.onseeking = mine(() => wait(this, true))
     video.onended = mine(() => { this.state = 'ended'; this.on.ended() })
     video.onerror = mine(() => { this.state = 'failed'; this.on.failed(video.error ? video.error.message : '') })
-    if (shell()) { video.open(url, start); return }
+    if (this.native) { video.open(url, start); return }
     document.body.insertBefore(video, document.getElementById('pages'))
     video.src = url
   }
@@ -230,6 +238,21 @@ export class ElementEngine {
     // LG's and Android's leave the speed alone while a receiver gets the sound.
     if (!this.video || isLG() || !('playbackRate' in this.video)) return false
     return attempt(() => { this.video.playbackRate = rate; return Math.abs(this.video.playbackRate - rate) < 0.00001 }, false)
+  }
+  speeds() { return this.video && (this.native ? typeof shell().speed === 'function' : 'playbackRate' in this.video) ? speeds : [] }
+  speed(rate) {
+    if (!this.video) return false
+    if (this.native) return this.video.speed(rate)
+    return attempt(() => { this.video.playbackRate = rate; return Math.abs(this.video.playbackRate - rate) < 0.00001 }, false)
+  }
+  get canDelayAudio() { return this.native && typeof shell().audioDelay === 'function' }
+  delayAudio(seconds) { this.video.audioDelay(seconds) }
+  get pictures() { return ['Fit', 'Fill', 'Stretch'] }
+  picture(mode) {
+    if (!this.video) return false
+    if (this.native) return this.video.picture(mode)
+    this.video.style.objectFit = { Fit: 'contain', Fill: 'cover', Stretch: 'fill' }[mode]
+    return true
   }
   /** Goes to one of the file's audio tracks, where they can be switched. The TV leaves out those it can't read, and then only a language that's there once is sure to be the right one. */
   pickAudio(place, streams) {

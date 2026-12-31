@@ -1,7 +1,7 @@
 // The pages on screen, one over the other, and what they share.
 import { Client } from './api.js'
 import { SyncPlay } from './syncplay.js'
-import { play } from './player.js'
+import { drop, play } from './player.js'
 import { Socket } from './socket.js'
 import { commands, hear } from './remote.js'
 import { Devices } from './devices.js'
@@ -9,10 +9,13 @@ import * as volume from './volume.js'
 import * as art from './art.js'
 import { arrive, depart, quiet } from './motion.js'
 import { button, h, Message } from './ui.js'
-import { refresh } from './remembered.js'
+import { resumeDownloads, stopDownloads } from './offline.js'
+import { invalidateTaste } from './tasteData.js'
+import { forgetAccount, refresh } from './remembered.js'
 import { usePreferences } from './preferences.js'
 import { sizeWords } from './look.js'
-import { forgetPages, read, remove, write } from './store.js'
+import { forget, remember } from './accounts.js'
+import { accountKey, forgetPages, read, remove, write } from './store.js'
 
 export const app = { sync: null, socket: null, devices: null, client: null, account: null, libraries: [], pages: [], player: null, home: null, pressedAt: 0 }
 
@@ -77,17 +80,24 @@ export function swap(page) {
 
 // Accounts
 
-export function useAccount(account) {
+export function useAccount(account, offline = false) {
+  if (app.client) clearTimeout(app.client.retryAddress)
+  stopDownloads()
+  if (app.listener) app.listener.leave()
   if (app.player) app.player.leave()
+  drop(true)
+  coming.clear()
+  fresh.clear()
   if (app.sync) app.sync.destroy()
   disconnect()
   app.account = account
   app.client = account ? new Client(account) : null
+  if (app.client) app.client.offline = offline
   app.socket = account ? new Socket(app.client, commands) : null
   app.sync = account ? new SyncPlay(app.client, app, play, (text) => open(trouble(text, [button('Back', close)])), app.socket) : null
   app.devices = account ? new Devices(app.client) : null
   if (account) { app.socket.onMessage = (message) => (/^SyncPlay/.test(message.type) ? app.sync.handle(message) : hear(message)); connect(1500) }
-  app.libraries = account ? read(`page views ${account.user}`) || [] : []
+  app.libraries = account ? read(`page views ${accountKey(account)}`) || [] : []
   art.useClient(app.client)
   usePreferences(account, app.client, (keys) => {
     const isAbout = (...names) => keys.some((x) => names.includes(x))
@@ -111,9 +121,10 @@ export function connect(wait = 0) {
   const { client, socket, devices } = app
   if (!client) return
   connecting = setTimeout(() => {
-    if (app.client !== client || document.hidden) return
+    if (app.client !== client || document.hidden || client.offline || client.verifying) return
     if (socket.active) socket.check(); else socket.start()
     devices.follow()
+    resumeDownloads()
     volume.watch(() => { if (app.player) app.player.tellSoon() })
   }, wait)
 }
@@ -124,18 +135,23 @@ export function disconnect() {
   if (app.socket && !(app.sync && app.sync.isActive)) app.socket.stop()
 }
 
-export function saveAccount(account) {
-  write('account', account)
-  useAccount(account)
+export function saveAccount(account, offline = false) {
+  if (!remember(account)) return false
+  useAccount(account, offline)
+  return true
 }
 
 export async function signOut() {
   const { client, account } = app
-  remove('account')
-  if (account) remove(`remembered ${account.user}`)
-  forgetPages()
+  const erased = !account || forget(account)
+  if (account) {
+    forgetAccount()
+    remove(`taste ${accountKey(account)}`)
+    forgetPages(accountKey(account))
+  }
   useAccount(null)
-  if (client) try { await client.signOut() } catch (e) { /* The server forgets the TV by itself in time. */ }
+  if (client) client.signOut().catch(() => {})
+  return erased
 }
 
 // Copies of what pages show, so that they fill at once and then catch up
@@ -157,13 +173,13 @@ function fetchOnce(name, fetcher, early) {
 }
 /** Gives `show` the copy there is, and then what the server says if it's different. Keeps small things over launches. `fetcher` can hand over a part that's here early, and gets the copy for what the server can't be asked for. It says `isShort` then. With `merges` there's all of the copy in that part too, so it can take the copy's place. */
 export async function load(key, fetcher, show, { keeps = false, freshFor = 0, merges = false, current = () => true } = {}) {
-  const user = app.account.user, name = `page ${key} ${user}`, copy = keeps ? read(name) : (fresh.get(name) || {}).value
+  const { client } = app, user = accountKey(app.account), name = `page ${key} ${user}`, copy = keeps ? read(name) : (fresh.get(name) || {}).value
   if (copy) show(copy, true)
   const known = fresh.get(name)
   if (copy && known && Date.now() - known.at < freshFor) return copy
   // What there is gets drawn before the server is asked for more.
   if (copy) await new Promise((resolve) => setTimeout(resolve, 40))
-  const stillWanted = () => app.account && app.account.user === user && current()
+  const stillWanted = () => app.account && app.client === client && current()
   if (!stillWanted()) return copy
   const value = await fetchOnce(name, (early) => fetcher(early, copy), (part) => { if ((!copy || merges) && stillWanted()) show(part, false) })
   if (!stillWanted()) return value
@@ -195,7 +211,7 @@ export function prepare(key, fetcher, options) {
   return load(key, fetcher, () => {}, Object.assign({ freshFor: 60000 }, options)).catch(() => {})
 }
 /** Something was watched or marked, so what was fetched before is old. */
-export function changed() { if (app.client) app.client.forget(); coming.clear(); fresh.forEach((entry) => { entry.at = 0 }) }
+export function changed() { invalidateTaste(); if (app.client) app.client.forget(); coming.clear(); fresh.forEach((entry) => { entry.at = 0 }) }
 
 /** For when a page is there and only a part of it is missing. */
 export const SHORT = { isAway: true, isShort: true }

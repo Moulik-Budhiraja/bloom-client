@@ -1,4 +1,4 @@
-// Makes the folder that goes on a TV: one script that TVs from 2018 on can read, and the files in app/. `node build.mjs lg` and `node build.mjs android` make the ones for LG's TVs and for the Android app, and without a name it's Samsung's.
+// Makes the folder that goes on a TV. `node build.mjs lg` and `node build.mjs android` make the ones for LG's TVs and for the Android app, and without a name it's Samsung's.
 import { build } from 'esbuild'
 import { copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 
@@ -10,17 +10,32 @@ const version = process.env.VERSION || JSON.parse(readFileSync(at('package.json'
 rmSync(out, { recursive: true, force: true })
 mkdirSync(out, { recursive: true })
 cpSync(at('app/'), out, { recursive: true })
-await build({
-  entryPoints: [at('src/main.js')],
-  outfile: out + 'bloom.js',
+const script = (source, name, define = {}) => build({
+  entryPoints: [at('src/' + source + '.js')],
+  outfile: out + name + '.js',
   bundle: true,
   minify: true,
   format: 'iife',
   // LG's sets from 2018 and 2019 have the oldest browser of all.
   target: make === 'lg' ? 'chrome53' : 'chrome56',
   loader: { '.woff2': 'file' },
-  define: { VERSION: JSON.stringify(version) },
+  define: { VERSION: JSON.stringify(version), ...define },
 })
+await script('main', 'bloom')
+
+// Load the bigger book readers only for files that need them. A worker on a TV running from
+// file:/// can't fetch another file from the package, so it takes its own copy of libarchive.
+const dependency = (path, encoding = 'utf8') => readFileSync(at('node_modules/' + path), encoding)
+const worker = dependency('libarchive.js/dist/worker-bundle.js')
+const wasm = 'new URL("libarchive.wasm",import.meta.url).href'
+if (!worker.includes(wasm)) throw new Error('The libarchive worker has changed where it loads its wasm file.')
+await script('viewerArchive', 'viewerArchive', {
+  ARCHIVE_WORKER: JSON.stringify(worker.replace(wasm, JSON.stringify('data:application/wasm;base64,' + dependency('libarchive.js/dist/libarchive.wasm', 'base64')))),
+})
+await script('viewerPDF', 'viewerPDF')
+const notices = ['fflate/LICENSE', 'libarchive.js/LICENSE', 'comlink/LICENSE', '@hyzyla/pdfium/LICENSE.md', '@hyzyla/pdfium/THIRD_PARTY_NOTICES.md']
+const qr = dependency('qrcode-generator/dist/qrcode.mjs').split('// qrcode\n')[0].trim()
+writeFileSync(out + 'LICENSES.txt', [qr, ...notices.map((path) => path + '\n\n' + dependency(path))].join('\n\n'))
 const change = (file, from, to) => {
   const words = readFileSync(out + file, 'utf8')
   if (!words.includes(from)) throw new Error(`${file} has no ${from}`)

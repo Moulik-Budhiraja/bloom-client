@@ -2,7 +2,7 @@
 import { app } from './app.js'
 import { TICKS } from './api.js'
 import { isLocal, prefs, usualRate } from './preferences.js'
-import { read, write } from './store.js'
+import { accountKey, read, write } from './store.js'
 import * as text from './text.js'
 import { abilities } from './engines.js'
 import * as volume from './volume.js'
@@ -73,13 +73,13 @@ export const flagged = (streams) => streams.find((x) => x.IsExternal) || streams
 
 /** What was picked by hand, so that the next episode has the same. It's for one show or film, and the next one starts from the settings again. */
 export const picked = { audio: null, subtitle: null, isOff: false, of: null }
-const familyOf = (item) => item.SeriesId || item.Id
+const familyOf = (item) => `${accountKey(app.account)} ${item.SeriesId || item.Id}`
 export const pickedFor = (item) => (picked.of === familyOf(item) ? picked : {})
 export function pick(item, change) {
   if (picked.of !== familyOf(item)) Object.assign(picked, { audio: null, subtitle: null, isOff: false, of: familyOf(item) })
   Object.assign(picked, change)
   // The server remembers what each title was played with, but goes by the account's settings. This is for a TV that has its own.
-  const name = `picks ${app.account.user}`, all = read(name) || [], mine = Object.assign({}, all.find((x) => x.item === item.Id), { item: item.Id })
+  const name = `picks ${accountKey(app.account)}`, all = read(name) || [], mine = Object.assign({}, all.find((x) => x.item === item.Id), { item: item.Id })
   if (change.audio) mine.audio = change.audio.Index
   if (change.isOff != null) mine.subtitle = change.subtitle ? change.subtitle.Index : -1
   write(name, [mine].concat(all.filter((x) => x.item !== item.Id)).slice(0, 300))
@@ -89,10 +89,10 @@ export function carryOn(from, to) { if (picked.of === familyOf(from)) picked.of 
 
 /** Which sound and subtitle to begin with. The server has chosen by the account's settings, and where this TV has its own the choice is made here. */
 export function chooseTracks(item, itself, sounds, words, codecs, options = {}) {
-  const mine = pickedFor(item), kept = (read(`picks ${app.account.user}`) || []).find((x) => x.item === item.Id) || {}
+  const mine = pickedFor(item), kept = (read(`picks ${accountKey(app.account)}`) || []).find((x) => x.item === item.Id) || {}
   const hasOwnSound = ['AudioLanguagePreference', 'PlayDefaultAudioTrack', 'RememberAudioSelections'].some(isLocal)
   let audio
-  if (options.audio != null) audio = sounds.find((x) => x.Index === options.audio)
+  if (options.audio != null && sounds.some((x) => x.Index === options.audio)) audio = sounds.find((x) => x.Index === options.audio)
   else if (!hasOwnSound) audio = chooseAudio(sounds, itself.DefaultAudioStreamIndex, { wanted: mine.audio, codecs })
   else {
     const byDefault = prefs.PlayDefaultAudioTrack ? sounds.find((x) => x.IsDefault) : null
@@ -118,10 +118,14 @@ export async function makeSession(item, options = {}) {
     }, extra))
     if (answer.ErrorCode) throw new Error({ NotAllowed: 'You don’t have permission to play this.', RateLimitExceeded: 'The server is streaming to as many devices as it allows.' }[answer.ErrorCode] || 'The server can’t play this.')
     if (!answer.MediaSources || !answer.MediaSources.length) throw new Error('The server can’t play this.')
-    return answer
+    // Some servers return the whole list even when one version was requested.
+    const wanted = extra.MediaSourceId || options.source
+    const source = wanted ? answer.MediaSources.find((x) => x.Id === wanted) : answer.MediaSources[0]
+    if (!source) throw new Error('That version is no longer available.')
+    return { answer, source }
   }
   const [first, full] = await Promise.all([ask({ AudioStreamIndex: options.audio }), client.item(item.Id).catch(() => item)])
-  let answer = first, source = answer.MediaSources[0]
+  let { answer, source } = first
   // Asked how to play a file, some servers name the first track the TV can read, whatever its language. The title itself has the right one.
   const itself = (full.MediaSources || []).find((x) => x.Id === source.Id) || source
   const streams = (type) => (source.MediaStreams || []).filter((x) => x.Type === type)
@@ -144,9 +148,9 @@ export async function makeSession(item, options = {}) {
   const isConverted = () => !source.SupportsDirectPlay || tries > 0 || isOnlyDolbyVision
   const drawsAnyway = () => prefs.burnInSubtitles && !!subtitle && needs.SubtitleStreamIndex == null && isConverted()
   if (drawsAnyway()) draw()
-  if (Object.keys(needs).length > 1) { answer = await ask(needs); source = answer.MediaSources[0] }
+  if (Object.keys(needs).length > 1) ({ answer, source } = await ask(needs))
   // Another sound can be what it takes for the server to convert it.
-  if (drawsAnyway()) { answer = await ask(draw()); source = answer.MediaSources[0] }
+  if (drawsAnyway()) ({ answer, source } = await ask(draw()))
   const isDirect = !!source.SupportsDirectPlay && tries < 1 && !isDrawn && !isOnlyDolbyVision
   if (!isDirect && !source.TranscodingUrl) throw new Error('The server can’t stream this.')
   let url = isDirect ? fileURL(client, item, source, answer.PlaySessionId) : client.base + source.TranscodingUrl
@@ -176,8 +180,8 @@ export function report(session, kind, { time, isPaused }) {
   if (!client) return Promise.resolve()
   const body = {
     ItemId: session.item.Id, MediaSourceId: session.source.Id, PlaySessionId: session.id, LiveStreamId: session.source.LiveStreamId, PositionTicks: Math.round(time * TICKS),
-    IsPaused: isPaused, IsMuted: volume.isMuted(), CanSeek: !session.isLive, VolumeLevel: volume.level(), AudioStreamIndex: session.audio ? session.audio.Index : null, SubtitleStreamIndex: session.subtitle ? session.subtitle.Index : -1,
-    PlayMethod: session.method, RepeatMode: 'RepeatNone', EventName: kind === 'progress' ? (isPaused ? 'pause' : 'timeupdate') : undefined,
+    IsPaused: isPaused, IsMuted: volume.isMuted(), CanSeek: !session.isLive, VolumeLevel: volume.level(), AudioStreamIndex: session.audio ? session.audio.Index : null, SubtitleStreamIndex: session.subtitle && !session.subtitle.localLines ? session.subtitle.Index : -1,
+    PlayMethod: session.method, PlaybackRate: session.speed || 1, RepeatMode: session.repeat || 'RepeatNone', EventName: kind === 'progress' ? (isPaused ? 'pause' : 'timeupdate') : undefined,
   }
   const sent = client.post({ start: '/Sessions/Playing', progress: '/Sessions/Playing/Progress', stop: '/Sessions/Playing/Stopped' }[kind], body).catch(() => {})
   if (kind !== 'stop') return sent
@@ -190,10 +194,10 @@ export function report(session, kind, { time, isPaused }) {
 
 /** What's played after an episode. Specials don't follow the last regular one. */
 export async function neighbours(item) {
-  if (item.Type === 'TvChannel') { const list = await app.client.channels(), at = list.findIndex((x) => x.Id === item.Id); return { before: list[at - 1] || null, after: list[at + 1] || null } }
+  if (item.Type === 'TvChannel') { const list = await app.client.channels(), at = list.findIndex((x) => x.Id === item.Id); return { list, before: list[at - 1] || null, after: list[at + 1] || null } }
   if (item.Type !== 'Episode' || !item.SeriesId) return { before: null, after: null }
   const all = (await app.client.episodes(item.SeriesId)).filter((x) => x.LocationType !== 'Virtual')
-  return around(all, item)
+  return Object.assign({ list: all }, around(all, item))
 }
 export function around(all, item) {
   const isSpecial = all.some((x) => x.Id === item.Id && x.ParentIndexNumber === 0), list = isSpecial ? all : all.filter((x) => x.ParentIndexNumber !== 0)

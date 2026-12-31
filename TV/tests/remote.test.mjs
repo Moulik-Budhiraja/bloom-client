@@ -143,13 +143,12 @@ test('the bar says what is on elsewhere, and its menu steers it', async (t) => {
   const home = new HomePage(), { devices } = app, bar = () => home.bar.list.map((x) => words(x.el))
   home.load = () => {}
   start(home)
-  assert.deepEqual(bar().filter(Boolean), ['Home', 'SyncPlay', 'A'])
-  home.key('right')
-  home.key('right')
+  assert.deepEqual(bar().filter(Boolean), ['Home', 'Explore', 'Downloads', 'SyncPlay', 'A'])
+  for (let i = 0; i < 4; i++) home.key('right')
   assert.equal(words(home.bar.list[home.bar.at].el), 'SyncPlay')
   devices.isOn = true
   devices.take([session('1', 'iPad', { paused: true, item: 'Sicario' }), session('2', 'iPhone', { at: 3661 })])
-  assert.deepEqual(bar().filter(Boolean), ['Home', 'Playing on iPhone', 'SyncPlay', 'A'])
+  assert.deepEqual(bar().filter(Boolean), ['Home', 'Explore', 'Downloads', 'Playing on iPhone', 'SyncPlay', 'A'])
   // The focus stays where it was.
   assert.equal(words(home.bar.list[home.bar.at].el), 'SyncPlay')
   home.key('left')
@@ -174,7 +173,7 @@ test('the bar says what is on elsewhere, and its menu steers it', async (t) => {
   assert.equal(top(), menu)
   devices.take([], Date.now() + 6000)
   assert.equal(top(), home)
-  assert.deepEqual(bar().filter(Boolean), ['Home', 'SyncPlay', 'A'])
+  assert.deepEqual(bar().filter(Boolean), ['Home', 'Explore', 'Downloads', 'SyncPlay', 'A'])
 })
 test('Play here goes on from the same place and stops the other device', async (t) => {
   const kept = setup(t), { devices } = app

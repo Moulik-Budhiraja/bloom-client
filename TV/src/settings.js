@@ -4,9 +4,13 @@ import { arrive, depart, move } from './motion.js'
 import { subtitleStyle } from './look.js'
 import { FONTS, HOME_SECTIONS, isLocal, MODES, prefs, ranges, rateName, RATES, refreshPreferences, refused, SEGMENTS, setLocal, setPref, step, usual } from './preferences.js'
 import * as text from './text.js'
-import { Buttons, button, h, icon, Page } from './ui.js'
+import { Buttons, button, h, icon, Message, Page } from './ui.js'
 import { Input, watchable } from './pages.js'
-import { SignInPage } from './signin.js'
+import { chooseAccount, findServer, signInOrChoose } from './signin.js'
+import { useClient } from './art.js'
+import { remove } from './store.js'
+import { refreshAddress } from './accountPages.js'
+import { canLock, checkAddress, locations, remember, seal } from './accounts.js'
 
 const SWITCH = [[true, 'On'], [false, 'Off']]
 const seconds = (...all) => all.map((x) => [x, `${x} s`])
@@ -91,28 +95,28 @@ const language = (label, key) => choice(label, key, () => { const now = prefs[ke
 const action = (label, name, run) => new Setting(label, null, () => [named(name, button(name, run))])
 const fact = (label, words) => ({ isFact: true, el: h('div', 'buttons setting', h('span', 'label', label), h('div', 'fact', words || '')) })
 
-/** A row of the home page: whether it's there, and where. What the TV has no row for keeps its place among the others. */
+/** A row of the home page: whether it's there, and where. */
 function homeRow(page, id) {
-  const shown = () => prefs.homeSections, mine = () => shown().filter((x) => x !== 'resumeAudio')
+  const shown = () => prefs.homeSections
   const turn = (is) => () => { if (shown().includes(id) !== is) setPref('homeSections', is ? shown().concat(id) : shown().filter((x) => x !== id)) }
   const go = (way) => () => {
-    const other = mine()[mine().indexOf(id) + way]
+    const other = shown()[shown().indexOf(id) + way]
     if (other) setPref('homeSections', shown().map((x) => (x === id ? other : x === other ? id : x)))
   }
   const arrow = (name, way) => named(name, { el: h('div', 'button round', icon(name)), run: go(way) })
   const line = new Setting(HOME_SECTIONS[id], 'homeSections', () => {
-    const at = mine().indexOf(id), list = [named('On', button('On', turn(true), () => shown().includes(id))), named('Off', button('Off', turn(false), () => !shown().includes(id)))]
+    const at = shown().indexOf(id), list = [named('On', button('On', turn(true), () => shown().includes(id))), named('Off', button('Off', turn(false), () => !shown().includes(id)))]
     if (at < 0) return list
     const up = arrow('up', -1), down = arrow('down', 1)
     up.isLabel = at === 0
-    down.isLabel = at === mine().length - 1
+    down.isLabel = at === shown().length - 1
     for (const one of [up, down]) one.el.classList.toggle('dim', !!one.isLabel)
     return list.concat(up, down)
   })
   line.section = id
   return line
 }
-const homeOrder = () => { const shown = prefs.homeSections.filter((x) => x !== 'resumeAudio'); return shown.concat(Object.keys(HOME_SECTIONS).filter((x) => x !== 'resumeAudio' && !shown.includes(x))) }
+const homeOrder = () => prefs.homeSections.concat(Object.keys(HOME_SECTIONS).filter((x) => !prefs.homeSections.includes(x)))
 
 /** Tells how fast the server gets here. */
 function speedTest(page) {
@@ -146,6 +150,7 @@ const TABS = {
     choice('Skip back', 'skipBack', seconds(5, 10, 15, 30)),
     choice('Skip forward', 'skipForward', seconds(5, 10, 15, 30, 60)),
     choice('Rewind when resuming', 'resumeRewind', [[0, 'Off']].concat(seconds(5, 10, 20))),
+    choice('Remember the speed', 'rememberSpeed', SWITCH),
     choice('Show time left', 'showsRemainingTime', SWITCH),
     choice('Hide the controls after', 'controlsSeconds', seconds(2, 3, 4, 6, 10)),
     choice('Trailers before movies', 'cinemaMode', SWITCH),
@@ -162,6 +167,7 @@ const TABS = {
       choice('Use the file’s own default', 'PlayDefaultAudioTrack', SWITCH),
       choice('Remember what you pick', 'RememberAudioSelections', SWITCH),
       'Music',
+      choice('Quality', 'musicBitrate', [[0, 'Original'], [320000, '320 kbps'], [192000, '192 kbps'], [128000, '128 kbps']]),
       choice('Theme music on show pages', 'showBackdropMusic', SWITCH),
       volume,
     ]
@@ -203,15 +209,37 @@ const TABS = {
     'Server',
     fact('Name', serverName()),
     fact('Version', app.account.version),
-    fact('Address', app.account.base),
+    fact('Address', page.address = h('span', '', app.account.base)),
+    new Setting('Other addresses', null, () => [
+      ...(app.account.others || []).map((base) => named(base, button(`Remove ${base}`, () => page.removeAddress(base)))),
+      named('add', button('Add another…', () => page.addAddress())),
+    ]),
     'You',
     fact('Signed in as', app.account.userName),
+    action('Accounts', 'Switch or add an account…', chooseAccount),
+    new Setting('Passcode', null, () => [
+      app.account.lock && named('remove', button('Remove passcode', () => page.saveLock(null))),
+      named('set', button(app.account.lock ? 'Change it…' : 'Set a passcode…', () => page.passcode())),
+    ].filter(Boolean)),
     // It brings along a long list of scenes and songs, which nothing else needs.
     action('Wrapped', 'View your year', () => import('./wrapped.js').then((one) => one.openWrapped())),
     action('Password', 'Change it…', () => page.changePassword()),
     action('Quick Connect', 'Sign in another device…', () => page.letIn()),
-    action('', 'Sign out', async () => { await signOut(); start(new SignInPage()) }),
+    action('Requests', 'Seerr…', () => import('./seerr.js').then((module) => module.seerrSettings())),
+    action('', 'Sign out', async () => {
+      const saved = await signOut()
+      start(signInOrChoose())
+      if (!saved) open(new Message('The TV couldn’t save every change. Check your accounts after restarting Bloom.', [button('OK', close)]))
+    }),
     'This TV',
+    action('Saved artwork', 'Clear', () => {
+      for (const url of locations(app.account)) {
+        remove(`art ${url}`)
+        remove(`made ${url}`)
+      }
+      useClient(app.client)
+      page.say('Saved artwork cleared.')
+    }),
     fact('Bloom', VERSION),
   ],
 }
@@ -234,7 +262,7 @@ export class SettingsPage extends Page {
   shown(isNew) {
     refused.tell = (words) => this.say(words)
     // Nothing could be measured before the page was there.
-    if (isNew) this.update()
+    if (isNew || this.tab === 'Account') this.update()
     refreshPreferences()
   }
   closed() { refused.tell = null; clearTimeout(this.saying) }
@@ -260,6 +288,7 @@ export class SettingsPage extends Page {
   }
   /** Everything as it's set now, on the tab that's shown. */
   update() {
+    if (this.address) this.address.textContent = app.account.base
     const { lines } = this.built[this.tab], { line } = this
     for (const one of lines) {
       one.update()
@@ -327,6 +356,52 @@ export class SettingsPage extends Page {
     const said = this.said = arrive(h('div', 'said', h('span', '', words)))
     this.el.appendChild(said)
     this.saying = setTimeout(() => { if (this.said === said) this.said = null; depart(said) }, 5000)
+  }
+  save(changes) {
+    const next = Object.assign({}, app.account, changes)
+    if (!remember(next)) { this.say('The TV couldn’t save your changes.'); return false }
+    app.account = next
+    this.update()
+    return true
+  }
+  addAddress() {
+    open(new AskPage(`Another address for ${serverName()}`, { kind: 'url', placeholder: 'Address', button: 'Add' }, async (typed) => {
+      close()
+      const { account } = app
+      this.say('Connecting…')
+      try {
+        const found = await findServer(typed)
+        if (app.account !== account) return
+        if (!found) return this.say('There’s no Jellyfin server at that address.')
+        if (locations(account).includes(found.base)) return this.say('That address is already here.')
+        await checkAddress(account, found.base, () => app.account === account)
+        if (app.account !== account || !this.save({ others: (account.others || []).concat(found.base) })) return
+        await refreshAddress()
+        this.say(app.account && app.account.base === found.base ? 'Added and in use now.' : 'Address added.')
+      } catch (e) {
+        if (app.account === account) this.say(e.status === 401 ? 'You’re not signed in at that address.' : e.message)
+      }
+    }))
+  }
+  removeAddress(base) {
+    if (this.save({ others: app.account.others.filter((url) => url !== base) })) this.say('Address removed.')
+  }
+  passcode() {
+    if (!canLock()) return this.say('This TV can’t protect a sign-in with a passcode.')
+    const ask = { kind: 'password', placeholder: 'Passcode', button: 'Continue' }
+    open(new AskPage('Choose a passcode for this TV', ask, (first) => swap(
+      new AskPage('Enter it once more', ask, async (second) => {
+        close()
+        if (first !== second) return this.say('Those weren’t the same. The passcode hasn’t changed.')
+        const { account } = app
+        try {
+          const lock = await seal(account, first)
+          if (account === app.account) this.saveLock(lock)
+        } catch (e) { this.say('This TV couldn’t save the passcode.') }
+      }))))
+  }
+  saveLock(lock) {
+    if (this.save({ lock })) this.say(lock ? 'Passcode set.' : 'Passcode removed.')
   }
   letIn() {
     open(new AskPage('Code shown on the other device', { placeholder: '000000', button: 'Sign in', kind: 'tel' }, async (code) => {

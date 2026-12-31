@@ -28,6 +28,22 @@ server {
     add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self' data: blob: ws: wss: https://itunes.apple.com https://*.itunes.apple.com; frame-src 'self' blob: https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'" always;
   }
 
+  # The TV sends its usual Jellyfin authorization. Only the companion talks to Seerr.
+  location ^~ /bloom/seerr/ {
+    set $requests "${REQUESTS}";
+    if ($requests = off) { return 404; }
+    add_header Access-Control-Allow-Origin "*" always;
+    add_header Access-Control-Allow-Headers "Content-Type, Authorization" always;
+    add_header Access-Control-Allow-Methods "GET, POST, DELETE, OPTIONS" always;
+    if ($request_method = OPTIONS) { return 204; }
+    client_max_body_size 8k;
+    resolver 127.0.0.11 valid=30s;
+    set $service bloom-requests:8081;
+    rewrite ^/bloom/seerr/(.*)$ /$1 break;
+    proxy_pass http://$service;
+    proxy_set_header Cookie "";
+  }
+
   # Names with a hash in them never change what they are.
   location ~ "^/bloom/.*-([A-Z0-9]{8}|[0-9]+\.[0-9.]+)(\.|/)" {
     try_files $uri =404;

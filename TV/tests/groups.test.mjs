@@ -32,7 +32,7 @@ test('the TV remote opens SyncPlay beside search and the bar follows the group a
   const home = new HomePage()
   home.load = () => {}
   start(home)
-  home.key('right')
+  for (let i = 0; i < 3; i++) home.key('right')
   assert.ok(home.bar.list[home.bar.at].el.classList.contains('find'))
   home.key('right')
   const item = home.bar.list[home.bar.at].el

@@ -1,10 +1,12 @@
 // Finding the server, and signing in with a code from a phone or with a password.
-import { app, open, saveAccount, serverName, start, useAccount } from './app.js'
+import { app, close, open, saveAccount, serverName, start, top, useAccount } from './app.js'
 import { addresses, Client } from './api.js'
-import { read, write } from './store.js'
+import { accounts, locations, newDevice } from './accounts.js'
+import { accountKey, read, write } from './store.js'
 import { Buttons, button, h, Page, put } from './ui.js'
 import { HomePage, Input } from './pages.js'
 import { ownAddress } from './tv.js'
+export { chooseAccount, signInOrChoose } from './accountPages.js'
 
 /** Looks for Jellyfin on every address next to the TV's own. Calls `found` for each one it hears from. */
 export async function lookAround(ip, found, isWanted = () => true) {
@@ -28,10 +30,23 @@ export async function findServer(typed) {
   return null
 }
 
-function signedIn(server, answer) {
-  saveAccount(Object.assign({}, server, { token: answer.AccessToken, user: answer.User.Id, userName: answer.User.Name }))
-  write('server', server)
-  start(new HomePage())
+function signedIn(server, answer, deviceId) {
+  const account = Object.assign({}, server, { deviceId, token: answer.AccessToken, user: answer.User.Id, userName: answer.User.Name })
+  const old = accounts().list.find((x) => accountKey(x) === accountKey(account))
+  if (old) account.others = locations(old).filter((base) => base !== account.base)
+  const finish = () => {
+    if (!saveAccount(account)) return put(top().words || top().wrong, 'The TV couldn’t save your account.')
+    write('server', server)
+    start(new HomePage())
+  }
+  // A fresh Jellyfin sign-in is also the recovery route for a forgotten device passcode.
+  if (old && old.lock) {
+    const page = new Page('middle')
+    page.scroll.appendChild(h('h1', '', 'Replace this sign-in?'))
+    page.words = page.scroll.appendChild(h('p', '', `This removes the passcode for ${account.userName} on this TV.`))
+    page.add(new Buttons([button('Cancel', close), button('Replace', finish)], 'big'))
+    open(page)
+  } else finish()
 }
 
 export class SignInPage extends Page {
@@ -52,7 +67,7 @@ export class SignInPage extends Page {
   }
   hidden() { this.isShown = false; this.round = null }
 
-  look() {
+  look(autoSelect = true) {
     const round = this.round = {}, servers = []
     this.server = null
     put(this.head, 'Welcome to Bloom')
@@ -65,20 +80,20 @@ export class SignInPage extends Page {
     draw()
     ownAddress().then((ip) => lookAround(ip, (server) => { servers.push(server); this.buttons.at = 0; put(this.words, 'Choose your server'); draw() }, () => this.round === round)).then(() => {
       if (this.round !== round) return
-      if (servers.length === 1) this.ask(servers[0])
+      if (autoSelect && servers.length === 1) this.ask(servers[0])
       else if (!servers.length) put(this.words, 'No server answered nearby')
     })
   }
 
   /** Shows a code until someone has approved it. */
   async ask(server) {
-    const round = this.round = {}, isWanted = () => this.round === round, client = new Client(server)
+    const round = this.round = {}, isWanted = () => this.round === round, deviceId = newDevice(), client = new Client(Object.assign({ deviceId }, server))
     this.server = server
     useAccount(null)
     put(this.head, `Sign in to ${server.name || 'Jellyfin'}`)
     put(this.words, '\u00a0')
     put(this.code, '\u00a0')
-    this.buttons.set([button('Use a password', () => open(new PasswordPage(server))), button('Change server', () => { this.buttons.at = 0; this.look() })])
+    this.buttons.set([button('Use a password', () => open(new PasswordPage(server))), button('Change server', () => { this.buttons.at = 0; this.look(false) })])
     this.focus(this.buttons)
     if (!(await client.quickConnectEnabled())) { if (isWanted()) { put(this.words, 'Quick Connect is off on this server'); put(this.code) } return }
     while (isWanted()) {
@@ -90,12 +105,13 @@ export class SignInPage extends Page {
       // The server forgets a code after ten minutes, and then there's a new one.
       for (let misses = 0; isWanted() && misses < 3;) {
         await wait(2000)
+        if (!isWanted()) return
         try {
           const state = await client.quickConnect(quick.Secret)
           misses = 0
           if (!state.Authenticated || !isWanted()) continue
           const answer = await client.finishQuickConnect(quick.Secret)
-          if (isWanted()) signedIn(server, answer)
+          if (isWanted()) signedIn(server, answer, deviceId)
           return
         } catch (e) { misses += e.status ? 3 : 1 }
       }
@@ -118,9 +134,10 @@ class AddressPage extends Page {
   async go() {
     put(this.wrong, 'Connecting')
     const server = await findServer(this.input.el.value)
+    if (top() !== this) return
     if (!server) return put(this.wrong, 'There’s no Jellyfin server at that address')
-    write('server', server)
-    start(new SignInPage())
+    this.parent.server = server
+    close()
   }
 }
 
@@ -137,7 +154,14 @@ class PasswordPage extends Page {
     this.add(new Buttons([button('Sign in', () => this.go())], 'big'))
   }
   async go() {
-    try { signedIn(this.server, await new Client(this.server).signIn(this.name.el.value.trim(), this.password.el.value)) } catch (e) { put(this.wrong, e.status === 401 ? 'That name and password don’t match' : e.message) }
+    if (this.busy) return
+    this.busy = true
+    const deviceId = newDevice()
+    try {
+      const answer = await new Client(Object.assign({ deviceId }, this.server)).signIn(this.name.el.value.trim(), this.password.el.value)
+      if (top() === this) signedIn(this.server, answer, deviceId)
+    } catch (e) { put(this.wrong, e.status === 401 ? 'That name and password don’t match' : e.message) }
+    this.busy = false
   }
 }
 export { app, serverName }
