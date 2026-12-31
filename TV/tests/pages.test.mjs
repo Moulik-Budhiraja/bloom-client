@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { FakePlane, pictures, wait } from './setup.mjs'
 const { app, changed, close, load, start, useAccount } = await import('../src/app.js')
 const art = await import('../src/art.js')
-const { HomePage, LibraryPage, SearchPage } = await import('../src/pages.js')
+const { buildLibraries, HomePage, LibraryPage, SearchPage } = await import('../src/pages.js')
 const { titleData, TitlePage } = await import('../src/title.js')
 const { Page, picture, Row, Grid } = await import('../src/ui.js')
 const { dots } = await import('../src/blur.js')
@@ -522,5 +522,68 @@ test('filters combine, reverse the sort and stay scoped to this account and libr
   start(new Page())
   useAccount({ ...account, user: 'other' })
   assert.equal(new LibraryPage(library).query.sortOrder, undefined)
+  useAccount(null)
+})
+
+test('prebuilt library grids, paging and bar previews share the restored query even when refresh fails', async () => {
+  const films = { Id: 'saved-films', Name: 'Films', CollectionType: 'movies' }
+  const music = { Id: 'saved-music', Name: 'Music', CollectionType: 'music' }
+  useAccount(account)
+  start(new Page())
+  app.libraries = [films, music]
+  write('library options ' + account.user + '/' + films.Id, { sort: 1, keep: 3, filters: { years: [2025] } })
+  write('library options ' + account.user + '/' + music.Id, { type: 'MusicArtist' })
+  const calls = []
+  app.client.items = async (query) => {
+    calls.push(query)
+    if (query.includeItemTypes === 'MusicArtist') return { Items: [{ Id: 'artist', Type: 'MusicArtist', Name: 'Artist' }], TotalRecordCount: 1 }
+    if (query.filters === 'IsFavorite' && query.years === '2025' && query.sortBy === 'DateCreated,SortName' && query.sortOrder === 'Descending') {
+      return { Items: movies(query.startIndex ? 1 : 100), TotalRecordCount: 101 }
+    }
+    return { Items: movies(2), TotalRecordCount: 2 }
+  }
+  const home = new HomePage()
+  home.bar.list[2].focused()
+  await buildLibraries()
+  assert.equal(calls.length, 2)
+  home.bar.list[1].run()
+  const page = app.pages.at(-1)
+  assert.equal(page.grid.count, 101)
+  page.grid.need(100)
+  await wait(1)
+  assert.deepEqual(calls[2], { ...calls[1], startIndex: 100 })
+  changed()
+  app.client.items = async () => { throw Error('offline') }
+  page.bar.list[2].run()
+  await wait(1)
+  const artists = app.pages.at(-1)
+  assert.equal(artists.query.includeItemTypes, 'MusicArtist')
+  assert.deepEqual(artists.grid.items.map((x) => x.Id), ['artist'])
+  home.bar.release()
+  start(new Page())
+  useAccount(null)
+})
+
+test('an old first page cannot seed a library after its options change during prefetch', async () => {
+  const library = { Id: 'racing', Name: 'Saved', CollectionType: 'movies' }
+  useAccount(account)
+  start(new Page())
+  app.libraries = [library]
+  let finish
+  app.client.items = () => new Promise((resolve) => { finish = resolve })
+  const building = buildLibraries()
+  write('library options ' + account.user + '/' + library.Id, { keep: 3 })
+  finish({ Items: movies(3), TotalRecordCount: 3 })
+  await building
+  const home = new HomePage()
+  home.bar.list[1].run()
+  const page = app.pages.at(-1)
+  assert.equal(page.query.filters, 'IsFavorite')
+  assert.ok(!page.grid)
+  finish({ Items: movies(1), TotalRecordCount: 1 })
+  await wait(1)
+  assert.equal(page.grid.count, 1)
+  home.bar.release()
+  start(new Page())
   useAccount(null)
 })

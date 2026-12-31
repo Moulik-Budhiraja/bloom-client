@@ -423,6 +423,8 @@ export function withoutVersions(items) {
 // Lists
 
 const PAGE = 100
+const listKey = (query, key) => 'list ' + (key || JSON.stringify(query))
+const firstPage = (query) => app.client.items({ startIndex: 0, limit: PAGE, ...query })
 /** A heading over a grid of everything a query finds. */
 export class ListPage extends Page {
   constructor(name, query, { className = '', key } = {}) {
@@ -452,10 +454,9 @@ export class ListPage extends Page {
   /** What was watched on the way may have changed. */
   async again() { try { await this.load() } catch (e) { /* What's there stays. */ } }
   async load() {
-    const query = this.query, name = this.key_ || JSON.stringify(query)
-    const fetcher = () => app.client.items(Object.assign({ startIndex: 0, limit: PAGE }, query))
+    const query = this.query
     try {
-      const found = await load(`list ${name}`, fetcher, (first, isCopy) => { if (query === this.query && app.pages.includes(this)) this.show(first, isCopy) }, { keeps: !!this.key_, freshFor: 20000 })
+      const found = await load(listKey(query, this.key_), () => firstPage(query), (first, isCopy) => { if (query === this.query && app.pages.includes(this)) this.show(first, isCopy) }, { keeps: !!this.key_, freshFor: 20000 })
       if (query !== this.query) return
       // It can be what was there already.
       if (found === this.shownList) this.shown_ = query
@@ -566,37 +567,61 @@ const usualQuery = (library) => {
   const types = TYPES[library.CollectionType]
   return Object.assign({ parentId: library.Id, sortBy: types ? 'SortName' : 'IsFolder,SortName' }, types ? { recursive: true, includeItemTypes: types } : {})
 }
+const libraryOptionsKey = (library) => 'library options ' + accountKey(app.account) + '/' + library.Id
+const libraryOptions = (library) => Object.assign({ sort: 0, keep: 0, genre: null, filters: {} }, read(libraryOptionsKey(library)))
+function libraryListing(library, picked = libraryOptions(library)) {
+  const { sort, keep, genre, descending, filters } = picked, query = usualQuery(library)
+  if (picked.type) query.includeItemTypes = picked.type
+  // A show is as new as its newest episode, as it is on the home page.
+  if (sort || descending) Object.assign(query, { sortBy: sort === 1 && query.includeItemTypes === 'Series' ? 'DateLastContentAdded,SortName' : SORTS[sort][1], sortOrder: (descending == null ? SORTS[sort][2] : descending) ? 'Descending' : 'Ascending' })
+  const flags = new Set()
+  if (keep) flags.add(KEEPS[keep][1])
+  if (filters.favorite) flags.add('IsFavorite')
+  if (filters.resumable) flags.add('IsResumable')
+  if (flags.size) query.filters = Array.from(flags).join(',')
+  for (const key of ['is4K', 'hasSubtitles']) if (filters[key]) query[key] = true
+  for (const key of ['tags', 'years', 'officialRatings']) if (filters[key]) query[key] = filters[key].join(key === 'years' ? ',' : '|')
+  if (genre) query.genreIds = genre.Id
+  const key = sort || descending || keep || genre || picked.type || Object.keys(filters).length ? null : `library ${library.Id}`
+  return { query, key, picked }
+}
+
 function prepareLibrary(id) {
   const { client } = app, library = app.libraries.find((x) => x.Id === id)
   if (!library || library.CollectionType === 'livetv') return Promise.resolve()
-  return prepare(`list library ${id}`, () => app.client.items(Object.assign({ startIndex: 0, limit: PAGE }, usualQuery(library))), { keeps: true }).then((first) => {
+  const { query, key } = libraryListing(library), name = listKey(query, key)
+  return prepare(name, () => firstPage(query), { keeps: !!key }).then((first) => {
     if (first && client === app.client) for (const item of first.Items.slice(0, 28).reverse()) art.prefetch(art.find(cardFor(item)(item).picture, shapeOf(item) === 'wide' ? wideWidth() : posterWidth(), false))
-    return first
+    return first && { first, name }
   })
 }
 
 // Making a library's page takes the TV far longer than showing it, so each is made once, ahead of time, and used again.
 const built = new Map()
 const signOf = () => JSON.stringify([accountKey(app.account), app.account.userName, prefs.cardSize, prefs.textSize, prefs.showsNames, prefs.showsWatchedMarks, libraries().map((x) => x.Id + x.Name)])
-function libraryPage(library) {
+function libraryPage(library, preparedName) {
+  const listing = libraryListing(library), name = listKey(listing.query, listing.key)
+  // The viewer may have changed the options while the request was in flight.
+  if (preparedName && preparedName !== name) return null
   const known = built.get(library.Id)
-  if (known && known.sign === signOf() && !known.isOther && !app.pages.includes(known)) { known.reset(); return known }
-  const page = new LibraryPage(library)
+  if (known && known.sign === signOf() && !known.isOther && !app.pages.includes(known) && listKey(known.query, known.key_) === name) { known.reset(); return known }
+  const page = new LibraryPage(library, listing)
   page.sign = signOf()
   built.set(library.Id, page)
   return page
 }
-async function buildLibraries() {
+export async function buildLibraries() {
   const { client } = app
   for (const library of libraries()) {
     if (library.CollectionType === 'livetv') continue
-    const first = await prepareLibrary(library.Id)
+    const prepared = await prepareLibrary(library.Id)
     await still(900)
     if (client !== app.client) return
-    if (app.player || !first || app.pages.some((x) => x instanceof LibraryPage)) continue
-    const page = libraryPage(library)
+    if (app.player || !prepared || app.pages.some((x) => x instanceof LibraryPage)) continue
+    const page = libraryPage(library, prepared.name)
+    if (!page) continue
     page.addBar()
-    page.show(first, true)
+    page.show(prepared.first, true)
   }
 }
 
@@ -626,12 +651,11 @@ async function makePictures() {
 }
 
 export class LibraryPage extends ListPage {
-  constructor(library) {
-    super(library.Name, usualQuery(library), { key: `library ${library.Id}` })
+  constructor(library, { query, key, picked } = libraryListing(library)) {
+    super(library.Name, query, { key })
     this.library = library
-    this.optionsKey = 'library options ' + accountKey(app.account) + '/' + library.Id
-    this.picked = Object.assign({ sort: 0, keep: 0, genre: null, filters: {} }, read(this.optionsKey))
-    this.applyOptions()
+    this.optionsKey = libraryOptionsKey(library)
+    this.picked = picked
     this.showChoices()
   }
   get hasBar() { return true }
@@ -754,29 +778,15 @@ export class LibraryPage extends ListPage {
   pick(change) {
     this.picked = { ...this.picked, ...change }
     write(this.optionsKey, this.picked)
-    this.applyOptions()
+    const { query, key } = libraryListing(this.library, this.picked)
+    this.query = query
+    this.key_ = key
     this.isOther = true
     this.showChoices()
     this.keptAt = 0
     if (this.grid) this.grid.at = 0
     startOver(this)
     this.load()
-  }
-  applyOptions() {
-    const { sort, keep, genre, descending, filters } = this.picked, query = usualQuery(this.library)
-    if (this.picked.type) query.includeItemTypes = this.picked.type
-    // A show is as new as its newest episode, as it is on the home page.
-    if (sort || descending) Object.assign(query, { sortBy: sort === 1 && query.includeItemTypes === 'Series' ? 'DateLastContentAdded,SortName' : SORTS[sort][1], sortOrder: (descending == null ? SORTS[sort][2] : descending) ? 'Descending' : 'Ascending' })
-    const flags = new Set()
-    if (keep) flags.add(KEEPS[keep][1])
-    if (filters.favorite) flags.add('IsFavorite')
-    if (filters.resumable) flags.add('IsResumable')
-    if (flags.size) query.filters = Array.from(flags).join(',')
-    for (const key of ['is4K', 'hasSubtitles']) if (filters[key]) query[key] = true
-    for (const key of ['tags', 'years', 'officialRatings']) if (filters[key]) query[key] = filters[key].join(key === 'years' ? ',' : '|')
-    if (genre) query.genreIds = genre.Id
-    this.query = query
-    this.key_ = sort || descending || keep || genre || this.picked.type || Object.keys(filters).length ? null : `library ${this.library.Id}`
   }
   show(first, isCopy) {
     super.show(first, isCopy)
