@@ -9,7 +9,9 @@ extension AppModel {
     func toggleQuickSearch() {
         guard canQuickSearch, quickSearch == nil else { return quickSearch = nil }
         wantsToType = false
-        quickSearch = QuickSearch()
+        let search = QuickSearch()
+        search.showRecent(in: self)
+        quickSearch = search
     }
 }
 
@@ -23,7 +25,12 @@ extension AppModel {
 
     var text = "" {
         didSet {
-            guard words != oldValue.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+            let oldWords = oldValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard words != oldWords else { return }
+            // Keep the list in place through consecutive edits, even if the last search never answered.
+            let oldRows = oldWords.isEmpty ? recent : results
+            if words.isEmpty { previous = nil }
+            else if !oldRows.isEmpty || finished { previous = (oldRows, selected, failed) }
             local = []; library = []; beyond = []; results = []
             selected = nil; submitted = false; finished = false; failed = false
         }
@@ -40,6 +47,23 @@ extension AppModel {
 
     private var results: [Row] = []
     var rows: [Row] { words.isEmpty ? recent : results }
+
+    // Old rows are for display only. Return and clicks must never open a stale match.
+    private var previous: (rows: [Row], selected: String?, failed: Bool)?
+    var waiting: Bool { !words.isEmpty && rows.isEmpty && !finished }
+    var displayedRows: [Row] { waiting ? previous?.rows ?? [] : rows }
+    var highlightedID: String? { waiting ? previous?.selected ?? previous?.rows.first?.id : choice?.id }
+    var emptyMessage: String? {
+        guard !words.isEmpty, displayedRows.isEmpty, finished || previous != nil else { return nil }
+        return (finished ? failed : previous?.failed == true) ? "Couldn’t finish searching." : "No results"
+    }
+
+    func showRecent(in model: AppModel, items: [Item] = []) {
+        recent = model.remembered.memory.recent.map { entry in
+            let item = entry.item.flatMap { id in items.first { $0.id == id } ?? model.requests.copies[id] }
+            return Row(title: entry.words ?? entry.name ?? "", item: item ?? entry.placeholder)
+        }
+    }
 
     private func update(in model: AppModel) {
         // A listing may now have a Jellyfin ID. Keep the same film selected.
@@ -67,13 +91,14 @@ extension AppModel {
 
     func open(_ row: Row?, in model: AppModel) {
         guard model.quickSearch === self, model.canQuickSearch else { return }
-        guard let row else { submitted = !words.isEmpty && !finished; return }
+        guard let id = row?.id else { submitted = waiting; return }
+        guard let row = rows.first(where: { $0.id == id }) else { return }
         guard let item = row.item else { text = row.title; return }
-        model.quickSearch = nil
         if model.playback.showsPlayer { model.closePlayer() }
         model.trailer = nil; model.photo = nil; model.book = nil; model.wrapped = nil; model.enlarged = nil
         model.rememberSearch(item, words: words)
         model.open(item)
+        withAnimation(Motion.turn) { model.quickSearch = nil }
     }
 
     /// Scan the cached catalog away from the text field's event loop.
@@ -144,6 +169,7 @@ struct QuickSearchMenu: View {
     @Bindable var search: QuickSearch
     @FocusState private var focused: Bool
     @State private var hovered: String?
+    @State private var showProgress = false
     private var rowHeight: CGFloat { max(62, 42 * metrics.text + 16) }
     private var top: CGFloat { min(180, metrics.height * 0.16) }
 
@@ -152,12 +178,14 @@ struct QuickSearchMenu: View {
             Color.black.opacity(0.42).onTapGesture { model.quickSearch = nil }
             VStack(spacing: 0) {
                 field
-                if !search.rows.isEmpty {
+                if !search.displayedRows.isEmpty {
                     Divider()
                     results
-                } else if !search.words.isEmpty && search.finished {
+                        .accessibilityHidden(search.waiting)
+                        .opacity(search.waiting && showProgress ? 0.55 : 1)
+                } else if let message = search.emptyMessage {
                     Divider()
-                    Text(search.failed ? "Couldn’t finish searching." : "No results")
+                    Text(search.waiting && showProgress ? "Searching…" : message)
                         .font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).padding(20)
                 }
             }
@@ -171,14 +199,11 @@ struct QuickSearchMenu: View {
         .accessibilityAction(.escape) { model.quickSearch = nil }
         .task { await model.requests.loadLibrary() }
         .task(id: model.remembered.memory.recent) {
-            let entries = model.remembered.memory.recent, ids = entries.compactMap(\.item)
-            @MainActor func show(_ items: [Item]) {
-                search.recent = entries.map { entry in
-                    QuickSearch.Row(title: entry.words ?? entry.name ?? "", item: items.first { $0.id == entry.item } ?? entry.placeholder)
-                }
+            let ids = model.remembered.memory.recent.compactMap(\.item)
+            search.showRecent(in: model)
+            if !ids.isEmpty, let items = try? await model.client?.items(["ids": ids.joined(separator: ","), "enableTotalRecordCount": "false"]).items, !Task.isCancelled {
+                search.showRecent(in: model, items: items)
             }
-            show([])
-            if !ids.isEmpty, let items = try? await model.client?.items(["ids": ids.joined(separator: ","), "enableTotalRecordCount": "false"]).items, !Task.isCancelled { show(items) }
         }
         .task(id: Catalog(words: search.words, titles: model.requests.catalog)) { await search.match(model.requests.catalog, in: model) }
         .task(id: Query(words: search.words, address: model.client?.base, includesSeerr: model.requests.isOn)) {
@@ -195,13 +220,19 @@ struct QuickSearchMenu: View {
             TextField("Search", text: $search.text)
                 .textFieldStyle(.plain).font(.ui(22 * metrics.text, 500)).foregroundStyle(Theme.ink)
                 .focused($focused).autocorrectionDisabled().onSubmit { search.open(search.choice, in: model) }
-            if !search.words.isEmpty && search.rows.isEmpty && !search.finished { ProgressView().controlSize(.small) }
+            if search.waiting && showProgress { ProgressView().controlSize(.small) }
         }
         .frame(height: 65).padding(.horizontal, 14)
+        .task(id: search.waiting) {
+            showProgress = false
+            guard search.waiting else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            if !Task.isCancelled { showProgress = true }
+        }
     }
 
     private var results: some View {
-        let rows = search.rows, selected = search.choice?.id
+        let rows = search.displayedRows, selected = search.highlightedID
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
