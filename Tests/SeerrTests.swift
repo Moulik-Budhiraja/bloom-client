@@ -10,6 +10,7 @@ import SwiftUI
         private var sessions: Set<String> = []
         private var count = 0
         private var answers: [String: String] = [:]
+        private var holds: [String: FakeServer.Hold] = [:]
         private var isClosed = false
         var library = #"{"Items":[]}"#
         var user = #"{"id":7,"permissions":32,"displayName":"Test"}"#
@@ -27,7 +28,9 @@ import SwiftUI
         /// The same for one path.
         var isGoneFor: String?
 
-        func set(_ path: String, _ json: String) { lock.withLock { answers[path] = json } }
+        func set(_ path: String, _ json: String, heldBy hold: FakeServer.Hold? = nil) {
+            lock.withLock { answers[path] = json; holds[path] = hold }
+        }
         func forgetSessions() { lock.withLock { sessions = [] } }
         /// Turns Quick Connect off.
         func close() { lock.withLock { isClosed = true } }
@@ -58,7 +61,10 @@ import SwiftUI
                     if path == "/api/v1/auth/me" { return .json(user) }
                     if path == "/api/v1/request", request.method == "GET" { return .json(answers["requests/" + (request.query["filter"] ?? "")] ?? #"{"results":[]}"#) }
                     if path == "/api/v1/media", let filter = request.query["filter"], let page = answers["media/" + filter] { return .json(page) }
-                    return answers[request.method == "GET" ? path : request.method + path].map { .after(delays[path] ?? 0, .json($0)) } ?? .refusal(404, #"{"message":"Not there"}"#)
+                    let key = request.method == "GET" ? path : request.method + path
+                    guard let answer = answers[key] else { return .refusal(404, #"{"message":"Not there"}"#) }
+                    if let hold = holds[key] { return .held(.json(answer), by: hold) }
+                    return .after(delays[path] ?? 0, .json(answer))
                 default: return .json("{}")
                 }
             }
@@ -1339,13 +1345,17 @@ import SwiftUI
     func testTheFirstRecommendationsGrowIntoTheProperOnes() async throws {
         let house = House(), films = 1 ... 32
         house.library = #"{"Items":["# + films.map { #"{"Id":"i\#($0)","Name":"Film \#($0)","Type":"Movie","ProviderIds":{"Tmdb":"\#($0)"},"UserData":{"Played":true}}"# }.joined(separator: ",") + "]}"
-        let (model, _) = try await connected(house), requests = model.requests
+        // This has to be the first visit even on a repeat run. Recommendations are cached on disk per account.
+        let (model, _) = try await connected(house, #function + UUID().uuidString), requests = model.requests
+        // Let the sign-in refresh finish before asking for recommendations, so it doesn't start another collection.
+        await requests.refresh()
         quiet(house)
         house.set("/api/v1/discover/trending", list((20 ..< 50).map { title($0, "Name\($0)") }))
-        // What the later ones are about takes a while.
+        // Only let the later films arrive once the first rows are on screen.
+        let later = FakeServer.Hold()
+        defer { later.release() }
         for film in films {
-            house.set("/api/v1/movie/\(film)", #"{"id":\#(film),"title":"Film \#(film)","releaseDate":"2010-01-01","keywords":[{"id":\#(film < 25 ? 10051 : 14544),"name":"Word"}]}"#)
-            if film > 24 { house.delays["/api/v1/movie/\(film)"] = 1.5 }
+            house.set("/api/v1/movie/\(film)", #"{"id":\#(film),"title":"Film \#(film)","releaseDate":"2010-01-01","keywords":[{"id":\#(film < 25 ? 10051 : 14544),"name":"Word"}]}"#, heldBy: film > 24 ? later : nil)
         }
         // One of the last to be asked about has something to recommend that nothing else has.
         house.set("/api/v1/movie/9/recommendations", list((200 ..< 230).map { title($0, "Close\($0)") }))
@@ -1356,11 +1366,15 @@ import SwiftUI
         let first = requests.tastes.map(\.category), robots = Bloom.Category.subject(Subject.named["Robots"]!)
         XCTAssertTrue(first.contains(.subject(Subject.named["Heists"]!)))
         XCTAssertFalse(first.contains(robots))
+        later.release()
         let hasGrown = await eventually { requests.tastes.contains { $0.category == robots } }
         XCTAssertTrue(hasGrown)
         XCTAssertEqual(Array(requests.tastes.map(\.category).prefix(first.count)), first, "Nothing moves while it's being looked at")
         await gathering.value
-        await requests.recommending?.value
+        while let last = requests.recommending {
+            await last.value
+            if last == requests.recommending { break }
+        }
 
         // Coming back leads to the proper ones, also after scrolling down. From then on they stay where they are.
         house.set("/api/v1/discover/movies", list((700 ..< 760).map { title($0, "Other\($0)") }))
