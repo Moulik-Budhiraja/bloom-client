@@ -1,8 +1,15 @@
 #!/bin/zsh
-# Runs the unit tests. They're built outside Documents, where macOS would ask before letting the app read its own files.
+# Runs the unit tests in several copies of the app at once, or only the given ones, as in `./test.sh -only-testing:BloomTests/ModelTests`.
+# They're built outside Documents, where macOS would ask before letting the app read its own files.
 set -e
 cd ${0:A:h}
 xcodegen generate --quiet
-xcodebuild -project Bloom.xcodeproj -scheme Bloom -configuration Debug -derivedDataPath ~/Library/Caches/Bloom-tests \
-  -destination 'platform=macOS,arch=arm64' CODE_SIGN_IDENTITY="${SIGN_IDENTITY:--}" DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual ENABLE_HARDENED_RUNTIME=NO \
-  -collect-test-diagnostics never $@ test
+data=~/Library/Caches/Bloom-tests
+# Building over a copy that's still running would leave macOS with an app it doesn't recognise.
+if pgrep -qf "$data/Build/Products/Debug/Bloom.app"; then echo "Other tests are still running from $data." >&2; exit 1; fi
+build() {
+  xcodebuild -project Bloom.xcodeproj -scheme Bloom -configuration Debug -derivedDataPath $data \
+    -destination 'platform=macOS,arch=arm64' CODE_SIGN_IDENTITY="${SIGN_IDENTITY:--}" DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual ENABLE_HARDENED_RUNTIME=NO \
+    -collect-test-diagnostics never $@
+}
+if (( $# )); then build $@ test; else build -quiet build-for-testing; ./run-tests.py $data BloomTests ${COPIES:-8}; fi
