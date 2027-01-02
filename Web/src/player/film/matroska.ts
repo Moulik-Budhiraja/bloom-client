@@ -30,7 +30,7 @@ export interface Outline {
 }
 export type Fetch = (from: number, length: number) => Promise<Uint8Array>
 
-const START = 65536, INDEX = 262_144
+const START = 131_072, INDEX = 524_288
 export const isMatroska = (bytes: Uint8Array) => bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3
 
 /** Everything there is to know before reading: the tracks, and the index. Gives null for a file that can't be read here. */

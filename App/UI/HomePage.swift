@@ -105,7 +105,11 @@ struct HomePage: View {
     }
 
     /// What someone who opens the app is most likely to carry on with.
-    nonisolated static func likely(_ data: HomeData) -> [Item] { Array((data.resume.prefix(3) + data.next.prefix(3)).filter(\.isVideo)) }
+    nonisolated static func likely(_ data: HomeData) -> [Item] {
+        let active = Array((data.resume.prefix(3) + data.next.prefix(3)).filter(\.isVideo))
+        if !active.isEmpty { return active }
+        return Array(data.latest.flatMap(\.items).filter(\.isVideo).prefix(3))
+    }
 
     /// Remembers which covers are on the first screen, for the next start.
     private func noteCovers() {

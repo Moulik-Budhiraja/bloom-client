@@ -34,6 +34,14 @@ package extension MPVSession {
         }
     }
 
+    /// Initializes the underlying libmpv handle ahead of time without a render target so the first load skips handle setup.
+    func prepareHandle() {
+        queue.async { [weak self] in
+            guard let self, !self.isClosed, self.handle == nil else { return }
+            self.createHandle()
+        }
+    }
+
     func createHandle(allowStopped: Bool = false) {
         dispatchPrecondition(condition: .onQueue(queue))
 

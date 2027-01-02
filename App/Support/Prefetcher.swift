@@ -215,14 +215,29 @@ final class Prefetcher {
                 await self.decode(item)
                 return
             }
-            if let knownTarget {
-                self.model?.playback.getReady(for: knownTarget, opens: false)
+            if let knownTarget, self.canPlayHere {
+                // Warm PlaybackInfo, index, and opening bytes right away instead of waiting for full-res backdrops.
+                self.model?.playback.getReady(for: knownTarget, opens: false, warmBytes: !self.isSaving)
+                let pagePrep = Task { [weak self] in
+                    guard let self else { return }
+                    await Reach().follow { await self.preparePage(item, .next) }
+                    guard !Task.isCancelled else { return }
+                    await self.decode(item)
+                }
+                try? await Task.sleep(for: .milliseconds(115))
+                if !Task.isCancelled, self.canPlayHere {
+                    self.leaveTask?.cancel()
+                    self.keepTask?.cancel()
+                    self.model?.playback.getReady(for: knownTarget, opens: !self.isSaving)
+                }
+                await withTaskCancellationHandler { await pagePrep.value } onCancel: { pagePrep.cancel() }
+                return
             }
             await Reach().follow { await self.preparePage(item, .next) }
             guard !Task.isCancelled else { return }
             async let picture: Void = self.decode(item)
             let target = self.playTarget(item)
-            if let target { self.model?.playback.getReady(for: target, opens: false) }
+            if let target { self.model?.playback.getReady(for: target, opens: false, warmBytes: !self.isSaving) }
             try? await Task.sleep(for: .milliseconds(60))
             if !Task.isCancelled, let target, self.canPlayHere { self.leaveTask?.cancel(); self.keepTask?.cancel(); self.model?.playback.getReady(for: target, opens: !self.isSaving) }
             await picture
@@ -293,7 +308,7 @@ final class Prefetcher {
         if canPlayHere, !isResting, !isAway {
             model?.playback.getReady(for: target, opens: Platform.isMac ? !isMetered : false, warmBytes: !isSaving)
         }
-        keepReady(target, after: Platform.isMac ? 0 : 0.25)
+        keepReady(target, after: Platform.isMac ? 0 : 0.15)
     }
 
     func close(_ target: Item) {

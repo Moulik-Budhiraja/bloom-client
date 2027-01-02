@@ -255,8 +255,16 @@ extension FilmIndex {
         if places[Name.cues] == nil, let at = more.first, let (bytes, one) = try await part(at, Name.seekHead) { readSeekHead(bytes, one) }
         guard let cuesAt = places[Name.cues], let tracksAt = places[Name.tracks] else { return nil }
 
+        func maybe(_ at: Int64?, _ id: UInt32) async throws -> (bytes: [UInt8], one: Element)? {
+            guard let at else { return nil }
+            return try await part(at, id)
+        }
+        async let infoPart = maybe(places[Name.info], Name.info)
+        async let tracksPart = part(tracksAt, Name.tracks)
+        async let cuesPart = part(cuesAt, Name.cues)
+
         var tick = 1e-3, length = 0.0
-        if let at = places[Name.info], let (bytes, one) = try await part(at, Name.info) {
+        if let (bytes, one) = try await infoPart {
             each(bytes, one.start, one.end) { field in
                 if field.id == 0x2AD7B1 { tick = Double(number(bytes, field)) / 1e9 }
                 if field.id == 0x4489 { length = fraction(bytes, field) }
@@ -264,7 +272,7 @@ extension FilmIndex {
             }
         }
         var video: UInt64?
-        guard let (trackBytes, tracks) = try await part(tracksAt, Name.tracks) else { return nil }
+        guard let (trackBytes, tracks) = try await tracksPart else { return nil }
         each(trackBytes, tracks.start, tracks.end) { track in
             guard track.id == 0xAE else { return true }
             var number: UInt64 = 0, kind: UInt64 = 0
@@ -276,7 +284,7 @@ extension FilmIndex {
             if kind == 1, video == nil { video = number }
             return true
         }
-        guard let video, let (bytes, cues) = try await part(cuesAt, Name.cues) else { return nil }
+        guard let video, let (bytes, cues) = try await cuesPart else { return nil }
         var times: [Double] = [], offsets: [Int64] = [], lines: [(time: Double, seconds: Double, offset: Int64)] = []
         each(bytes, cues.start, cues.end) { cue in
             guard cue.id == 0xBB else { return true }
