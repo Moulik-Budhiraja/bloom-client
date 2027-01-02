@@ -64,7 +64,7 @@ struct TitleFacts: View {
                 .accessibilityHint(showingRatings ? "Show details" : "Show ratings")
             } else { formatLine(badges) }
         }
-        .font(.ui(size, 550)).foregroundStyle(Theme.ink).artShadow()
+        .font(.ui(size, 550)).foregroundStyle(Theme.ink)
         .lineLimit(1)
         .task(id: isActive && client != nil ? title : nil) {
             guard isActive, let title, let client else { return }
@@ -112,7 +112,7 @@ struct TitleFacts: View {
 
     private func details(_ words: [String], _ badges: [String], gap: CGFloat, size: CGFloat) -> some View {
         HStack(spacing: gap) {
-            ForEach(words.indices, id: \.self) { Text(words[$0]) }
+            ForEach(words.indices, id: \.self) { Text(words[$0]).artShadow() }
             if !badges.isEmpty {
                 HStack(spacing: 5) {
                     ForEach(badges.indices, id: \.self) { badge(badges[$0], size: size) }
@@ -123,8 +123,10 @@ struct TitleFacts: View {
     }
 
     private func badge(_ label: String, size: CGFloat, color: Color = Theme.ink) -> some View {
-        Text(label).font(.ui(max(13, size - 4), 700)).foregroundStyle(Theme.darkInk)
-            .padding(.horizontal, 4).padding(.vertical, 1).background(color, in: RoundedRectangle(cornerRadius: 3))
+        let pointSize = max(13, (size - 4).rounded())
+        return Text(label).font(.ui(pointSize, 650)).tracking(pointSize * 0.025).foregroundStyle(Theme.darkInk)
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(color, in: RoundedRectangle(cornerRadius: 2))
     }
 
     private var ratingLine: some View {
@@ -133,24 +135,24 @@ struct TitleFacts: View {
             if let critics = ratings.critics {
                 HStack(spacing: 5) {
                     Image(.tomato).resizable().frame(width: size + 3, height: size + 3)
-                    Text("\(critics)%")
+                    Text("\(critics)%").artShadow()
                 }.accessibilityElement(children: .ignore).accessibilityLabel("Tomatometer \(critics) percent")
             }
             if let audience = ratings.audience {
                 HStack(spacing: 5) {
                     Image(.popcorn).resizable().frame(width: size + 3, height: size + 3)
-                    Text("\(audience)%")
+                    Text("\(audience)%").artShadow()
                 }.accessibilityElement(children: .ignore).accessibilityLabel("Popcornmeter \(audience) percent")
             }
             if let imdb = ratings.imdb {
                 let score = imdb.formatted(.number.precision(.fractionLength(1)))
                 HStack(spacing: 5) {
                     badge("IMDb", size: size, color: Color(red: 245/255, green: 197/255, blue: 24/255))
-                    Text(score)
+                    Text(score).artShadow()
                 }.accessibilityElement(children: .ignore).accessibilityLabel("IMDb \(score) out of 10")
             }
             if ratings.isEmpty {
-                Text(waiting || needsIMDb && imdbID != nil && extra.failure == nil ? "Loading ratings…" : "No ratings yet")
+                Text(waiting || needsIMDb && imdbID != nil && extra.failure == nil ? "Loading ratings…" : "No ratings yet").artShadow()
             }
         }
         .accessibilityElement(children: .combine)

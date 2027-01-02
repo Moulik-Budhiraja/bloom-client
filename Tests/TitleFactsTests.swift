@@ -1,7 +1,29 @@
+import SwiftUI
 import XCTest
 @testable import Bloom
 
 final class TitleFactsTests: XCTestCase {
+    @MainActor func testFormatBadgesHaveNoShadowOverTheArtwork() throws {
+        var film = Item(id: "film", type: "Movie")
+        film.mediaStreams = [MediaStream(type: "Video", width: 3840, height: 1600, videoRangeType: "HDR10"),
+                             MediaStream(type: "Audio", codec: "ac3", channels: 8)]
+        let model = AppModel(defaults: UserDefaults(suiteName: "tests.badges")!, monitorsNetwork: false)
+        let row = TitleFacts(item: film, target: film, seasons: nil).environment(model)
+        let renderer = ImageRenderer(content: row)
+        renderer.scale = 2
+        let image = try XCTUnwrap(renderer.cgImage)
+        // Through the middle of a badge only its two edges can be partly transparent.
+        let strip = try XCTUnwrap(image.cropping(to: CGRect(x: image.width / 2, y: 0, width: 1, height: image.height)))
+        var alpha = [UInt8](repeating: 0, count: strip.height)
+        try alpha.withUnsafeMutableBytes { bytes in
+            let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: 1, height: strip.height, bitsPerComponent: 8,
+                                                 bytesPerRow: 1, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue))
+            context.draw(strip, in: CGRect(x: 0, y: 0, width: 1, height: strip.height))
+        }
+        XCTAssertTrue(alpha.contains(255))
+        XCTAssertLessThanOrEqual(alpha.filter { $0 > 0 && $0 < 255 }.count, 2)
+    }
+
     func testBadgesDescribeOneFileAndItsDefaultTrack() {
         var film = Item(id: "film", type: "Movie")
         let stereo = MediaStream(index: 1, type: "Audio", codec: "aac", channels: 2)
