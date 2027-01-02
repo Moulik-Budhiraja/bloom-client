@@ -97,6 +97,66 @@ import XCTest
     private var page: [String] { elements.map(\.text) }
     private func shows(_ texts: String...) async -> Bool { await eventually { Set(texts).isSubset(of: self.page) } }
 
+    func testQuickSearchTakesTypingOnOpenAndReopen() async throws {
+        let hold = FakeServer.Hold()
+        let server = try Self.server { _, _ in .held(.json(Self.nothing), by: hold) }
+        try await open(server)
+        defer { hold.release(); close() }
+        let setup = WindowSetup.Coordinator(model, PlayerControls())
+        setup.attach(window)
+        defer { withExtendedLifetime(setup) {} }
+        window.contentView = NSHostingView(rootView: Color.clear.modifier(QuickSearchOverlay()).environment(model).environment(\.metrics, Metrics(width: 1200, height: 800)))
+        window.contentView?.layoutSubtreeIfNeeded()
+        func press(_ letter: String, _ code: UInt16, _ modifiers: NSEvent.ModifierFlags = []) throws {
+            NSApp.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: letter, charactersIgnoringModifiers: letter, isARepeat: false, keyCode: code)))
+        }
+
+        // Close before the first field appears. Its keys must never reach the next one.
+        try press("k", 40, .command)
+        try press("s", 1)
+        let deleting = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51))
+        XCTAssertTrue(try XCTUnwrap(model.quickSearch).holdUntilFocused(deleting))
+        try press("\u{1b}", 53)
+        for _ in 0 ..< 2 {
+            try press("k", 40, .command)
+            let search = try XCTUnwrap(model.quickSearch)
+            try press("a", 0)
+            try press("b", 11)
+            let typed = await eventually(within: 3) { search.text == "ab" }
+            XCTAssertTrue(typed)
+            let field = try XCTUnwrap(field)
+            XCTAssertTrue(field.currentEditor() === window.firstResponder)
+            window.makeFirstResponder(nil)
+            search.focus(in: model)
+            XCTAssertTrue(field.currentEditor() === window.firstResponder)
+            try press("\u{1b}", 53)
+            XCTAssertNil(model.quickSearch)
+            let closed = await eventually(within: 3) { self.field == nil }
+            XCTAssertTrue(closed)
+        }
+
+        model.remembered.change { $0.add(.init(words: "silent")) }
+        try press("k", 40, .command)
+        let search = try XCTUnwrap(model.quickSearch)
+        try press("\r", 36)
+        try press("s", 1)
+        let appended = await eventually(within: 3) { search.text == "silents" }
+        XCTAssertTrue(appended)
+        try press("k", 40, .command)
+
+        model.remembered.change {
+            $0.add(.init(Item(id: "c", name: "Silent Films", type: "BoxSet")))
+            $0.add(.init(Item(id: "f", name: "Silent River", type: "Movie")))
+        }
+        try press("k", 40, .command)
+        try press("\r", 36)
+        try press("\u{f701}", 125)
+        let opened = await eventually(within: 3) { self.model.quickSearch == nil }
+        XCTAssertTrue(opened)
+        guard case let .detail(item) = model.page.route else { return XCTFail("Return was pressed before Down") }
+        XCTAssertEqual(item.id, "f")
+    }
+
     func testQuickSearchKeepsTheChosenTitleAsMatchesArrive() async throws {
         let server = try Self.server { kind, _ in .json(kind == "People" || kind == "Artists" ? Self.nothing : Self.titles) }
         try await open(server)
