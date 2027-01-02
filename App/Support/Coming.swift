@@ -132,9 +132,13 @@ struct Wish: Identifiable, Equatable {
     /// The same without what still has to be approved.
     var decided: Wish { var wish = self; wish.requests.removeAll { $0.standing == .waiting }; return wish }
 
+    /// The companion remembers recent imports even after the last transfer has finished.
+    var recentlyImported: Bool { !arrivals.isEmpty && arrivals.allSatisfy { $0.transfer?.stage == .ready } }
+
     /// What comes in, with what moves at the top.
     static func coming(_ all: [Wish]) -> [Wish] {
-        all.enumerated().filter { !$0.element.arrivals.isEmpty }.sorted { ($0.element.arrivals.state.rawValue, $0.offset) < ($1.element.arrivals.state.rawValue, $1.offset) }.map(\.element)
+        all.enumerated().filter { !$0.element.arrivals.isEmpty && !$0.element.recentlyImported }
+            .sorted { ($0.element.arrivals.state.rawValue, $0.offset) < ($1.element.arrivals.state.rawValue, $1.offset) }.map(\.element)
     }
 
     /// What nothing comes in for yet: first what someone has to do something about, and last what isn't out.
@@ -146,7 +150,17 @@ struct Wish: Identifiable, Equatable {
             default: release(wish.title).map { $0 > now ? (3, $0) : (2, .distantPast) } ?? (2, .distantPast)
             }
         }
-        return all.filter(\.arrivals.isEmpty).enumerated().map { (wish: $0.element, rank: rank($0.element), place: $0.offset) }.sorted { ($0.rank.0, $0.rank.1, $0.place) < ($1.rank.0, $1.rank.1, $1.place) }.map(\.wish)
+        let waiting = all.compactMap { wish -> Wish? in
+            if wish.arrivals.isEmpty { return wish }
+            guard wish.recentlyImported else { return nil }
+            // An imported episode doesn't settle other requests for this show. Only the
+            // outstanding requests should supply the season labels and actions here.
+            let outstanding = wish.requests.filter { request in
+                request.status == 1 || request.status == 4 || (wish.title.isShow && request.status == 2)
+            }
+            return outstanding.isEmpty ? nil : Wish(title: wish.title, requests: outstanding)
+        }
+        return waiting.enumerated().map { (wish: $0.element, rank: rank($0.element), place: $0.offset) }.sorted { ($0.rank.0, $0.rank.1, $0.place) < ($1.rank.0, $1.rank.1, $1.place) }.map(\.wish)
     }
 
     /// Why nothing comes in for it yet.

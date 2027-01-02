@@ -16,9 +16,8 @@ struct DownloadsPage: View {
     var body: some View {
         let requests = model.requests, downloads = Downloads.shared, wishes = requests.isOn ? requests.wished : []
         let loads = Load.all(downloads.entries), here = downloads.entries.filter(\.isComplete)
-        let active = Wish.coming(wishes)
-        let recent = active.filter { $0.arrivals.allSatisfy { $0.transfer?.stage == .ready } }
-        let coming = active.filter { !$0.arrivals.allSatisfy { $0.transfer?.stage == .ready } }.map(Line.wish) + loads.filter { !$0.hasFailed }.map(Line.load)
+        let recent = wishes.filter(\.recentlyImported)
+        let coming = Wish.coming(wishes).map(Line.wish) + loads.filter { !$0.hasFailed }.map(Line.load)
         let waiting = loads.filter(\.hasFailed).map(Line.load) + Wish.waiting(wishes, release: requests.release).map(Line.wish)
         // Something that has been deleted since isn't in the library, whatever Seerr thinks.
         let done = requests.isOn ? Wish.once((recent.map(\.title) + Wish.titles(requests.visible(requests.finished)))
@@ -449,7 +448,7 @@ extension AppModel {
     var downloadParts: [BarPart] {
         var parts: [BarPart] = []
         let wishes = requests.isOn ? requests.wished : [], loads = Load.all(Downloads.shared.entries).filter { !$0.hasFailed }
-        let coming = Wish.coming(wishes).filter { !$0.arrivals.allSatisfy { $0.transfer?.stage == .ready } }, most = 10
+        let coming = Wish.coming(wishes), most = 10
         func name(_ wish: Wish) -> String { [requests.item(wish.title)?.title ?? "", wish.title.isShow && !wish.seasons.isEmpty ? Wish.name(wish.seasons) : nil].compactMap { $0 }.joined(separator: ", ") }
         func open(_ wish: Wish) -> (@MainActor () -> Void) { { if let item = self.requests.item(wish.title) { self.open(item) } else { self.jump(to: .downloads) } } }
         if !coming.isEmpty { parts.append(BarPart(title: "To your library", entries: coming.prefix(most).map { BarEntry("\(name($0.decided)): \($0.arrivals.text())", id: $0.title.path, run: open($0)) })) }
