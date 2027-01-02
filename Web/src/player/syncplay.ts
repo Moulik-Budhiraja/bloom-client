@@ -84,7 +84,7 @@ async function reconnect(announced?: Promise<unknown>) {
   try { await join({ GroupId: id }) } catch { if (returning === attempt && groupId === id) { reset(); say("You're not watching together anymore.") } }
 }
 
-/** The group's video was closed here. Without this the server would hold everyone else up waiting for this device. */
+/** The group's video was closed or failed here. Don't hold everyone else up waiting for this device. */
 function stepAway() {
   if (!isShared.value) return
   seeks = null
@@ -94,6 +94,11 @@ function stepAway() {
   opening = null
   cancelCommand()
   send('SetIgnoreWait', { IgnoreWait: true })
+}
+
+function playbackFailed() {
+  // While the next entry is being looked up, errors still belong to the old file.
+  if (!opening || opening.loadingFile) stepAway()
 }
 
 /** Goes back to what the group is watching, at the point they're at. */
@@ -412,7 +417,7 @@ function sendReady(target: number) {
   const start = performance.now()
   ready = () => {
     const elapsed = performance.now() - start
-    if (playback.error.value) { ready = null; return }
+    if (playback.error.value) return stepAway()
     // Never report an old frame as Ready. Stop holding up everyone else if the seek fails.
     if (playback.isPreparing.value || playback.isBuffering.value || engine.element.seeking ||
       (!playback.isLive.value && !engine.isEnded && (engine.element.readyState < 3 || Math.abs(playback.now() - target) >= 0.3))) {
@@ -485,7 +490,7 @@ function startClock() {
 
 export const sync = {
   groupName, participants, groups, isWaiting, isActive, isShared, isAway, canRejoin,
-  create, join, leave, lookUp, reconnect, stepAway, rejoin, handle, setQueue,
+  create, join, leave, lookUp, reconnect, stepAway, playbackFailed, rejoin, handle, setQueue,
   reset() { reset(); leftGroupId = null; groups.value = [] },
   requestPlay, requestPause, requestSeek, pendingSeek, isStarting,
   requestItem: (at: number) => { const entry = playlist[at]; if (entry) send('SetPlaylistItem', { PlaylistItemId: entry }) },

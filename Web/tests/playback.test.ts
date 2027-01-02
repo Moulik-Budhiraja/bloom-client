@@ -1350,3 +1350,68 @@ test('stepping away discards any unsent skips', async () => {
   await wait(20)
   assert.equal(sentTo('/SyncPlay/Seek').length, 1)
 })
+
+test('a failed group opening releases everyone else and Try again joins at their latest position', async () => {
+  let broken = true
+  server([film('one')], ({ path }) => broken && path.endsWith('/PlaybackInfo') ? { MediaSources: [] } : undefined)
+  joined()
+  group('NewPlaylist', ['one'])
+  await until(() => playback.error.value)
+  assert.equal(sync.canRejoin.value, true)
+  assert.deepEqual(sentTo('/SyncPlay/SetIgnoreWait').map((one) => one.body.IgnoreWait), [true])
+  assert.equal(sentTo('/SyncPlay/Ready').length, 0)
+  command('Pause', 42)
+  broken = false
+  playback.reload()
+  await until(() => video.src)
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length)
+  assert.equal(playback.error.value, null)
+  assert.equal(sync.isShared.value, true)
+  assert.deepEqual(sentTo('/SyncPlay/SetIgnoreWait').map((one) => one.body.IgnoreWait), [true, false])
+  assert.deepEqual(sentTo('/SyncPlay/Ready').map((one) => one.body.PositionTicks), [42 * TICKS])
+})
+
+test('a failed seek releases the group without reporting the old frame and retries the failed file', async () => {
+  await together()
+  let broken = true
+  server([film('one')], ({ path }) => broken && path.endsWith('/PlaybackInfo') ? new Response(null, { status: 500 }) : undefined)
+  video.readyState = 2
+  command('Seek', 30)
+  engine.on.failed('decoder stopped')
+  await until(() => playback.error.value)
+  video.tell('canplay')
+  await wait(250)
+  assert.deepEqual(sentTo('/SyncPlay/SetIgnoreWait').map((one) => one.body.IgnoreWait), [true])
+  assert.equal(sentTo('/SyncPlay/Ready').length, 0)
+  assert.ok(sync.canRejoin.value)
+  broken = false
+  await sync.rejoin()
+  assert.equal(asks('one').length, 2)
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length)
+  assert.deepEqual(sentTo('/SyncPlay/Ready').map((one) => one.body.PositionTicks), [30 * TICKS])
+})
+
+test('an error from the previous video cannot release the group while the next entry is being looked up', async () => {
+  await together()
+  let release!: () => void
+  server([film('one'), film('two')], ({ path, query }) => {
+    if (path === '/Items' && query.get('ids') === 'two') return new Promise((resolve) => { release = () => resolve({ Items: [film('two')] }) })
+    if (path === '/Items/one/PlaybackInfo') return new Response(null, { status: 500 })
+  })
+  group('NextItem', ['one', 'two'], 1)
+  await until(() => !!release)
+  engine.on.failed('old video stopped')
+  await until(() => playback.error.value)
+  assert.equal(sync.isShared.value, true)
+  release()
+  await until(() => video.src.includes('/two/'))
+  video.arrives()
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length)
+  assert.equal(sentTo('/SyncPlay/SetIgnoreWait').length, 0)
+  assert.deepEqual(sentTo('/SyncPlay/Ready').map((one) => one.body.PlaylistItemId), ['entry-two'])
+})
