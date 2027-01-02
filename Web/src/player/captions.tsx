@@ -1,32 +1,43 @@
 // Subtitles over the picture. Plain text is written by the page, and the rest is drawn by parts that are only fetched when a film has such subtitles.
 import { effect } from '@preact/signals'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import { isVideo, subtitlesOf } from '../api/item'
-import type { MediaStream } from '../api/types'
+import { isVideo, subtitlesOf, videoOf } from '../api/item'
 import { client } from '../state/accounts'
 import { show } from '../state/app'
 import { settings } from '../state/preferences'
 import { metrics } from '../ui/metrics'
 import { controls, openedFile, showsFile } from './controls'
-import { at, fromBlock, fromFile, fromServer, fromStyled, type Cue, type TrackEvents } from './cues'
+import { at, fromBlock, fromFile, fromServer, fromStyled, fromSub, type Cue, type TrackEvents } from './cues'
 import { EmbeddedSubtitles, isMatroska } from './mkv'
 import { engine, localMedia, playback, trackKey } from './playback'
 import { isDvdSubtitle, isPictureSubtitle, isStyledSubtitle, isTextSubtitle } from './profile'
-import type { Rect, Renderer, RendererOptions } from './renderer'
+import type { Embedded, Rect, Renderer, RendererOptions } from './renderer'
 import { subtitleStyle } from './subtitle-style'
 
 interface Track { key: string; codec: string; url: string; /** The video's own file, and which of its tracks this is, for subtitles that can be read right out of it. */ file?: { url: string; place: number }; /** Whether getting it out of a file this large would take the server too long. */ isSlow?: boolean; /** For what the server has as lines of text. */ lines?: string; fonts?: { url: string; name: string }[]; isOwn?: boolean }
 
+let opening = 0
 /** A file from this computer, which only this tab knows. */
-export function openSubtitleFile(file: File) {
-  const codec = file.name.split('.').at(-1)!.toLowerCase()
-  if (!isTextSubtitle(codec) && codec !== 'sup') return show("That file can't be opened.")
+export async function openSubtitleFile(file: File, index?: File) {
+  const mine = ++opening
+  let codec = file.name.split('.').at(-1)!.toLowerCase(), embedded: Embedded | undefined
+  if (codec === 'sub') {
+    try {
+      const bytes = new Uint8Array(await file.slice(0, 3).arrayBuffer())
+      if (bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1) {
+        const { vobSub } = await import('./dvd')
+        embedded = vobSub(new Uint8Array(await file.arrayBuffer()), index ? new Uint8Array(await index.arrayBuffer()) : null)
+        codec = 'vobsub'
+      }
+    } catch { if (mine === opening) show("That file can't be opened."); return }
+    if (mine !== opening) return
+  } else if (!isTextSubtitle(codec) && codec !== 'sup') return show("That file can't be opened.")
   playback.selectSubtitle(null)
   dropFile()
-  openedFile.value = { name: file.name, codec: codec === 'sup' ? 'pgssub' : codec, url: URL.createObjectURL(file) }
+  openedFile.value = { name: file.name, codec: codec === 'sup' ? 'pgssub' : codec, url: URL.createObjectURL(file), embedded }
   showsFile.value = true
 }
-export function dropFile() { if (openedFile.peek()) URL.revokeObjectURL(openedFile.peek()!.url); openedFile.value = null; showsFile.value = false }
+export function dropFile() { opening++; if (openedFile.peek()) URL.revokeObjectURL(openedFile.peek()!.url); openedFile.value = null; showsFile.value = false }
 if (typeof document !== 'undefined') {
   let last: string | undefined
   // It belongs to the video it was opened for, and to nothing that's chosen after it.
@@ -57,8 +68,14 @@ const read = new Map<string, Promise<Cue[]>>()
 function cuesOf(track: Track): Promise<Cue[]> {
   const known = read.get(track.key)
   if (known) return known
+  const picture = videoOf(playback.source.peek() ?? undefined)
   const task = track.isOwn
-    ? fetch(track.url).then((answer) => answer.text()).then((text) => (isStyledSubtitle(track.codec) ? fromStyled(text) : fromFile(text)))
+    ? fetch(track.url).then((answer) => answer.text()).then((text) => {
+      if (track.codec !== 'sub') return isStyledSubtitle(track.codec) ? fromStyled(text) : fromFile(text)
+      const cues = fromSub(text, picture?.RealFrameRate || picture?.AverageFrameRate)
+      if (!cues.length) throw Error('No subtitles')
+      return cues
+    })
     : client.value!.send('GET', track.lines!, {}, undefined, undefined, 900).then((answer) => answer.json() as Promise<TrackEvents>).then(fromServer)
   read.set(track.key, task)
   task.catch(() => read.delete(track.key))
@@ -193,7 +210,7 @@ const openers: Record<'ass' | 'pgs', () => Promise<(options: RendererOptions) =>
   pgs: () => import('./pgs').then((one) => one.openPgs),
 }
 
-function DrawnCaptions({ track, kind, embedded, onReady, onFailure }: { track: Track; kind: 'ass' | 'pgs'; embedded?: EmbeddedSubtitles; onReady?: () => void; onFailure: () => void }) {
+function DrawnCaptions({ track, kind, embedded, isSecond, onReady, onFailure }: { track: Track; isSecond?: boolean; kind: 'ass' | 'pgs'; embedded?: Embedded; onReady?: () => void; onFailure: () => void }) {
   const drawing = useRef<Renderer | null>(null)
   useLayoutEffect(() => {
     let isOver = false
@@ -202,12 +219,12 @@ function DrawnCaptions({ track, kind, embedded, onReady, onFailure }: { track: T
     document.querySelector('.player .stage')!.append(host)
     const fail = (error: unknown) => { if (isOver) return; console.warn('Bloom: subtitles failed', error); onFailure() }
     openers[kind]().then((open) => (isOver ? null : open({
-      url: track.url, embedded, host, fonts: track.fonts, box: pictureBox, frame: () => ({ width: engine.video.videoWidth || 1920, height: engine.video.videoHeight || 1080 }),
+      url: track.url, embedded, isSecond, host, fonts: track.fonts, box: pictureBox, frame: () => ({ width: engine.video.videoWidth || 1920, height: engine.video.videoHeight || 1080 }),
       time: () => playback.now() - playback.subtitleDelay.peek(), isMoving: () => !engine.isPaused && !engine.isWaiting, onFailure: fail,
     }))).then((made) => { if (isOver) made?.destroy(); else { drawing.current = made; onReady?.() } }, fail)
     const stop = followVideo(() => drawing.current?.refresh())
     return () => { isOver = true; stop(); drawing.current?.destroy(); drawing.current = null; host.remove() }
-  }, [track.key, kind])
+  }, [track.key, kind, isSecond])
   const { width, height } = metrics.value
   useEffect(() => { drawing.current?.refresh() }, [width, height, playback.fit.value, playback.subtitleDelay.value])
   return null
@@ -219,21 +236,23 @@ function StyledCaptions({ track, onFailure }: { track: Track; onFailure: () => v
   return <><DrawnCaptions track={track} kind="ass" onReady={() => setReady(true)} onFailure={onFailure} />{((!isReady && track.file) || isElsewhere) && <TextCaptions track={track} />}</>
 }
 
-function PictureCaptions({ track }: { track: Track }) {
-  const embedded = useEmbedded(track), fail = () => { if (track.isOwn) show("Those subtitles couldn't be read."); else playback.burnSubtitle() }, isTooSlow = embedded === null && (track.isSlow || isDvdSubtitle(track.codec))
+function PictureCaptions({ track, isSecond }: { track: Track; isSecond?: boolean }) {
+  const embedded = useEmbedded(track), isTooSlow = embedded === null && (track.isSlow || isDvdSubtitle(track.codec))
+  const fail = () => {
+    if (isSecond) playback.secondSubtitleIndex.value = null
+    if (isSecond || track.isOwn) show("Those subtitles couldn't be read.")
+    else playback.burnSubtitle()
+  }
   useEffect(() => { if (isTooSlow) fail() }, [isTooSlow])
-  return embedded === undefined || isTooSlow ? null : <DrawnCaptions track={track} kind="pgs" embedded={embedded ?? undefined} onFailure={fail} />
+  return embedded === undefined || isTooSlow ? null : <DrawnCaptions track={track} kind="pgs" isSecond={isSecond} embedded={embedded ?? undefined} onFailure={fail} />
 }
 
 function Captions({ track, isSecond }: { track: Track; isSecond?: boolean }) {
   const [asText, setAsText] = useState(false)
   // Two styled tracks would lie over each other.
   if (!asText && !isSecond && isStyledSubtitle(track.codec) && !settings.value.subtitleOverrideStyled) return <StyledCaptions track={track} onFailure={() => setAsText(true)} />
-  return isPictureSubtitle(track.codec) || isDvdSubtitle(track.codec) ? <PictureCaptions track={track} /> : <TextCaptions track={track} isSecond={isSecond} />
+  return isPictureSubtitle(track.codec) || isDvdSubtitle(track.codec) ? <PictureCaptions track={track} isSecond={isSecond} /> : <TextCaptions track={track} isSecond={isSecond} />
 }
-
-/** Whether a track can go above another. */
-export const canBeSecond = (stream: MediaStream) => isTextSubtitle(stream.Codec)
 
 export function CaptionLayer() {
   const own = showsFile.value && openedFile.value, first: Track | null = own ? { key: own.url, codec: own.codec, url: own.url, isOwn: true } : playback.isBurnt() ? null : trackOf(playback.subtitleIndex.value), second = trackOf(playback.secondSubtitleIndex.value)
@@ -242,7 +261,9 @@ export function CaptionLayer() {
   const isAway = controls.isPeeking.value || (height < 500 && lift() > height * 0.64)
   return (
     <div class={`caption-layer ${isAway ? 'away' : ''}`} aria-live="off">
-      {first && <Captions key={first.key} track={first} />}
+      {first && (own && own.embedded
+        ? <DrawnCaptions key={first.key} track={first} kind="pgs" embedded={own.embedded} onFailure={() => show("Those subtitles couldn't be read.")} />
+        : <Captions key={first.key} track={first} />)}
       {second && (own || playback.subtitleIndex.value != null) && <Captions key={`second ${second.key}`} track={second} isSecond />}
     </div>
   )

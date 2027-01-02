@@ -52,6 +52,11 @@ function stateOf(from: Client): State {
   return state
 }
 
+/** Many library cards omit provider IDs. Reuse the catalog already fetched for this account. */
+export function catalogSeries(owner: Client, id: string) {
+  return states.get(owner)?.items.find((one) => one.Type === 'Series' && one.Id === id)
+}
+
 export function invalidateTaste() {
   const owner = client.peek(), state = owner && states.get(owner)
   if (state) { state.loaded = state.historyDate = 0; state.loading = state.historyJob = undefined }

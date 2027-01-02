@@ -3,7 +3,7 @@ import { ServerError } from '../api/client'
 import type { AuthResult, User } from '../api/types'
 import { accountKey, accountName, accounts, add, canReturn, checking, expired, hosted, locked, open, showSignIn, signOut, unlock, type Account } from '../state/accounts'
 import { sameId } from '../state/remote'
-import { address, findServer, guestAt, type Server } from '../state/servers'
+import { candidates, guestAt, reach, type Server } from '../state/servers'
 import { leaveSignIn } from '../state/app'
 import { useItemMenu } from '../ui/card'
 import { openAt } from '../ui/menu'
@@ -15,22 +15,39 @@ export function SignInPage() {
   const again = expired.value
   const [site, setSite] = useState<Server | null>(null), [choosing, choose] = useState(false)
   if (checking.value) return <main class="sign-in locked"><div><Spinner /></div></main>
-  const reenter = again?.addresses?.[0]
-  const here = site ?? (reenter ? { base: reenter, info: again!.info! } : { base: '', info: hosted.value })
+  const changeServer = () => choose(true)
   if (choosing) return <ChooseServer cancel={() => choose(false)} connect={(found) => { setSite(found); choose(false) }} />
-  return <Credentials key={here.base} site={here} changeServer={() => { expired.value = null; choose(true) }} />
+  if (!site && again?.addresses) return <Reenter account={again} changeServer={changeServer} />
+  const here = site ?? { base: '', info: hosted.value }
+  return <Credentials key={here.base} site={here} again={site ? null : again} changeServer={changeServer} />
+}
+
+function Reenter({ account, changeServer }: { account: Account; changeServer: () => void }) {
+  const [site, setSite] = useState<Server | null>(null), [failed, fail] = useState(false), [attempt, retry] = useState(0)
+  useEffect(() => {
+    let stopped = false
+    reach(account.addresses!, account.info!.Id).then((found) => { if (!stopped) setSite(found) }, () => { if (!stopped) fail(true) })
+    return () => { stopped = true }
+  }, [account, attempt])
+  if (site) return <Credentials site={site} again={account} changeServer={changeServer} />
+  return <main class="sign-in locked"><div>
+    {failed ? <><p class="failure" role="alert">Couldn't reach {account.info?.ServerName} at its saved addresses.</p>
+      <TextOption title="Try again" onClick={() => { fail(false); retry(attempt + 1) }} /></> : <Spinner />}
+    <TextOption title="Change server" onClick={changeServer} />
+    <TextOption title="Use another account" onClick={showSignIn} />
+  </div></main>
 }
 
 function ChooseServer({ cancel, connect }: { cancel: () => void; connect: (site: Server) => void }) {
   const [input, setInput] = useState(''), [isBusy, setBusy] = useState(false), [failure, setFailure] = useState('')
   const attempt = useRef(0)
   useLayoutEffect(() => () => { attempt.current++ }, [])
-  const enter = async (text: string) => {
+  const enter = async (text: string, known?: Account) => {
     const mine = ++attempt.current
     setBusy(true)
     setFailure('')
     try {
-      const found = await findServer(address(text))
+      const found = await reach(known?.addresses ?? candidates(text), known?.info?.Id)
       if (attempt.current === mine) connect(found)
     } catch (error) {
       if (attempt.current === mine) {
@@ -39,15 +56,15 @@ function ChooseServer({ cancel, connect }: { cancel: () => void; connect: (site:
       }
     }
   }
-  const saved = new Map([[location.origin, hosted.value.ServerName ?? location.host]])
+  const saved = new Map<string, Account | undefined>([[location.origin, undefined]])
   for (const one of accounts.value) {
     const base = one.addresses?.[0]
-    if (base) saved.set(base, one.info?.ServerName ?? new URL(base).host)
+    if (base) saved.set(base, one)
   }
   return <div class="scroll">
     <div class="top"><div class="bar"><IconButton icon="back" label="Back" size={26} class="leave" onClick={cancel} /></div></div>
     <main class="sign-in"><div>
-      <section class="accounts"><RowTitle text="Servers" />{[...saved].map(([url, name]) => <button type="button" key={url} onClick={() => enter(url)}>{name} · {url}</button>)}</section>
+      <section class="accounts"><RowTitle text="Servers" />{[...saved].map(([url, account]) => <button type="button" key={url} onClick={() => enter(url, account)}>{(account?.info ?? hosted.value).ServerName ?? new URL(url).host} · {url}</button>)}</section>
       <PageTitle text="Add another server" />
       <form onSubmit={(event) => { event.preventDefault(); if (!isBusy) enter(input) }}>
         <Field value={input} onInput={setInput} placeholder="Address" isFocused />
@@ -58,9 +75,9 @@ function ChooseServer({ cancel, connect }: { cancel: () => void; connect: (site:
   </div>
 }
 
-function Credentials({ site, changeServer }: { site: Server; changeServer: () => void }) {
-  const guest = useMemo(() => guestAt(site.base), [site.base])
-  const again = expired.value, [users, setUsers] = useState<User[]>([]), [canQuickConnect, setCanQuickConnect] = useState(false), [disclaimer, setDisclaimer] = useState('')
+function Credentials({ site, again, changeServer }: { site: Server; again: Account | null; changeServer: () => void }) {
+  const guest = useMemo(() => guestAt(site.base, site.info.Version), [site.base, site.info.Version])
+  const [users, setUsers] = useState<User[]>([]), [canQuickConnect, setCanQuickConnect] = useState(false), [disclaimer, setDisclaimer] = useState('')
   const [name, setName] = useState(again?.userName ?? ''), [password, setPassword] = useState(''), [chosen, setChosen] = useState<User | null>(null)
   const [code, setCode] = useState<string | null>(null), [isBusy, setBusy] = useState(false), [failure, setFailure] = useState<string | null>(null)
   const secret = useRef<HTMLInputElement>(null), quick = useRef(0), others = accounts.value.filter((one) => accountKey(one) !== accountKey(again))
@@ -91,7 +108,7 @@ function Credentials({ site, changeServer }: { site: Server; changeServer: () =>
     setBusy(false)
     setFailure(null)
     if (code) return setCode(null)
-    if (chosen && !again) return setChosen(null)
+    if (chosen) return setChosen(null)
     // With nobody to go back to, it's the page that anyone can sign in on.
     if (canReturn.value) return leaveSignIn()
     if (again) expired.value = null
@@ -99,7 +116,7 @@ function Credentials({ site, changeServer }: { site: Server; changeServer: () =>
   }
   const finish = (result: AuthResult, mine: number) => { if (quick.current === mine) add(result, site.base ? site : undefined) }
   const check = async () => {
-    if (site.base && !sameId((await guest.publicInfo()).Id, site.info.Id)) throw new Error("That's a different server.")
+    if ((site.base || again?.addresses) && !sameId((await guest.publicInfo()).Id, site.info.Id)) throw new Error("That's a different server.")
   }
   const signIn = async (who: string, words: string) => {
     if (!who || isBusy) return
@@ -124,6 +141,8 @@ function Credentials({ site, changeServer }: { site: Server; changeServer: () =>
     requestAnimationFrame(() => secret.current?.focus())
   }
   const quickConnect = async () => {
+    if (isBusy) return
+    setBusy(true)
     const mine = ++quick.current
     setFailure(null)
     try {
@@ -145,6 +164,7 @@ function Credentials({ site, changeServer }: { site: Server; changeServer: () =>
         }
       }
     } catch { if (mine === quick.current) { setCode(null); setFailure("Quick Connect didn't finish. Try again.") } }
+    finally { if (mine === quick.current) setBusy(false) }
   }
 
   return (

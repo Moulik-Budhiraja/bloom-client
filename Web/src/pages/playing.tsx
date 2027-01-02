@@ -23,7 +23,7 @@ import { Cover, useArt } from '../ui/picture'
 import { Choices, IconButton, TextOption } from '../ui/pieces'
 import { isAudiobook, SongScrubber, togglePlay } from '../ui/playing-bar'
 import { SortableList } from '../ui/sortable'
-import { ArtistLink } from './artist'
+import { Artists, SongAlbum } from '../ui/songs'
 
 type Tab = 'Chapters' | 'Lyrics' | 'Queue' | 'Options'
 const tabsNow = (): Tab[] => (!isAudiobook() ? ['Lyrics', 'Queue', 'Options'] : playback.chapters.value.length > 1 ? ['Chapters', 'Queue', 'Options'] : ['Queue', 'Options'])
@@ -78,14 +78,14 @@ export function Behind({ item, shape = 'square' }: { item: Item; shape?: 'square
 }
 
 function Controls({ item }: { item: Item }) {
-  const { skipBack, skipForward } = settings.value, isBook = isAudiobook(), halted = playback.isHalted.value, artist = item.ArtistItems?.[0] ?? item.AlbumArtists?.[0], repeat = playback.repeat.value, isShuffled = playback.isShuffled.value, line = artistLine(item)
+  const { skipBack, skipForward } = settings.value, isBook = isAudiobook(), halted = playback.isHalted.value, repeat = playback.repeat.value, isShuffled = playback.isShuffled.value, line = artistLine(item)
   const play = <IconButton icon={halted ? 'play' : 'pause'} label={halted ? 'Play' : 'Pause'} size={50} box={66} onClick={togglePlay} />
   return (
     <section class="playing-controls" aria-label="Now playing">
       <div class="playing-name">
         <div>
-          <h1>{title(item)}</h1>
-          {line && <ArtistLink artist={artist} text={line} />}
+          <h1><SongAlbum item={item} text={title(item)} /></h1>
+          {line && <div class="credits"><Artists item={item} /></div>}
         </div>
         <IconButton icon={isFavorite(item) ? 'heartFilled' : 'heart'} label="Favorite" size={24} isOn={isFavorite(item)} onClick={() => setFavorite(!isFavorite(item), item)} />
       </div>

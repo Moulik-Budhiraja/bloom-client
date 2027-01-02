@@ -60,7 +60,7 @@ export class Ahead {
   /** Whether someone asked for less to be fetched, or has a connection that can't take more. */
   private get isSaving() { const line = (navigator as any).connection; return !!line?.saveData || /2g/.test(line?.effectiveType ?? '') }
   /** Whether what's fetched may have to be paid for. Then only what's on the screen and just beside it is. Safari doesn't say, so there a phone that isn't at home counts as one that does. */
-  private get mayCost() { const line = (navigator as any).connection; return this.isSaving || (line?.type ? line.type === 'cellular' : !canHover && !playback.isAtHome()) }
+  get mayCost() { const line = (navigator as any).connection; return this.isSaving || (line?.type ? line.type === 'cellular' : !canHover && !playback.isAtHome()) }
   private get likely(): Item | undefined { return this.opened?.item ?? this.offered[0] }
   private get canPlayHere() { return !devices.target.peek() }
 

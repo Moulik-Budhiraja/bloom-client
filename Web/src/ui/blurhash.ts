@@ -45,6 +45,7 @@ export function addressOf(pixels: Uint8ClampedArray, width: number, height: numb
 }
 
 const drawn = new Map<string, string>()
+export function clearBlurs() { drawn.clear() }
 /** By itself it's large enough that nobody sees the edges between the dots when it's stretched over a whole screen. */
 export function blurUrl(hash: string | undefined, size = 64): string | null {
   if (!hash) return null

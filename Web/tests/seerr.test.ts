@@ -108,6 +108,7 @@ test('ordinary accounts only see their own requests and cannot change other requ
   assert.deepEqual(await requests(), [order])
   assert.equal(calls.length, 4)
   assert.deepEqual(decisions(order, me), ['cancel'])
+  assert.deepEqual(decisions(order, manager), ['approve', 'decline', 'cancel'])
   assert.deepEqual(decisions(other, me), [])
   assert.deepEqual(decisions({ ...order, status: 2 }, me), [])
   await assert.rejects(decide(other, 'approve'))
@@ -195,4 +196,144 @@ test('whole-show requests omit specials and reject incomplete, duplicate or inva
   for (const choices of [[1], [1, 2, 3, 4, 4], [0, 1, 2, 3, 4]]) await assert.rejects(requestTitle(item, choices))
   await requestTitle(item, [1, 2, 3, 4])
   assert.equal(calls.length, 2)
+})
+
+test('card actions use fresh status, offer confirmed cancellation and omit cross-account privileges', async () => {
+  const { requestActions, seerrPage } = await import('../src/state/request-actions')
+  const { notice } = await import('../src/state/app')
+  const calls = serve(({ path, method }) => path.endsWith('/connect') ? { ...me, applicationUrl: 'https://requests.example/sub/' }
+    : method === 'DELETE' ? {} : { results: [order] })
+  await connectSeerr()
+  assert.deepEqual(requestActions(film, false).map((one) => one.title), ['Request', 'Open in Seerr'])
+  assert.deepEqual(requestActions(series, false).map((one) => one.title), ['Request seasons…', 'Open in Seerr'])
+  assert.equal(seerrPage(film, seerrUser.peek()?.applicationUrl), 'https://requests.example/sub/movie/31')
+  for (const invalid of ['javascript:alert(1)', 'https://user:pass@requests.example', 'https://example/?secret=abc', 'http://insecure.test']) assert.equal(seerrPage(film, invalid), undefined)
+  await requests()
+  const actions = requestActions(film, false)
+  assert.deepEqual(actions.map((one) => one.title), ['Cancel request', 'Open in Seerr'])
+  actions[0].run?.()
+  const confirm = notice.value!.answers[0]
+  assert.equal(calls.length, 4)
+  client.value = new Client('new', 'ab')
+  await confirm.run()
+  assert.equal(calls.length, 4)
+  assert.deepEqual(requestActions(film, false), [])
+})
+
+test('a mixed season request keeps progress ahead of finished, failed and pending seasons', async () => {
+  const { requestStatus, arrived } = await import('../src/state/request-actions')
+  const early = { ...order, type: 'tv', status: 5, media: { mediaType: 'tv', tmdbId: 31, status: 5 } }
+  const now = Date.parse('2027-01-01T12:00:00Z')
+  const status = { downloadId: 'season', size: 100, sizeLeft: 40, estimatedCompletionTime: new Date(now + 120000).toISOString() }
+  const downloading = { ...early, id: 14, status: 2, media: { ...early.media, status: 3, downloadStatus: [status, status] } }
+  const failed = { ...early, id: 13, status: 4 }
+  serve(({ path }) => path.endsWith('/connect') ? manager : { results: [early, failed, downloading] })
+  await requests()
+  assert.equal(markFor(series), '60%')
+  assert.equal(requestStatus(series, markFor(series), now), '60%, 2 min left')
+  assert.equal(requestStatus(series, '100%', now), 'Adding to library')
+  assert.deepEqual(arrived([downloading], [downloading], me.id), [])
+  assert.deepEqual(arrived([downloading], [{ ...downloading, status: 4 }], me.id), [])
+  assert.deepEqual(arrived([downloading], [{ ...downloading, status: 5 }], me.id), [downloading])
+  assert.deepEqual(arrived([downloading], [], 12), [])
+  await decide(downloading, 'cancel')
+  assert.equal(markFor(series), 'Failed')
+})
+
+test('home release dates override theatrical openings for a requested movie', async () => {
+  const { requestStatus } = await import('../src/state/request-actions')
+  const item = listed({ ...film.Seerr!, releaseDate: '2026-12-01', releases: { results: [{ iso_3166_1: 'US', release_dates: [
+    { type: 3, release_date: '2026-12-01' }, { type: 5, release_date: '2027-03-12' }, { type: 4, release_date: '2027-02-12' },
+  ] }] } })!
+  assert.match(requestStatus(item, 'Requested', Date.parse('2027-01-01')), /February/)
+  assert.equal(requestStatus(item, 'Requested', Date.parse('2027-05-01')), 'Requested')
+})
+
+test('owned shows offer more seasons in both menus even when only the catalog has the TMDB number', async () => {
+  const { actionsFor } = await import('../src/state/app')
+  const { tasteCatalog } = await import('../src/state/taste')
+  const { picking, finishSeasons } = await import('../src/state/request-actions')
+  const card = { Id: 'show', Type: 'Series', Name: 'Show' }
+  const item = { ...card, ProviderIds: { Tmdb: '31' } }
+  const calls = serve(({ path }) => path.endsWith('/connect') ? me : path === '/Items' ? { Items: [item] } : series.Seerr)
+  await connectSeerr()
+  const action = (one: typeof card, onPage = false) => actionsFor(one, { onPage }).find((a) => a.title === 'Request more seasons…')
+  assert.ok(action(item))
+  assert.ok(action(item, true))
+  assert.equal(action(card), undefined)
+  await tasteCatalog(client.value!)
+  assert.ok(action(card, true))
+  assert.equal(action({ ...card, Id: 'wrong' }), undefined)
+  action(card)?.run?.()
+  await until(() => !!picking.value)
+  assert.equal(picking.peek()?.item.Id, 'tmdb/tv/31')
+  assert.equal(calls.at(-1)?.path, '/bloom/seerr/tv/31')
+  finishSeasons()
+  await toggleSeerr(false)
+  assert.equal(action(item), undefined)
+})
+
+test('arrivals survive lookup failures and delayed library scans without repeating a verified arrival', async (t) => {
+  const { followRequests } = await import('../src/state/request-actions')
+  const { notice, dismissNotice } = await import('../src/state/app')
+  const { revision } = await import('../src/state/pages')
+  const open = [31, 32, 33, 34].map((id) => ({ ...order, id, media: { ...order.media, tmdbId: id } }))
+  let poll = 0
+  const listings: number[] = [], copies: number[] = []
+  serve(({ path, query }) => {
+    if (path.endsWith('/connect')) return me
+    if (path.endsWith('/request')) {
+      const filter = query.get('filter')
+      if (filter === 'unavailable') return { results: poll === 1 ? open : [] }
+      return { results: poll > 1 && filter === 'available' ? [{ ...open[0], status: 5 }] : [] }
+    }
+    if (path.includes('/movie/')) {
+      const id = Number(path.split('/').at(-1))
+      listings.push(id)
+      if (id === 31 && poll === 2) return new Response('{}', { status: 500 })
+      // A removed request without an available listing should stop here.
+      return { id, title: 'Film ' + id, mediaInfo: { status: id === 34 ? 1 : 5 } }
+    }
+    if (path === '/Items' && query.has('anyProviderIdEquals')) {
+      const id = Number(query.get('anyProviderIdEquals')!.split('.')[1])
+      copies.push(id)
+      if (id === 31 && poll === 3) return { Items: [] }
+      if (id === 31 && poll === 4) return { Items: [{ Id: 'placeholder', Type: 'Movie', LocationType: 'Virtual', ProviderIds: { Tmdb: '31' } }] }
+      if (id === 32 && poll === 2) return new Response(null, { status: 500 })
+      return { Items: [{ Id: String(id), Type: 'Movie', ProviderIds: { Tmdb: String(id) } }] }
+    }
+    return { Items: [] }
+  })
+  await connectSeerr()
+  Object.defineProperty(navigator, 'onLine', { configurable: true, value: true })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  dismissNotice()
+  const stop = followRequests()
+  const advance = async (ms: number) => {
+    poll++
+    t.mock.timers.tick(ms)
+    await new Promise<void>((done) => setImmediate(done))
+  }
+  try {
+    await advance(1000)
+    await advance(60000)
+    assert.deepEqual(listings, [31, 32, 33, 34])
+    assert.equal(notice.peek()?.text, 'Film 33 is in your library now.')
+    dismissNotice()
+    await advance(60000)
+    assert.deepEqual(listings, [31, 32, 33, 34, 31, 32])
+    assert.deepEqual(copies, [32, 33, 31, 32])
+    assert.equal(notice.peek()?.text, 'Film 32 is in your library now.')
+    dismissNotice()
+    await advance(60000)
+    assert.deepEqual(copies, [32, 33, 31, 32, 31])
+    assert.equal(notice.peek(), null)
+    const before = revision.peek()
+    await advance(60000)
+    assert.equal(notice.peek()?.text, 'Film 31 is in your library now.')
+    await advance(300000)
+    assert.equal(revision.peek(), before + 1)
+    assert.deepEqual(listings, [31, 32, 33, 34, 31, 32, 31, 31])
+    assert.deepEqual(copies, [32, 33, 31, 32, 31, 31])
+  } finally { stop(); dismissNotice(); Reflect.deleteProperty(navigator, 'onLine') }
 })

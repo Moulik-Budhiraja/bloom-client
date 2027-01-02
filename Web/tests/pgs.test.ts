@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { dvdMomentsOf, inTurn, lookOf } from '../src/player/dvd'
-import { momentAt, momentsOf, placeOf, Reader, screenAt } from '../src/player/pgs'
+import { dvdMomentsOf, inTurn, lookOf, vobSub } from '../src/player/dvd'
+import { momentAt, momentsOf, placeOf, Reader, screenAt, secondOffset } from '../src/player/pgs'
 
 const word = (value: number) => [value >> 8 & 255, value & 255]
 const segment = (kind: number, data: number[]) => [kind, ...word(data.length), ...data]
@@ -182,4 +182,28 @@ test('a broken DVD subtitle shows nothing', () => {
   for (const data of [new Uint8Array(0), Uint8Array.of(0, 9, 0, 4, 1, 2, 3), dvd().slice(0, 14)]) assert.ok(dvdMomentsOf({ time: 1, duration: 1, data }, look).every((one) => !one.parts.length))
   // Lines that go on after the end of it stay empty.
   assert.equal(screenAt(dvdMomentsOf({ time: 1, duration: 1, data: dvd({ more: [6, 0xff, 0xf0, 0xff, 0xf0] }) }, look), 0).pictures[0].pixels.length, 48)
+})
+
+test('standalone VobSub joins DVD packets and uses its index for timestamps and colours when selected', () => {
+  const picture = dvd()
+  const packet = (bytes: Uint8Array, pts: boolean, stream = 0x20) => [
+    0, 0, 1, 0xba, ...new Array(10).fill(0),
+    0, 0, 1, 0xbd, ...word(4 + (pts ? 5 : 0) + bytes.length), 0x80, pts ? 0x80 : 0, pts ? 5 : 0,
+    ...(pts ? [0x21, 0, 5, 0xbf, 0x21] : []), stream, ...bytes,
+  ]
+  const file = Uint8Array.from([...packet(picture.slice(0, 14), true), ...packet(picture, true, 0x21), ...packet(picture.slice(14), false)])
+  const index = new TextEncoder().encode(new TextDecoder().decode(SETUP) + 'timestamp: 00:00:05:625, filepos: 000000000\n')
+  const found = vobSub(file, index)
+  assert.deepEqual(found.blocks(), [{ time: 5.625, duration: 0, data: picture }])
+  const moments = dvdMomentsOf(found.blocks()[0], lookOf(found.setup))
+  assert.equal(screenAt(moments, 0).height, 576)
+  assert.deepEqual([...screenAt(moments, 0).pictures[0].pixels.slice(4, 8)], [255, 128, 0, 255])
+  assert.equal(vobSub(file, null).blocks()[0].time, 1)
+  assert.throws(() => vobSub(file.slice(0, -1), index))
+})
+
+test('secondary disc subtitles move together above the first track', () => {
+  assert.equal(secondOffset([{ y: 900 }, { y: 800 }], 1000), -720)
+  assert.equal(secondOffset([{ y: 20 }, { y: 50 }], 1000), 0)
+  assert.equal(secondOffset([], 1000), 0)
 })

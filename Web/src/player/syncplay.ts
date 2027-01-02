@@ -64,7 +64,11 @@ function leave() {
   send('Leave')
   reset(true)
 }
-async function lookUp() { groups.value = await client.value?.syncGroups().catch(() => null) ?? groups.value }
+async function lookUp() {
+  const owner = client.peek()
+  const found = await owner?.syncGroups().catch(() => null)
+  if (found && client.peek() === owner) groups.value = found
+}
 
 const say = (text: string) => { playback.message.value = text }
 
@@ -80,15 +84,21 @@ async function reconnect(announced?: Promise<unknown>) {
   try { await join({ GroupId: id }) } catch { if (returning === attempt && groupId === id) { reset(); say("You're not watching together anymore.") } }
 }
 
-/** The group's video was closed here. Without this the server would hold everyone else up waiting for this device. */
+/** The group's video was closed or failed here. Don't hold everyone else up waiting for this device. */
 function stepAway() {
   if (!isShared.value) return
+  seeks = null
   isAway.value = true
   returning = null
   rejoining = null
   opening = null
   cancelCommand()
   send('SetIgnoreWait', { IgnoreWait: true })
+}
+
+function playbackFailed() {
+  // While the next entry is being looked up, errors still belong to the old file.
+  if (!opening || opening.loadingFile) stepAway()
 }
 
 /** Goes back to what the group is watching, at the point they're at. */
@@ -113,6 +123,7 @@ function placeOf(command: Command) {
 function reset(leaving = false) {
   // Losing membership after Back also ends the option to return in place.
   if ((leaving || isAway.value) && groupId) leftGroupId = groupId
+  seeks = null
   opening = null
   rejoining = null
   awaitingSnapshot = false
@@ -175,6 +186,7 @@ async function follow(info: QueueInfo) {
   lastQueue.value = info.Playlist.length ? info : null
   if (!info.Playlist[info.PlayingItemIndex]) {
     playlist = []
+    seeks = null
     opening = null
     cancelCommand()
     lastCommand = null
@@ -198,6 +210,7 @@ async function follow(info: QueueInfo) {
 }
 
 function beginOpening(start: number) {
+  seeks = null
   cancelCommand()
   opening = { start, turn, loadingFile: false, resuming: !!rejoining }
 }
@@ -289,7 +302,8 @@ function schedule() {
       break
     case 'Seek':
       playback.applyPause()
-      if (Math.abs(playback.now() - target) > 0.001) playback.applySeek(target)
+      if (seeks && Math.abs(seeks.target - target) < 0.01) seeks.until = 0
+      if (!playback.isLive.value && Math.abs(playback.now() - target) > 0.001) playback.applySeek(target)
       sendReady(target)
       break
     // An empty group can send Stop while this device is playing its own music.
@@ -344,31 +358,56 @@ async function setQueue(ids: string[], at: number, position: number): Promise<bo
   if (isActive.value) throw new Error("The group can't play this. Someone in it may not have access.")
   return false
 }
+function lostContact() {
+  leave()
+  say('Lost contact with the group.')
+}
+
+function control(action: string, body?: unknown) {
+  const owner = client.peek(), mine = turn
+  owner?.syncPlay(action, body).catch(() => {
+    if (mine === turn && owner === client.peek() && !returning) lostContact()
+  })
+}
+
 /** The buttons react on this device while the server chooses the common start time. */
 function requestPlay() {
-  const mine = turn
   isStarting.value = true
-  client.value?.syncPlay('Unpause').catch(() => {
-    if (mine === turn && isStarting.value) { isStarting.value = false; playback.applyPlay() }
-  })
+  control('Unpause')
 }
 function requestPause() {
-  if (pending?.Command === 'Unpause') cancelCommand()
-  isStarting.value = false
-  playback.applyPause()
-  send('Pause')
-}
-function requestSeek(time: number) {
-  // Start decoding the new frame immediately. Following the old clock in the
-  // meantime would take us straight back to the previous scene.
-  const resume = !engine.isPaused || isStarting.value
   cancelCommand()
-  const mine = turn
+  playback.applyPause()
+  control('Pause')
+}
+
+// Keep at most one request in flight. An older one arriving last would move everybody back.
+interface Seeks { owner: NonNullable<typeof client.value>; target: number; until: number; sending: boolean }
+let seeks: Seeks | null = null
+function pendingSeek() {
+  return seeks && seeks.owner === client.peek() && performance.now() < seeks.until ? seeks.target : null
+}
+async function requestSeek(time: number) {
+  const owner = client.peek()
+  if (!owner || !isShared.value || playback.error.value) return
+  if (!seeks || owner !== seeks.owner) seeks = { owner, target: time, until: 0, sending: false }
+  const batch = seeks
+  batch.target = time
+  batch.until = performance.now() + 3000
+  cancelCommand()
   playback.applyPause()
   playback.applySeek(time)
-  client.value?.syncPlay('Seek', { PositionTicks: Math.round(time * TICKS) }).catch(() => {
-    if (mine === turn && resume) playback.applyPlay()
-  })
+  if (batch.sending) return
+  batch.sending = true
+  while (batch === seeks && owner === client.peek()) {
+    const target = batch.target
+    try { await owner.syncPlay('Seek', { PositionTicks: Math.round(target * TICKS) }) }
+    catch {
+      if (batch === seeks && owner === client.peek() && !returning && target === batch.target && batch.until) lostContact()
+    }
+    if (target === batch.target) break
+  }
+  batch.sending = false
 }
 
 const stateOf = (isPlaying: boolean) => ({ When: new Date(serverTime()).toISOString(), PositionTicks: Math.round(playback.now() * TICKS), IsPlaying: isPlaying, PlaylistItemId: currentEntry() })
@@ -378,11 +417,15 @@ function sendReady(target: number) {
   const start = performance.now()
   ready = () => {
     const elapsed = performance.now() - start
-    if (elapsed < 30_000 && (playback.isBuffering.value || engine.element.seeking || (elapsed < 10_000 && Math.abs(playback.now() - target) >= 0.3))) return
-    // seeked can arrive with just one decoded frame and no audio to follow it.
-    if (elapsed < 2000 && !playback.isLive.value && engine.element.readyState < 3 && !engine.isEnded) return
+    if (playback.error.value) return stepAway()
+    // Never report an old frame as Ready. Stop holding up everyone else if the seek fails.
+    if (playback.isPreparing.value || playback.isBuffering.value || engine.element.seeking ||
+      (!playback.isLive.value && !engine.isEnded && (engine.element.readyState < 3 || Math.abs(playback.now() - target) >= 0.3))) {
+      if (elapsed >= 30_000) { stepAway(); say("Couldn't reach the group's position.") }
+      return
+    }
     ready = null
-    if (currentEntry()) send('Ready', stateOf(false))
+    if (currentEntry()) control('Ready', stateOf(false))
   }
   ready()
 }
@@ -407,7 +450,7 @@ function watchBuffering() {
           // the recovering player a new command. Its old timeline is obsolete.
           const report = stateOf(!engine.isPaused)
           if (report.IsPlaying) playing = { position: report.PositionTicks / TICKS, when: Date.parse(report.When) }
-          send('Ready', report)
+          control('Ready', report)
         })
         buffering = null
       }
@@ -447,9 +490,9 @@ function startClock() {
 
 export const sync = {
   groupName, participants, groups, isWaiting, isActive, isShared, isAway, canRejoin,
-  create, join, leave, lookUp, reconnect, stepAway, rejoin, handle, setQueue,
-  reset() { reset(); leftGroupId = null },
-  requestPlay, requestPause, requestSeek, isStarting,
+  create, join, leave, lookUp, reconnect, stepAway, playbackFailed, rejoin, handle, setQueue,
+  reset() { reset(); leftGroupId = null; groups.value = [] },
+  requestPlay, requestPause, requestSeek, pendingSeek, isStarting,
   requestItem: (at: number) => { const entry = playlist[at]; if (entry) send('SetPlaylistItem', { PlaylistItemId: entry }) },
   // Changes to the list go to everyone, and come back from the server like anyone else's.
   requestMore: (ids: string[], isNext: boolean) => { send('Queue', { ItemIds: ids, Mode: isNext ? 'QueueNext' : 'Queue' }) },

@@ -3,7 +3,7 @@ import type { ComponentChildren } from 'preact'
 import { useLayoutEffect, useRef } from 'preact/hooks'
 
 interface Point { x: number; y: number }
-interface ZoomableProps { /** Another page starts at its own size again. */ page: string; doubleTap?: boolean; onTurn: (by: 1 | -1) => void; onTap?: (at: Point, isTouch: boolean) => void; onDismiss?: () => void; children: ComponentChildren }
+interface ZoomableProps { /** Another page starts at its own size again. */ page: string; doubleTap?: boolean; onZoom?: (zoomed: boolean) => void; onTurn: (by: 1 | -1) => void; onTap?: (at: Point, isTouch: boolean) => void; onDismiss?: () => void; children: ComponentChildren }
 
 const MOST = 8
 export function Zoomable({ page, ...props }: ZoomableProps) {
@@ -19,6 +19,7 @@ export function Zoomable({ page, ...props }: ZoomableProps) {
     const place = (motion = '') => {
       content.style.transition = motion && `transform ${motion} ease-out`
       content.style.transform = zoom === 1 ? '' : `translate(${offset.x}px, ${offset.y}px) scale(${zoom})`
+      if (element.classList.contains('zoomed') !== (zoom > 1)) latest.current.onZoom?.(zoom > 1)
       element.classList.toggle('zoomed', zoom > 1)
     }
     /** Keeps the picture from being dragged off the screen. */

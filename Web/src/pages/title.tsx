@@ -48,7 +48,7 @@ export function TitlePage({ id }: { id: string }) {
   return <Title item={item} data={value} />
 }
 
-export function Title({ item, data, children }: { item: Item; data?: TitleData; children?: ComponentChildren }) {
+export function Title({ item, data }: { item: Item; data?: TitleData }) {
   const owner = client.value, all = metrics.value, page = useRef<HTMLDivElement>(null), [isClear, setClear] = useState(true), isActive = useIsActive()
   const isEmpty = !!owner && hasNothing(item, owner), onlyCover = !!owner && hasOnlyCover(item, owner)
   const move = (top: number) => {
@@ -75,7 +75,6 @@ export function Title({ item, data, children }: { item: Item; data?: TitleData; 
           <Everyone people={item.People ?? []} />
           {data && data.extras.length > 0 && <Row title="Extras" items={data.extras} width={all.still} card={(extra) => ({ item: extra, shape: 'wide', width: all.still, subtitle: runtime(extra) > 0 ? length(runtime(extra)) : '', plays: true })} />}
           {data && data.collections.length > 0 && <Row title="Collections" items={data.collections} width={all.poster} card={(set) => ({ item: set, shape: 'poster', width: all.poster })} />}
-          {children}
           {(data || item.Seerr) && <Related item={item} similar={data?.similar ?? []} />}
           <Details item={item} />
         </div>
@@ -86,7 +85,7 @@ export function Title({ item, data, children }: { item: Item; data?: TitleData; 
 function About({ item }: { item: Item }) {
   const tagline = item.Taglines?.[0]
   if (!tagline && !item.Overview) return <div class="about" />
-  return <div class="about">{tagline && <p class="tagline">{tagline}</p>}{item.Overview && <p class="selectable">{plain(item.Overview)}</p>}</div>
+  return <div class="about">{tagline && <p class="tagline selectable">{tagline}</p>}{item.Overview && <p class="selectable">{plain(item.Overview)}</p>}</div>
 }
 
 // MARK: The first screen
@@ -164,18 +163,23 @@ function TitleArt({ item }: { item: Item }) {
 
 function Episodes({ data }: { data: TitleData }) {
   const { item, seasons } = data, { still, heading } = metrics.value, owner = client.value, isShow = item.Type === 'Series', series = isShow ? item.Id : item.SeriesId
-  const [chosen, setChosen] = useState<string | null>(null), [lists, setLists] = useState<Record<string, Item[]>>(data.episodes ?? {}), missing = user.value?.Configuration?.DisplayMissingEpisodes === true, [failure, setFailure] = useState<string | null>(null), changes = revision.value
-  const wanted = chosenSeason.value
-  useLayoutEffect(() => { if (wanted && seasons.some((one) => one.Id === wanted)) { setChosen(wanted); chosenSeason.value = null } }, [wanted])
-  const opening = openingSeason(data), season = seasons.find((one) => one.Id === chosen) ?? opening, list = season ? lists[season.Id] : undefined
+  // Keep the season someone is browsing. Only an automatic, uncertain choice follows a late resume lookup.
+  const opening = openingSeason(data), settled = !isShow || !!data.upNext && !data.isGuess
+  const [chosen, setChosen] = useState<string | undefined>(settled ? opening?.Id : undefined), [lists, setLists] = useState<Record<string, Item[]>>(data.episodes ?? {}), missing = user.value?.Configuration?.DisplayMissingEpisodes === true, [failure, setFailure] = useState<string | null>(null), changes = revision.value
+  const wanted = chosenSeason.value, isActive = useIsActive()
+  useLayoutEffect(() => { if (isActive && wanted && seasons.some((one) => one.Id === wanted)) { setChosen(wanted); chosenSeason.value = null } }, [isActive, wanted, seasons])
+  const selected = seasons.find((one) => one.Id === chosen), season = selected ?? opening, list = season ? lists[season.Id] : undefined
+  useLayoutEffect(() => {
+    if (!selected && !wanted && settled && opening) setChosen(opening.Id)
+  }, [selected, settled, wanted, opening?.Id])
   useEffect(() => { if (data.episodes) setLists((old) => ({ ...old, ...data.episodes })) }, [data.episodes])
   useEffect(() => {
-    if (!season || !series || !owner || data.episodes?.[season.Id]) return
+    if (!isActive || !season || !series || !owner || data.episodes?.[season.Id]) return
     let isOver = false
     setFailure(null)
     owner.episodes(series, season.Id, missing).then((found) => { if (!isOver) setLists((old) => ({ ...old, [season.Id]: found })) }, (error) => { if (!isOver) setFailure(error.message) })
     return () => { isOver = true }
-  }, [season?.Id, data, missing, changes])
+  }, [isActive, owner, season?.Id, data, missing, changes])
   const now = isShow ? data.upNext?.Id : item.Id, start = Math.max(0, list?.findIndex((one) => one.Id === now) ?? 0)
   return (
     <div class="episodes" style={{ minHeight: still * 9 / 16 + 150 }}>

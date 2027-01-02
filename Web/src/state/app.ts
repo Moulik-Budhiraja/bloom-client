@@ -1,13 +1,14 @@
 // What the whole app knows and does: libraries, what's been watched, messages at the foot of the window, and what can be done to an item.
 import { batch, computed, effect, signal, untracked } from '@preact/signals'
 import { Client, ServerError } from '../api/client'
-import { isAudio, isBook, isChannel, isLookedAt, isMissing, isPhoto, isPlayableFolder, isVideo, progress, title, versionNames } from '../api/item'
+import { isAudio, isBook, isChannel, isLookedAt, isMissing, isPhoto, isPlayableFolder, isVideo, progress, resumeKey, title, versionNames } from '../api/item'
 import { Socket, type Message } from '../api/socket'
 import { TICKS, type Item, type User, type UserData } from '../api/types'
 import { offerExternal } from '../player/external'
 import { enlarged } from './enlarged'
 import { canSave, downloadFor, pauseDownload, removeDownload, saveOffline } from './downloads'
 import { connectSeerr, markFor } from './seerr'
+import { followRequests, requestActions } from './request-actions'
 import { dismiss, invalidateTaste, isDismissed, refreshTaste } from './taste'
 import { controls } from '../player/controls'
 import { contents, sent } from '../player/queue'
@@ -234,12 +235,40 @@ function withdraw(item: Item, row: HomeRow) {
     if (clears) setData(item, before)
     if (hides) remembered.unhide(item)
   }
-  const clearing = clears ? owner?.setPosition(0, item.Id).then(() => { libraryChanged(); return true }, () => { if (isStill(owner)) { restore(); notSaved() } return false }) : null
+  async function clearPositions(from: Client) {
+    const positions = new Map([[item.Id, before?.PlaybackPositionTicks ?? item.UserData?.PlaybackPositionTicks ?? 0]])
+    if (from.legacy && row === 'Continue watching') {
+      const copies = await from.resume('Video', 100).catch(() => [])
+      for (const copy of copies) {
+        if (resumeKey(copy) !== resumeKey(item) || !copy.UserData?.PlaybackPositionTicks) continue
+        if (copy.Id !== item.Id) {
+          if (item.Type !== 'Episode' && !item.Name) continue
+          if (Object.entries(item.ProviderIds ?? {}).some(([name, id]) => copy.ProviderIds?.[name] && copy.ProviderIds[name] !== id)) continue
+        }
+        if (copy.Id !== item.Id || !positions.get(item.Id)) positions.set(copy.Id, copy.UserData.PlaybackPositionTicks)
+      }
+    }
+    const cleared = new Map<string, number>()
+    try {
+      for (const [id, ticks] of positions) { await from.setPosition(0, id); cleared.set(id, ticks) }
+      if (isStill(from)) libraryChanged()
+      return cleared
+    } catch {
+      await Promise.allSettled([...cleared].map(([id, ticks]) => from.setPosition(ticks, id)))
+      if (isStill(from)) { restore(); notSaved() }
+      return null
+    }
+  }
+  const clearing = clears && owner ? clearPositions(owner) : null
   show(`Removed from ${row}`, [{
     title: 'Undo', run: async () => {
-      restore()
-      if (!clearing || !await clearing) return
-      try { await owner?.setPosition(before?.PlaybackPositionTicks ?? 0, item.Id); libraryChanged() } catch { if (isStill(owner)) notSaved() }
+      if (isStill(owner)) restore()
+      const positions = await clearing
+      if (!owner || !positions) return
+      const results = await Promise.allSettled([...positions].map(([id, ticks]) => owner.setPosition(ticks, id)))
+      if (!isStill(owner)) return
+      libraryChanged()
+      if (results.some((one) => one.status === 'rejected')) notSaved()
     },
   }], 7)
 }
@@ -264,6 +293,7 @@ export function actionsFor(item: Item, { onPage = false, plays = false, extra = 
   const list: Action[] = [], add = (name: string, run: () => void) => list.push({ title: name, run })
   if (item.Seerr) {
     if (!onPage) add('Details', () => open(item))
+    list.push(...requestActions(item, onPage))
     if (markFor(item) === '+' && !isDismissed(item)) add('Not interested', () => dismiss(item))
     return [...list, ...extra]
   }
@@ -293,6 +323,7 @@ export function actionsFor(item: Item, { onPage = false, plays = false, extra = 
     const played = isPlayed(item)
     add(isBook(item) ? (played ? 'Mark as unread' : 'Mark as read') : played ? 'Mark as unwatched' : 'Mark as watched', () => setPlayed(!played, item))
   }
+  if (item.Type === 'Series') list.push(...requestActions(item, onPage))
   list.push(...extra)
   if (!onPage) add(isFavorite(item) ? 'Remove from favorites' : 'Add to favorites', () => setFavorite(!isFavorite(item), item))
   if (isMedia && item.Type !== 'Playlist') list.push({ title: 'Add to playlist', children: listChoices([item]) })
@@ -584,6 +615,7 @@ async function connect() {
 }
 
 export function startApp() {
+  followRequests()
   // What's playing says where it stopped before the sign-in it was opened with ends.
   beforeSignOut(() => playback.leave())
   onTurn(() => { selection.value = []; hasBrightArt.value = false; pageTitle.value = '' })
@@ -706,7 +738,7 @@ async function obey(name: string | undefined, values: Record<string, string>) {
     case 'DisplayMessage': { const text = value('Text'); if (text) show(text); break }
     case 'DisplayContent': { const id = value('ItemId'), owner = client.value, item = id ? await owner?.item(id).catch(() => null) : null; if (item && isStill(owner)) leaveLayers().then(() => open(item)); break }
     case 'GoHome': go({ page: 'home' }); break
-    case 'GoToSearch': go({ page: 'search' }); break
+    case 'GoToSearch': go({ page: 'search', focus: true }); break
     default:
   }
 }

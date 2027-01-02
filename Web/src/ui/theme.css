@@ -320,7 +320,10 @@ ul, ol { list-style: none }
 
 /* Songs */
 .songs { position: relative }
-.song { display: flex; align-items: center; gap: 16px; width: calc(100% + 24px); height: 46px; margin-inline: -12px; padding-inline: 12px; border-radius: var(--radius); text-align: left }
+.song { position: relative; display: flex; align-items: center; gap: 16px; width: calc(100% + 24px); height: 46px; margin-inline: -12px; padding-inline: 12px; border-radius: var(--radius); text-align: left }
+.play-song { position: absolute; inset: 0; border-radius: inherit }
+.song > span, .song > .icon { pointer-events: none }
+.song-more a { position: relative; pointer-events: auto }
 .song.tall { height: 58px }
 .song.chosen { background: rgba(255, 255, 255, .1) }
 .song-art { position: relative; width: 44px; height: 44px; flex: none; border-radius: 4px; overflow: hidden }

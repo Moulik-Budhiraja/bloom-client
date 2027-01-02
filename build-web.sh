@@ -3,6 +3,7 @@
 # It's built outside Documents, which macOS doesn't let its compiler read without asking.
 set -e
 cd ${0:A:h}
+if [[ $1 == test ]]; then node Web/check-mac.mjs; fi
 build=~/Library/Caches/Bloom-web
 mkdir -p $build
 # Wrapped/ is linked into both this one and the TV's, and has to come along.

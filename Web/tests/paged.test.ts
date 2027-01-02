@@ -202,3 +202,29 @@ test('a group gets the part of a long list that is near', async () => {
   assert.deepEqual([start.PlayingQueue[0], start.PlayingItemPosition], ['tune0', 2])
   sync.reset()
 })
+
+test('prefetch stops after a missing page or leaving the library, and scrolling can resume it', async () => {
+  const list = new PagedItems(), long = longList('prefetch', 300)
+  let attempts = 0
+  await list.reset('prefetch', (start, limit) => {
+    if (start && !attempts++) return Promise.reject(new Error('offline'))
+    return long.fetch(start, limit)
+  })
+  await list.needRest()
+  assert.equal(attempts, 1)
+  await list.needRest(() => true)
+  assert.equal(attempts, 1)
+  await list.needRest()
+  assert.deepEqual(list.loaded, long.all)
+})
+
+test('moving a title across pages does not leave two copies in a refreshed queue', async () => {
+  const list = new PagedItems(), long = longList('shifted', 200)
+  await list.reset('shifted', long.fetch)
+  await list.needRest()
+  long.all.unshift(long.all.pop()!)
+  store.expire()
+  await list.reset('shifted', long.fetch)
+  assert.equal(list.isWhole, false)
+  assert.deepEqual(await list.all(), long.all)
+})

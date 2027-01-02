@@ -38,3 +38,61 @@ test('someone is told when a sign-in that worked before is refused', async () =>
   assert.equal(refused.length, 1)
   Client.onRefused = () => {}
 })
+
+test('Jellyfin 10.8 uses the user routes for Quick Connect, browsing, resume, pictures and edits', async () => {
+  const owner = new Client('token', 'u')
+  owner.serverVersion = '10.8.13'
+  const asked = serve(({ path }) => path.endsWith('/Latest') ? [] : { Items: [] })
+  await owner.startQuickConnect()
+  await owner.views()
+  await owner.resume()
+  await owner.latest({ Id: 'music' })
+  await owner.item('film')
+  await owner.extras('film')
+  await owner.genres('albums', 'MusicAlbum')
+  await owner.genres('shows', 'Series')
+  await owner.saveConfiguration({})
+  await owner.setPlayed(true, 'film')
+  await owner.setFavorite(false, 'film')
+  await owner.setPosition(345, 'film')
+  assert.deepEqual(await owner.collectionsWith('film'), [])
+  assert.deepEqual(asked.map((one) => one.method + ' ' + one.path), [
+    'GET /QuickConnect/Initiate', 'GET /Users/u/Views', 'GET /Users/u/Items/Resume',
+    'GET /Users/u/Items/Latest', 'GET /Users/u/Items/Latest', 'GET /Users/u/Items/film', 'GET /Users/u/Items/film/SpecialFeatures',
+    'GET /MusicGenres', 'GET /Genres', 'POST /Users/u/Configuration', 'POST /Users/u/PlayedItems/film',
+    'DELETE /Users/u/FavoriteItems/film', 'DELETE /Users/u/PlayingItems/film',
+  ])
+  assert.equal(asked.at(-1)?.query.get('positionTicks'), '345')
+  assert.match(owner.userImageUrl({ Id: 'u', PrimaryImageTag: 'tag' })!, /^\/Users\/u\/Images\/Primary\?/)
+})
+
+test('10.9 uses modern library routes and the plugin for intro and credits, including the first intro-only plugin', async () => {
+  const owner = new Client('token', 'u')
+  owner.serverVersion = '10.9.0'
+  const intro = { Valid: true, IntroStart: 10.5, IntroEnd: 40 }
+  const asked = serve(({ path }) => {
+    if (path === '/QuickConnect/Initiate' || path === '/UserViews') return { Items: [] }
+    if (path === '/Episode/both/IntroSkipperSegments') return { Introduction: intro, Credits: { ...intro, IntroStart: 70, IntroEnd: 90 } }
+    if (path === '/Episode/old/IntroTimestamps/v1') return intro
+    if (path === '/Episode/bad/IntroSkipperSegments') return { Introduction: { ...intro, Valid: false }, Credits: { ...intro, IntroEnd: 3 } }
+    if (path === '/Episode/error/IntroSkipperSegments') return new Response(null, { status: 500 })
+  })
+  await owner.startQuickConnect()
+  await owner.views()
+  assert.equal(asked[0].method, 'POST')
+  assert.equal(asked[1].path, '/UserViews')
+  assert.deepEqual((await owner.segments('both')).map((one) => [one.Type, one.StartTicks, one.EndTicks]), [['Intro', 105000000, 400000000], ['Outro', 700000000, 900000000]])
+  assert.equal((await owner.segments('old'))[0].Type, 'Intro')
+  for (const id of ['none', 'bad', 'error']) assert.deepEqual(await owner.segments(id), [])
+  assert.equal(asked.filter((one) => one.path.startsWith('/Episode/error/')).length, 1)
+})
+
+test('10.10 and later use server segments even on a development build', async () => {
+  const owner = new Client('token', 'u')
+  const asked = serve(() => ({ Items: [{ Type: 'Recap' }] }))
+  for (const version of ['10.10-unstable', '10.11.1', '11.0', undefined]) {
+    owner.serverVersion = version
+    assert.deepEqual(await owner.segments('show'), [{ Type: 'Recap' }])
+    assert.equal(asked.at(-1)?.path, '/MediaSegments/show')
+  }
+})

@@ -1,11 +1,14 @@
-import { kept, own, serve, wait } from './setup'
+import { kept, own, serve, until, wait } from './setup'
 import assert from 'node:assert/strict'
 import { beforeEach, test } from 'node:test'
 import { Client } from '../src/api/client'
 import { Socket } from '../src/api/socket'
 import * as accounts from '../src/state/accounts'
 import { keyFor } from '../src/state/pages'
-import { address, findServer, guestAt, quickest } from '../src/state/servers'
+import { address, candidates, findServer, guestAt, quickest, reach } from '../src/state/servers'
+import { downloadSummary } from '../src/pages/settings-account'
+import { lookUpMissing } from '../src/ui/art'
+import { clearArtwork } from '../src/ui/picture'
 import { change, refreshSettings, settings } from '../src/state/preferences'
 
 const ada = { User: { Id: 'ada', Name: 'Ada' }, AccessToken: 'local' }
@@ -223,4 +226,66 @@ test('an address being removed while a probe is in flight cannot become active',
   assert.equal(owner().base, site.base)
   assert.deepEqual(accounts.alternatives(owner()), [])
   assert.ok(!asked.some((one) => one.path === alternate + '/Users/Me'))
+})
+
+test('bare hosts try Jellyfin’s TLS port while explicit addresses and subdirectories stay intact', async () => {
+  assert.deepEqual(candidates('media.example/movies/web/details.html?id=2'), ['https://media.example/movies', 'https://media.example:8920/movies'])
+  assert.deepEqual(candidates('media.example:443/movies'), ['https://media.example/movies'])
+  assert.deepEqual(candidates('https://media.example/movies'), ['https://media.example/movies'])
+  assert.deepEqual(candidates('films.example'), [''])
+  serve(({ path }) => path.includes(':8920') ? site.info : new Response(null, { status: 503 }))
+  assert.equal((await reach(candidates('media.example'))).base, 'https://media.example:8920')
+})
+
+test('an expired account finds its own server through an alternate before asking for the password', async () => {
+  const asked = serve(({ path }) => path.startsWith(site.base) ? here : site.info)
+  assert.equal((await reach([site.base, alternate], site.info.Id)).base, alternate)
+  await assert.rejects(reach([site.base], site.info.Id), /different server/)
+  assert.ok(asked.every((one) => one.path.endsWith('/System/Info/Public') && !one.headers.Authorization.includes('Token=')))
+})
+
+test('clearing artwork drops lookups in flight, leaves other accounts alone and fetches a fresh image', async () => {
+  const picture = { missing: [{ id: 'abc', kind: 'Primary' as const }], width: 180 }
+  const a = owner(), b = new Client('t', 'other')
+  let count = 0
+  const asked = serve(async ({ headers }) => {
+    const first = headers.Authorization.includes('local') && ++count === 1
+    if (first) await wait(20)
+    return { Images: [{ Type: 'Primary', Url: first ? 'https://img/old' : 'https://img/new' }] }
+  })
+  const first = lookUpMissing(picture, a)
+  await lookUpMissing(picture, b)
+  clearArtwork(a.accountKey)
+  await first
+  assert.equal(await lookUpMissing(picture, a), 'https://img/new')
+  assert.equal(await lookUpMissing(picture, b), 'https://img/new')
+  assert.equal(asked.length, 3)
+})
+
+test('Account links to the download count and completed bytes for the selected account alone', () => {
+  const entries = [
+    { account: 'ada', bytes: 1500000, complete: true },
+    { account: 'ada', bytes: 400000, complete: false },
+    { account: 'leo', bytes: 5000000, complete: true },
+  ]
+  assert.equal(downloadSummary(entries, 'ada'), '2 items, 1.5 MB')
+  assert.equal(downloadSummary(entries, 'leo'), '1 item, 5 MB')
+  assert.equal(downloadSummary(entries, 'nobody'), 'None')
+})
+
+test('signing out of an inactive account revokes its session through a verified alternate address', async () => {
+  const local = accounts.current.value!
+  accounts.add(guest, site)
+  await accounts.addAddress(owner(), alternate)
+  const remote = accounts.current.value!
+  await accounts.open(local)
+  const asked = serve(({ path }) => {
+    if (path.startsWith(site.base)) return here
+    if (path.endsWith('/System/Info/Public')) return site.info
+    return ada.User
+  })
+  accounts.signOut(remote)
+  await until(() => asked.some((one) => one.path === alternate + '/Sessions/Logout'))
+  assert.ok(!asked.some((one) => one.path.startsWith(site.base) && one.headers.Authorization.includes('Token=')))
+  assert.equal(owner().token, 'local')
 })

@@ -1,5 +1,5 @@
 // What each kind of page fetches. A page and whatever fetches ahead of time ask in the same way, so that what one of them has serves the other.
-import type { Client } from '../api/client'
+import { ServerError, type Client } from '../api/client'
 import { isMissing } from '../api/item'
 import type { Item, ItemsResult } from '../api/types'
 import { contents } from '../player/queue'
@@ -11,6 +11,8 @@ export interface TitleData {
   item: Item
   /** For a show, the episode that Play would start. */
   upNext?: Item | null
+  /** The first playable episode is only a stand-in until the server can answer again. */
+  isGuess?: boolean
   seasons: Item[]
   similar: Item[]
   extras: Item[]
@@ -60,27 +62,36 @@ export const titleRequest = (id: string, found?: (item: Item) => void, listed = 
 })
 
 /** The seasons of a show, the episode to carry on with, and the episodes of its season. Nothing else a page shows has to be in for this. */
-async function runOf(from: Client, title: Item, id: string, missing: boolean, previous?: TitleData): Promise<Pick<TitleData, 'upNext' | 'seasons' | 'episodes'>> {
+async function runOf(from: Client, title: Item, id: string, missing: boolean, previous?: TitleData): Promise<Pick<TitleData, 'upNext' | 'seasons' | 'episodes' | 'isGuess'>> {
   const isShow = title.Type === 'Series', show = isShow ? id : title.Type === 'Episode' ? title.SeriesId : undefined
   if (!show) return { upNext: null, seasons: [] }
   const [seasons, started] = await Promise.all([
     from.seasons(show, missing).catch(() => previous?.seasons ?? []),
-    isShow ? startedIn(from, id, previous?.upNext) : null,
+    isShow ? startedIn(from, id, previous) : null,
   ])
-  const season = openingSeason({ item: title, seasons, upNext: started })
+  const season = openingSeason({ item: title, seasons, upNext: started?.episode })
   const episodes = season ? await from.episodes(show, season.Id, missing).catch(() => previous?.episodes?.[season.Id]) : undefined
   // Nobody has begun with it, so it's the first one, which is in that list already.
-  const upNext = !isShow ? null : started ?? episodes?.find((one) => one.ParentIndexNumber !== 0 && !isMissing(one)) ?? await firstOf(from, id, previous?.upNext)
-  return { upNext, seasons, ...(episodes && { episodes: { [season!.Id]: episodes } }) }
+  const upNext = !isShow ? null : started?.episode ?? episodes?.find((one) => one.ParentIndexNumber !== 0 && !isMissing(one)) ?? await firstOf(from, id, previous?.upNext)
+  return { upNext, seasons, ...started?.isGuess && { isGuess: true }, ...(episodes && { episodes: { [season!.Id]: episodes } }) }
 }
 
 const anEpisode = (series: string) => ({ parentId: series, recursive: true, includeItemTypes: 'Episode', limit: 1, fields: 'Overview,MediaSources', isMissing: false })
 /** A half-watched episode never waits for Next Up. If a lookup fails, keep the last place instead of starting the show again. */
-async function startedIn(from: Client, series: string, previous?: Item | null): Promise<Item | null> {
-  const remembered = () => previous ?? null
-  const next = from.nextUp({ series, limit: 1 }).then((found) => found[0], remembered)
-  const half = await from.items({ ...anEpisode(series), filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' }).then((found) => found.Items[0], remembered)
-  return half ?? await next ?? null
+async function startedIn(from: Client, series: string, previous?: TitleData) {
+  const next = from.nextUp({ series, limit: 1 }).then((found) => ({ episode: found[0] }), (error: unknown) => ({ error }))
+  const temporary = (error: unknown) => error instanceof ServerError &&
+    (error.kind === 'unreachable' || error.status >= 500 || error.status === 408 || error.status === 429)
+  let isGuess = false
+  try {
+    const half = await from.items({ ...anEpisode(series), filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' })
+    if (half.Items[0]) return { episode: half.Items[0], isGuess: false }
+  } catch (error) { isGuess = temporary(error) }
+  const result = await next
+  if ('episode' in result && result.episode) return { episode: result.episode, isGuess }
+  if ('error' in result && temporary(result.error)) isGuess = true
+  if (isGuess && previous?.upNext) return { episode: previous.upNext, isGuess: previous.isGuess }
+  return { episode: undefined, isGuess }
 }
 async function firstOf(from: Client, series: string, previous?: Item | null): Promise<Item | null> {
   const first = await from.items({ ...anEpisode(series), sortBy: 'ParentIndexNumber,IndexNumber', limit: 40 }).then((found) => found.Items, () => null)
@@ -135,9 +146,11 @@ export interface Favorites { name: string; items: Item[] }
 const KINDS = [['Movies', 'Movie'], ['Shows', 'Series'], ['Episodes', 'Episode'], ['Collections', 'BoxSet'], ['Videos', 'Video,MusicVideo'], ['Albums', 'MusicAlbum'], ['Artists', ''], ['Songs', 'Audio'], ['Playlists', 'Playlist'], ['Books', 'Book,AudioBook'], ['Photos', 'Photo'], ['Channels', ''], ['People', '']] as const
 async function favorites(from: Client): Promise<Favorites[]> {
   // Looking through the library takes the server as long for one kind as for all of them, so it's asked once.
-  const none = () => [] as Item[], [found, Artists, Channels, People] = await Promise.all([
+  const before = store.get<Favorites[]>(`${from.accountKey}/favorites`)
+  const old = (name: string) => () => before?.find((one) => one.name === name)?.items ?? []
+  const [found, Artists, Channels, People] = await Promise.all([
     from.items({ filters: 'IsFavorite', recursive: true, includeItemTypes: KINDS.map(([, types]) => types).filter(Boolean).join(), sortBy: 'SortName' }).then((all) => all.Items),
-    from.artists(undefined, false, { isFavorite: true }).then((all) => all.Items, none), from.channels(true).catch(none), from.get<ItemsResult>('/Persons', { userId: from.userId, isFavorite: true }).then((all) => all.Items, none),
+    from.artists(undefined, false, { isFavorite: true }).then((all) => all.Items, old('Artists')), from.channels(true).catch(old('Channels')), from.get<ItemsResult>('/Persons', { userId: from.userId, isFavorite: true }).then((all) => all.Items, old('People')),
   ])
   const others: Record<string, Item[]> = { Artists, Channels, People }
   return KINDS.map(([name, types]) => ({ name, items: others[name] ?? found.filter((one) => types.split(',').includes(one.Type ?? '')) })).filter((one) => one.items.length)

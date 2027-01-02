@@ -2,7 +2,7 @@
 import type { Client, ImageKind } from '../api/client'
 import { isAudio } from '../api/item'
 import type { Item, Person, RemoteImage } from '../api/types'
-import { read, write } from '../state/storage'
+import { forgetAll, read, write } from '../state/storage'
 
 export type Shape = 'poster' | 'square' | 'wide'
 export const RATIOS: Record<Shape, number> = { poster: 2 / 3, square: 1, wide: 16 / 9 }
@@ -86,13 +86,21 @@ export function hashOf(item: Item, shape: Shape): string | undefined {
 
 type Found = Partial<Record<ImageKind, string>>
 const running = new Map<string, Promise<Found>>()
+export function clearLookups(owner: string) {
+  for (const key of running.keys()) if (key.startsWith(owner + '/')) running.delete(key)
+  forgetAll('missing/' + owner + '/')
+}
 
 /** Asks the server to search the sources it's set up with. Nothing on the server changes. */
 function pictures(id: string, client: Client): Promise<Found> {
   const key = `${client.accountKey}/${id}`, known = running.get(key)
   if (known) return known
   const saved = read<Found>(`missing/${key}`)
-  const task = saved ? Promise.resolve(saved) : client.remoteImages(id).then((list) => { const best = bestOf(list); if (Object.keys(best).length) write(`missing/${key}`, best); return best }, () => { running.delete(key); return {} })
+  const task: Promise<Found> = saved ? Promise.resolve(saved) : client.remoteImages(id).then((list) => {
+    const best = bestOf(list)
+    if (running.get(key) === task && Object.keys(best).length) write(`missing/${key}`, best)
+    return best
+  }, () => { if (running.get(key) === task) running.delete(key); return {} })
   running.set(key, task)
   return task
 }

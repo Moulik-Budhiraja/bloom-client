@@ -21,8 +21,8 @@
 .sorting > .lifted { z-index: 1; transform: translateY(var(--by, 0)); transition: none }
 .landing > .lifted { transition: transform .18s ease-out }
 .sorting > div * { cursor: grabbing }
-.sorting > .lifted > button { background: rgba(255, 255, 255, .12); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px) }
-.sorting > div:not(.lifted) > button { background: none }
+.sorting > .lifted > :is(button, .song) { background: rgba(255, 255, 255, .12); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px) }
+.sorting > div:not(.lifted) > :is(button, .song) { background: none }
 
 /* What's playing, at the foot of the window. The glass goes under the places of a phone, and everything on it over them. */
 .playing-glass, .playing-bar { position: absolute; inset: auto 0 0; --height: 84px; --below: 0px; opacity: 0; transition: opacity .3s ease-out, transform .3s ease-out, height .22s ease-out, bottom .22s ease-out }
@@ -87,7 +87,7 @@
 .playing-name { display: flex; align-items: flex-start; gap: 8px; padding-top: 22px }
 .playing-name > div { flex: 1; min-width: 0; font-size: calc(var(--body) * 1.1); line-height: 1.3; color: var(--soft-on-art) }
 .playing-name h1 { font-size: calc(var(--heading) * 1.1); font-weight: 640; line-height: 1.22; color: var(--ink); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere }
-.playing-name .word-link { display: block; width: fit-content; max-width: 100%; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.playing-name .credits { display: block; width: fit-content; max-width: 100%; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .playing-controls .scrubber { margin-top: 12px }
 .playing-keys { display: flex; align-items: center; justify-content: space-between; padding-top: 8px }
 .playing-keys > span { display: flex; align-items: center; gap: 4px }

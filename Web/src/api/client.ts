@@ -19,6 +19,14 @@ export function withQuery(path: string, query: Query): string {
   return parts.length ? path + (path.includes('?') ? '&' : '?') + parts.join('&') : path
 }
 
+interface Timestamps { Valid?: boolean; IntroStart?: number; IntroEnd?: number }
+function segment(found: Timestamps | undefined, type: string): Segment[] {
+  if (!found?.Valid) return []
+  const { IntroStart: start, IntroEnd: end } = found
+  if (typeof start !== 'number' || typeof end !== 'number' || !(end > start && start >= 0)) return []
+  return [{ Id: type, Type: type, StartTicks: Math.trunc(start * TICKS), EndTicks: Math.trunc(end * TICKS) }]
+}
+
 /** One sign-in at one address. An empty base keeps the URLs of the server hosting Bloom relative. */
 export class Client {
   /** Told when the server doesn't take a sign-in anymore. */
@@ -27,6 +35,18 @@ export class Client {
   static onUnreachable = (_client: Client) => {}
 
   constructor(readonly token: string | null = null, readonly userId = '', readonly deviceId = ownDevice(), readonly base = '', readonly accountKey = userId) {}
+
+  /** Use current endpoints until the server identifies itself. Jellyfin moved user routes in 10.9. */
+  serverVersion?: string
+  private before(minor: number) {
+    const parts = /^(\d+)\.(\d+)/.exec(this.serverVersion ?? '')
+    return !!parts && (+parts[1] < 10 || (+parts[1] === 10 && +parts[2] < minor))
+  }
+  get legacy() { return this.before(9) }
+  private get userPath() { return `/Users/${this.userId}` }
+  private userGet<T>(path: string, legacy = path, query: Query = {}) {
+    return this.legacy ? this.get<T>(this.userPath + legacy, query) : this.get<T>(path, { userId: this.userId, ...query })
+  }
 
   /** Jellyfin can include the reverse proxy's path in its answer. */
   playbackUrl(path: string) {
@@ -47,17 +67,18 @@ export class Client {
   /** For what a browser loads by itself, where no header can go along. */
   mediaUrl(path: string, query: Query = {}) { return withQuery(this.base + path, { ...query, ApiKey: this.token }) }
 
-  async send(method: string, path: string, query: Query = {}, body?: unknown, signal?: AbortSignal, seconds = 20): Promise<Response> {
+  async send(method: string, path: string, query: Query = {}, body?: unknown, signal?: AbortSignal, seconds = 20, range?: string): Promise<Response> {
     if (this.userId && !this.token) throw unreachable()
     const late = new AbortController(), timer = setTimeout(() => late.abort(), seconds * 1000)
     const stop = () => late.abort()
     signal?.addEventListener('abort', stop)
     try {
       const headers: Record<string, string> = { Authorization: this.authorization, Accept: 'application/json' }
+      if (range) headers.Range = range
       if (body !== undefined) headers['Content-Type'] = 'application/json'
       let response: Response
       try {
-        response = await fetch(withQuery(this.base + path, query), { method, headers, redirect: this.base ? 'error' : 'follow', body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), signal: late.signal, credentials: 'omit', cache: ['/GetUtcTime', '/System/Info/Public', '/Users/Me'].includes(path) ? 'no-store' : 'default' })
+        response = await fetch(withQuery(this.base + path, query), { method, headers, redirect: this.base ? 'error' : 'follow', body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), signal: late.signal, credentials: 'omit', cache: range || ['/GetUtcTime', '/System/Info/Public', '/Users/Me'].includes(path) ? 'no-store' : 'default' })
       } catch (error) {
         if (signal?.aborted) throw error
         Client.onUnreachable(this)
@@ -93,27 +114,27 @@ export class Client {
   branding() { return this.get<BrandingInfo>('/Branding/Configuration') }
   signIn(name: string, password: string) { return this.ask<AuthResult>('/Users/AuthenticateByName', {}, { Username: name, Pw: password }) }
   quickConnectEnabled() { return this.get<boolean>('/QuickConnect/Enabled').catch(() => false) }
-  startQuickConnect() { return this.ask<QuickConnectResult>('/QuickConnect/Initiate') }
+  startQuickConnect() { return this.read<QuickConnectResult>(this.send(this.legacy ? 'GET' : 'POST', '/QuickConnect/Initiate')) }
   quickConnectState(secret: string) { return this.get<QuickConnectResult>('/QuickConnect/Connect', { secret }) }
   signInWithSecret(secret: string) { return this.ask<AuthResult>('/Users/AuthenticateWithQuickConnect', {}, { Secret: secret }) }
   /** Lets another device in with the code that it shows. */
   approveQuickConnect(code: string) { return this.post('/QuickConnect/Authorize', { code, userId: this.userId }) }
   me() { return this.get<User>('/Users/Me') }
   signOut() { return this.post('/Sessions/Logout') }
-  saveConfiguration(configuration: UserConfiguration) { return this.post('/Users/Configuration', { userId: this.userId }, configuration) }
+  saveConfiguration(configuration: UserConfiguration) { return this.legacy ? this.post(this.userPath + '/Configuration', {}, configuration) : this.post('/Users/Configuration', { userId: this.userId }, configuration) }
   changePassword(current: string, next: string) { return this.post('/Users/Password', { userId: this.userId }, { CurrentPw: current, NewPw: next }) }
 
   // MARK: Browsing
 
   private async list(path: string, query: Query = {}, signal?: AbortSignal) { return (await this.get<ItemsResult>(path, { userId: this.userId, ...query }, signal)).Items ?? [] }
 
-  views() { return this.list('/UserViews') }
-  resume(mediaType = 'Video', limit = 20) { return this.list('/UserItems/Resume', { limit, mediaTypes: mediaType, fields: ROW_FIELDS, enableImageTypes: IMAGE_TYPES, recursive: true }) }
+  async views() { return (await this.userGet<ItemsResult>('/UserViews', '/Views')).Items ?? [] }
+  async resume(mediaType = 'Video', limit = 20) { return (await this.userGet<ItemsResult>('/UserItems/Resume', '/Items/Resume', { limit, mediaTypes: mediaType, fields: ROW_FIELDS, enableImageTypes: IMAGE_TYPES, recursive: true })).Items ?? [] }
 
   nextUp({ series, limit = 20, days, rewatching }: { series?: string; limit?: number; days?: number; rewatching?: boolean } = {}) {
     return this.list('/Shows/NextUp', {
       seriesId: series, limit, fields: series ? ROW_FIELDS + ',MediaSources' : ROW_FIELDS, enableImageTypes: IMAGE_TYPES, nextUpDateCutoff: days ? new Date(Date.now() - days * 86400e3).toISOString() : undefined,
-      enableRewatching: rewatching || undefined, enableResumable: false, disableFirstEpisode: true,
+      enableRewatching: rewatching || undefined, enableResumable: this.legacy ? undefined : false, disableFirstEpisode: true,
     })
   }
 
@@ -123,7 +144,7 @@ export class Client {
     if (own) {
       return (await this.items({ parentId: library.Id, includeItemTypes: own[0], recursive: true, sortBy: own[1], sortOrder: 'Descending', limit, fields: ROW_FIELDS, collapseBoxSetItems: false, enableTotalRecordCount: false })).Items
     }
-    const list = (isPlayed: boolean) => this.get<Item[]>('/Items/Latest', { userId: this.userId, parentId: library.Id, limit, fields: `${ROW_FIELDS},DateCreated,DateLastMediaAdded${library.CollectionType === 'books' ? ',People' : ''}`, enableImageTypes: IMAGE_TYPES, isPlayed })
+    const list = (isPlayed: boolean) => this.userGet<Item[]>('/Items/Latest', '/Items/Latest', { parentId: library.Id, limit, fields: `${ROW_FIELDS},DateCreated,DateLastMediaAdded${library.CollectionType === 'books' ? ',People' : ''}`, enableImageTypes: IMAGE_TYPES, isPlayed })
     const [fresh, played] = await Promise.all([list(false), list(true)])
     return newest([...fresh, ...played], limit)
   }
@@ -138,25 +159,25 @@ export class Client {
     if (failed) throw failed.reason
     return known
   }
-  item(id: string) { return this.get<Item>(`/Items/${id}`, { userId: this.userId }) }
+  item(id: string) { return this.userGet<Item>(`/Items/${id}`) }
   suggestions(types: string, limit = 30) { return this.list('/Items/Suggestions', { type: types, limit }) }
   similar(item: Item, limit = 16) { return this.list(`/Items/${item.Id}/Similar`, { limit, fields: GRID_FIELDS }) }
 
   private async more(id: string, kind: string): Promise<Item[]> {
     // Trailers and extras come as a bare list, intros as a result.
-    const found = await this.get<Item[] | ItemsResult>(`/Items/${id}/${kind}`, { userId: this.userId })
+    const found = await this.userGet<Item[] | ItemsResult>(`/Items/${id}/${kind}`)
     return Array.isArray(found) ? found : found.Items
   }
   extras(id: string) { return this.more(id, 'SpecialFeatures') }
   trailers(id: string) { return this.more(id, 'LocalTrailers') }
   intros(id: string) { return this.more(id, 'Intros') }
   additionalParts(id: string) { return this.list(`/Videos/${id}/AdditionalParts`) }
-  collectionsWith(id: string) { return this.list(`/Items/${id}/Collections`) }
+  collectionsWith(id: string) { return this.legacy ? Promise.resolve<Item[]>([]) : this.list(`/Items/${id}/Collections`) }
   themeMedia(id: string) { return this.get<ThemeMedia>(`/Items/${id}/ThemeMedia`, { userId: this.userId, inheritFromParent: true }) }
   seasons(series: string, missing = false) { return this.list(`/Shows/${series}/Seasons`, { fields: GRID_FIELDS, isMissing: missing ? undefined : false }) }
   episodes(series: string, season?: string, missing = false) { return this.list(`/Shows/${series}/Episodes`, { seasonId: season, fields: 'Overview,PrimaryImageAspectRatio,Chapters,MediaSources', isMissing: missing ? undefined : false }) }
   filters(parentId?: string, includeItemTypes?: string) { return this.get<Filters>('/Items/Filters', { userId: this.userId, parentId, includeItemTypes }) }
-  genres(parentId?: string, includeItemTypes?: string) { return this.list('/Genres', { parentId, includeItemTypes, sortBy: 'SortName', enableTotalRecordCount: false }) }
+  genres(parentId?: string, includeItemTypes?: string) { return this.list(this.legacy && (includeItemTypes?.includes('Music') || includeItemTypes === 'Audio') ? '/MusicGenres' : '/Genres', { parentId, includeItemTypes, sortBy: 'SortName', enableTotalRecordCount: false }) }
 
   /** Genres with the cover of an album from each, because most have no picture of their own. */
   async musicGenres(parentId?: string): Promise<Item[]> {
@@ -174,17 +195,17 @@ export class Client {
     })
   }
 
-  artists(parentId: string | undefined, albumArtistsOnly: boolean, query: Query = {}) { return this.get<ItemsResult>(albumArtistsOnly ? '/Artists/AlbumArtists' : '/Artists', { userId: this.userId, parentId, sortBy: 'SortName', fields: GRID_FIELDS, ...query }) }
+  artists(parentId: string | undefined, albumArtistsOnly: boolean, query: Query = {}, signal?: AbortSignal) { return this.get<ItemsResult>(albumArtistsOnly ? '/Artists/AlbumArtists' : '/Artists', { userId: this.userId, parentId, sortBy: 'SortName', fields: GRID_FIELDS, ...query }, signal) }
   people(words: string, limit = 12, signal?: AbortSignal) { return this.list('/Persons', { searchTerm: words, limit }, signal) }
   playlistItems(id: string) { return this.list(`/Playlists/${id}/Items`, { fields: 'PrimaryImageAspectRatio' }) }
   instantMix(item: Item, limit = 200) { return this.list(`/Items/${item.Id}/InstantMix`, { limit, fields: 'PrimaryImageAspectRatio' }) }
 
   // MARK: Changing items
 
-  async setPlayed(played: boolean, id: string) { await this.send(played ? 'POST' : 'DELETE', `/UserPlayedItems/${id}`, { userId: this.userId }) }
-  async setFavorite(favorite: boolean, id: string) { await this.send(favorite ? 'POST' : 'DELETE', `/UserFavoriteItems/${id}`, { userId: this.userId }) }
+  async setPlayed(played: boolean, id: string) { await this.send(played ? 'POST' : 'DELETE', this.legacy ? `${this.userPath}/PlayedItems/${id}` : `/UserPlayedItems/${id}`, this.legacy ? {} : { userId: this.userId }) }
+  async setFavorite(favorite: boolean, id: string) { await this.send(favorite ? 'POST' : 'DELETE', this.legacy ? `${this.userPath}/FavoriteItems/${id}` : `/UserFavoriteItems/${id}`, this.legacy ? {} : { userId: this.userId }) }
   /** Where to carry on from. Setting it to the start takes the item out of what's being watched and changes nothing else. */
-  setPosition(ticks: number, id: string) { return this.post(`/UserItems/${id}/UserData`, { userId: this.userId }, { PlaybackPositionTicks: ticks }) }
+  setPosition(ticks: number, id: string) { return this.legacy ? this.remove(`${this.userPath}/PlayingItems/${id}`, { positionTicks: ticks }) : this.post(`/UserItems/${id}/UserData`, { userId: this.userId }, { PlaybackPositionTicks: ticks }) }
   delete(id: string) { return this.remove(`/Items/${id}`) }
   createPlaylist(name: string, ids: string[], mediaType: string) { return this.ask<{ Id: string }>('/Playlists', {}, { Name: name, Ids: ids, UserId: this.userId, MediaType: mediaType }) }
   addToPlaylist(playlist: string, ids: string[]) { return this.post(`/Playlists/${playlist}/Items`, { ids: ids.join(), userId: this.userId }) }
@@ -197,7 +218,19 @@ export class Client {
   // MARK: Playing
 
   playbackInfo(id: string, body: unknown, signal?: AbortSignal) { return this.read<PlaybackInfo>(this.send('POST', `/Items/${id}/PlaybackInfo`, { userId: this.userId }, body, signal, 60)) }
-  segments(id: string) { return this.get<{ Items: Segment[] }>(`/MediaSegments/${id}`).then((found) => found.Items ?? [], () => [] as Segment[]) }
+  async segments(id: string): Promise<Segment[]> {
+    try {
+      if (!this.before(10)) return (await this.get<{ Items: Segment[] }>(`/MediaSegments/${id}`)).Items ?? []
+      // Before 10.10 the Intro Skipper plugin supplied these. Older editions only knew intros.
+      try {
+        const pair = await this.get<{ Introduction?: Timestamps; Credits?: Timestamps }>(`/Episode/${id}/IntroSkipperSegments`)
+        return [...segment(pair.Introduction, 'Intro'), ...segment(pair.Credits, 'Outro')]
+      } catch (error) {
+        if (!(error instanceof ServerError && error.status === 404)) throw error
+        return segment(await this.get<Timestamps>(`/Episode/${id}/IntroTimestamps/v1`), 'Intro')
+      }
+    } catch { return [] }
+  }
   lyrics(id: string) { return this.get<Lyrics>(`/Audio/${id}/Lyrics`) }
   searchSubtitles(id: string, language: string) { return this.get<RemoteSubtitle[]>(`/Items/${id}/RemoteSearch/Subtitles/${language}`) }
   downloadSubtitle(subtitle: string, id: string) { return this.post(`/Items/${id}/RemoteSearch/Subtitles/${encodeURIComponent(subtitle)}`) }
@@ -255,7 +288,11 @@ export class Client {
   imageUrl(id: string, kind: ImageKind, tag: string | undefined, width: number) { return withQuery(this.base + `/Items/${id}/Images/${kind}${kind === 'Backdrop' ? '/0' : ''}`, { maxWidth: width, quality: kind === 'Logo' ? 100 : 90, tag }) }
   chapterUrl(id: string, index: number, tag: string | undefined, width: number) { return withQuery(this.base + `/Items/${id}/Images/Chapter/${index}`, { maxWidth: width, quality: 90, tag }) }
   async remoteImages(id: string) { return (await this.get<{ Images?: RemoteImage[] }>(`/Items/${id}/RemoteImages`)).Images ?? [] }
-  userImageUrl(user: User) { return user.PrimaryImageTag ? withQuery(this.base + '/UserImage', { userId: user.Id, tag: user.PrimaryImageTag }) : null }
+  userImageUrl(user: User) {
+    if (!user.PrimaryImageTag) return null
+    return this.legacy ? withQuery(this.base + `/Users/${user.Id}/Images/Primary`, { tag: user.PrimaryImageTag, width: 128, quality: 90 })
+      : withQuery(this.base + '/UserImage', { userId: user.Id, tag: user.PrimaryImageTag })
+  }
   downloadUrl(id: string) { return this.mediaUrl(`/Items/${id}/Download`) }
   /** A link that works by itself, for opening the file in another app. */
   streamUrl(item: Item, isAudio: boolean, source?: MediaSource) { return new URL(this.mediaUrl(`/${isAudio ? 'Audio' : 'Videos'}/${item.Id}/stream`, { static: true, mediaSourceId: source?.Id }), location.origin).href }

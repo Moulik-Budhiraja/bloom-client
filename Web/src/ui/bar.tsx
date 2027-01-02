@@ -1,9 +1,10 @@
 // The bar at the top, the places at the foot of a phone, and the menus under the icons.
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
+import { bytes, left as timeLeft } from '../api/format'
 import type { SyncGroup } from '../api/types'
 import { playback } from '../player/playback'
 import { sync } from '../player/syncplay'
-import { canSave, downloadGroups, downloadProgress, downloads } from '../state/downloads'
+import { activeDownload, canSave, downloadGroups, downloadProgress, downloads, streaming } from '../state/downloads'
 import { accountKey, accountName, accounts, current, open as openAccount, openDashboard, signOut } from '../state/accounts'
 import { addAccount, devices, go, hasBrightArt, isAdmin, isImmersive, place, placeOf, selection, selectionActions, show, showsBack, user, visibleLibraries } from '../state/app'
 import { thisDevice } from '../state/device'
@@ -97,18 +98,32 @@ export function BarIcons({ showsSearch = true }: { showsSearch?: boolean }) {
   )
 }
 
-function downloadParts(): Part[] {
+export function downloadParts(): Part[] {
   const active = downloadGroups(downloads.peek()).slice(0, 10)
   const run = () => go({ page: 'downloads' })
-  const entries = active.map(({ entry, title }) => {
-    const state = entry.error ? 'Needs attention' : entry.paused ? 'Paused' : entry.retryAt ? 'Waiting for the server' : Math.round(100 * entry.progress) + '%'
+  const moving = activeDownload.peek()
+  const entries = active.map(({ entry, title, items }) => {
+    const speed = moving?.file === entry.file ? moving.speed : 0
+    const remaining = entry.total - entry.bytes
+    const eta = !items.some((one) => one.size) && remaining > 0 && speed > 0 ? timeLeft(remaining / speed) : ''
+    const state = entry.error ? 'Needs attention' : entry.paused ? 'Paused' : entry.retryAt ? 'Waiting for the server'
+      : entry.size && streaming.peek() ? 'After playback' : moving?.file !== entry.file ? 'Queued'
+        : [Math.min(99, Math.floor(100 * entry.progress)) + '%', speed > 0 && bytes(Math.round(speed)) + '/s', eta].filter(Boolean).join(' · ')
     return { id: entry.file, title: title + ' · ' + state, run }
   })
   return [{ entries: entries.length ? entries : [{ title: 'Nothing is downloading' }] }, { entries: [{ title: 'All downloads', run }] }]
 }
 
 function DownloadsButton() {
-  const progress = downloadProgress.value
+  const progress = downloadProgress.value, shown = menu.value?.label === 'Downloads'
+  useEffect(() => {
+    if (!shown) return
+    const timer = setInterval(() => {
+      const open = menu.peek()
+      if (open?.label === 'Downloads') menu.value = { ...open, parts: downloadParts() }
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [shown])
   return <span class="downloads-button">
     <IconButton icon="download" label="Downloads" size={18} hasMenu expanded={menu.value?.label === 'Downloads'} isOn={route.value.page === 'downloads'} onClick={(event) => openUnder(event.currentTarget, downloadParts(), { label: 'Downloads', isEnd: true })} />
     <svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true">

@@ -199,3 +199,65 @@ test('cancelling ratings during connection does not send a stale request', async
     await connectSeerr()
   }
 })
+
+test('a temporary outage marks the opening episode as a guess until resume information arrives', async () => {
+  const signal = new AbortController().signal, request = titleRequest(series.Id, undefined, series)
+  let resuming = false
+  serve(({ path, query }) => {
+    if (path === '/Items/show') return series
+    if (path === '/Shows/show/Seasons') return { Items: [{ Id: 'one', IndexNumber: 1 }, { Id: 'two', IndexNumber: 2 }] }
+    if (path === '/Shows/show/Episodes') return { Items: [{ ...episode, SeasonId: query.get('seasonId') }] }
+    if (query.get('filters') === 'IsResumable') return resuming ? { Items: [{ ...episode, SeasonId: 'two' }] } : new Response(null, { status: 503 })
+    return { Items: [] }
+  })
+  const guess = await request.fetch(owner, signal)
+  assert.equal(guess.isGuess, true)
+  assert.equal(guess.upNext?.SeasonId, 'one')
+  resuming = true
+  const confirmed = await request.fetch(owner, signal)
+  assert.equal(confirmed.upNext?.SeasonId, 'two')
+  assert.ok(!confirmed.isGuess)
+})
+
+for (const status of [403, 500]) test(`a resume error (${status}) cannot keep a stale episode over a fresh Next Up result`, async () => {
+  const request = titleRequest(series.Id, undefined, series)
+  store.set('ada/' + request.key, { item: series, upNext: { ...episode, Id: 'stale' }, seasons: [] })
+  try {
+    serve(({ path, query }) => {
+      if (path === '/Items/show') return series
+      if (path === '/Shows/NextUp') return { Items: [episode] }
+      if (query.get('filters') === 'IsResumable') return new Response(null, { status })
+      return { Items: [] }
+    })
+    const page = await request.fetch(owner, new AbortController().signal)
+    assert.equal(page.upNext?.Id, episode.Id)
+    assert.equal(!!page.isGuess, status === 500)
+  } finally { store.clear() }
+})
+
+test('listed shows credit their creators and cast, movies combine screenplay and writer roles', () => {
+  const made = { id: 7, name: 'June' }, cast = [{ id: 8, name: 'Sue', character: 'Jan' }]
+  const details = { id: 4, name: 'Show', createdBy: [made], credits: { crew: [{ ...made, job: 'Screenplay' }, { ...made, job: 'Writer' }], cast } }
+  assert.deepEqual(oneTileEach(listed(details, 'tv')!.People!).map((one) => one.roles), [['Creator'], ['Jan']])
+  assert.deepEqual(oneTileEach(listed(details, 'movie')!.People!).map((one) => one.roles), [['Writer'], ['Jan']])
+})
+
+test('when resume is empty, a temporary Next Up failure keeps the last season but a refusal clears it', async () => {
+  const request = titleRequest(series.Id, undefined, series), saved = { ...episode, Id: 'later', SeasonId: 'two' }
+  store.set('ada/' + request.key, { item: series, upNext: saved, seasons: [] })
+  try {
+    for (const status of [500, 503, 429, 408, 403, 404]) {
+      serve(({ path, query }) => {
+        if (path === '/Items/show') return series
+        if (path === '/Shows/NextUp') return new Response(null, { status })
+        if (path === '/Shows/show/Seasons') return { Items: [{ Id: 'one', IndexNumber: 1 }, { Id: 'two', IndexNumber: 2 }] }
+        if (path === '/Shows/show/Episodes') return { Items: [{ ...episode, Id: 'first', SeasonId: query.get('seasonId') }] }
+        return { Items: [] }
+      })
+      const page = await request.fetch(owner, new AbortController().signal)
+      const refused = status === 403 || status === 404
+      assert.equal(page.upNext?.Id, refused ? 'first' : 'later', String(status))
+      assert.deepEqual(Object.keys(page.episodes!), [refused ? 'one' : 'two'])
+    }
+  } finally { store.clear() }
+})

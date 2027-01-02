@@ -4,7 +4,7 @@ import { title } from '../api/item'
 import type { Filters, Item } from '../api/types'
 import { accountKey, client, current } from '../state/accounts'
 import { libraries, libraryChanged, newestFirst, playFrom, showsBack } from '../state/app'
-import { fetchLetters, fetchLibrary, isByFolder, kindOf, lettersIn, listKey, MUSIC_TABS, queryKey, savedQuery, saveTab, shapeIn, shuffleAgain, sortsFor, typesOf, usualOptions, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
+import { fetchLetters, fetchLibrary, isByFolder, kindOf, lettersIn, listKey, MUSIC_TABS, queryKey, savedQuery, saveTab, shapeIn, shuffleAgain, sortsFor, typesOf, usualOptions, whileBrowsing, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
 import { PagedItems, USUAL } from '../state/paged'
 import { keyFor, revision, store, useIsActive, useLoaded, usePageTitle } from '../state/pages'
 import { filterCount, libraryOptions, saveLibraryOptions, SORTS, withoutFilters, type LibraryOptions } from '../state/preferences'
@@ -53,30 +53,41 @@ function Library({ library, fixed }: { library: Item; fixed?: Query }) {
   const change = (next: LibraryOptions) => { passing.current = false; if (next.sort === 'random') shuffleAgain(); set(next); saveLibraryOptions(saved, next) }
 
   const query: LibraryQuery = { library, options, fixed, tab }, key = queryKey(query), isFlat = isMusic && (tab === 'Genres' || tab === 'Songs')
-  const showsLetters = options.sort === 'name' && !options.descending && (count ?? 0) > 60 && (isCompact || all.height > 560) && !isFlat && !isByFolder(query)
+  const showsLetters = options.sort === 'name' && !options.descending && (count ?? 0) > 60 && (isCompact || all.height > 560) && !isFlat
   useEffect(() => {
     if (!owner || !isActive || wanted === library.Id && !fixed) return
-    list.reset(listKey(query), (start, limit) => fetchLibrary(query, owner, start, limit)).then(() => list.needRest())
+    const stop = new AbortController()
+    list.reset(listKey(query), (start, limit) => whileBrowsing(() => fetchLibrary(query, owner, start, limit), stop.signal)).then(() => {
+      if (!stop.signal.aborted && !ahead.mayCost && !list.failure.value) list.needRest(() => stop.signal.aborted || ahead.mayCost)
+    })
+    return () => stop.abort()
   }, [listKey(query), now, isActive, owner, wanted])
   // Covers further down are fetched as long as nothing else is going on, so that scrolling doesn't catch up with them.
   const isAll = list.isFor(listKey(query)) && list.isWhole && (count ?? 0) > 0
   useEffect(() => { if (isActive && isAll && !isFlat && count! <= 1000) ahead.further(list.loaded, shapeIn(query) ?? shapeOf(items[0]), pixels(all.poster)) }, [isActive, isAll, listKey(query)])
   useEffect(() => {
     if (!showsLetters || !owner || !isActive || !count) return
-    const name = keyFor(`letters/${key}`), known = store.get<Letter[]>(name), own = isAll && count <= USUAL ? lettersIn(list.loaded) : null
+    const name = keyFor(`letters/${key}`), known = store.get<Letter[]>(name), own = isAll && count <= USUAL ? lettersIn(list.loaded, isByFolder(query)) : null
     if (own) { store.set(name, own); return setLetters(own) }
     setLetters(known ?? [])
     // A list of a usual length is about to be here as a whole, and then there's nothing to ask.
-    if ((count <= USUAL && !isAll) || (known && store.age(name) < 600)) return
-    let isOver = false
-    fetchLetters(query, owner, count).then((found) => { store.set(name, found); if (!isOver) setLetters(found) }, () => {})
-    return () => { isOver = true }
-  }, [showsLetters, key, count, isActive, isAll])
+    if ((count <= USUAL && !isAll && !ahead.mayCost) || (known && store.age(name) < 600)) return
+    const stop = new AbortController()
+    fetchLetters(query, owner, count, (some) => {
+      if (!stop.signal.aborted && !known) setLetters(some)
+    }, stop.signal).then((found) => { if (!stop.signal.aborted) { store.set(name, found); setLetters(found) } }, () => {})
+    return () => stop.abort()
+  }, [showsLetters, key, count, isActive, isAll, now, owner, isAll && count! <= USUAL ? items : null])
   const types = typesOf(library, tab)
-  useEffect(() => { if (showsFilters || filterCount(options)) owner?.filters(fixed ? undefined : library.Id, types).then(setFilters, () => {}) }, [showsFilters, types])
+  useEffect(() => {
+    if (!isActive || !owner || !showsFilters) return
+    let stopped = false
+    owner.filters(fixed ? undefined : library.Id, types).then((result) => { if (!stopped) setFilters(result) }, () => {})
+    return () => { stopped = true }
+  }, [showsFilters, types, owner, isActive])
 
   const chosen = filterCount(options), hasTitle = !isCompact || showsBack.value, toggle = () => setShowsFilters(!showsFilters)
-  const tabs = isMusic && <Choices options={MUSIC_TABS.map((one) => [one, one] as const)} value={tab} onChange={(next) => { setTab(next); saveTab(saved, next); remember(page, { tab: next }) }} size={isCompact ? undefined : all.nav} isTabs label="Music" />
+  const tabs = isMusic && <Choices options={MUSIC_TABS.map((one) => [one, one] as const)} value={tab} onChange={(next) => { setTab(next); if (next === 'Genres') setShowsFilters(false); saveTab(saved, next); remember(page, { tab: next }) }} size={isCompact ? undefined : all.nav} isTabs label="Music" />
   const top = (
     <div class="library-top">
       {isCompact && hasTitle && <PageTitle text={title(library)} />}

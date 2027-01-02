@@ -98,3 +98,42 @@ test('music and Live TV reopen on the right tab for this library and account', a
   // An ID that was reassigned to a different library type doesn't leave it on a nonexistent tab.
   assert.equal(lastTab('ada/music', LIVE_TABS), 'On now')
 })
+
+test('a refresh updates shuffled membership without moving surviving titles out of order', async () => {
+  const { store } = await import('../src/state/pages')
+  shuffleAgain()
+  let ids = ['a', 'b', 'c']
+  serve(() => ({ Items: ids.map((Id) => ({ Id })) }))
+  const one: LibraryQuery = { library: movies, options: { ...usualOptions(movies), sort: 'random' }, tab: 'Albums' }
+  const order = async () => (await fetchLibrary(one, client, 0, 100)).Items.map((item) => item.Id)
+  assert.deepEqual(await order(), ids)
+  ids = ['d', 'c', 'a']
+  store.expire()
+  assert.deepEqual(await order(), ['a', 'c', 'd'])
+})
+
+test('missing letter counts leave the rest available and do not search outside a folder', async () => {
+  const library = { Id: 'folder', Type: 'Folder' }
+  const calls = serve(({ query }) => {
+    const letter = query.get('nameLessThan')!
+    if (!letter) return { Items: [], TotalRecordCount: 0 }
+    if (letter === 'B') return new Response(null, { status: 503 })
+    return { Items: [], TotalRecordCount: letter.charCodeAt(0) - 64 }
+  })
+  let found: string[] = []
+  await assert.rejects(fetchLetters({ library, options: usualOptions(library), tab: 'Albums' }, client, 100, (letters) => { found = letters.map((one) => one.letter) }))
+  assert.ok(found.includes('A') && !found.includes('B') && found.includes('Z'))
+  assert.equal(calls.length, 27)
+  assert.ok(calls.every(({ query }) => query.get('parentId') === 'folder' && !query.has('recursive')))
+})
+
+test('folder letter jumps land on the first matching row when files follow folders', async () => {
+  const rows = ['B', 'Y', 'A', 'B', 'C'].map((Name, index) => ({ Id: String(index), Name, Type: index < 2 ? 'Folder' : 'Book' }))
+  const library = { Id: 'folder', Type: 'Folder' }
+  serve(({ query }) => {
+    const letter = query.get('nameLessThan'), folders = query.get('filters') === 'IsFolder'
+    return { Items: [], TotalRecordCount: rows.filter((row) => (row.Type === 'Folder') === folders && (!letter || row.Name < letter)).length }
+  })
+  assert.deepEqual(await fetchLetters({ library, options: usualOptions(library), tab: 'Albums' }, client, rows.length), lettersIn(rows, true))
+  assert.deepEqual(lettersIn(rows, true)?.map(({ letter, index }) => letter + index), ['A2', 'B0', 'C4', 'Y1'])
+})

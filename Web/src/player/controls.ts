@@ -2,6 +2,7 @@
 import { batch, signal } from '@preact/signals'
 import { resizeSubtitles, settings } from '../state/preferences'
 import { subtitlesOf, trackTitle } from '../api/item'
+import type { Embedded } from './renderer'
 import { playback, type Fit } from './playback'
 
 export type Tray = 'tracks' | 'timing' | 'look' | 'find' | 'more' | 'browse'
@@ -70,7 +71,7 @@ export const speedText = (speed: number) => `${speed.toLocaleString('en', { maxi
 function faster(by: number) { if (!playback.canChangeSpeed.value) return; playback.setSpeed(playback.speed.value + by); flash(speedText(playback.speed.value)) }
 function resize(by: number) { resizeSubtitles(by); flash(`Subtitles ${Math.round(settings.value.subtitleSize)}%`) }
 /** Keep a local subtitle ready when the keyboard switches it off. */
-export const openedFile = signal<{ name: string; codec: string; url: string } | null>(null)
+export const openedFile = signal<{ name: string; codec: string; url: string; embedded?: Embedded } | null>(null)
 export const showsFile = signal(false)
 let lastSubtitle: number | null = null
 function toggleSubtitles() {

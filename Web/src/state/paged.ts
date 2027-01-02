@@ -72,7 +72,8 @@ export class PagedItems {
     const total = Math.max(first.TotalRecordCount ?? 0, first.Items.length)
     batch(() => {
       // The rest of the same list stays where it is until it has been fetched again too.
-      const isSame = keeps && total === this.count.value, next: Record<number, Item> = isSame ? { ...this.items.value } : {}
+      const isSame = keeps && total === this.count.value && first.Items.every((item, i) => this.items.value[i]?.Id === item.Id)
+      const next: Record<number, Item> = isSame ? { ...this.items.value } : {}
       if (!isSame) this.fresh.clear()
       first.Items.forEach((item, i) => { next[i] = item })
       this.items.value = next
@@ -105,10 +106,13 @@ export class PagedItems {
   }
 
   /** Brings in the rest of a list of a usual length a page at a time, so that scrolling through it never catches up. */
-  async needRest() {
+  async needRest(stopped = () => false) {
     const current = this.generation, count = this.count.value ?? 0
     if (count > USUAL) return
-    for (let start = PAGE; start < count && current === this.generation && !this.whole; start += PAGE) await this.need(start)
+    for (let start = PAGE; start < count && current === this.generation && !this.whole && !stopped(); start += PAGE) {
+      await this.need(start)
+      if (!this.fresh.has(start / PAGE)) break
+    }
   }
 
   /** Whether what's here is the answer to this question, and not still to the one before. */

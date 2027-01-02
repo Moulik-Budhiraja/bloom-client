@@ -132,6 +132,8 @@ const now = () => (openedId === item.value?.Id && engine.isOpen ? engine.time : 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function fail(text: string, isKnown = false) {
+  // Cancel the group's wait before the buffering observer can report a successful recovery.
+  sync.playbackFailed()
   isPreparing.value = false
   error.value = text
   if (openedId !== item.value?.Id) engine.close()
@@ -399,9 +401,10 @@ async function load(at: number, options: LoadOptions = {}) {
     else loadExtras(owner, target, mine)
   } catch (problem) {
     if (mine !== generation) return
+    const shared = sync.isShared.value
     fail((problem as Error).message, awaySince != null)
     // Nobody looks at the screen while music plays, so it goes on by itself once the server is back. Hours later that would only be a fright.
-    if (!isSong || isHeld.value || sync.isShared.value || !(problem instanceof ServerError) || problem.kind !== 'unreachable') return
+    if (!isSong || isHeld.value || shared || !(problem instanceof ServerError) || problem.kind !== 'unreachable') return
     const since = awaySince ?? Date.now()
     retry = window.setTimeout(() => { if (mine === generation && Date.now() - since < 300_000) load(index.value, { ...options, keepsFallback: true, awaySince: since }) }, patience.seconds * 1000)
   } finally { ready?.drop(); if (taken) release({ owner, session: null, stream: taken, encodes: false }) }
@@ -442,7 +445,7 @@ async function askFor(owner: Client, target: Item, { version, from, audio, burns
   const { audioChannels } = settings.value, limit = limitFor(target), isBurning = burns != null
   const ask = (MediaSourceId?: string) => owner.playbackInfo(target.Id, {
     UserId: owner.userId, MaxStreamingBitrate: limit || 1_000_000_000, StartTimeTicks: Math.round(from * TICKS), AudioStreamIndex: audio, SubtitleStreamIndex: burns ?? -1, MediaSourceId,
-    MaxAudioChannels: audioChannels || undefined, DeviceProfile: deviceProfile(abilities(), limit, settings.value, isBurning),
+    MaxAudioChannels: audioChannels || undefined, DeviceProfile: deviceProfile(abilities(), limit, settings.value, isBurning, owner.legacy),
     EnableDirectPlay: tries < 1 && !isBurning, EnableDirectStream: tries < 2, EnableTranscoding: true, AllowVideoStreamCopy: tries < 2, AllowAudioStreamCopy: tries < 2, AutoOpenLiveStream: !isEarly, LiveStreamId: open ?? undefined,
     AlwaysBurnInSubtitleWhenTranscoding: isBurning || undefined,
   })
@@ -704,14 +707,15 @@ function applySeek(target: number, isSkip = false) {
 }
 function skip(seconds: number) {
   const film = engine.currentFilm
-  if (!film?.landing || sync.isShared.value || !film.duration || isLive.value || openedId !== item.value?.Id) return seek(now() + seconds)
+  if (sync.isShared.value) return seek((sync.pendingSeek() ?? now()) + seconds)
+  if (!film?.landing || !film.duration || isLive.value || openedId !== item.value?.Id) return seek(now() + seconds)
   const { place, next } = film.landing.skip(now(), seconds, film.duration, performance.now())
   applySeek(place, true)
   film.expect(next)
 }
 /** One picture forward or back, and stays there. */
 function step(direction: 1 | -1) {
-  if (isLive.value || !isFilm.value) return
+  if (isLive.value || !isFilm.value || sync.isShared.value) return
   if (!isPaused.value) pause()
   const picture = videoOf(source.value ?? undefined)
   applySeek(Math.min(duration.value, Math.max(0, now() + direction / (picture?.RealFrameRate || picture?.AverageFrameRate || 24))))
@@ -792,6 +796,7 @@ function setBitrate(limit: number | null) { bitrateLimit.value = limit; reload()
 /** Opens the stream again at the same place, after a change that needs a new one. */
 function reload(version?: string, at?: number) {
   if (!isActive.value) return
+  if (error.value && sync.canRejoin.value && !version && at == null) return void sync.rejoin()
   // Until something new has opened, the player still has the place of what was on before.
   const place = at ?? (openedId !== item.value?.Id ? undefined : error.value == null && now() > 0 ? now() : lastPosition)
   const keeps = !version || version === source.value?.Id, wasPaused = isPaused.value && error.value == null && hasStarted.value
@@ -911,7 +916,7 @@ function widen(part: Item[], all: Item[]) {
 /** Takes over a queue from the others who are watching. */
 async function replaceQueue(items: Item[], at: number, place: number, staysPaused: boolean) {
   lists++
-  const isSame = entry.value?.item.Id === items[at]?.Id && engine.isOpen
+  const isSame = entry.value?.item.Id === items[at]?.Id && engine.isOpen && !error.value
   // What was on says where it stopped while it's still the current one.
   if (!isSame) reportStop()
   updateQueue(items, at)

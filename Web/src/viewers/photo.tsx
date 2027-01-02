@@ -6,7 +6,11 @@ import { client } from '../state/accounts'
 import { fileOf, savedFile } from '../state/downloads'
 import { closePhoto, isFavorite, photo, setFavorite } from '../state/app'
 import { canHover } from '../state/device'
-import { isCompact } from '../ui/metrics'
+import { playback } from '../player/playback'
+import { ahead } from '../ui/ahead'
+import { pixels } from '../ui/art'
+import { isCompact, metrics } from '../ui/metrics'
+import { nextSlide } from './slideshow'
 import { Picture } from '../ui/picture'
 import { IconButton } from '../ui/pieces'
 import { Viewer, ViewerBar } from './frame'
@@ -34,24 +38,58 @@ export function PhotoViewer() {
   useLayoutEffect(() => { wake(); return () => clearTimeout(hiding.current) }, [])
 
   const goTo = (next: number, pace = 0.3) => { if (!items[next]) return; seconds.current = pace; photo.value = { items, index: next } }
-  const [isPlaying, setPlaying] = useState(false)
+  const [isPlaying, setPlaying] = useState(false), [zoomed, setZoomed] = useState(false)
+  const { width, height } = metrics.value
+  const fitting = (one: Item) => pixels(Math.min(width, height * (one.PrimaryImageAspectRatio || Infinity)))
+  const saved = useRef(new Map<string, string>()).current
+  const address = (one: Item, size = fitting(one)) => saved.get(one.Id) ?? (owner && owner.imageUrl(one.Id, 'Primary', one.ImageTags?.Primary, size))
+  const [ready, setReady] = useState(''), [attempt, retry] = useState(0)
+  const canFetch = !ahead.mayCost && !playback.isVideo.value
+  const nearby = canFetch && !isPlaying && ready === item.Id ? [items[index + 1], items[index - 1]].filter(Boolean) : []
+  useLayoutEffect(() => () => { for (const url of saved.values()) URL.revokeObjectURL(url); saved.clear() }, [owner])
   useLayoutEffect(() => {
-    if (!isPlaying) return
-    const timer = setTimeout(() => (index < items.length - 1 ? goTo(index + 1) : goTo(0, 0.4)), 5000)
-    return () => clearTimeout(timer)
-  }, [isPlaying, index, items])
-
-  const [saved, setSaved] = useState<{ id: string; url: string }>()
+    if (!owner) return
+    const stop = new AbortController(), { signal } = stop
+    const current = () => !signal.aborted && owner === client.peek()
+    const local = async (one: Item) => {
+      const entry = savedFile(owner, one.Id)
+      if (!entry || saved.has(one.Id)) return
+      const file = await fileOf(entry).catch(() => null)
+      if (file && current()) { saved.set(one.Id, URL.createObjectURL(file)); redraw((n) => n + 1) }
+    }
+    for (const [id, url] of saved) {
+      if ([item, last.current?.item, items[index + 1], items[index - 1]].some((one) => one?.Id === id)) continue
+      URL.revokeObjectURL(url)
+      saved.delete(id)
+    }
+    local(item)
+    if (isPlaying) {
+      const image = new Image()
+      const load = async (at: number) => {
+        const one = items[at]
+        await local(one)
+        if (!current()) return false
+        image.src = address(one)!
+        const timer = setTimeout(() => image.removeAttribute('src'), 15000)
+        try { await image.decode(); return true }
+        catch { return false }
+        finally { clearTimeout(timer) }
+      }
+      nextSlide(index, items.length, load, signal).then((next) => { if (current() && next != null) goTo(next, next ? 0.3 : 0.4) })
+      signal.addEventListener('abort', () => image.removeAttribute('src'))
+    }
+    return () => stop.abort()
+  }, [index, items, owner, isPlaying, width, height])
+  const retryTimer = useRef(0), delay = useRef(2000)
   useLayoutEffect(() => {
-    const entry = owner && savedFile(owner, item.Id)
-    if (!entry) return
-    let closed = false, url = ''
-    fileOf(entry).then((file) => { if (!closed) setSaved({ id: item.Id, url: url = URL.createObjectURL(file) }) }).catch(() => {})
-    return () => { closed = true; if (url) URL.revokeObjectURL(url) }
+    delay.current = 2000
+    return () => clearTimeout(retryTimer.current)
   }, [item.Id, owner])
-  const address = (one: Item, width = 3840) => saved?.id === one.Id ? saved.url : owner && owner.imageUrl(one.Id, 'Primary', one.ImageTags?.Primary, width)
-  // The next one is fetched ahead, once this one is here.
-  const [ready, setReady] = useState(''), following = ready === item.Id ? items[index + 1] : undefined
+  const failed = () => {
+    clearTimeout(retryTimer.current)
+    retryTimer.current = window.setTimeout(() => retry((n) => n + 1), delay.current)
+    delay.current = Math.min(60000, delay.current * 2)
+  }
   const details = detailsOf(item), favorite = isFavorite(item)
   const onKey = (event: KeyboardEvent) => {
     if (event.key === 'Escape') closePhoto()
@@ -63,11 +101,12 @@ export function PhotoViewer() {
   return (
     <Viewer label={title(item)} class={`photo-viewer ${isOn ? '' : 'quiet'}`} onKey={onKey} onMove={(event) => { if (event.pointerType === 'mouse') wake() }} onFocus={wake}>
       {/* On a touch screen a tap shows or puts away what's over the picture. With a mouse, moving it does. */}
-      <Zoomable page={item.Id} onTurn={(by) => goTo(index + by)} onDismiss={closePhoto} onTap={(_, isTouch) => { if (!isTouch) return; if (isOn) { clearTimeout(hiding.current); setOn(false) } else wake() }}>
+      <Zoomable page={item.Id} onZoom={setZoomed} onTurn={(by) => goTo(index + by)} onDismiss={closePhoto} onTap={(_, isTouch) => { if (!isTouch) return; if (isOn) { clearTimeout(hiding.current); setOn(false) } else wake() }}>
         {[...(last.current ? [last.current.item] : []), item].map((one) => (
-          <div key={one.Id} class={`photo ${one === item ? '' : 'leaving'}`} style={{ animationDuration: `${last.current?.seconds ?? 0.3}s` }} role={one === item ? 'img' : undefined} aria-label={one === item ? title(one) : undefined}><Picture url={address(one)} first={address(one, 900)} fit="contain" isEager onReady={() => setReady(one.Id)} /></div>
+          <div key={one.Id} class={`photo ${one === item ? '' : 'leaving'}`} style={{ animationDuration: `${last.current?.seconds ?? 0.3}s` }} role={one === item ? 'img' : undefined} aria-label={one === item ? title(one) : undefined}><Picture key={attempt} url={address(one, zoomed ? 3840 : fitting(one))} first={address(one, zoomed ? fitting(one) : Math.min(900, fitting(one)))} fit="contain" isEager
+            onFailure={one === item ? failed : undefined} onReady={one === item ? () => { clearTimeout(retryTimer.current); setReady(one.Id) } : undefined} /></div>
         ))}
-        {following && <img key={`${following.Id} next`} class="ahead" src={address(following) ?? undefined} alt="" aria-hidden decoding="async" />}
+        {nearby.map((one) => <img key={`${one.Id} next`} class="ahead" src={address(one) ?? undefined} alt="" aria-hidden decoding="async" />)}
       </Zoomable>
       <div class="over">
         <ViewerBar title={title(item)} onBack={closePhoto}>

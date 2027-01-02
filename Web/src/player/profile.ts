@@ -89,7 +89,7 @@ export function isOpened(source: Source, sound: number | null, can: Abilities) {
 }
 type Wanted = Pick<Settings, 'hdr' | 'maxHeight' | 'audioChannels'>
 /** `bitrate` is the most that may be streamed, or 0 for as much as the file has. With `burns` no subtitles are drawn here, and the server has to. */
-export function deviceProfile(can: Abilities, bitrate: number, { hdr, maxHeight, audioChannels }: Wanted, burns = false) {
+export function deviceProfile(can: Abilities, bitrate: number, { hdr, maxHeight, audioChannels }: Wanted, burns = false, legacy = false) {
   const limit = bitrate || 1_000_000_000, about = (Property: string, Condition: string, Value: string | number, IsRequired = false) => ({ Condition, Property, Value: String(Value), IsRequired })
   const video = [can.h264 && 'h264', can.hevc && 'hevc', can.av1 && 'av1'].filter(Boolean).join(), streamed = [can.hevc && 'hevc', 'h264', can.av1 && 'av1'].filter(Boolean).join()
   // Every kind of Dolby Vision but its own has another picture under it, which all others can show.
@@ -107,7 +107,8 @@ export function deviceProfile(can: Abilities, bitrate: number, { hdr, maxHeight,
       ...can.music.map(({ container, codec }) => ({ Type: 'Audio', Container: container, AudioCodec: codec })),
     ],
     TranscodingProfiles: [
-      { Type: 'Video', Container: 'mp4', VideoCodec: streamed, AudioCodec: can.audio.filter((codec) => codec !== 'alac').join(), Protocol: 'hls', Context: 'Streaming', MaxAudioChannels: String(channels), MinSegments: 1, BreakOnNonKeyFrames: false },
+      // Jellyfin 10.8 restarts the clock on a seek through MP4 segments.
+      ...(legacy ? [] : [{ Type: 'Video', Container: 'mp4', VideoCodec: streamed, AudioCodec: can.audio.filter((codec) => codec !== 'alac').join(), Protocol: 'hls', Context: 'Streaming', MaxAudioChannels: String(channels), MinSegments: 1, BreakOnNonKeyFrames: false }]),
       // Live TV only comes in this one.
       { Type: 'Video', Container: 'ts', VideoCodec: 'h264', AudioCodec: ['aac', 'mp3', ...can.audio.filter((codec) => /^e?ac3$/.test(codec))].join(), Protocol: 'hls', Context: 'Streaming', MaxAudioChannels: String(channels), MinSegments: 1, BreakOnNonKeyFrames: false },
       { Type: 'Audio', Container: 'mp4', AudioCodec: 'aac', Protocol: 'hls', Context: 'Streaming', MaxAudioChannels: '2', MinSegments: 1, BreakOnNonKeyFrames: false },

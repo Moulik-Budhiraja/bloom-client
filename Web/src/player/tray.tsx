@@ -16,7 +16,8 @@ import { metrics } from '../ui/metrics'
 import { Icon } from '../ui/icons'
 import { Picture, useArt } from '../ui/picture'
 import { FadingLine, LabelledRow, Lines, PercentStepper, Spinner, StepperLine, TextOption } from '../ui/pieces'
-import { CaptionLine, canBeSecond, openSubtitleFile } from './captions'
+import { canDraw } from './profile'
+import { CaptionLine, openSubtitleFile } from './captions'
 import { FITS, controls, openedFile, showsFile, type Tray } from './controls'
 import { SleepOptions, SpeedOptions } from './options'
 import { canDelayAudio, engine, playback, type Repeat } from './playback'
@@ -40,7 +41,7 @@ export function TrayView({ tray }: { tray: Tray }) {
 // MARK: Audio and subtitles
 
 function Tracks() {
-  const source = playback.source.value ?? undefined, sounds = audioOf(source), texts = subtitlesOf(source), now = playback.subtitleIndex.value, second = playback.secondSubtitleIndex.value, own = openedFile.value, policy = user.value?.Policy, others = texts.filter((one) => one.Index !== now && canBeSecond(one))
+  const source = playback.source.value ?? undefined, sounds = audioOf(source), texts = subtitlesOf(source), now = playback.subtitleIndex.value, second = playback.secondSubtitleIndex.value, own = openedFile.value, policy = user.value?.Policy, others = texts.filter((one) => one.Index !== now && source && canDraw(one, source))
   const file = useRef<HTMLInputElement>(null)
   return (
     <div class="tray-text wide">
@@ -63,7 +64,15 @@ function Tracks() {
         <Turn title="Timing" to="timing" />
         {navigator.onLine !== false && (policy?.EnableSubtitleManagement || policy?.IsAdministrator) && !playback.isLive.value && <Turn title="Find subtitles" to="find" />}
         <button type="button" class="turn-to" onClick={() => file.current?.click()}>Open a subtitle file</button>
-        <input ref={file} type="file" hidden accept=".srt,.ass,.ssa,.vtt,.sup" onChange={(event) => { const chosen = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (chosen) { openSubtitleFile(chosen); controls.close() } }} />
+        <input ref={file} type="file" multiple hidden accept=".srt,.ass,.ssa,.vtt,.sup,.sub,.idx" onChange={(event) => {
+          const files = Array.from(event.currentTarget.files ?? [])
+          event.currentTarget.value = ''
+          const chosen = files.find((one) => !/\.idx$/i.test(one.name)) ?? files[0]
+          if (!chosen) return
+          const index = /\.sub$/i.test(chosen.name) ? files.find((one) => one.name.toLowerCase() === chosen.name.toLowerCase().replace(/\.sub$/, '.idx')) : undefined
+          openSubtitleFile(chosen, index)
+          controls.close()
+        }} />
       </div>
     </div>
   )
