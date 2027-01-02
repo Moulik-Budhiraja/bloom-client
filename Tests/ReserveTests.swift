@@ -1394,28 +1394,42 @@ final class ReserveTests: XCTestCase {
     }
 
     @MainActor func testAServerThatIsAway() async throws {
-        let film = Self.film, mood = Mood { _ in .part(film) }, (reserve, _) = try start(mood, reach: .start, patience: 5, rest: 4)
+        let film = Self.film, brief = 3_000_000, prolonged = 16_000_000
+        let retry = Mood { $0 <= 2 ? .status(503) : .cut(film, after: prolonged) }
+        let outage = Mood { _ in .status(503) }
+        let server = try FakeServer { request in
+            guard let span = request.span else { return .status(400) }
+            if span.lowerBound == brief { return retry.next() }
+            if span.lowerBound == prolonged { return outage.next() }
+            // Keep earlier requests from buffering the bytes used to test each outage.
+            if let boundary = [brief, prolonged].first(where: { span.lowerBound < $0 && span.contains($0) }) {
+                return .slice(film, span.lowerBound ..< boundary)
+            }
+            return .part(film)
+        }
+        let reserve = try XCTUnwrap(Reserve(url: server.url.appending(path: "film.mkv"), headers: [:], size: Int64(film.count), duration: 2400, start: 0, reach: .start, patience: 5, rest: 4))
+        addTeardownBlock { reserve.close(); withExtendedLifetime(server) {} }
         let reader = reserve.reader(for: .film)
         _ = try await read(reader, 0 ..< 50_000)
-        // Back in time. On a fast line up to eight megabytes come along with that, and what's read below is further away.
-        mood.set { $0 <= 2 ? .status(503) : .part(film) }
-        _ = try await read(reader, 3_000_000 ..< 3_050_000)
+        _ = try await read(reader, brief ..< brief + 50_000)
+        XCTAssertGreaterThanOrEqual(ranges(server).filter { $0.lowerBound == brief }.count, 3)
         XCTAssertFalse(reserve.isCutOff)
-        mood.set { _ in .status(503) }
-        let began = Date(), gone = await trouble { _ = try await read(reader, 16_000_000 ..< 16_050_000) }
+        let missing = prolonged ..< prolonged + 50_000
+        let began = Date(), gone = await trouble { _ = try await read(reader, missing) }
         XCTAssertEqual(gone, .gone)
+        XCTAssertTrue(ranges(server).contains { $0.lowerBound == prolonged })
         XCTAssertGreaterThan(Date().timeIntervalSince(began), 4.5)
         XCTAssertTrue(reserve.isCutOff)
         XCTAssertFalse(reserve.isBroken)
         // The player asks once more to make sure that it's the end, and shouldn't wait for that all over again.
-        let asked = Date(), again = await trouble { _ = try await read(reader, 16_000_000 ..< 16_050_000) }
+        let asked = Date(), again = await trouble { _ = try await read(reader, missing) }
         XCTAssertEqual(again, .gone)
         XCTAssertLessThan(Date().timeIntervalSince(asked), 4.5)
         // Back too late, but it's still the same film.
-        mood.set { _ in .part(film) }
+        outage.set { _ in .part(film) }
         try await Task.sleep(for: .seconds(4.1))
-        let data = try await read(reader, 16_000_000 ..< 16_050_000)
-        XCTAssertTrue(data == film.subdata(in: 16_000_000 ..< 16_050_000))
+        let data = try await read(reader, missing)
+        XCTAssertTrue(data == film.subdata(in: missing))
         XCTAssertFalse(reserve.isCutOff)
     }
 
