@@ -65,6 +65,7 @@ final class SyncPlay {
     @ObservationIgnored private var buffering: Task<Void, Never>?
     @ObservationIgnored private var jumped = -Double.infinity
     @ObservationIgnored private var drift = GroupClock.Drift()
+    @ObservationIgnored private var macDrift = GroupClock.MacDrift()
     @ObservationIgnored private var turn = 0
     @ObservationIgnored private var clockTask: Task<Void, Never>?
     @ObservationIgnored private var commandTask: Task<Void, Never>?
@@ -383,6 +384,7 @@ final class SyncPlay {
     private func cancelCommand() {
         turn += 1
         drift = GroupClock.Drift()
+        macDrift = GroupClock.MacDrift()
         commandTask?.cancel()
         commandTask = nil
         pending = nil
@@ -629,6 +631,7 @@ final class SyncPlay {
                 let client = client
                 buffering = Task { try? await client?.syncPlay("Buffering", body) }
                 drift = GroupClock.Drift()
+                macDrift = GroupClock.MacDrift()
                 manager.groupRate(1)
             }
             return
@@ -647,9 +650,17 @@ final class SyncPlay {
         guard !manager.isPaused, !manager.isLive else { return }
         let target = playing.position + clock.now().timeIntervalSince(playing.when)
         guard target >= 0, manager.duration <= 0 || target < manager.duration else { return }
-        let canAdjustRate = !Platform.isMac || manager.airPlay.isActive
+        if Platform.isMac, !manager.airPlay.isActive {
+            // AirPlay may have handed back a temporary speed correction.
+            if manager.effectiveSpeed != 1 { manager.groupRate(1) }
+            if let destination = macDrift.destination(target: target, position: manager.syncPosition, at: now),
+               manager.duration <= 0 || destination < manager.duration {
+                jump(to: destination)
+            }
+            return
+        }
         guard let correction = drift.sample(error: target - manager.syncPosition, rate: manager.effectiveSpeed,
-                                            sinceJump: now - jumped, at: now, canAdjustRate: canAdjustRate) else { return }
+                                            sinceJump: now - jumped, at: now) else { return }
         switch correction {
         case let .rate(value): manager.groupRate(value)
         case .seek: jump(to: target)
@@ -658,6 +669,7 @@ final class SyncPlay {
 
     private func jump(to target: Double) {
         jumped = GroupClock.uptime
+        macDrift.jumped(at: jumped)
         manager?.groupRate(1)
         manager?.applySeek(target)
     }

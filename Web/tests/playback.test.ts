@@ -416,24 +416,50 @@ test('the old video ending while a new one is being looked up cannot skip the ne
   video.tell('ended')
   assert.deepEqual(sentTo('/SyncPlay/NextItem').map(({ body }) => body.PlaylistItemId), ['entry-two'])
 })
-test('drift is corrected in both directions and stopping restores normal speed', async (t) => {
-  const now = performance.now(), time = clock()
+test('only sustained drift on moving frames changes speed, and stopping restores normal speed', async (t) => {
+  let now = 1000
+  const time = clock()
   t.mock.method(performance, 'now', () => now)
-  await together(() => time)
+  let check!: () => void
+  const interval = globalThis.setInterval
+  t.mock.method(globalThis, 'setInterval', (callback: () => void, ms: number) => {
+    if (ms === 200) { check = callback; return 0 }
+    return interval(callback, ms)
+  })
+  await together(() => time + now - 1000)
   command('Unpause', 8, { When: utc(time) })
-  video.currentTime = 7.9
-  await until(() => video.playbackRate > 1)
-  assert.equal(video.currentTime, 7.9)
-  video.currentTime = 8.1
-  await until(() => video.playbackRate < 1)
-  video.currentTime = 8
-  await until(() => video.playbackRate === 1)
-  video.currentTime = 6
-  await until(() => video.currentTime > 7.9)
-  video.currentTime = 7.9
-  await until(() => video.playbackRate > 1)
+  function frame(error: number) {
+    now += 200
+    video.currentTime = 8 + (now - 1000) / 1000 - error
+    check()
+  }
+  for (let i = 0; i < 8; i++) { now += 200; check() }
+  assert.equal(video.currentTime, 8)
+  assert.equal(video.playbackRate, 1)
+  for (const error of [0, 0, 0.25, 0, 0]) frame(error)
+  assert.equal(video.playbackRate, 1)
+  for (const error of [0.1, 0.1, 0.1]) frame(error)
+  assert.equal(video.playbackRate, 1.01)
+  for (const error of [-0.1, -0.1, -0.1]) frame(error)
+  assert.equal(video.playbackRate, 0.99)
+  frame(0); frame(0)
+  assert.equal(video.playbackRate, 1)
+  for (let i = 0; i < 4; i++) frame(1)
+  assert.equal(video.currentTime, 8 + (now - 1000) / 1000)
+  for (let i = 0; i < 5; i++) frame(0.1)
+  assert.equal(video.playbackRate, 1.01)
   command('Pause', 8)
   assert.equal(video.playbackRate, 1)
+})
+test('a seek with only a single frame waits for more data before reporting ready', async () => {
+  await together()
+  video.readyState = 2
+  command('Seek', 8)
+  assert.equal(sentTo('/SyncPlay/Ready').length, 1)
+  video.readyState = 3
+  video.tell('canplay')
+  await until(() => sentTo('/SyncPlay/Ready').length === 2)
+  assert.equal(sentTo('/SyncPlay/Ready')[1].body.PositionTicks, 8 * TICKS)
 })
 test('a buffering report reaches the server before recovery and the stopped clock is left behind', async (t) => {
   let now = 1000
@@ -459,7 +485,14 @@ test('a buffering report reaches the server before recovery and the stopped cloc
   await wait(250)
   assert.equal(video.currentTime, 12)
   now += 1000
-  await until(() => video.currentTime > 12.9)
+  await wait(250)
+  assert.equal(video.currentTime, 12)
+  for (let i = 0; i < 6 && video.currentTime < 13.2; i++) {
+    now += 200
+    video.currentTime += 0.2
+    await wait(205)
+  }
+  assert.ok(video.currentTime > 12 + (now - origin - 850) / 1000 - 0.3)
 })
 test('a stale clock reply after leaving never reaches the next group', async () => {
   let answer!: (result: unknown) => void
