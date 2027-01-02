@@ -19,6 +19,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Check release scheduling
+        run: ruby .github/check-release.rb
       - name: Install xcodegen
         run: command -v xcodegen >/dev/null || brew install xcodegen
       - name: Mac, web and TV tests, and their builds
