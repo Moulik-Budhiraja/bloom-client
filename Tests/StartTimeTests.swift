@@ -591,7 +591,7 @@ final class StartTimeTests: XCTestCase {
         #endif
     }
 
-    func testHoveringMoviePosterWarmsStreamBytesBeforeBackdropFinishes() async throws {
+    func testPlayIntentWarmsStreamBytesBeforeBackdropFinishes() async throws {
         let film = try await TestFilm.data(startsWithIndex: false)
         let backdrop = Data(repeating: 0xAA, count: 64_000)
         let server = try FakeServer { request in
@@ -611,14 +611,29 @@ final class StartTimeTests: XCTestCase {
 
         var movie = makeItem("movie-bg", "Movie BG", "Movie")
         movie.backdropImageTags = ["t1"]
+        #if os(macOS)
+        model.prefetcher.point(at: movie, true, plays: false)
+        let known = await eventually(within: 0.6) { server.requests.contains { $0.path.hasSuffix("/PlaybackInfo") } }
+        XCTAssertTrue(known)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertFalse(server.requests.contains { $0.path.contains("/stream") })
+        model.prefetcher.point(at: movie, false)
+        let began = ContinuousClock.now
+        model.prefetcher.hoverPlay(movie, true)
+        #else
         let began = ContinuousClock.now
         model.prefetcher.point(at: movie, true, plays: false)
+        #endif
         let warmed = await eventually(within: 0.6) {
             server.requests.contains { $0.path.contains("/stream") }
         }
-        XCTAssertTrue(warmed, "Hovering a movie poster should warm stream bytes before a slow backdrop finishes")
+        XCTAssertTrue(warmed, "Preparing playback should not wait for a slow backdrop")
         XCTAssertLessThan(began.duration(to: .now), .milliseconds(600))
-        model.prefetcher.point(at: movie, false, plays: false)
+        #if os(macOS)
+        model.prefetcher.hoverPlay(movie, false)
+        #else
+        model.prefetcher.point(at: movie, false)
+        #endif
     }
 
     func testPartialItemPreOpenFetchesPlaybackInfoInParallelAndAdoptsWithResume() async throws {

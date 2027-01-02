@@ -539,10 +539,77 @@ import XCTest
     private func film(_ number: Int) -> Item { Item(id: "movie-\(number)", name: "movie-\(number)", type: "Movie") }
     private func asked(_ server: FakeServer, _ part: String) -> Int? { server.requests.firstIndex { $0.path.contains(part) } }
 
+    #if os(macOS)
+    func testBrowsingKeepsMetadataWithoutOpeningAnyVideo() async throws {
+        let server = try signedIn()
+        defer { signOut() }
+        let ahead = model.prefetcher
+        ahead.offer([film(1), film(2), film(3)])
+        let known = await eventually { self.model.playback.isReady(for: self.film(3)).known }
+        XCTAssertTrue(known)
+        ahead.point(at: film(4), true)
+        try await Task.sleep(for: .milliseconds(450))
+        ahead.point(at: film(4), false)
+        ahead.opening(film(4))
+        ahead.open(film(4))
+        try await Task.sleep(for: .milliseconds(450))
+        ahead.close(film(4))
+        try await Task.sleep(for: .seconds(1.5))
+        XCTAssertNotNil(asked(server, "movie-4/PlaybackInfo"))
+        XCTAssertNil(asked(server, "/stream"))
+        XCTAssertFalse((1...4).contains { model.playback.isReady(for: film($0)).open })
+    }
+
+    func testHiddenWindowCancelsAHoverAndReleasesIdleVideo() async throws {
+        let server = try signedIn()
+        defer { signOut() }
+        let ahead = model.prefetcher
+        ahead.hoverPlay(film(1), true)
+        let opened = await eventually { self.asked(server, "movie-1/stream") != nil }
+        XCTAssertTrue(opened)
+        ahead.hoverPlay(film(2), true)
+        ahead.away(true)
+        defer { ahead.away(false); ImageLoader.shared.away(false) }
+        ahead.hoverPlay(film(3), true)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertFalse(model.playback.isReady(for: film(1)).open)
+        XCTAssertNil(asked(server, "movie-2/stream"))
+        XCTAssertNil(asked(server, "movie-3/stream"))
+    }
+
+    func testReleasingIdleVideoLeavesPlaybackRunning() async throws {
+        let server = try signedIn()
+        defer { signOut() }
+        model.playback.play(film(1))
+        let playing = await eventually { self.model.playback.position > 0.3 }
+        XCTAssertTrue(playing)
+        let position = model.playback.position
+        model.prefetcher.releaseIdleVideo()
+        let continued = await eventually(within: 3) { self.model.playback.position > position + 0.3 }
+        XCTAssertTrue(continued)
+        XCTAssertEqual(server.requests.filter { $0.path.contains("movie-1/stream") }.count, 1)
+    }
+
+    func testPassingAcrossContinueWatchingDoesNotStartPlayers() async throws {
+        let server = try signedIn()
+        defer { signOut() }
+        for number in 1...4 {
+            model.prefetcher.point(at: film(number), true, plays: true)
+            try await Task.sleep(for: .milliseconds(100))
+            model.prefetcher.point(at: film(number), false, plays: true)
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertNil(asked(server, "/stream"))
+        model.prefetcher.press(film(4))
+        let opens = await eventually { self.asked(server, "movie-4/stream") != nil }
+        XCTAssertTrue(opens)
+    }
+    #endif
+
     func testAFilmUnderThePointerIsOpenedAndLetGo() async throws {
         let server = try signedIn()
         defer { signOut() }
-        model.prefetcher.point(at: film(1), true)
+        model.prefetcher.point(at: film(1), true, plays: true)
         let opened = await eventually(within: 20) { self.asked(server, "movie-1/stream") != nil }
         XCTAssertTrue(opened)
         XCTAssertTrue(PageStore.shared.has(PageRequest.detail("movie-1", user: user).key))
@@ -563,16 +630,27 @@ import XCTest
         defer { signOut() }
         model.prefetcher.offer([film(1), film(2), film(3)])
         func isOpen(_ number: Int) -> Bool { model.playback.isReady(for: film(number)).open }
+        #if os(macOS)
+        let known = await eventually { self.model.playback.isReady(for: self.film(3)).known }
+        XCTAssertTrue(known)
+        model.prefetcher.hoverPlay(film(1), true)
+        #endif
         let opened = await eventually { isOpen(1) && self.model.playback.isReady(for: self.film(3)).known }
         XCTAssertTrue(opened)
         XCTAssertFalse(isOpen(2))
         XCTAssertNil(asked(server, "movie-2/stream"))
         XCTAssertNil(asked(server, "Sessions/Playing"))
         model.prefetcher.open(film(4))
+        #if os(macOS)
+        model.prefetcher.hoverPlay(film(4), true)
+        #endif
         let other = await eventually { isOpen(4) }
         XCTAssertTrue(other)
         XCTAssertFalse(isOpen(1))
         model.prefetcher.close(film(4))
+        #if os(macOS)
+        model.prefetcher.hoverPlay(film(1), true)
+        #endif
         let back = await eventually { isOpen(1) }
         XCTAssertTrue(back)
         model.prefetcher.offer([])
@@ -623,7 +701,7 @@ import XCTest
     func testAFilmStaysOpenWhenTheServerIsStillTheSame() async throws {
         let server = try signedIn()
         defer { signOut() }
-        model.prefetcher.point(at: film(1), true)
+        model.prefetcher.point(at: film(1), true, plays: true)
         let isKnown = await eventually(within: 20) { self.asked(server, "movie-1/PlaybackInfo") != nil }
         XCTAssertTrue(isKnown)
         for _ in 0 ..< 10 { model.playback.use(model.client); try await Task.sleep(for: .milliseconds(100)) }
