@@ -1,7 +1,7 @@
 import './setup'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { GroupClock } from '../src/player/group-clock'
+import { Drift, GroupClock } from '../src/player/group-clock'
 
 const start = Date.parse('2026-12-20T01:30:00Z')
 const reply = (received: number, sent: number) => ({
@@ -35,4 +35,18 @@ test('a malformed reply cannot move the clock and fresh samples replace those fr
   assert.equal(group.now(), start + 3500)
   group.measure(3450, 3490, reply(63_470, 63_470))
   assert.equal(group.now(), start + 63_500)
+})
+
+test('the decoder delay after a seek does not trigger another seek, but a new slip does', () => {
+  const drift = new Drift()
+  let jumps = 0, rate = 1
+  for (let i = 0; i < 200; i++) {
+    const target = i / 5 + 10
+    const delay = i < 5 || i > 100 ? 1.5 : 0.52
+    const change = drift.sample(target, target - delay, rate, i * 200)
+    if (change === 'seek') { jumps++; rate = 1 } else rate = change
+    if (i === 90) assert.equal(jumps, 1)
+    assert.ok(rate >= 0.99 && rate <= 1.01)
+  }
+  assert.equal(jumps, 2)
 })

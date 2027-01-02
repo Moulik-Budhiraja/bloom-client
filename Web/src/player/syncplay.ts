@@ -4,7 +4,7 @@ import { date } from '../api/item'
 import type { Message } from '../api/socket'
 import { TICKS, type Item, type SyncGroup } from '../api/types'
 import { client } from '../state/accounts'
-import { GroupClock, type Timestamps } from './group-clock'
+import { Drift, GroupClock, type Timestamps } from './group-clock'
 import { engine, playback } from './playback'
 
 interface Command { GroupId?: string; PlaylistItemId?: string; When?: string; PositionTicks?: number; Command: string; EmittedAt?: string }
@@ -42,7 +42,7 @@ let scheduled = 0, pending: Command | null = null
 /** Media seconds at a known instant on the group clock. */
 let playing: { position: number; when: number } | null = null
 let ready: (() => void) | null = null, stalled = 0, buffering: Promise<unknown> | null = null
-let correction = 0, lastJump = -Infinity
+let correction = 0, drift = new Drift()
 const isStarting = signal(false)
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -238,6 +238,7 @@ function cancelCommand() {
   buffering = null
   isStarting.value = false
   stalled = 0
+  drift = new Drift()
   adjust(0)
 }
 
@@ -278,9 +279,8 @@ function schedule() {
   const target = placeOf(command)
   switch (command.Command) {
     case 'Unpause':
-      if (Math.abs(playback.now() - target) > 0.12 && !playback.isLive.value) playback.applySeek(target)
+      if (Math.abs(playback.now() - target) > 0.45 && !playback.isLive.value) playback.applySeek(target)
       if (when) playing = { position: (command.PositionTicks ?? 0) / TICKS, when }
-      lastJump = -Infinity
       playback.applyPlay()
       break
     case 'Pause':
@@ -304,18 +304,16 @@ function adjust(rate: number) {
   playback.rush(rate || null)
 }
 function align() {
-  if (!playing || !isShared.value || playback.isLive.value || engine.isPaused || engine.isEnded || engine.element.seeking || playback.isBuffering.value || playback.isBlocked.value) return adjust(0)
-  const target = playing.position + (serverTime() - playing.when) / 1000
-  const error = target - playback.now(), amount = Math.abs(error)
-  if (amount > 0.18 && performance.now() - lastJump > 3000 && (!playback.duration.value || target < playback.duration.value)) {
-    lastJump = performance.now()
-    adjust(0)
-    playback.applySeek(target)
-    return
+  if (!playing || !isShared.value || playback.isLive.value || engine.isPaused || engine.isEnded || engine.element.seeking || playback.isBuffering.value || playback.isBlocked.value || engine.element.readyState < 3) {
+    drift.reset()
+    return adjust(0)
   }
-  // Leave a little room for the player's frame clock and rounded browser timestamps.
-  if (amount < (correction ? 0.015 : 0.035)) return adjust(0)
-  adjust(1 + Math.sign(error) * (amount > 0.08 ? 0.05 : 0.025))
+  const target = playing.position + (serverTime() - playing.when) / 1000
+  if (target < 0 || (playback.duration.value && target >= playback.duration.value)) return adjust(0)
+  const change = drift.sample(target, playback.now(), correction || 1, performance.now())
+  if (change !== 'seek') return adjust(change === 1 ? 0 : change)
+  adjust(0)
+  playback.applySeek(target)
 }
 
 // MARK: Requests
@@ -381,6 +379,8 @@ function sendReady(target: number) {
   ready = () => {
     const elapsed = performance.now() - start
     if (elapsed < 30_000 && (playback.isBuffering.value || engine.element.seeking || (elapsed < 10_000 && Math.abs(playback.now() - target) >= 0.3))) return
+    // seeked can arrive with just one decoded frame and no audio to follow it.
+    if (elapsed < 2000 && !playback.isLive.value && engine.element.readyState < 3 && !engine.isEnded) return
     ready = null
     if (currentEntry()) send('Ready', stateOf(false))
   }
