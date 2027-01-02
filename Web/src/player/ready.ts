@@ -33,7 +33,7 @@ export class Readiness {
       if (one.owner !== owner || one.item.Id !== item.Id || one.key !== key || Date.now() - one.made >= KNOWN_FOR) return false
       if (!item.UserData) return true
       if (one.item.UserData) return Math.abs(resumePosition(one.item) - resumePosition(item)) < 1
-      if (one.resolvedFull?.UserData) return Math.abs(resumePosition(one.resolvedFull) - resumePosition(item)) < 1
+      if (one.resolvedFull !== undefined) return Math.abs(resumePosition(one.resolvedFull ?? one.item) - resumePosition(item)) < 1
       return true
     })
   }

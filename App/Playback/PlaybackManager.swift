@@ -1772,7 +1772,8 @@ final class PlaybackManager {
         guard ready.item.id == item.id, Self.lasting(ready.settings) == Self.lasting(preferences.settings), !isOld(ready) else { return false }
         if item.userData == nil { return true }
         if ready.item.userData != nil { return abs(ready.item.resumePosition - item.resumePosition) < 1 }
-        if let full = ready.resolvedFull, full.userData != nil { return abs(full.resumePosition - item.resumePosition) < 1 }
+        if let full = ready.resolvedFull { return abs(full.resumePosition - item.resumePosition) < 1 }
+        if ready.resolvedAnswer != nil { return abs(ready.item.resumePosition - item.resumePosition) < 1 }
         return true
     }
 
