@@ -167,3 +167,14 @@ export function versionNames(sources: MediaSource[]): string[] {
   const own = sources.map((source, i) => source.Name ?? `Version ${i + 1}`)
   return own.map((name, i) => (own.filter((other) => other === name).length > 1 ? `${name} (${i + 1})` : name))
 }
+
+/** One version only, with the audio track that starts with it. */
+export function formatBadges(item: Item, local?: MediaSource): string[] {
+  if (!isVideo(item) || isMissing(item) || item.Seerr) return []
+  const first = item.MediaSources?.[0]
+  const source = local ?? (first?.MediaStreams?.length ? first : { ...first, MediaStreams: item.MediaStreams })
+  const video = videoOf(source), tracks = audioOf(source), audio = tracks.find((one) => one.Index === source.DefaultAudioStreamIndex) ?? tracks[0]
+  const range = rangeLabel(video), codec = audio && codecLabel(audio)
+  const sound = codec === 'Atmos' || codec === 'DTS:X' ? codec : channelLabel(audio?.Channels) ?? codec
+  return [resolution(video), range === 'Dolby Vision' ? 'DV' : range, sound].filter((one): one is string => !!one)
+}

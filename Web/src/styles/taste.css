@@ -1,0 +1,10 @@
+.thumbs { display: flex; align-items: center; flex: none; gap: 8px }
+.compact .thumbs { gap: 2px }
+.thumbs .on .icon { fill: currentColor }
+.taste-page .page-title { margin-bottom: calc(28px - var(--rowSpacing)) }
+.taste-group .row-title { margin-bottom: 17px }
+.taste-page .with-notice { padding-bottom: 100px }
+.disliked button { scroll-margin-bottom: calc(var(--footer) + 112px) }
+.taste-loading { display: grid; place-items: center; margin-top: 60px }
+.disliked { display: flex; align-items: center; gap: 6px }
+.disliked > button:first-child { font-size: 1.05em; font-weight: 560; min-height: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }

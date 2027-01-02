@@ -49,7 +49,7 @@ class Reading {
   constructor() { reading = this }
   postMessage(told: Told) {
     this.told.push(told)
-    if ('open' in told) { this.until = told.open.until; this.at = told.open.start; setTimeout(() => { this.say({ what: 'known', duration: 600, types: { video: 'video/mp4', audio: 'audio/mp4' }, weight: 2e6 }); for (const lane of ['video', 'audio'] as Lane[]) this.say({ what: 'kind', lane, type: `${lane}/mp4`, data: new Float64Array(3).buffer }); this.read() }) } else if ('seek' in told) { this.turn = told.turn; this.at = Math.floor(told.seek); this.until = told.until; setTimeout(() => this.read()) } else { this.until = told.reach; setTimeout(() => this.read()) }
+    if ('open' in told) { this.until = told.open.until; this.at = told.open.start; setTimeout(() => { this.say({ what: 'known', keys: Float64Array.of(0, 9, 29, 61, 121), duration: 600, types: { video: 'video/mp4', audio: 'audio/mp4' }, weight: 2e6 }); for (const lane of ['video', 'audio'] as Lane[]) this.say({ what: 'kind', lane, type: `${lane}/mp4`, data: new Float64Array(3).buffer }); this.read() }) } else if ('seek' in told) { this.turn = told.turn; this.at = Math.floor(told.seek); this.until = told.until; setTimeout(() => this.read()) } else if ('reach' in told) { this.until = told.reach; setTimeout(() => this.read()) }
   }
   terminate() {}
   say(said: Said) { this.onmessage({ data: said }) }
@@ -156,4 +156,33 @@ test('sound can go on as another kind', async () => {
   await until(() => source.lanes[1].type === 'audio/other')
   assert.deepEqual(source.lanes.map((one) => one.type), ['video/mp4', 'audio/other'])
   film.close()
+})
+
+test('rapid audio timing changes refill once at the current picture', async (t) => {
+  const film = await open(() => 1e4)
+  t.after(() => film.close())
+  element.currentTime = 3
+  for (const delay of [0.05, 0.1, 0.15, -0.1]) film.setAudioDelay(delay)
+  element.currentTime = 3.15
+  await until(() => reading.seeks > 0)
+  assert.deepEqual(reading.told.flatMap((one) => 'seek' in one ? [[one.seek, one.delay]] : []), [[3.15, -0.1]])
+})
+
+test('only a settled guess outside the buffer on an unconstrained connection reads ahead', async (t) => {
+  const film = await open(() => 1e4)
+  const line = { saveData: true, type: 'wifi', effectiveType: '4g' }
+  Object.assign(navigator, { connection: line })
+  t.after(() => { film.close(); Reflect.deleteProperty(navigator, 'connection') })
+  const guesses = () => reading.told.flatMap((one) => 'expect' in one ? [one.expect] : [])
+  film.expect(190); await wait(120)
+  line.saveData = false
+  line.type = 'cellular'
+  film.expect(110); await wait(120)
+  line.type = 'wifi'
+  film.expect(5); await wait(120)
+  film.expect(200); film.expect(null); await wait(120)
+  assert.deepEqual(guesses(), [])
+  film.expect(300); film.expect(320)
+  await until(() => guesses().length)
+  assert.deepEqual(guesses(), [320])
 })

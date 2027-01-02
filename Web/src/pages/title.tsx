@@ -1,12 +1,14 @@
 import type { ComponentChildren } from 'preact'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { bitrate, bytes, left, length, longDate } from '../api/format'
-import { audioOf, channelLabel, codecLabel, date, episodeCode, isBook, isMissing, rangeLabel, runtime, subtitlesOf, title, trackTitle, versionNames, videoOf, yearLine } from '../api/item'
-import { TICKS, type Item, type MediaStream, type Person } from '../api/types'
+import { audioOf, channelLabel, codecLabel, date, episodeCode, isBook, isMissing, rangeLabel, runtime, subtitlesOf, title, trackTitle, versionNames, videoOf } from '../api/item'
+import { listed } from '../api/listing'
+import { TICKS, type Item, type MediaStream, type NamedId, type Person } from '../api/types'
 import { playTheme, stopTheme } from '../player/theme'
 import { playback } from '../player/playback'
 import { client } from '../state/accounts'
-import { canDownload, chosenSeason, dataOf, download, isFavorite, isPlayed, libraryChanged, openTrailer, play, setFavorite, setPlayed, user } from '../state/app'
+import { downloadFor } from '../state/downloads'
+import { canDownload, chosenSeason, dataOf, isFavorite, isPlayed, libraryChanged, openTrailer, play, saveAction, setFavorite, setPlayed, show, user } from '../state/app'
 import { returns, revision, useIsActive, useLoaded, usePageTitle } from '../state/pages'
 import { settings } from '../state/preferences'
 import { savedPlace } from '../state/reading'
@@ -14,22 +16,26 @@ import { openingSeason, titleRequest, type TitleData } from '../state/requests'
 import { hashOf, lookUp, replace, routeOf } from '../state/router'
 import { ActionLine } from '../ui/action-line'
 import { ahead, placesOf } from '../ui/ahead'
-import { hasNothing, hasOnlyCover, logo, poster, shapeOf } from '../ui/art'
+import { hasNothing, hasOnlyCover, logo, poster } from '../ui/art'
 import { Backdrop } from '../ui/backdrop'
 import { reachingPlay, type CardProps } from '../ui/card'
 import { frostAt } from '../ui/frost'
 import { Icon } from '../ui/icons'
 import { plain } from '../ui/long-text'
-import { cardWidth, metrics } from '../ui/metrics'
+import { Enlargeable } from '../ui/enlargeable'
+import { metrics } from '../ui/metrics'
 import { useArt, useFailure } from '../ui/picture'
 import { EmptyMessage, FadingLine, IconButton, SolidButton, TextOption } from '../ui/pieces'
 import { Row } from '../ui/rows'
 import { PageScroll } from '../ui/scroll'
+import { TitleFacts } from '../ui/title-facts'
+import { Related } from './explore'
+import { RequestActions, SeasonRequests } from './request'
 
 export function TitlePage({ id }: { id: string }) {
-  const [early, setEarly] = useState<Item | null>(null), known = useMemo(() => lookUp(id), [id])
-  const { value, failure } = useLoaded(titleRequest(id, (item) => { if (item.Type !== 'Season' && routeOf(item)?.page === 'title') setEarly(item) }), { depends: String(user.value?.Configuration?.DisplayMissingEpisodes === true) })
-  const first = known?.Name ? known : early?.Id === id ? early : undefined, item = value?.item ?? first
+  const [early, setEarly] = useState<Item | null>(null), [ready, setReady] = useState<TitleData>(), known = useMemo(() => lookUp(id), [id])
+  const { value: loaded, failure } = useLoaded(titleRequest(id, (item) => { if (item.Type !== 'Season' && routeOf(item)?.page === 'title') setEarly(item) }, known, setReady), { depends: String(user.value?.Configuration?.DisplayMissingEpisodes === true) })
+  const value = loaded ?? (ready?.item.Id === id ? ready : undefined), item = value?.item ?? (early?.Id === id ? early : known?.Name ? known : undefined)
   usePageTitle(item && (item.Type === 'Episode' && item.SeriesName ? `${item.SeriesName}: ${title(item)}` : title(item)))
   // An address can be for something that has another kind of page.
   useEffect(() => {
@@ -42,7 +48,7 @@ export function TitlePage({ id }: { id: string }) {
   return <Title item={item} data={value} />
 }
 
-function Title({ item, data }: { item: Item; data?: TitleData }) {
+export function Title({ item, data, children }: { item: Item; data?: TitleData; children?: ComponentChildren }) {
   const owner = client.value, all = metrics.value, page = useRef<HTMLDivElement>(null), [isClear, setClear] = useState(true), isActive = useIsActive()
   const isEmpty = !!owner && hasNothing(item, owner), onlyCover = !!owner && hasOnlyCover(item, owner)
   const move = (top: number) => {
@@ -53,7 +59,7 @@ function Title({ item, data }: { item: Item; data?: TitleData }) {
     setClear(amount < 0.5)
   }
   useEffect(() => {
-    if (!isActive || !owner || !settings.peek().showBackdropMusic || playback.isActive.peek()) return
+    if (item.Seerr || !isActive || !owner || !settings.peek().showBackdropMusic || playback.isActive.peek()) return
     let isOver = false
     owner.themeMedia(item.Id).then((found) => { const song = found.ThemeSongsResult?.Items[0]; if (song && !isOver && !playback.isActive.peek()) playTheme(owner.streamUrl(song, true)) }, () => {})
     return () => { isOver = true; stopTheme() }
@@ -69,16 +75,13 @@ function Title({ item, data }: { item: Item; data?: TitleData }) {
           <Everyone people={item.People ?? []} />
           {data && data.extras.length > 0 && <Row title="Extras" items={data.extras} width={all.still} card={(extra) => ({ item: extra, shape: 'wide', width: all.still, subtitle: runtime(extra) > 0 ? length(runtime(extra)) : '', plays: true })} />}
           {data && data.collections.length > 0 && <Row title="Collections" items={data.collections} width={all.poster} card={(set) => ({ item: set, shape: 'poster', width: all.poster })} />}
-          {data && data.similar.length > 0 && <Similar items={data.similar} />}
+          {children}
+          {(data || item.Seerr) && <Related item={item} similar={data?.similar ?? []} />}
           <Details item={item} />
         </div>
       </PageScroll>
     </div>
   )
-}
-function Similar({ items }: { items: Item[] }) {
-  const shape = shapeOf(items[0]), width = cardWidth(shape)
-  return <Row title="More like this" items={items} width={width} card={(item) => ({ item, shape, width })} />
 }
 function About({ item }: { item: Item }) {
   const tagline = item.Taglines?.[0]
@@ -91,39 +94,46 @@ function About({ item }: { item: Item }) {
 function Front({ item, data, onlyCover, isEmpty }: { item: Item; data?: TitleData; onlyCover: boolean; isEmpty: boolean }) {
   const { width, height, isTall, isCompact } = metrics.value, owner = client.value, [showsMore, setShowsMore] = useState(false)
   const cover = useArt(onlyCover && owner ? poster(item, owner, 900) : null).url, [hasFailed, fail] = useFailure(cover)
-  const isShow = item.Type === 'Series', target = isShow ? data?.upNext ?? item : item, trailers = item.RemoteTrailers ?? []
-  const words = isShow && !data ? 'Play' : playTitle(item, target), isActive = useIsActive(), isKnown = isShow ? !!data?.upNext : !isMissing(item) && !isBook(item)
-  useEffect(() => { if (isActive && isKnown) return ahead.open(target) }, [isActive, isKnown, placesOf([target])])
+  const isShow = item.Type === 'Series', target = isShow ? data?.upNext ?? item : item, remote = item.RemoteTrailers?.filter((one) => /^https?:/i.test(one.Url ?? '')).at(-1)?.Url
+  const attempt = useRef(0), isActive = useIsActive()
+  useLayoutEffect(() => () => { attempt.current++ }, [item.Id, isActive, owner])
+  const trailer = async () => {
+    const mine = ++attempt.current
+    if (data?.trailer) return play(data.trailer)
+    // A quick click can beat the server's own trailer to the page.
+    const local = owner && item.LocalTrailerCount ? await Promise.race([
+      owner.trailers(item.Id).then((found) => found[0], () => null),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]) : null
+    if (mine !== attempt.current || owner !== client.peek()) return
+    if (local) play(local)
+    else if (remote) openTrailer(remote)
+    else show("The trailer couldn't be loaded.")
+  }
+  const words = isShow && !data ? 'Play' : playTitle(item, target), isKnown = isShow ? !!data?.upNext : !isMissing(item) && !isBook(item)
+  useEffect(() => { if (!item.Seerr && isActive && isKnown) return ahead.open(target) }, [isActive, isKnown, placesOf([target])])
   const main = !isMissing(item) && <SolidButton title={words} icon={isBook(item) ? 'book' : 'play'} isWide={isCompact} {...(!isBook(item) ? reachingPlay(target) : {})} onClick={() => play(target)} />
   const played = isPlayed(item), marked = isBook(item) ? (played ? 'Read' : 'Mark as read') : played ? 'Watched' : 'Mark as watched'
+  const save = isCompact && !item.Seerr && canDownload.value && !isMissing(item) ? saveAction(item) : null
   const buttons = (
     <>
-      {(data?.trailer || trailers.length > 0) && <IconButton icon="clapper" label="Trailer" size={22} box={48} {...reachingPlay(data?.trailer ?? undefined)} onClick={() => { if (data?.trailer) play(data.trailer); else openTrailer(trailers.at(-1)!.Url!) }} />}
+      {(data?.trailer || remote || !!item.LocalTrailerCount) && <IconButton icon="clapper" label="Trailer" size={22} box={48} {...reachingPlay(data?.trailer ?? undefined)} onClick={trailer} />}
       <IconButton icon="check" label={marked} size={24} box={48} isOn={played} class="mark" onClick={() => setPlayed(!played, item)} />
       <IconButton icon={isFavorite(item) ? 'heartFilled' : 'heart'} label="Favorite" size={24} box={48} isOn={isFavorite(item)} onClick={() => setFavorite(!isFavorite(item), item)} />
-      {isCompact && canDownload.value && !isMissing(item) && <IconButton icon="download" label="Download" size={24} box={48} onClick={() => download([item])} />}
+      {isShow && <SeasonRequests item={item} />}
+      {save && <IconButton icon="download" label={save.title} size={24} box={48} isOn={downloadFor(item)?.complete} onClick={save.run} />}
     </>
   )
   return (
     <section class="first" style={isEmpty ? undefined : { height }}>
-      {cover && !hasFailed && <img class="only-cover appears" src={cover} alt="" style={{ maxWidth: width * (isTall ? 0.6 : 0.4), maxHeight: height * 0.42 }} onError={fail} />}
+      {cover && !hasFailed && <Enlargeable class="only-cover appears" title={title(item)}><img src={cover} alt="" style={{ maxWidth: width * (isTall ? 0.6 : 0.4), maxHeight: height * 0.42 }} onError={fail} /></Enlargeable>}
       <TitleArt item={item} />
-      <ul class="facts">{facts(item, data).map((one) => <li key={one}>{one}</li>)}</ul>
-      {isCompact
-        ? <div class="actions">{main}<div class="spread">{!showsMore && buttons}<ActionLine item={item} skips={['Download']} onPage onOpen={setShowsMore} /></div></div>
+      <TitleFacts key={item.Id} item={item} target={target} seasons={data?.seasons.length} />
+      {item.Seerr ? <RequestActions item={item} /> : isCompact
+        ? <div class="actions">{main}<div class="spread">{!showsMore && buttons}<ActionLine item={item} skips={save ? [save.title] : []} onPage onOpen={setShowsMore} /></div></div>
         : <div class="actions">{main}{buttons}<ActionLine item={item} onPage /></div>}
     </section>
   )
-}
-
-function facts(item: Item, data?: TitleData): string[] {
-  const list: (string | null | undefined | false)[] = []
-  if (item.Type === 'Episode') { const when = date(item.PremiereDate); list.push(episodeCode(item), when && longDate(when)) } else list.push(yearLine(item))
-  const isShow = item.Type === 'Series'
-  if (isShow && data && data.seasons.length > 1) list.push(`${data.seasons.length} seasons`)
-  if (!isShow && !isBook(item) && runtime(item) > 0) list.push(length(runtime(item)))
-  list.push(item.OfficialRating)
-  return list.filter((one): one is string => !!one)
 }
 
 function playTitle(item: Item, target: Item): string {
@@ -140,10 +150,11 @@ function TitleArt({ item }: { item: Item }) {
   const { width, height, isCompact, isTall } = metrics.value, owner = client.value, { url, isLooking } = useArt(owner && settings.value.showsLogos ? logo(item, owner) : null), [, redraw] = useState(0)
   const isEpisode = item.Type === 'Episode', attempt = `${returns.value} ${url}`, hasLogo = !!url && !failed.has(attempt), name = title(item)
   const size = isEpisode ? Math.min(56, Math.max(isCompact ? 30 : 34, width * 0.032)) : Math.min(132, Math.max(isCompact ? 46 : 54, width * 0.07)) * (name.length > 26 ? 0.68 : 1)
+  const brand = hasLogo ? <img class="logo" key={url} src={url} alt={item.SeriesName ?? name} style={{ maxWidth: Math.min(width * (isCompact ? 0.72 : 0.4), 760), maxHeight: Math.min(height * (isTall ? 0.16 : 0.27), 300) }} onLoad={(event) => event.currentTarget.classList.add('on')} ref={(image) => { if (image?.complete && image.naturalWidth) image.classList.add('on') }} onError={() => { failed.add(attempt); redraw((n) => n + 1) }} />
+    : isEpisode && item.SeriesName && !isLooking && <span class="series">{item.SeriesName}</span>
   return (
     <div class="title-art">
-      {hasLogo ? <img class="logo" key={url} src={url} alt={item.SeriesName ?? name} style={{ maxWidth: Math.min(width * (isCompact ? 0.72 : 0.4), 760), maxHeight: Math.min(height * (isTall ? 0.16 : 0.27), 300) }} onLoad={(event) => event.currentTarget.classList.add('on')} ref={(image) => { if (image?.complete && image.naturalWidth) image.classList.add('on') }} onError={() => { failed.add(attempt); redraw((n) => n + 1) }} />
-        : isEpisode && item.SeriesName && !isLooking && <div class="series">{item.SeriesName}</div>}
+      {brand && isEpisode && item.SeriesId ? <a href={hashOf({ page: 'title', id: item.SeriesId })} title="Go to show">{brand}</a> : brand}
       {(isEpisode || !hasLogo && !isLooking) ? <h1 style={{ fontSize: size, maxWidth: isCompact ? undefined : width * 0.72 }}>{name}</h1> : <h1 class="unseen">{name}</h1>}
     </div>
   )
@@ -187,8 +198,11 @@ export function oneTileEach(people: Person[]): Credit[] {
   for (const person of [...people.filter((one) => one.Type !== 'Director'), ...people.filter((one) => one.Type === 'Director')]) {
     if (!person.Name) continue
     const key = person.Id ?? person.Name, role = person.Role || (person.Type === 'Actor' ? '' : person.Type === 'GuestStar' ? 'Guest' : person.Type ?? ''), known = credits.get(key)
-    if (!known) credits.set(key, { Id: key, Name: person.Name, Type: 'Person', ImageTags: person.Id && person.PrimaryImageTag ? { Primary: person.PrimaryImageTag } : undefined, person, roles: role ? [role] : [] })
-    else if (role && !known.roles.includes(role)) known.roles.push(role)
+    if (!known) {
+      const tmdb = /^tmdb\/person\/(\d+)$/.exec(key)
+      const entry = tmdb && listed({ id: Number(tmdb[1]), name: person.Name, profilePath: person.PrimaryImageTag }, 'person')
+      credits.set(key, { ...entry ?? { Id: key, Name: person.Name, Type: 'Person', ImageTags: person.Id && person.PrimaryImageTag ? { Primary: person.PrimaryImageTag } : undefined }, person, roles: role ? [role] : [] })
+    } else if (role && !known.roles.includes(role)) known.roles.push(role)
   }
   return [...credits.values()]
 }
@@ -211,10 +225,14 @@ function DetailLines({ item }: { item: Item }) {
   const line = (name: string, content: ComponentChildren) => (content ? <><dt>{name}</dt><dd class="selectable">{content}</dd></> : null)
   const when = date(item.PremiereDate), added = date(item.DateCreated), sources = item.MediaSources ?? [], names = versionNames(sources)
   const links = (all: { name: string; href: string; isAway?: boolean }[]) => all.map((one, i) => <><a href={one.href} target={one.isAway ? '_blank' : undefined} rel="noreferrer">{one.name}</a>{i < all.length - 1 && ', '}</>)
+  const browse = (all?: NamedId[]) => all?.filter((one) => one.Name).map((one, i) => (
+    <span key={one.Id ?? one.Name}>{i > 0 && ', '}{one.Id && !item.Seerr ? <a href={hashOf({ page: 'genre', id: one.Id })}>{one.Name}</a> : one.Name}</span>
+  ))
+  const genres = browse(item.GenreItems), studios = browse(item.Studios)
   return (
     <dl class="appears">
-      {line('Genres', !!item.GenreItems?.length && links(item.GenreItems.filter((one) => one.Id).map((one) => ({ name: one.Name ?? '', href: hashOf({ page: 'genre', id: one.Id! }) }))))}
-      {line('Studios', item.Studios?.map((one) => one.Name).filter(Boolean).join(', '))}
+      {line('Genres', genres?.length ? genres : item.Genres?.join(', '))}
+      {line(item.Seerr && item.Type === 'Series' ? 'Networks' : 'Studios', !!studios?.length && studios)}
       {item.OriginalTitle !== item.Name && line('Original title', item.OriginalTitle)}
       {line('Rating', item.CommunityRating != null && item.CommunityRating.toFixed(1))}
       {line('Critics', item.CriticRating != null && `${Math.round(item.CriticRating)}%`)}

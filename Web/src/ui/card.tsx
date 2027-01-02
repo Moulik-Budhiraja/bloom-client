@@ -4,6 +4,8 @@ import { isAudio, isChannel, isPhoto, subtitle as subtitleOf, title as titleOf }
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
 import { actionsFor, isPlayed, open, play, playAll, playFrom, progressOf, selection, selectionActions, showPhoto, toggleSelection, type Action } from '../state/app'
+import { downloadFor } from '../state/downloads'
+import { markFor } from '../state/seerr'
 import type { PagedItems } from '../state/paged'
 import { settings } from '../state/preferences'
 import { hashOf as addressOf, routeOf } from '../state/router'
@@ -13,6 +15,7 @@ import { Icon } from './icons'
 import { closeMenu, openAt, partOf } from './menu'
 import { metrics } from './metrics'
 import { Cover } from './picture'
+import { Spinner } from './pieces'
 
 /** A picture with its name under it. Clicking the picture does the main thing; the name always opens the item. */
 export interface CardProps {
@@ -80,7 +83,23 @@ export const reachingPlay = (item?: Item, whilePlaying = false) => (!item ? {} :
 export function openItemMenu(item: Item, x: number, y: number, { plays, extra, canSelect = true }: { plays?: boolean; extra?: Action[]; canSelect?: boolean } = {}) {
   const chosen = selection.peek()
   if (chosen.length > 1 && chosen.some((one) => one.Id === item.Id)) return openAt(x, y, [partOf(selectionActions.peek())], `${chosen.length} items`)
-  openAt(x, y, [partOf(actionsFor(item, { plays, extra })), ...(canSelect && !chosen.length ? [{ entries: [{ title: 'Select', run: () => toggleSelection(item) }] }] : [])], titleOf(item))
+  openAt(x, y, [partOf(actionsFor(item, { plays, extra })), ...(canSelect && !item.Seerr && !chosen.length ? [{ entries: [{ title: 'Select', run: () => toggleSelection(item) }] }] : [])], titleOf(item))
+}
+
+function RequestMark({ mark }: { mark: string }) {
+  const label = mark === '+' ? 'Not in your library' : mark === 'Failed' ? 'The request failed' : mark.endsWith('%') ? mark + ' downloaded' : mark
+  return <span class="watched request-mark" role="img" aria-label={label} title={label}>
+    {mark === '+' ? <Icon name="plus" size={18} /> : mark === 'Failed' ? '!' : mark.endsWith('%')
+      ? <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2" opacity=".28" /><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2" pathLength="100" stroke-dasharray={`${Math.max(4, parseInt(mark))} 100`} transform="rotate(-90 8 8)" /></svg>
+      : <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden><circle cx="8" cy="8" r="6.5" /><path d="M8 4v4l3 1" /></svg>}
+  </span>
+}
+
+/** Keep progress updates from redrawing every card. */
+function DownloadMark({ item }: { item: Item }) {
+  const entry = downloadFor(item)
+  if (!entry || entry.paused || entry.error) return null
+  return <span class="watched request-mark">{entry.complete ? <Icon name="download" size={15} label="Downloaded" /> : <Spinner size={16} />}</span>
 }
 
 export function Card(card: CardProps) {
@@ -89,11 +108,12 @@ export function Card(card: CardProps) {
   // "Season 1" says little by itself, so a season goes by the name of its show.
   const isSeason = item.Type === 'Season' && !!item.SeriesName
   const name = card.title ?? (isSeason ? item.SeriesName! : titleOf(item)), second = card.subtitle ?? (isSeason ? titleOf(item) : subtitleOf(item))
-  const isChosen = selection.value.some((one) => one.Id === item.Id), isSelecting = hasMenu && selection.value.length > 0
+  const canSelect = hasMenu && !item.Seerr, plays = card.plays && !item.Seerr, mark = item.Type === 'Taste' ? '' : markFor(item)
+  const isChosen = canSelect && selection.value.some((one) => one.Id === item.Id), isSelecting = canSelect && selection.value.length > 0
   const showsName = showsWords(card)
   const isMusic = isAudio(item) || item.MediaType === 'Audio', isWatched = look.showsWatchedMarks && isPlayed(item) && !isMusic && item.Type !== 'MusicAlbum' && item.Type !== 'MusicArtist'
   const progress = isMusic ? null : progressOf(item)
-  const { swallow, ...holds } = useItemMenu((x, y) => openItemMenu(item, x, y, { plays: card.plays && !card.isCurrent, extra: card.extra }), hasMenu)
+  const { swallow, ...holds } = useItemMenu((x, y) => openItemMenu(item, x, y, { plays: plays && !card.isCurrent, extra: card.extra }), hasMenu)
 
   const box = useRef<HTMLDivElement>(null)
   useEffect(() => follow(box.current!, item), [item])
@@ -105,10 +125,11 @@ export function Card(card: CardProps) {
     if (swallow()) return
     closeMenu()
     // What plays has no page to open in a tab, so there it chooses.
-    if (isSelecting || (hasMenu && (event.metaKey || event.ctrlKey))) return toggleSelection(item)
+    if (isSelecting || (canSelect && (event.metaKey || event.ctrlKey))) return toggleSelection(item)
     card.opened?.()
-    if (isPicture && card.action) return card.action()
-    if (isPicture && card.plays) return play(item)
+    if ((isPicture || !hasMenu) && card.action) return card.action()
+    if (item.Seerr) return void open(item)
+    if (isPicture && plays) return play(item)
     if (isPhoto(item)) return showPhoto(card.list?.loaded ?? card.context?.() ?? [], item, card.list?.all())
     if (isAudio(item) && card.list) return void playFrom(item, card.list)
     const context = isAudio(item) ? card.context?.() ?? [] : []
@@ -116,21 +137,21 @@ export function Card(card: CardProps) {
     if (item.Type === 'Video' && item.ExtraType) return play(item)
     open(item)
   }
-  const to = routeOf(item.Type === 'Season' && item.SeriesId ? { ...item, Id: item.SeriesId } : item), href = to && !item.ExtraType ? addressOf(to) : undefined
+  const to = routeOf(item.Type === 'Season' && item.SeriesId ? { ...item, Id: item.SeriesId } : item), href = to && !item.ExtraType && !(!hasMenu && card.action) ? addressOf(to) : undefined
   const isRound = item.Type === 'MusicArtist'
   const picture = (
     <span class={`picture ${isRound ? 'round' : ''} ${isChosen ? 'chosen' : card.isCurrent ? 'current' : ''}`} style={{ aspectRatio: String(RATIOS[shape]) }}>
       <Cover item={item} art={owner && artOf(item, shape, owner, pixels(width))} hash={hashOf(item, shape)} fit={channel ? 'contain' : 'cover'} position={card.isFromTop ? 'top' : undefined} />
-      {card.plays && <span class="play-mark"><Icon name="play" size={26} /></span>}
+      {plays && <span class="play-mark"><Icon name="play" size={26} /></span>}
       {progress != null && <ProgressLine value={progress} />}
-      {card.isRecording ? <span class="recording" role="img" aria-label="Set to record" /> : isWatched && <span class="watched"><Icon name="check" size={16} label="Watched" /></span>}
+      {mark && mark !== 'Available' ? <RequestMark mark={mark} /> : card.isRecording ? <span class="recording" role="img" aria-label="Set to record" /> : isWatched ? <span class="watched"><Icon name="check" size={16} label="Watched" /></span> : !item.Seerr && <DownloadMark item={item} />}
       {isSelecting && <span class={`pick ${isChosen ? 'on' : ''}`}><Icon name={isChosen ? 'checked' : 'circle'} size={29} /></span>}
     </span>
   )
-  const label = card.plays ? `Play ${name}` : name
+  const label = plays ? `Play ${name}` : name
   return (
-    <div class={`card ${card.isDim ? 'dim' : ''}`} ref={box} style={card.width ? { width: card.width } : undefined} {...holds} {...reaching(item, !!card.plays)}>
-      {href && !(card.plays || card.action)
+    <div class={`card ${card.isDim ? 'dim' : ''}`} ref={box} style={card.width ? { width: card.width } : undefined} {...holds} {...reaching(item, !!plays)}>
+      {href && !(plays || card.action)
         ? <a class="face" href={href} aria-label={label} draggable={false} onClick={tap(true)}>{picture}</a>
         : <button class="face" type="button" aria-label={label} aria-pressed={isSelecting ? isChosen : undefined} onClick={tap(true)}>{picture}</button>}
       {showsName && (() => {

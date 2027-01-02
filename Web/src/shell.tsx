@@ -10,7 +10,10 @@ import { SearchPage } from './pages/search'
 import { PasscodePage, SignInPage } from './pages/signin'
 import { TitlePage } from './pages/title'
 import { playback } from './player/playback'
-import { client, current, expired, locked } from './state/accounts'
+import { enlarged } from './state/enlarged'
+import { QuickSearch } from './ui/quick-search'
+import { CategoryPage } from './pages/explore'
+import { accountKey, client, current, expired, locked } from './state/accounts'
 import { book, isCovered, photo, trailer, visibleLibraries } from './state/app'
 import { PageContext, returns, revision } from './state/pages'
 import { page, pages, pageTitle, type Page } from './state/router'
@@ -25,8 +28,14 @@ import { usePresence } from './ui/pieces'
 import { KeyContext } from './ui/scroll'
 
 // The first of these is the likeliest to be needed.
+const DownloadsPage = later(() => import('./pages/downloads').then((one) => one.DownloadsPage), true)
+const SizeOptions = later(() => import('./pages/downloads').then((one) => one.SizeOptions))
+const Enlarged = later(() => import('./viewers/enlarged').then((one) => one.Enlarged))
+const TransfersPage = later(() => import('./pages/transfers').then((one) => one.TransfersPage), true)
+const RequestPage = later<{ id: string }>(() => import('./pages/request').then((one) => one.RequestPage), true)
+const TastePage = later(() => import('./pages/taste').then((one) => one.TastePage), true)
 const PlayerView = later(() => import('./player/view').then((one) => one.PlayerView))
-const SettingsPage = later(() => import('./pages/settings').then((one) => one.SettingsPage), true)
+const SettingsPage = later<{ account?: boolean }>(() => import('./pages/settings').then((one) => one.SettingsPage), true)
 const LiveTVPage = later<{ id: string }>(() => import('./pages/livetv').then((one) => one.LiveTVPage), true)
 const AlbumPage = later<{ id: string }>(() => import('./pages/album').then((one) => one.AlbumPage), true)
 const ArtistPage = later<{ id: string }>(() => import('./pages/artist').then((one) => one.ArtistPage), true)
@@ -41,11 +50,16 @@ const TrailerViewer = later(() => import('./viewers/trailer').then((one) => one.
 function Contents({ page: { route } }: { page: Page }) {
   switch (route.page) {
     case 'home': return <HomePage />
-    case 'search': return <SearchPage />
+    case 'downloads': return <DownloadsPage />
+    case 'transfers': return <TransfersPage />
+    case 'category': return <CategoryPage category={route.category} />
+    case 'taste': return <TastePage />
+    case 'request': return <RequestPage id={route.id} />
+    case 'search': return <SearchPage focusOnOpen={route.focus} />
     case 'favorites': return <FavoritesPage />
     // It fills the window, like the player.
     case 'wrapped': return null
-    case 'settings': return <SettingsPage />
+    case 'settings': return <SettingsPage account={route.account} />
     case 'playing': return <PlayingPage />
     case 'elsewhere': return <ElsewherePage />
     case 'library': return <LibraryPage id={route.id} />
@@ -119,9 +133,9 @@ export function App() {
   useSignalEffect(() => { if (isCovered.value || !client.value) closeMenu() })
   useAhead()
   useSignalEffect(() => { if (!client.value) return; const timer = setTimeout(fetchLater, 1500); return () => clearTimeout(timer) })
-  if (!client.value) return <>{locked.value ? <PasscodePage key={locked.value.userId} /> : <SignInPage key={expired.value?.userId} />}<NoticeLine /><MenuLayer /></>
+  if (!client.value) return <>{locked.value ? <PasscodePage key={accountKey(locked.value)} /> : <SignInPage key={accountKey(expired.value)} />}<NoticeLine /><MenuLayer /></>
   return (
-    <div class="fill" key={current.value?.userId}>
+    <div class="fill" key={accountKey(current.value)}>
       {/* A film that someone else starts can cover all this at any time, and it must not keep the keyboard then. */}
       <div class="bars" inert={isCovered.value}><TopBar /></div>
       <Pages />
@@ -129,11 +143,14 @@ export function App() {
         {isCompact.value && <TabBar />}
         <PlayingBar />
       </div>
+      {enlarged.value && <Enlarged />}
       {photo.value && <PhotoViewer />}
       {book.value && <BookViewer key={book.value.Id} />}
       {trailer.value && <TrailerViewer />}
       {page.value.route.page === 'wrapped' && <WrappedPage />}
       <Player />
+      <SizeOptions />
+      <QuickSearch />
       <NoticeLine />
       <MenuLayer />
     </div>

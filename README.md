@@ -27,7 +27,11 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, a Samsung TV from 2018 or lat
 - On the iPhone and iPad, a swipe to the right anywhere on a page goes back. Photos, trailers, books and the playing song close when they're pulled down.
 - On the iPhone and iPad, gestures in the player: double-tap to skip, drag to scrub or change brightness and volume, pinch to fill, hold for 2x and swipe down from the middle to close the video
 
-The web version has everything here except requests, several servers, more than one address, and downloads that play without a connection. Download saves the original file there. It reads MKV and MP4 films by itself and decodes the Dolby and DTS sound that browsers don't know, so most films play from the original file. The server repackages or converts the rest, such as a film whose picture the browser can't decode.
+On the web, press Command-K or Ctrl-K for Quick Search, or / to search in Explore. When you install Bloom as a web app, Command or Ctrl with 1 goes Home and 2 through 9 open your libraries. In a regular tab the browser keeps its tab, find and zoom shortcuts.
+
+Bloom can play MKV and MP4 files directly in the browser, including Dolby and DTS audio. The server repackages or converts files the browser can't play. The browser controls hardware decoding and audio output.
+
+To watch offline, choose “Save offline” and keep Bloom open until it finishes. Open Downloads in the same browser and account to play what you saved. This takes HTTPS and browser support for local files and service workers. The browser can clear saved files when it runs out of space. Smaller copies use H.264 and AAC where the browser can make them. Choose Original to keep HDR and all the audio tracks. Interrupted conversions start over.
 
 On a TV, press OK on a movie or an episode to open its page. Details shows the full description, genres, studios and the picture, sound and subtitles of each version. Press Down for seasons, cast, extras, collections and similar titles. The Play button on the remote starts a video straight from its row. Choose Play on to send it to another device.
 
@@ -78,9 +82,9 @@ Before the first deploy, set the SSH command, the directory on the web server an
 
 You can override these for a single deploy or rollback with `BLOOM_WEB_SSH`, `BLOOM_WEB_FOLDER` and `BLOOM_WEB_JELLYFIN`.
 
-The web version has to be on the same address as the Jellyfin server. `Web/server` has an nginx server for that, which runs beside the reverse proxy in Docker. The proxy sends it `/`, `/bloom/` and the first page of `/web/`, and sends everything else to Jellyfin as before. `Web/server/proxy.conf` is what goes into the proxy for that. While Bloom's server is off, Jellyfin's own pages come up instead. `deploy-web.sh` builds the pages, puts them on that machine and checks that they come up, and `deploy-web.sh back` returns to the version before.
+Host Bloom at the same address as the first Jellyfin server. Viewers can add other servers and addresses over HTTPS if those servers allow requests from Bloom's origin (CORS). `Web/server` has an nginx server for that, which runs beside the reverse proxy in Docker. The proxy sends it `/`, `/bloom/` and the first page of `/web/`, and sends everything else to Jellyfin as before. `Web/server/proxy.conf` is what goes into the proxy for that. While Bloom's server is off, Jellyfin's own pages come up instead. `deploy-web.sh` builds the pages, puts them on that machine and checks that they come up, and `deploy-web.sh back` returns to the version before.
 
-To enable Seerr on TVs, set `BLOOM_WEB_SEERR` to the Seerr address reachable from the web server when you run `./deploy-web.sh`. It remembers the address for later deployments. Set it to `off` to disable requests. Add the address that serves Bloom to the Jellyfin account on the TV, even if the TV usually connects over a local address. Each viewer signs in to Seerr through Jellyfin Quick Connect.
+To enable Seerr on the web and TVs, set `BLOOM_WEB_SEERR` to the Seerr address reachable from the web server when you run `./deploy-web.sh`. It remembers the address for later deployments. Set it to `off` to disable requests. Add the address that serves Bloom to the Jellyfin account on the TV, even if the TV usually connects over a local address. Each viewer signs in to Seerr through Jellyfin Quick Connect.
 
 People sign in with their Jellyfin account. Administrators find "Admin dashboard" in the menu under their picture, which opens Jellyfin's own dashboard at `/web/`. Everything else at `/web/` leads to Bloom, so old bookmarks and links still work. `/web/?native` opens Jellyfin's own pages until the tab is closed. Jellyfin's apps, TVs and browsers that are too old for Bloom get Jellyfin's pages too.
 

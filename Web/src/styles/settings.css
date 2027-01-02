@@ -26,3 +26,8 @@
 .compact .setting .menu-button { margin: 0 }
 .compact .setting > .label:empty { display: none }
 .compact .setting > .fading { margin: 0 calc(-1 * var(--margin)) 0 -11px }
+.server-addresses, .server-addresses .alternate { display: flex; align-items: center; min-width: 0 }
+.server-addresses { flex-wrap: wrap }
+.server-addresses .alternate { opacity: .72 }
+.server-addresses .fact { white-space: normal; overflow-wrap: anywhere }
+.compact .server-addresses { margin-inline: -11px }

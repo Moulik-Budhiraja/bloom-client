@@ -24,10 +24,17 @@ const image = (client: Client, id: string | undefined, kind: ImageKind, tag: str
 const primary = (item: Item, client: Client, width: number) => image(client, item.Id, 'Primary', item.ImageTags?.Primary, width) ?? image(client, item.ParentPrimaryImageItemId, 'Primary', item.ParentPrimaryImageTag, width)
 
 /** Whether the server has nothing at all for a title that could be looked up. One that only lacks some kinds of picture is left as it is. */
-const hasNoPicture = (item: Item) => ['Movie', 'Series', 'Season', 'Episode', 'BoxSet'].includes(item.Type ?? '') && !item.ExtraType && !Object.keys(item.ImageTags ?? {}).length && !item.BackdropImageTags?.length
+const hasNoPicture = (item: Item) => !item.Seerr && ['Movie', 'Series', 'Season', 'Episode', 'BoxSet'].includes(item.Type ?? '') && !item.ExtraType && !Object.keys(item.ImageTags ?? {}).length && !item.BackdropImageTags?.length
   && !item.SeriesPrimaryImageTag && !item.ParentPrimaryImageTag && !item.ParentBackdropImageTags?.length && !item.ParentThumbImageTag && item.Name != null
 
+export function tmdb(path: string | undefined, width: number, wide = false): Art | null {
+  if (!path || !/^\/[\w-]+\.\w+$/.test(path)) return null
+  const size = wide ? (width < 1000 ? 'w780' : width <= 1280 ? 'w1280' : 'original') : (width <= 342 ? 'w342' : width <= 500 ? 'w500' : 'w780')
+  return { url: `https://image.tmdb.org/t/p/${size}${path}` }
+}
+
 export function poster(item: Item, client: Client, width: number): AnyArt | null {
+  if (item.Seerr) return tmdb(item.Seerr.posterPath ?? item.Seerr.profilePath, width)
   const isEpisode = item.Type === 'Episode'
   return (isEpisode ? image(client, item.SeriesId, 'Primary', item.SeriesPrimaryImageTag, width) : null)
     ?? (isAudio(item) ? image(client, item.AlbumId, 'Primary', item.AlbumPrimaryImageTag, width) : null)
@@ -40,6 +47,7 @@ export function poster(item: Item, client: Client, width: number): AnyArt | null
 const OWN = new Set(['Episode', 'Video', 'MusicVideo', 'Photo', 'Recording', 'Trailer', 'Program', 'LiveTvProgram', 'CollectionFolder', 'UserView', 'Folder', 'PhotoAlbum'])
 /** A 16:9 picture: the episode's still, or a film's backdrop. */
 export function wide(item: Item, client: Client, width: number): AnyArt | null {
+  if (item.Seerr) return tmdb(item.Seerr.backdropPath, width, true)
   const own = OWN.has(item.Type ?? '') || !!item.ExtraType
   return (own ? primary(item, client, width) : null)
     ?? ownBackdrop(item, client, width)
@@ -53,10 +61,10 @@ function missingBackdrop(item: Item, width: number, own: boolean): MissingArt | 
   if (!hasNoPicture(item)) return null
   return { missing: [...(own ? [{ id: item.Id, kind: 'Primary' as const }] : []), { id: item.SeriesId ?? item.Id, kind: 'Backdrop' }, ...(item.Type === 'Season' || item.Type === 'BoxSet' ? [{ id: item.Id, kind: 'Primary' as const }] : [])], width }
 }
-export const backdrop = (item: Item, client: Client, width: number): AnyArt | null => ownBackdrop(item, client, width) ?? missingBackdrop(item, width, item.Type === 'Episode')
+export const backdrop = (item: Item, client: Client, width: number): AnyArt | null => item.Seerr ? tmdb(item.Seerr.backdropPath, width, true) : ownBackdrop(item, client, width) ?? missingBackdrop(item, width, item.Type === 'Episode')
 
 /** Whether an upright cover is all there is, which would be blown up past recognition behind a whole window. */
-export const hasOnlyCover = (item: Item, client: Client) => shapeOf(item) === 'poster' && !!item.ImageTags?.Primary && !item.ImageTags?.Thumb && !item.ParentThumbImageTag && !backdrop(item, client, 400)
+export const hasOnlyCover = (item: Item, client: Client) => shapeOf(item) === 'poster' && !!(item.ImageTags?.Primary || item.Seerr?.posterPath) && !item.ImageTags?.Thumb && !item.ParentThumbImageTag && !backdrop(item, client, 400)
 export const hasNothing = (item: Item, client: Client) => !backdrop(item, client, 400) && !wide(item, client, 400) && !poster(item, client, 400)
 
 export const logo = (item: Item, client: Client, width = 1280): AnyArt | null =>
@@ -67,7 +75,7 @@ export const artOf = (item: Item, shape: Shape, client: Client, width: number) =
  *  The server takes up to a second to make a size it hasn't made before, so these are the ones that the apps for Mac and iPhone ask for too. */
 export const behind = (item: Item, client: Client) => backdrop(item, client, pixels(innerWidth) > 1920 ? 3840 : 1920) ?? wide(item, client, 1920)
 export const behindAtFirst = (item: Item, client: Client) => backdrop(item, client, 960) ?? wide(item, client, 960)
-export const personArt = (person: Person, client: Client, width: number): Art | null => image(client, person.Id, 'Primary', person.PrimaryImageTag, width)
+export const personArt = (person: Person, client: Client, width: number): Art | null => person.Id?.startsWith('tmdb/person/') ? tmdb(person.PrimaryImageTag, width) : image(client, person.Id, 'Primary', person.PrimaryImageTag, width)
 
 export function hashOf(item: Item, shape: Shape): string | undefined {
   for (const kind of shape === 'wide' ? ['Backdrop', 'Primary', 'Thumb'] : ['Primary']) { const found = Object.values(item.ImageBlurHashes?.[kind] ?? {})[0]; if (found) return found }
@@ -81,10 +89,10 @@ const running = new Map<string, Promise<Found>>()
 
 /** Asks the server to search the sources it's set up with. Nothing on the server changes. */
 function pictures(id: string, client: Client): Promise<Found> {
-  const key = `${client.userId}/${id}`, known = running.get(key)
+  const key = `${client.accountKey}/${id}`, known = running.get(key)
   if (known) return known
-  const saved = read<Found>(`missing/${id}`)
-  const task = saved ? Promise.resolve(saved) : client.remoteImages(id).then((list) => { const best = bestOf(list); if (Object.keys(best).length) write(`missing/${id}`, best); return best }, () => { running.delete(key); return {} })
+  const saved = read<Found>(`missing/${key}`)
+  const task = saved ? Promise.resolve(saved) : client.remoteImages(id).then((list) => { const best = bestOf(list); if (Object.keys(best).length) write(`missing/${key}`, best); return best }, () => { running.delete(key); return {} })
   running.set(key, task)
   return task
 }

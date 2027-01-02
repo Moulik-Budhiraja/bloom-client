@@ -16,10 +16,10 @@ import { metrics } from '../ui/metrics'
 import { Icon } from '../ui/icons'
 import { Picture, useArt } from '../ui/picture'
 import { FadingLine, LabelledRow, Lines, PercentStepper, Spinner, StepperLine, TextOption } from '../ui/pieces'
-import { CaptionLine, canBeSecond, dropFile, openSubtitleFile, openedFile } from './captions'
-import { FITS, controls, type Tray } from './controls'
+import { CaptionLine, canBeSecond, openSubtitleFile } from './captions'
+import { FITS, controls, openedFile, showsFile, type Tray } from './controls'
 import { SleepOptions, SpeedOptions } from './options'
-import { canDelayAudio, playback, type Repeat } from './playback'
+import { canDelayAudio, engine, playback, type Repeat } from './playback'
 import { previews } from './previews'
 import { drawStill } from './timeline'
 
@@ -47,11 +47,11 @@ function Tracks() {
       <Lines>
         {sounds.length > 0 && <Line title="Audio">{sounds.map((one) => <TextOption key={one.Index} title={[trackTitle(one), sounds.length > 1 ? channelLabel(one.Channels) : null].filter(Boolean).join(', ')} isOn={playback.audioIndex.value === one.Index} role="radio" onClick={() => playback.selectAudio(one.Index)} />)}</Line>}
         <Line title="Subtitles">
-          <TextOption title="Off" isOn={now == null && !own} role="radio" onClick={() => { dropFile(); playback.selectSubtitle(null) }} />
-          {own && <TextOption title={own.name} isOn role="radio" onClick={() => {}} />}
+          <TextOption title="Off" isOn={now == null && !showsFile.value} role="radio" onClick={() => { showsFile.value = false; playback.selectSubtitle(null) }} />
+          {own && <TextOption title={own.name} isOn={showsFile.value} role="radio" onClick={() => { showsFile.value = true }} />}
           {texts.map((one) => <TextOption key={one.Index} title={trackTitle(one)} isOn={now === one.Index} role="radio" onClick={() => playback.selectSubtitle(one.Index)} />)}
         </Line>
-        {now != null && others.length > 0 && (
+        {(now != null || showsFile.value) && others.length > 0 && (
           <Line title="Second subtitles">
             <TextOption title="Off" isOn={second == null} role="radio" onClick={() => { playback.secondSubtitleIndex.value = null }} />
             {others.map((one) => <TextOption key={one.Index} title={trackTitle(one)} isOn={second === one.Index} role="radio" onClick={() => { playback.secondSubtitleIndex.value = one.Index }} />)}
@@ -61,7 +61,7 @@ function Tracks() {
       <div class="turns">
         <Turn title="Look" to="look" />
         <Turn title="Timing" to="timing" />
-        {(policy?.EnableSubtitleManagement || policy?.IsAdministrator) && !playback.isLive.value && <Turn title="Find subtitles" to="find" />}
+        {navigator.onLine !== false && (policy?.EnableSubtitleManagement || policy?.IsAdministrator) && !playback.isLive.value && <Turn title="Find subtitles" to="find" />}
         <button type="button" class="turn-to" onClick={() => file.current?.click()}>Open a subtitle file</button>
         <input ref={file} type="file" hidden accept=".srt,.ass,.ssa,.vtt,.sup" onChange={(event) => { const chosen = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (chosen) { openSubtitleFile(chosen); controls.close() } }} />
       </div>
@@ -75,7 +75,7 @@ function Timing() {
   return (
     <div class="tray-text">
       <Lines>
-        {canDelayAudio() && <Line title="Audio"><StepperLine name="Audio" text={shift(audio, 2)} less="earlier" more="later" canLess={audio > 0} isUsual={audio === 0} onStep={(way) => playback.setAudioDelay(playback.audioDelay.peek() + way * 0.05)} onReset={() => playback.setAudioDelay(0)} /></Line>}
+        {canDelayAudio() && <Line title="Audio"><StepperLine name="Audio" text={shift(audio, 2)} less="earlier" more="later" canLess={audio > (engine.isFilm ? -5 : 0)} canMore={audio < 5} isUsual={audio === 0} onStep={(way) => playback.setAudioDelay(playback.audioDelay.peek() + way * 0.05)} onReset={() => playback.setAudioDelay(0)} /></Line>}
         <Line title="Subtitles"><StepperLine name="Subtitles" text={shift(text, 1)} less="earlier" more="later" isUsual={text === 0} onStep={(way) => playback.setSubtitleDelay(playback.subtitleDelay.peek() + way * 0.1)} onReset={() => playback.setSubtitleDelay(0)} /></Line>
       </Lines>
       <div class="turns"><Turn title="Tracks" to="tracks" isBack /></div>
@@ -148,8 +148,8 @@ function More() {
     <div class="tray-text">
       <Lines>
         {playback.canChangeSpeed.value && <Line title="Speed"><SpeedOptions /></Line>}
-        <Line title="Quality">{QUALITIES.map(([name, bits]) => <TextOption key={name} title={name} isOn={playback.bitrateLimit.value === bits} role="radio" onClick={() => playback.setBitrate(bits)} />)}</Line>
-        {sources.length > 1 && <Line title="Version">{sources.map((one, i) => <TextOption key={one.Id} title={names[i]} isOn={playback.source.value?.Id === one.Id} role="radio" onClick={() => { if (playback.source.value?.Id !== one.Id) playback.reload(one.Id) }} />)}</Line>}
+        {navigator.onLine !== false && <Line title="Quality">{QUALITIES.map(([name, bits]) => <TextOption key={name} title={name} isOn={playback.bitrateLimit.value === bits} role="radio" onClick={() => playback.setBitrate(bits)} />)}</Line>}
+        {navigator.onLine !== false && sources.length > 1 && <Line title="Version">{sources.map((one, i) => <TextOption key={one.Id} title={names[i]} isOn={playback.source.value?.Id === one.Id} role="radio" onClick={() => { if (playback.source.value?.Id !== one.Id) playback.reload(one.Id) }} />)}</Line>}
         <Line title="Picture">{FITS.map(([fit, name]) => <TextOption key={fit} title={name} isOn={playback.fit.value === fit} role="radio" onClick={() => { playback.fit.value = fit }} />)}</Line>
         <Line title="Sleep timer"><SleepOptions /></Line>
         {!isLive && <Line title="Repeat">{repeats.map(([mode, name]) => <TextOption key={mode} title={name} isOn={playback.repeat.value === mode} role="radio" onClick={() => playback.setRepeat(mode)} />)}</Line>}

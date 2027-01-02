@@ -1,18 +1,26 @@
 // Where someone is. Every page has an address after the #, so the browser's own Back and Forward, reloading and links all work.
 import { batch, computed, signal } from '@preact/signals'
+import { categoryHash, parseCategory, type Category } from './categories'
+import { requestId } from '../api/listing'
 import type { Item } from '../api/types'
 import { isWrappedSeason } from '../wrapped/season.js'
 import { session } from './storage'
 
 export type Route =
-  | { page: 'home' | 'search' | 'favorites' | 'settings' | 'wrapped' | 'playing' | 'elsewhere' }
+  | { page: 'home' | 'favorites' | 'wrapped' | 'playing' | 'elsewhere' | 'downloads' | 'taste' | 'transfers' }
+  | { page: 'search'; focus?: true }
+  | { page: 'settings'; account?: true }
+  | { page: 'category'; category: Category }
+  | { page: 'request'; id: string }
   | { page: 'library' | 'livetv' | 'title' | 'collection' | 'album' | 'artist' | 'person'; id: string }
   | { page: 'genre'; id: string; library?: string }
 
-const PLAIN = ['home', 'search', 'favorites', 'settings', 'wrapped', 'playing', 'elsewhere'] as const
+const PLAIN = ['home', 'search', 'favorites', 'settings', 'wrapped', 'playing', 'elsewhere', 'downloads', 'taste', 'transfers'] as const
 const WITH_ID = ['library', 'livetv', 'title', 'collection', 'album', 'artist', 'person'] as const
 
 export function hashOf(route: Route): string {
+  if (route.page === 'settings' && route.account) return '#/settings/account'
+  if (route.page === 'category') return categoryHash(route.category)
   if (route.page === 'home') return '#/'
   if (route.page === 'genre') return `#/genre/${route.id}${route.library ? `?in=${route.library}` : ''}`
   return 'id' in route ? `#/${route.page}/${route.id}` : `#/${route.page}`
@@ -21,6 +29,12 @@ export function hashOf(route: Route): string {
 export function parse(hash: string): Route {
   const [path, query] = hash.replace(/^#\/?/, '').split('?'), [page, id] = path.split('/')
   const known = /^[0-9a-f-]{8,}$/i.test(id ?? '') ? id.replaceAll('-', '') : ''
+  if (page === 'settings' && id === 'account') return { page, account: true }
+  if (page === 'request' && /^(movie|tv|person)-[1-9]\d{0,14}$/.test(id)) return { page, id }
+  if (page === 'category') {
+    const category = parseCategory(hash)
+    if (category) return { page, category }
+  }
   if (page === 'wrapped' && !isWrappedSeason()) return { page: 'home' }
   if ((PLAIN as readonly string[]).includes(page)) return { page } as Route
   if (known && (WITH_ID as readonly string[]).includes(page)) return { page, id: known } as Route
@@ -196,11 +210,13 @@ export const lookUp = (id: string): Item | undefined => known.get(id)
 const FOLDERS = new Set(['CollectionFolder', 'UserView', 'Folder', 'PhotoAlbum', 'AggregateFolder', 'ManualPlaylistsFolder'])
 /** The page about an item. Those that have none are played or shown instead. */
 export function routeOf(item: Item): Route | null {
+  if (item.Type === 'Taste') return null
+  if (item.Seerr && requestId(item)) return { page: 'request', id: requestId(item) }
   switch (item.Type) {
     case 'MusicAlbum': case 'Playlist': return { page: 'album', id: item.Id }
     case 'MusicArtist': return { page: 'artist', id: item.Id }
     case 'Person': return { page: 'person', id: item.Id }
-    case 'Genre': case 'MusicGenre': return { page: 'genre', id: item.Id }
+    case 'Studio': case 'Genre': case 'MusicGenre': return { page: 'genre', id: item.Id }
     case 'BoxSet': return { page: 'collection', id: item.Id }
     case 'TvChannel': case 'LiveTvChannel': case 'Audio': case 'Photo': return null
     default:

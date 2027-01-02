@@ -23,6 +23,7 @@ export interface Key { time: number; at: number }
 /** Takes a file as it comes, in pieces of any size, and gives the blocks that are whole. */
 export interface Tape { push(piece: Uint8Array): Block[]; /** When the next of a track is, where the file has a list that says so. */ coming?(track: number): number }
 export interface Outline {
+  keys: Key[]
   duration: number
   tracks: Track[]
   /** How to read these tracks from the last picture before a moment that can be shown by itself: when that is, and where in the file. */
@@ -54,7 +55,7 @@ export async function outline(bytes: Uint8Array, fetch: Fetch): Promise<Outline 
   if (!keys.length) return null
   const first = Math.min(places.get(ID.cluster) ?? Infinity, keys[0].at)
   return {
-    duration: length * tick, tracks: all,
+    duration: length * tick, tracks: all, keys,
     begin(time, wanted) {
       const key = keyAt(keys, time)
       // The index may lead to a cluster that begins before its picture.

@@ -30,7 +30,12 @@ async function fixture(t) {
     const token = req.headers.authorization
     if (!token || state.revoked) return reply(res, {}, 401)
     const user = token.includes('second') ? '2222' : '1111'
-    if (req.url === '/Users/Me') return reply(res, { Id: user })
+    if (req.url === '/Users/Me') return reply(res, { Id: user, Policy: state.policy })
+    if (req.url.startsWith('/Items?')) {
+      state.query = new URL(req.url, 'http://fixture').searchParams
+      state.onScan?.()
+      return reply(res, state.library)
+    }
     if (req.url.startsWith('/QuickConnect/Authorize?code=')) {
       sessions.set(req.url.split('code=')[1], user)
       return reply(res, true)
@@ -58,10 +63,12 @@ async function fixture(t) {
     }
     const id = (cookies.match(/connect.sid=(\d+)/) || [])[1]
     if (!id) return reply(res, {}, 401)
-    if (path === '/auth/me') return reply(res, { id: +id, jellyfinUserId: state.wrong ? '3333' : id, permissions: 32 })
+    if (path === '/auth/me') return reply(res, { id: +id, jellyfinUserId: state.wrong ? '3333' : id, permissions: state.permissions ?? 32 })
     if (path === '/search') { shown.push([id, url.searchParams.get('query')]); return reply(res, { results: [film, series] }) }
-    if (path === '/movie/31') return reply(res, film)
-    if (path === '/tv/31') return reply(res, series)
+    if (path === '/movie/31') return reply(res, state.movie ?? film)
+    if (path === '/request/7' && req.method === 'GET') return reply(res, state.request || {})
+    if (req.method === 'DELETE') { state.removed ||= []; state.removed.push(path); return reply(res, {}) }
+    if (path === '/tv/31') return reply(res, state.tv ?? series)
     if (path === '/request' && req.method === 'POST') {
       const order = JSON.parse(body)
       shown.push(order)
@@ -114,6 +121,19 @@ test('the companion signs in once, on behalf of only the authenticated Jellyfin 
   state.revoked = true
   assert.deepEqual(await searchSeerr('revoked'), [])
   assert.equal(state.shown.length, 2)
+})
+
+test('the relay serves film and series ratings only for supported paths', async (t) => {
+  const state = await fixture(t)
+  assert.equal(await connectSeerr(), true)
+  for (const path of ['/movie/31/ratings', '/movie/31/ratingscombined', '/tv/31/ratings']) {
+    await seerrGet(path)
+    assert.equal(state.calls.at(-1), path)
+  }
+  for (const path of ['/tv/31/ratingscombined', '/movie/31/ratings/extra', '/movie/31/settings']) {
+    await assert.rejects(seerrGet(path), { status: 404 })
+    assert.ok(!state.calls.includes(path))
+  }
 })
 
 test('a local address can use Bloom on a verified second address only', async (t) => {
@@ -271,4 +291,120 @@ test('special episodes honor server preferences and a season pack counts once', 
   assert.equal(choicesFor(series, { enableSpecialEpisodes: true })[0].number, 0)
   const bundle = { downloadId: 'pack', size: 100, sizeLeft: 50 }
   assert.equal(progress({ media: { downloadStatus: [bundle, bundle, { downloadId: 'other', size: 100, sizeLeft: 0 }] } }), '75%')
+})
+
+const confirm = { mediaId: 31, mediaType: 'movie', recordId: 54, confirm: true }
+async function management(t) {
+  const state = await fixture(t)
+  state.policy = { IsDisabled: false, EnableAllFolders: true }
+  state.permissions = 16
+  state.library = { Items: [{ Id: 'other', Name: 'Another film', Type: 'Movie', ProviderIds: { Tmdb: '32' } }], TotalRecordCount: 1 }
+  const media = { id: 54, mediaType: 'movie', tmdbId: 31, serviceId: 0, status: 3 }
+  state.movie = { ...film, mediaInfo: media, externalIds: { imdbId: 'tt1234567' } }
+  state.request = { id: 7, status: 2, type: 'movie', media: { ...media } }
+  assert.equal(await connectSeerr(), true)
+  return state
+}
+const stop = (body = confirm) => seerrGet('/request/7/stop', null, 'POST', body)
+const again = () => seerrGet('/request/again', null, 'POST', confirm)
+
+test('the relay can stop only the confirmed outstanding movie, then cancel its request', async (t) => {
+  const state = await management(t)
+  await stop()
+  assert.deepEqual(state.removed, ['/media/54/file', '/request/7'])
+  assert.equal(state.query.get('includeItemTypes'), 'Movie')
+  assert.equal(state.query.get('userId'), '1111')
+  assert.equal(state.query.get('collapseBoxSetItems'), 'false')
+  assert.deepEqual(state.reports, [])
+  await assert.rejects(seerrGet('/media/54', null, 'DELETE'), { status: 404 })
+  await assert.rejects(seerrGet('/media/54/file', null, 'DELETE'), { status: 404 })
+})
+
+test('a cached permission or request cannot authorize a stop after access, status or identity changes', async (t) => {
+  const state = await management(t)
+  await assert.rejects(stop({ ...confirm, confirm: false }), { status: 400 })
+  await assert.rejects(stop({ ...confirm, recordId: 55 }), { status: 409 })
+  await assert.rejects(stop({ ...confirm, mediaType: 'tv', seasons: [1] }), { status: 400 })
+  state.permissions = 32
+  await assert.rejects(stop(), { status: 403 })
+  state.permissions = 2
+  state.wrong = true
+  await assert.rejects(stop(), { status: 403 })
+  state.wrong = false
+  state.policy.BlockedTags = ['private']
+  await assert.rejects(stop(), { status: 403 })
+  state.policy.BlockedTags = []
+  state.request.media.id++
+  await assert.rejects(stop(), { status: 409 })
+  state.request.media.id--
+  state.request.status = 1
+  await assert.rejects(stop(), { status: 409 })
+  state.request.status = 2
+  state.movie.mediaInfo.status = 5
+  await assert.rejects(stop(), { status: 409 })
+  assert.equal(state.removed, undefined)
+})
+
+test('an incomplete library or a plausible unidentified copy prevents removing files', async (t) => {
+  const state = await management(t)
+  state.library.TotalRecordCount = 2
+  await assert.rejects(stop(), { status: 409 })
+  state.library.TotalRecordCount = 1
+  for (const item of [
+    { ProviderIds: { Tmdb: '31' } }, { ProviderIds: { Imdb: 'tt1234567' } }, { Name: 'The Móvie 2022 1080p' },
+    { OriginalTitle: 'The Movie', ProductionYear: 2021 }, { Name: 'THE MOVIE', ProviderIds: { Tmdb: '32' } },
+  ]) {
+    state.library.Items = [{ Id: 'one', Name: 'Something', Type: 'Movie', ...item }]
+    await assert.rejects(stop(), { status: 409 })
+  }
+  assert.equal(state.removed, undefined)
+})
+
+test('a confirmed re-request forgets only a stale Seerr entry, never files', async (t) => {
+  const state = await management(t)
+  await assert.rejects(again(), { status: 409 })
+  state.movie.mediaInfo.status = 5
+  state.movie.mediaInfo.jellyfinMediaId = state.library.Items[0].Id
+  await assert.rejects(again(), { status: 409 })
+  state.movie.mediaInfo.jellyfinMediaId = 'gone'
+  state.movie.mediaInfo.downloadStatus = [{ title: 'Coming in' }]
+  await assert.rejects(again(), { status: 409 })
+  state.movie.mediaInfo.downloadStatus = []
+  assert.equal(state.removed, undefined)
+  await again()
+  assert.deepEqual(state.removed, ['/media/54'])
+  assert.deepEqual(state.shown, [{ mediaType: 'movie', mediaId: 31, is4k: false }])
+})
+
+test('neither action touches a competing request or a 4K copy, even if it appears during the library scan', async (t) => {
+  const state = await management(t)
+  const media = state.movie.mediaInfo
+  for (const action of [again, stop]) {
+    media.status = action === again ? 5 : 3
+    for (const extra of [{ status4k: 5 }, { status4k: 3 }, { downloadStatus4k: [{}] }, { requests: [{ id: 88, status: 2 }] }, { requests: [{ id: 88, status: 1 }] }]) {
+      state.onScan = () => Object.assign(media, extra)
+      await assert.rejects(action(), { status: 409 })
+      for (const key of Object.keys(extra)) delete media[key]
+    }
+  }
+  state.onScan = () => { state.request.status = 5 }
+  await assert.rejects(stop(), { status: 409 })
+  state.request.status = 2
+  state.onScan = () => { state.policy.EnableAllFolders = false }
+  await assert.rejects(stop(), { status: 403 })
+  assert.equal(state.removed, undefined)
+})
+
+test('requesting a missing show again verifies the seasons before clearing the stale entry', async (t) => {
+  const state = await management(t)
+  state.tv = { ...series, mediaInfo: { ...state.movie.mediaInfo, mediaType: 'tv', status: 4, seasons: [{ seasonNumber: 1, status: 3 }] } }
+  state.library.Items[0].Type = 'Series'
+  const request = (seasons) => seerrGet('/request/again', null, 'POST', { ...confirm, mediaType: 'tv', seasons })
+  await assert.rejects(request([1]), { status: 409 })
+  state.tv.mediaInfo.seasons[0].status = 5
+  for (const seasons of [[], [0], [9]]) await assert.rejects(request(seasons), { status: 400 })
+  assert.equal(state.removed, undefined)
+  await request([1, 2])
+  assert.deepEqual(state.removed, ['/media/54'])
+  assert.deepEqual(state.shown, [{ mediaType: 'tv', mediaId: 31, is4k: false, seasons: [1, 2] }])
 })

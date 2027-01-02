@@ -1,5 +1,6 @@
 // Plays a film's own file in browsers that can't open it themselves. A program beside the page takes it apart as it arrives, and the browser gets the same pictures and sound in a form it knows.
 // Nothing is made anew on the server, so it begins and jumps as fast as the file can be read.
+import { Landing } from './landing'
 import type { Lane, Said, Wanted } from './film/read'
 import type { Told } from './film.worker'
 
@@ -45,6 +46,11 @@ interface Belt {
   fullAt: number | null
 }
 
+function mayReadAhead() {
+  const line = (navigator as Navigator & { connection?: { type?: string; saveData?: boolean; effectiveType?: string } }).connection
+  return !line?.saveData && line?.type !== 'cellular' && !/2g/.test(line?.effectiveType ?? '') && !document.hidden
+}
+
 export class Film {
   duration = 0
   /** The first pictures are here. */
@@ -57,6 +63,8 @@ export class Film {
   private worker: Worker
   private belts = new Map<Lane, Belt>()
   private turn = 0
+  private delay: number
+  private retime = 0
   /** Where the last request began, and when it was made. */
   private from: number
   private askedAt = 0
@@ -65,6 +73,10 @@ export class Film {
   private hasEnd = false
   /** When the pictures are that the browser has and that stand by themselves. */
   private keys: number[] = []
+  landing?: Landing
+  private glance = 0
+  private requests = 0
+  private waiting = new Map<number, (picture: ImageBitmap | null) => void>()
   private weight = 1e6
   /** How much of what's usually read ahead fits into the browser, and when that last changed. */
   private room = 1
@@ -78,6 +90,7 @@ export class Film {
 
   constructor(wanted: Omit<Wanted, 'until'>, private readonly hold: Hold = { seconds: 12, bytes: 30_000_000 }) {
     this.from = wanted.start
+    this.delay = wanted.delay ?? 0
     this.ready = new Promise((resolve, reject) => { this.settle = { resolve, reject } })
     this.ready.catch(() => {})
     warm()
@@ -110,7 +123,43 @@ export class Film {
     this.reach()
   }
 
+  /** Refill both tracks at the same playhead, keeping the picture clock unchanged. */
+  setAudioDelay(seconds: number) {
+    if (this.delay === seconds || this.isOver) return
+    this.delay = seconds
+    // A run of steps should only refill the buffer once.
+    clearTimeout(this.retime)
+    this.retime = window.setTimeout(() => {
+      if (!this.isOver && !this.isAway) this.ask(this.element?.currentTime ?? this.from, true)
+    }, 180)
+  }
+
+  /** Wait for the pointer to slow down and let the film itself get a head start. */
+  expect(time: number | null) {
+    clearTimeout(this.glance)
+    if (time == null || !this.element || this.isOver || this.isAway) return
+    this.glance = window.setTimeout(() => {
+      if (this.isOver || this.isAway || this.range(time) || this.ahead() < 2 || !mayReadAhead()) return
+      this.tell({ expect: time })
+    }, 100)
+  }
+
+  get canTakePictures() { return typeof VideoDecoder !== 'undefined' && typeof OffscreenCanvas !== 'undefined' && mayReadAhead() }
+
+  picture(time: number): Promise<ImageBitmap | null> {
+    if (this.isOver || this.isAway || !mayReadAhead() || this.ahead() < 1) return Promise.resolve(null)
+    const request = ++this.requests
+    return new Promise((resolve) => {
+      this.waiting.set(request, resolve)
+      this.tell({ expect: time, request })
+    })
+  }
+
   close() {
+    clearTimeout(this.retime)
+    clearTimeout(this.glance)
+    for (const resolve of this.waiting.values()) resolve(null)
+    this.waiting.clear()
     if (this.isOver) return
     this.isOver = true
     this.stop.abort()
@@ -133,6 +182,13 @@ export class Film {
   }
 
   private hear(said: Said) {
+    if (said.what === 'still') {
+      const resolve = this.waiting.get(said.request)
+      if (resolve) resolve(said.picture)
+      else said.picture?.close()
+      this.waiting.delete(said.request)
+      return
+    }
     if (this.isOver) return
     this.heardAt = Date.now()
     if (said.what === 'failed') return this.fail(said.reason, said.isGone)
@@ -140,6 +196,7 @@ export class Film {
       const refused = Object.values(said.types).find((type) => !kind()!.isTypeSupported(type))
       if (refused) return this.fail(`The browser doesn't take ${refused}`, false)
       this.duration = said.duration
+      this.landing = new Landing(said.keys)
       this.weight = Math.max(50_000, said.weight)
       for (const [lane, type] of Object.entries(said.types)) this.belts.set(lane as Lane, { type, buffer: null, steps: [], to: this.from, given: this.from, fullAt: null })
       this.reach()
@@ -230,6 +287,7 @@ export class Film {
     this.ask(this.element!.currentTime, false, true)
   }
   private ask(time: number, isJump: boolean, isNew = false) {
+    clearTimeout(this.retime)
     this.turn++
     this.from = time
     this.askedAt = Date.now()
@@ -241,7 +299,7 @@ export class Film {
       belt.to = belt.given = time
       belt.fullAt = null
     }
-    this.tell({ seek: time, turn: this.turn, until: this.asked, isNew })
+    this.tell({ seek: time, turn: this.turn, until: this.asked, isNew, delay: this.delay })
     this.move()
   }
 

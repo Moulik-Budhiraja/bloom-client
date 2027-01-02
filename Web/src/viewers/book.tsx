@@ -4,6 +4,7 @@ import { title } from '../api/item'
 import { ServerError, type Client } from '../api/client'
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
+import { fileOf, savedFile } from '../state/downloads'
 import { book, closeBook, isPlayed, setPlayed } from '../state/app'
 import { placeIn, savedPlace, savePlace } from '../state/reading'
 import { EmptyMessage, Spinner } from '../ui/pieces'
@@ -18,6 +19,8 @@ type Opened = { kind: 'pdf'; pdf: PdfBook; Pages: typeof PdfPages; count: number
 
 /** The whole file. Closing the book gives up on what hasn't come yet. */
 async function fetchBook(item: Item, owner: Client, signal: AbortSignal): Promise<Uint8Array> {
+  const saved = savedFile(owner, item.Id)
+  if (saved) return new Uint8Array(await (await fileOf(saved)).arrayBuffer())
   let response: Response
   try { response = await owner.send('GET', `/Items/${item.Id}/Download`, {}, undefined, signal, 120) } catch (error) {
     throw error instanceof ServerError && error.status === 403 ? new ServerError('refused', "Your account isn't allowed to download books.", 403) : error

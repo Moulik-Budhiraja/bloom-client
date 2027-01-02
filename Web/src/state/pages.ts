@@ -2,7 +2,7 @@ import { signal, type Signal } from '@preact/signals'
 import { createContext } from 'preact'
 import { useContext, useEffect, useMemo } from 'preact/hooks'
 import type { Client } from '../api/client'
-import { client, current } from './accounts'
+import { accountKey, client, current } from './accounts'
 import { pageTitle } from './router'
 import { disk } from './storage'
 
@@ -12,7 +12,7 @@ export const revision = signal(0)
 export const returns = signal(0)
 
 /** Pages about one thing come by the hundreds when they're fetched ahead, and mustn't push out the few that everything starts from. */
-const isOne = (key: string) => /^[^/]*\/(title|person|set|album|artist)\//.test(key)
+const isOne = (key: string) => /^[^/]*\/(title|person|set|album|artist|ratings|imdb|work|request|related|recent|parts|known)\//.test(key)
 /** What pages were last seen to hold, so that one opened again is complete in its first frame. */
 export const store = {
   entries: new Map<string, { value: unknown; date: number }>(),
@@ -84,7 +84,7 @@ function gently(owner: Client): { from: Client; hurry: () => void } {
   return { from: Object.create(owner, { send: { value: send } }), hurry: () => { free = Infinity; for (const next of waiting.splice(0)) next() } }
 }
 
-export const keyFor = (key: string) => `${current.value?.userId ?? ''}/${key}`
+export const keyFor = (key: string) => `${accountKey(current.value)}/${key}`
 
 /** Something a page shows: the last copy at once, then a fresh one. It's fetched again whenever the server says that something changed. */
 export function useLoaded<T>(request: Request<T> | null, { age = 60, stays = false, every, depends = '', waits = false }: LoadOptions = {}): Loaded<T> {

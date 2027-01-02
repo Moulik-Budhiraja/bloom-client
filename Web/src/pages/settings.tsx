@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { languageName, title as titleOf } from '../api/item'
 import type { User, UserConfiguration } from '../api/types'
+import { choosePlayer, player, players } from '../player/external'
 import { playback } from '../player/playback'
 import { SUBTITLE_FONTS, subtitleStyle } from '../player/subtitle-style'
 import { client } from '../state/accounts'
@@ -18,8 +19,8 @@ const PARTS = { Playback: PlaybackPart, Sound: SoundPart, Subtitles: SubtitlesPa
 type Tab = keyof typeof PARTS
 const TABS = (Object.keys(PARTS) as Tab[]).map((one) => [one, one] as const)
 
-export function SettingsPage() {
-  const [tab, setTab] = useState<Tab>('Playback'), isActive = useIsActive(), Part = PARTS[tab]
+export function SettingsPage({ account }: { account?: boolean }) {
+  const [tab, setTab] = useState<Tab>(account ? 'Account' : 'Playback'), isActive = useIsActive(), Part = PARTS[tab]
   usePageTitle('Settings')
   useEffect(() => { if (isActive) { refreshUser(); refreshSettings() } }, [isActive])
   return (
@@ -102,6 +103,7 @@ function PlaybackPart() {
         <Toggle title="Show time left" setting="showsRemainingTime" />
         {playback.canFillScreen() && <Toggle title="Start in full screen" setting="openFullScreen" />}
         {hasTouch && <Choice title="Hold the picture to play at" setting="holdSpeed" options={[[0, 'Off'], [1.5, '1.5×'], [2, '2×'], [3, '3×']]} />}
+        {hasTouch && <Toggle title={playback.canSetVolume ? "Slide for brightness and volume" : "Slide for brightness"} setting="slidesLevels" />}
         <Choice title="Hide the controls after" setting="controlsSeconds" options={seconds(2, 3, 4, 6, 10)} />
         <Toggle title="Trailers before movies" setting="cinemaMode" />
       </SettingsBlock>
@@ -110,6 +112,11 @@ function PlaybackPart() {
           <SettingsLine key={kind} title={title} setting={`segmentActions.${kind}`}><Choices label={title} options={SEGMENT_ACTIONS} value={settings.value.segmentActions[kind]} onChange={(action) => change({ segmentActions: { ...settings.value.segmentActions, [kind]: action } })} /></SettingsLine>
         ))}
       </SettingsBlock>
+      {players.length > 1 && <SettingsBlock title="Another player">
+        <SettingsLine title="Play videos in">
+          <Choices label="Play videos in" options={players.map((name) => [name, name] as const)} value={player.value} onChange={choosePlayer} />
+        </SettingsLine>
+      </SettingsBlock>}
     </>
   )
 }

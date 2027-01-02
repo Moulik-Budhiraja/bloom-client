@@ -4,7 +4,7 @@ import { videoOf } from '../api/item'
 import { TICKS, type Chapter, type Trickplay } from '../api/types'
 import type { Client } from '../api/client'
 import { client } from '../state/accounts'
-import { playback } from './playback'
+import { engine, localMedia, playback } from './playback'
 import { sync } from './syncplay'
 
 /** A part of a larger picture. */
@@ -89,6 +89,32 @@ function chapterPictures(owner: Client, id: string, chapters: Chapter[], aspect:
   }
 }
 
+/** When there are no sheets, take a frame from the file without moving the player or asking for a transcode. */
+function frames(aspect: number, chapters: Previews | null): Previews {
+  const ready = new Map<number, Still>()
+  let isOver = false, asked = 0
+  return {
+    aspect, fill() {},
+    nearest: (time) => ready.get(Math.floor(time)) ?? chapters?.nearest(time) ?? null,
+    async at(time) {
+      const key = Math.floor(time), request = ++asked
+      if (ready.has(key)) return ready.get(key)!
+      // A fast drag across the whole timeline should never read the whole movie.
+      await new Promise((resolve) => setTimeout(resolve, 85))
+      if (isOver || request !== asked) return null
+      const from = await engine.currentFilm?.picture(time)
+      if (isOver) { from?.close(); return null }
+      if (!from) return chapters?.at(time) ?? null
+      const still = { from, x: 0, y: 0, width: from.width, height: from.height }
+      ready.get(key)?.from.close()
+      ready.set(key, still)
+      if (ready.size > 24) { const first = ready.keys().next().value!; ready.get(first)?.from.close(); ready.delete(first) }
+      return still
+    },
+    close() { isOver = true; chapters?.close(); for (const one of ready.values()) one.from.close(); ready.clear() },
+  }
+}
+
 export const previews = signal<Previews | null>(null)
 let followedAt = 0
 /** While someone looks for a place and there are no pictures, the video itself goes along, where that costs the server nothing. */
@@ -99,13 +125,15 @@ export function follow(time: number) {
 }
 let madeFor = ''
 if (typeof document !== 'undefined') effect(() => {
-  const owner = client.value, item = playback.item.value, source = playback.source.value, key = playback.isVideo.value && item && source ? `${item.Id}/${source.Id}` : ''
+  const owner = client.value, item = playback.item.value, source = playback.source.value
+  const saved = localMedia.value, key = playback.isVideo.value && item && source ? `${owner?.accountKey}/${item.Id}/${source.Id}/${saved?.file ?? ''}/${!!item.Trickplay}` : ''
   if (key !== madeFor) { previews.peek()?.close(); previews.value = null; madeFor = '' }
   // The film itself comes first: nothing else is read until it's playing.
   if (!key || madeFor === key || !owner || !item || !source || !playback.hasStarted.value || playback.isLive.value) return
   madeFor = key
-  const widths = Object.values(item.Trickplay?.[source.Id ?? ''] ?? Object.values(item.Trickplay ?? {})[0] ?? {}).sort((a, b) => a.Width - b.Width), best = widths.find((one) => one.Width >= 320) ?? widths.at(-1)
+  const widths = saved || navigator.onLine === false ? [] : Object.values(item.Trickplay?.[source.Id ?? ''] ?? Object.values(item.Trickplay ?? {})[0] ?? {}).sort((a, b) => a.Width - b.Width), best = widths.find((one) => one.Width >= 320) ?? widths.at(-1)
   const picture = videoOf(source), aspect = (picture?.Width ?? 16) / Math.max(1, picture?.Height ?? 9)
-  previews.value = best ? sheets(owner, item.Id, source.Id ?? item.Id, best) : item.Chapters?.some((one) => one.ImageTag) ? chapterPictures(owner, item.Id, item.Chapters, aspect) : null
+  const chapters = !best && navigator.onLine !== false && item.Chapters?.some((one) => one.ImageTag) ? chapterPictures(owner, item.Id, item.Chapters, aspect) : null
+  previews.value = best ? sheets(owner, item.Id, source.Id ?? item.Id, best) : engine.currentFilm?.canTakePictures ? frames(aspect, chapters) : chapters
   previews.peek()?.fill(playback.now())
 })

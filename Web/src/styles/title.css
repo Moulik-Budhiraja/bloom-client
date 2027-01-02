@@ -1,0 +1,17 @@
+/* The facts and ratings trade places without moving the Play button. */
+.first .facts { align-items: center; max-width: 100%; overflow-x: auto; scrollbar-width: none; height: calc(47px + 1em); min-height: 0; flex: none }
+.first button.facts { width: 100%; cursor: pointer }
+.first .facts::-webkit-scrollbar { display: none }
+.first .facts > span { display: inline-flex; align-items: center; gap: 5px }
+.first .facts img { width: calc(1em + 3px); height: calc(1em + 3px) }
+.first .format { font-size: max(13px, 1em - 4px); font-weight: 650; letter-spacing: .025em; background: var(--ink); color: var(--dark-ink); text-shadow: none; border-radius: 2px; padding: 1px 5px }
+.first .format.imdb { background: #f5c518 }
+.compact .first .facts { height: calc(35px + 1em); font-size: 16px; gap: 8px }
+@media (max-width: 359px) {
+  .compact .first .facts { font-size: 15px; gap: 6px }
+  .first .format { padding-inline: 3px }
+}
+.first .only-cover img { display: block; border-radius: inherit; object-fit: contain }
+.first .title-art a { cursor: pointer }
+.person-top .person-name { flex-wrap: wrap }
+.card .request-mark { width: 26px; height: 26px; font-size: 16px; font-weight: 700; background: rgba(43,44,47,.85); color: var(--ink) }

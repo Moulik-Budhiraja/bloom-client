@@ -12,6 +12,7 @@ import { ActionLine } from '../ui/action-line'
 import { hashOf as blurOf, pixels, poster } from '../ui/art'
 import { reachingPlay } from '../ui/card'
 import { LongText } from '../ui/long-text'
+import { Enlargeable } from '../ui/enlargeable'
 import { metrics } from '../ui/metrics'
 import { Cover } from '../ui/picture'
 import { EmptyMessage, IconButton, PageTitle, SolidButton } from '../ui/pieces'
@@ -31,10 +32,11 @@ export function AlbumPage({ id }: { id: string }) {
   if (!item) return failure ? <PageScroll><div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div></PageScroll> : null
   const art = all.isCompact ? Math.min(260, all.width * 0.6) : all.poster * 1.35, artist = item.AlbumArtists?.[0] ?? item.ArtistItems?.[0], seconds = songs.reduce((sum, song) => sum + runtime(song), 0)
   const facts = [yearLine(item), songs.length ? `${songs.length} ${songs.every(isAudio) ? 'song' : 'item'}${songs.length === 1 ? '' : 's'}` : null, seconds > 0 ? length(seconds) : null].filter(Boolean)
+  const artwork = owner && poster(item, owner, pixels(art))
   return (
     <PageScroll>
       <div class="album inset-x" style={{ gap: all.isCompact ? 20 : all.gap * 2 }}>
-        {(all.isCompact || all.width > 820) && <span class="picture" style={{ width: art, height: art }}><Cover item={item} art={owner && poster(item, owner, pixels(art))} hash={blurOf(item, 'square')} isEager /></span>}
+        {(all.isCompact || all.width > 820) && <Enlargeable title={title(item)} hasPicture={!!artwork} style={{ width: art, height: art }}><Cover item={item} art={artwork} hash={blurOf(item, 'square')} isEager /></Enlargeable>}
         <div class="album-body">
           <PageTitle text={title(item)} />
           <div class="album-facts">

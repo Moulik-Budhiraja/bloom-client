@@ -3,7 +3,7 @@ import { Program } from './film/decoder'
 import { Reader, type Said, type Wanted } from './film/read'
 
 declare const DECODERS: Record<string, string>
-export type Told = { open: Wanted; takes: string[] } | { seek: number; turn: number; until: number; /** The browser has nothing any more, not even what the pieces are. */ isNew?: boolean } | { reach: number }
+export type Told = { open: Wanted; takes: string[] } | { seek: number; delay?: number; turn: number; until: number; /** The browser has nothing any more, not even what the pieces are. */ isNew?: boolean } | { reach: number } | { expect: number; request?: number }
 
 const page = self as unknown as { postMessage(said: Said, given: Transferable[]): void; onmessage: ((event: MessageEvent<Told>) => void) | null }
 let reader: Reader | null = null
@@ -23,5 +23,6 @@ page.onmessage = ({ data }) => {
       },
     })
     reader.open()
-  } else if ('seek' in data) reader?.seek(data.turn, data.seek, data.until, data.isNew); else reader?.reach(data.reach)
+  } else if ('expect' in data) reader?.expect(data.expect, data.request)
+  else if ('seek' in data) reader?.seek(data.turn, data.seek, data.until, data.isNew, data.delay); else reader?.reach(data.reach)
 }

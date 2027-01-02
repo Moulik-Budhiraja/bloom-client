@@ -20,7 +20,7 @@
       ;(saved.Servers || []).forEach(function (one) {
         if (one.Id !== here) return
         var user = one.UserId || sessionStorage.getItem('bloom.current')
-        if (!all.some(function (account) { return account.userId === user && account.sealed })) return
+        if (!all.some(function (account) { return !account.home && account.userId === user && account.sealed })) return
         var token = isOpen ? sessionStorage.getItem('bloom.open/' + user) : null
         isShut = isOpen && !token
         one.AccessToken = token

@@ -63,6 +63,7 @@ export class Engine {
 
   /** Whether the browser gets the file in pieces from here. */
   get isFilm() { return !!this.film }
+  get currentFilm() { return this.film }
   /** Whether nothing comes of a film anymore that hasn't shown a picture yet. */
   get isSilent() { return !!this.film && !this.hasPicture && Date.now() - this.film.heardAt > 12_000 }
   /** Notices when it stands still without having said so. Answers whether it has been stuck for so long that it has to be opened again. */
@@ -106,6 +107,8 @@ export class Engine {
       hls.loadSource(url)
       hls.attachMedia(this.element)
     } else {
+      // The audio timing control uses Web Audio, which mutes cross-origin files loaded without CORS.
+      if (!isAudio && !abilities().playsHls) this.video.crossOrigin = 'anonymous'
       // The browser starts to read at the right place when the address says where.
       this.element.src = start > 0 && !isStream ? `${url}#t=${start.toFixed(2)}` : url
       this.element.load()

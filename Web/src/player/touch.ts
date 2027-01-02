@@ -14,6 +14,7 @@ export function followFingers(surface: HTMLElement) {
   const fingers = new Map<number, Finger>()
   let isTap = false, holdTimer = 0, tapTimer = 0, rushes = false
   let slide: { from: number } | null = null, pinch: number | null = null
+  let level: { side: Side; from: number } | null = null, brightness = 100
   let swipe: { at: number; bottom: number } | null = null
   let lastTap: { side: Side | null; at: number } | null = null, skipped = 0
   /** Whether the controls were there before the first of two taps. */
@@ -69,6 +70,7 @@ export function followFingers(surface: HTMLElement) {
     fingers.set(event.pointerId, { x, y, startX: x, startY: y, onButton: target !== surface })
     isTap = fingers.size === 1
     if (!isTap) {
+      level = null
       pressedAt = performance.now()
       if (!slide && fingers.size === 2) pinch = distance()
       return
@@ -93,19 +95,41 @@ export function followFingers(surface: HTMLElement) {
       controls.slideTime.value = to
       return
     }
+    if (level) { adjust(level, along); return }
     if (!isTap || fingers.size > 1 || !moved) return
     isTap = false
     clearTimeout(holdTimer)
     if (finger.onButton) { pressedAt = performance.now(); return }
     // The edges belong to the system.
     const isAtEdge = finger.startY < 30 || finger.startY > surface.clientHeight - 30
-    if (Math.abs(across) <= Math.abs(along) || isAtEdge || controls.isLocked.value || controls.tray.value || isAsking() || playback.isLive.value || !playback.duration.value) return
+    if (isAtEdge || controls.isLocked.value || controls.tray.value || isAsking()) return
+    if (Math.abs(across) <= Math.abs(along)) {
+      if (swipe || !settings.value.slidesLevels) return
+      const side = finger.startX < surface.clientWidth / 2 ? 'left' : 'right'
+      if (side === 'right' && !playback.canSetVolume) return
+      level = { side, from: side === 'left' ? brightness : settings.value.volume }
+      return adjust(level, along)
+    }
+    if (playback.isLive.value || !playback.duration.value) return
     // It counts from here, so that the first bit of the way doesn't make it jump.
     finger.startX = finger.x
     slide = { from: playback.now() }
     controls.slideTime.value = slide.from
     controls.isScrubbing.value = true
     controls.wake()
+  }
+  // A page can dim its own picture, never the rest of the display.
+  function adjust({ side, from }: { side: Side; from: number }, moved: number) {
+    const value = Math.max(0, Math.min(100, Math.round(from - moved / 3)))
+    if (side === 'left') {
+      brightness = Math.max(5, value)
+      const stage = player.querySelector<HTMLElement>('.stage')
+      if (stage) stage.style.filter = brightness === 100 ? '' : `brightness(${brightness}%)`
+      controls.flash(`Brightness ${brightness}%`, side)
+    } else {
+      playback.setVolume(value)
+      controls.flash(`Volume ${value}%`, side)
+    }
   }
   const up = (event: PointerEvent) => {
     const finger = fingers.get(event.pointerId)
@@ -121,6 +145,7 @@ export function followFingers(surface: HTMLElement) {
       }
     }
     fingers.delete(event.pointerId)
+    level = null
     const drop = event.clientY - finger.startY, across = Math.abs(event.clientX - finger.startX)
     if (Math.hypot(across, drop) >= SLOP) isTap = false
     if (finger.onButton && !isTap) pressedAt = performance.now()
@@ -142,10 +167,11 @@ export function followFingers(surface: HTMLElement) {
       slide = null
       controls.isScrubbing.value = false
       controls.wake()
-      if (target != null && event.type !== 'pointercancel') playback.seek(target)
+      const slack = Math.min(4, 1.5 * Math.min(600, playback.duration.value) / surface.clientWidth)
+      if (target != null && event.type !== 'pointercancel') playback.seek(target, slack)
       // It stays at the new place until the video gets there.
       let rounds = 0
-      const wait = setInterval(() => { if (++rounds > 20 || Math.abs(playback.now() - (target ?? 0)) < 1) { clearInterval(wait); if (controls.slideTime.value === target) controls.slideTime.value = null } }, 100)
+      const wait = setInterval(() => { if (++rounds > 20 || Math.abs(playback.now() - (target ?? 0)) < 1 + slack) { clearInterval(wait); if (controls.slideTime.value === target) controls.slideTime.value = null } }, 100)
       return
     }
     if (isTap && !finger.onButton && event.type !== 'pointercancel') { isTap = false; tap(event.clientX) }

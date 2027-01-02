@@ -1,5 +1,6 @@
 // Makes build/web: index.html for the front of the server, and everything it loads in bloom/, under names that change with what's in them.
 // With --tests it makes the tests in build/tests instead.
+import { createHash } from 'node:crypto'
 import { build } from 'esbuild'
 import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -72,7 +73,8 @@ export async function buildApp({ minify = true } = {}) {
   // Draws styled subtitles beside the page, so it's a file of its own as well. libass and the font for files without one come along.
   await make({ 'ass.worker': here('src/player/ass.worker.ts') })
   await make({ 'film.worker': here('src/player/film.worker.ts') })
-  const metafile = await make({ bloom: here('src/main.tsx') }, { splitting: true, define: { ...shared.define, ASS_WORKER: JSON.stringify('/bloom/' + named('ass.worker-', '.js')), FILM_WORKER: JSON.stringify('/bloom/' + named('film.worker-', '.js')) } })
+  await make({ 'download.worker': here('src/state/download.worker.ts') }, { splitting: true })
+  const metafile = await make({ bloom: here('src/main.tsx') }, { splitting: true, define: { ...shared.define, DOWNLOAD_WORKER: JSON.stringify('/bloom/' + named('download.worker-', '.js')), ASS_WORKER: JSON.stringify('/bloom/' + named('ass.worker-', '.js')), FILM_WORKER: JSON.stringify('/bloom/' + named('film.worker-', '.js')) } })
   for (const name of decoders) cpSync(here(`node_modules/@mediabunny/${name}/dist/bundles/mediabunny-${name}.worker.js`), out + 'bloom/' + decoderFile(name))
   cpSync(here('node_modules/hls.js/dist/hls.worker.js'), out + 'bloom/' + worker)
   copyReaders(out + 'bloom/')
@@ -84,6 +86,12 @@ export async function buildApp({ minify = true } = {}) {
     // Without this the browser only learns of the other parts once it has read the first one.
     .replace('</head>', partsOf(metafile, 'bloom-').map((name) => `<link rel="modulepreload" href="/bloom/${name}">\n`).join('') + '</head>')
   writeFileSync(out + 'index.html', page)
+  const assets = readdirSync(out + 'bloom', { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name !== 'native.js' && !entry.name.endsWith('.txt'))
+    .map((entry) => join(entry.parentPath, entry.name).slice(out.length - 1))
+  const revision = createHash('sha256').update(page).update(JSON.stringify(assets)).update(readFileSync(here('server/front.js'))).digest('hex')
+  writeFileSync(out + 'bloom/offline.js', readFileSync(here('server/offline.js'), 'utf8')
+    .replace('BLOOM_VERSION', revision).replace('BLOOM_ENTRY', named('bloom-', '.js')).replace('BLOOM_FILES', JSON.stringify(assets)))
   if (minify) pack(out)
   return { out, version, metafile }
 }

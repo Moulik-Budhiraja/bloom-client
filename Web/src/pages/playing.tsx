@@ -17,6 +17,7 @@ import { useItemMenu } from '../ui/card'
 import { frostOf, knownFrost } from '../ui/frost'
 import { Icon } from '../ui/icons'
 import { openAt } from '../ui/menu'
+import { Enlargeable } from '../ui/enlargeable'
 import { metrics } from '../ui/metrics'
 import { Cover, useArt } from '../ui/picture'
 import { Choices, IconButton, TextOption } from '../ui/pieces'
@@ -37,7 +38,8 @@ export function PlayingPage() {
   const tab = tabs.includes(chosen) ? chosen : tabs[0], isUpright = all.isCompact
   // A window that's hardly taller than the controls has a smaller cover.
   const room = all.height - 82 - 136 - 2.75 * all.heading - 1.45 * all.body, art = isUpright ? Math.min(all.width - 2 * all.margin, all.height * 0.42) : Math.max(72, Math.min(all.width * 0.36, all.height * 0.52, room))
-  const cover = <span class="picture" style={{ width: art, height: art }}><CoverNow item={item} size={art} /></span>
+  const owner = client.value, artNow = owner && poster(item, owner, pixels(art))
+  const cover = <Enlargeable title={item.Album ?? title(item)} style={{ width: art, height: art }} hasPicture={!!artNow}><Cover item={item} art={artNow} hash={blurOf(item, 'square')} isEager /></Enlargeable>
   return (
     <div class={`playing-page on-art ${isUpright ? 'upright' : ''}`}>
       <Behind item={item} />
@@ -56,12 +58,6 @@ export function PlayingPage() {
       )}
     </div>
   )
-}
-
-/** The songs of one album share a cover, so it stays through a change of song. */
-function CoverNow({ item, size }: { item: Item; size: number }) {
-  const owner = client.value
-  return <Cover item={item} art={owner && poster(item, owner, pixels(size))} hash={blurOf(item, 'square')} isEager />
 }
 
 /** The cover out of focus, over the whole window. Another one fades in over the last. */

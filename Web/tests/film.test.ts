@@ -88,7 +88,7 @@ async function run(file: Uint8Array, wanted: object = {}, takes = (_: string) =>
 }
 test('a film comes out in pieces that a browser takes', async () => {
   const { said, pieces } = await run(matroska(clusters))
-  assert.deepEqual(said[0], { what: 'known', duration: 4, types: { video: 'video/mp4; codecs="avc1.64001f"', audio: 'audio/mp4; codecs="mp4a.40.2"' }, weight: matroska(clusters).length / 4 })
+  assert.deepEqual(said[0], { what: 'known', keys: Float64Array.of(0, 1, 2, 3), duration: 4, types: { video: 'video/mp4; codecs="avc1.64001f"', audio: 'audio/mp4; codecs="mp4a.40.2"' }, weight: matroska(clusters).length / 4 })
   for (const lane of ['video', 'audio']) {
     assert.equal(said.filter((one) => one.what === 'kind' && one.lane === lane).length, 1, 'it says once what the track is')
     const all = pieces(lane)
@@ -342,4 +342,72 @@ test('decoded sound is read however it is laid out', () => {
   assert.deepEqual(made('s16', Int16Array.of(16384, -16384, 0, 8192)), [[0.5, 0], [-0.5, 0.25]])
   assert.deepEqual(made('f32', Float32Array.of(0.5, -0.5, 0, 0.25)), [[0.5, 0], [-0.5, 0.25]])
   assert.deepEqual(made('f32-planar', Float32Array.of(0.5, 0, -0.5, 0.25)), [[0.5, 0], [-0.5, 0.25]])
+})
+
+test('a guess supplies the first bytes of a jump, and two looks in the same key frame only fetch them once', async () => {
+  for (const file of [matroska(clusters), mp4()]) {
+    const { reader, said, pieces } = await run(file)
+    let requests = 0
+    serve(file, () => { requests++; return true })
+    await Promise.all([reader.expect(2.1), reader.expect(2.5)])
+    assert.equal(requests, 1)
+    reader.seek(1, 2.2, 99)
+    await quiet(said)
+    assert.equal(requests, 1)
+    assert.equal(pieces('video', 1)[0].from, 2)
+    assert.deepEqual(said.at(-1), { what: 'end', turn: 1 })
+    reader.close()
+  }
+})
+
+test('an unavailable preview does not pause playback or affect the next jump', async () => {
+  const file = matroska(clusters), { reader, said } = await run(file)
+  serve(file, () => false)
+  await reader.expect(2, 8)
+  assert.deepEqual(said.at(-1), { what: 'still', request: 8, picture: null })
+  serve(file)
+  reader.seek(1, 2.5, 99)
+  await quiet(said)
+  assert.deepEqual(said.at(-1), { what: 'end', turn: 1 })
+  reader.close()
+})
+
+test('audio can lead or follow the same pictures and keeps its timing after a jump', async () => {
+  const { reader, pieces, said } = await run(matroska(clusters), { delay: -0.5 })
+  const heard = (turn: number) => pieces('audio', turn).flatMap(({ from, data }) => {
+    const packet = new Uint8Array(data).slice(-6)
+    return new TextDecoder().decode(packet.slice(0, 5)) === 'sound' ? [[from, packet[5]]] : []
+  })
+  assert.deepEqual(heard(0)[0], [0, 2])
+  assert.equal(pieces('video')[0].from, 0)
+  assert.ok(pieces('audio').at(-1)!.to > 3.7)
+  reader.seek(1, 2.1, 99, false, 0.5)
+  await quiet(said)
+  assert.deepEqual(heard(1).find(([at]) => at === 2), [2, 6])
+  assert.ok(pieces('audio', 1).at(-1)!.to <= 4)
+  reader.seek(2, 0, 99)
+  await quiet(said)
+  assert.deepEqual(heard(2)[0], [0.5, 0])
+  assert.equal(pieces('audio', 2)[0].from, 0)
+  reader.seek(3, 0, 99, false, 0)
+  await quiet(said)
+  assert.deepEqual(heard(3)[0], [0, 0])
+  reader.close()
+})
+
+test('a short speculative response is discarded before a real jump', async () => {
+  const file = matroska(clusters), { reader, said, pieces } = await run(file)
+  globalThis.fetch = (async (_, init) => {
+    const range = new Headers(init?.headers).get('Range')!.replace('=', ' ')
+    return new Response(bytes('incomplete'), { status: 206, headers: { 'Content-Range': `${range}/${file.length}` } })
+  }) as typeof fetch
+  await reader.expect(2.1)
+  let requests = 0
+  serve(file, () => { requests++; return true })
+  reader.seek(1, 2.2, 99)
+  await quiet(said)
+  assert.equal(requests, 1)
+  assert.equal(pieces('video', 1)[0].from, 2)
+  assert.deepEqual(said.at(-1), { what: 'end', turn: 1 })
+  reader.close()
 })

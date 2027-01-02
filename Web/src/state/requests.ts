@@ -3,10 +3,9 @@ import type { Client } from '../api/client'
 import { isMissing } from '../api/item'
 import type { Item, ItemsResult } from '../api/types'
 import { contents } from '../player/queue'
-import type { Request } from './pages'
+import { store, type Request } from './pages'
+import { catalogWithSets, tasteSuggestions } from './taste'
 import { lookUp } from './router'
-
-const none = () => null
 
 export interface TitleData {
   item: Item
@@ -29,41 +28,63 @@ export function openingSeason({ item, seasons, upNext }: Pick<TitleData, 'item' 
 /** Whether the account wants to see episodes that the server doesn't have. */
 export const showsMissing = { value: false }
 /** `found` is told about the title itself, before what belongs to it is in. From a list it's known what kind of title this is, so then what belongs to it needn't wait for the title. */
-export const titleRequest = (id: string, found?: (item: Item) => void, listed = lookUp(id)): Request<TitleData> => ({
+export const titleRequest = (id: string, found?: (item: Item) => void, listed = lookUp(id), ready?: (page: TitleData) => void): Request<TitleData> => ({
   key: `title/${id}`,
-  fetch: async (from) => {
-    const missing = showsMissing.value, whole = from.item(id)
-    const others = (title: Item) => Promise.all([
-      title.Type === 'Episode' ? [] : from.similar({ Id: id }).catch(() => []), title.Type === 'Movie' || title.Type === 'Series' ? from.collectionsWith(id).catch(() => []) : [], runOf(from, title, id, missing),
-    ])
+  fetch: async (from, signal) => {
+    const missing = showsMissing.value, whole = from.item(id), previous = store.get<TitleData>(`${from.accountKey}/title/${id}`)
+    const others = (title: Item) => {
+      // Related handles movies and shows once their full details are here.
+      const catalog = title.Type === 'Movie' || title.Type === 'Series'
+      return {
+        similar: catalog || title.Type === 'Episode' ? [] : from.similar({ Id: id }).catch(() => previous?.similar ?? []),
+        collections: catalog ? from.collectionsWith(id).catch(() => previous?.collections ?? []) : [],
+        run: runOf(from, title, id, missing, previous),
+      }
+    }
     const early = listed?.Type === 'Movie' || listed?.Type === 'Series' || (listed?.Type === 'Episode' && listed.SeriesId && listed.SeasonId) ? others(listed) : null
     const item = await whole
-    found?.(item)
-    const [[similar, collections, run], extras, trailers] = await Promise.all([early ?? others(item), item.SpecialFeatureCount ? from.extras(id).catch(() => []) : [], item.LocalTrailerCount ? from.trailers(id).catch(() => []) : []])
-    return { item, similar, extras, collections, trailer: trailers[0], ...run }
+    if (!signal.aborted) found?.(item)
+    const rows = early ?? others(item)
+    const extra = item.SpecialFeatureCount ? from.extras(id).catch(() => previous?.extras ?? []) : []
+    const local = item.LocalTrailerCount ? from.trailers(id).then((list) => list[0], () => previous?.trailer) : undefined
+    const run = await rows.run
+    // The play target and the season needn't wait indefinitely for optional rows.
+    const timer = !previous && ready ? setTimeout(() => {
+      if (!signal.aborted) ready({ item, similar: [], extras: [], collections: [], ...run })
+    }, 1000) : undefined
+    try {
+      const [similar, collections, extras, trailer] = await Promise.all([rows.similar, rows.collections, extra, local])
+      return { item, similar, extras, collections, trailer, ...run }
+    } finally { clearTimeout(timer) }
   },
 })
 
 /** The seasons of a show, the episode to carry on with, and the episodes of its season. Nothing else a page shows has to be in for this. */
-async function runOf(from: Client, title: Item, id: string, missing: boolean): Promise<Pick<TitleData, 'upNext' | 'seasons' | 'episodes'>> {
+async function runOf(from: Client, title: Item, id: string, missing: boolean, previous?: TitleData): Promise<Pick<TitleData, 'upNext' | 'seasons' | 'episodes'>> {
   const isShow = title.Type === 'Series', show = isShow ? id : title.Type === 'Episode' ? title.SeriesId : undefined
   if (!show) return { upNext: null, seasons: [] }
-  const [seasons, started] = await Promise.all([from.seasons(show, missing).catch(() => []), isShow ? startedIn(from, id) : null])
-  const season = openingSeason({ item: title, seasons, upNext: started }), episodes = season ? await from.episodes(show, season.Id, missing).catch(none) : null
+  const [seasons, started] = await Promise.all([
+    from.seasons(show, missing).catch(() => previous?.seasons ?? []),
+    isShow ? startedIn(from, id, previous?.upNext) : null,
+  ])
+  const season = openingSeason({ item: title, seasons, upNext: started })
+  const episodes = season ? await from.episodes(show, season.Id, missing).catch(() => previous?.episodes?.[season.Id]) : undefined
   // Nobody has begun with it, so it's the first one, which is in that list already.
-  const upNext = !isShow ? null : started ?? episodes?.find((one) => one.ParentIndexNumber !== 0 && !isMissing(one)) ?? await firstOf(from, id)
+  const upNext = !isShow ? null : started ?? episodes?.find((one) => one.ParentIndexNumber !== 0 && !isMissing(one)) ?? await firstOf(from, id, previous?.upNext)
   return { upNext, seasons, ...(episodes && { episodes: { [season!.Id]: episodes } }) }
 }
 
-const anEpisode = (series: string) => ({ parentId: series, recursive: true, includeItemTypes: 'Episode', limit: 1, fields: 'Overview', isMissing: false })
-/** The episode that's half watched, or the one after the last that was watched. */
-async function startedIn(from: Client, series: string): Promise<Item | null> {
-  const [half, next] = await Promise.all([from.items({ ...anEpisode(series), filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' }).then((found) => found.Items[0], none), from.nextUp({ series, limit: 1 }).then((found) => found[0], none)])
-  return half ?? next ?? null
+const anEpisode = (series: string) => ({ parentId: series, recursive: true, includeItemTypes: 'Episode', limit: 1, fields: 'Overview,MediaSources', isMissing: false })
+/** A half-watched episode never waits for Next Up. If a lookup fails, keep the last place instead of starting the show again. */
+async function startedIn(from: Client, series: string, previous?: Item | null): Promise<Item | null> {
+  const remembered = () => previous ?? null
+  const next = from.nextUp({ series, limit: 1 }).then((found) => found[0], remembered)
+  const half = await from.items({ ...anEpisode(series), filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' }).then((found) => found.Items[0], remembered)
+  return half ?? await next ?? null
 }
-async function firstOf(from: Client, series: string): Promise<Item | null> {
-  const first = await from.items({ ...anEpisode(series), sortBy: 'ParentIndexNumber,IndexNumber', limit: 40 }).then((found) => found.Items, () => [])
-  return first.find((one) => one.ParentIndexNumber !== 0) ?? first[0] ?? null
+async function firstOf(from: Client, series: string, previous?: Item | null): Promise<Item | null> {
+  const first = await from.items({ ...anEpisode(series), sortBy: 'ParentIndexNumber,IndexNumber', limit: 40 }).then((found) => found.Items, () => null)
+  return first ? first.find((one) => one.ParentIndexNumber !== 0) ?? first[0] ?? null : previous ?? null
 }
 
 export interface SetData { item: Item; items: Item[] }
@@ -86,8 +107,9 @@ export interface PersonData { item: Item; movies: Item[]; shows: Item[]; episode
 export const personRequest = (id: string): Request<PersonData> => ({
   key: `person/${id}`,
   fetch: async (from) => {
-    const work = (includeItemTypes: string) => from.items({ personIds: id, recursive: true, includeItemTypes, sortBy: 'PremiereDate,ProductionYear', sortOrder: 'Descending', limit: 100 }).then((found) => found.Items, () => [])
-    const [item, movies, shows, episodes] = await Promise.all([from.item(id), work('Movie'), work('Series'), work('Episode')])
+    const previous = store.get<PersonData>(`${from.accountKey}/person/${id}`)
+    const work = (includeItemTypes: string, before?: Item[]) => from.items({ personIds: id, recursive: true, includeItemTypes, sortBy: 'PremiereDate,ProductionYear', sortOrder: 'Descending', limit: 100 }).then((found) => found.Items, () => before ?? [])
+    const [item, movies, shows, episodes] = await Promise.all([from.item(id), work('Movie', previous?.movies), work('Series', previous?.shows), work('Episode', previous?.episodes)])
     return { item, movies, shows, episodes }
   },
 })
@@ -96,19 +118,18 @@ export interface ArtistData { item: Item; albums: Item[]; songs: Item[]; similar
 export const artistRequest = (id: string): Request<ArtistData> => ({
   key: `artist/${id}`,
   fetch: async (from) => {
+    const before = store.get<ArtistData>(`${from.accountKey}/artist/${id}`)
     const [item, albums, songs, similar] = await Promise.all([
       from.item(id), from.items({ albumArtistIds: id, recursive: true, includeItemTypes: 'MusicAlbum', sortBy: 'PremiereDate,ProductionYear,SortName', sortOrder: 'Descending' }),
-      from.items({ artistIds: id, recursive: true, includeItemTypes: 'Audio', sortBy: 'PlayCount,SortName', sortOrder: 'Descending,Ascending', limit: 5 }), from.similar({ Id: id }).catch(() => []),
+      from.items({ artistIds: id, recursive: true, includeItemTypes: 'Audio', sortBy: 'PlayCount,SortName', sortOrder: 'Descending,Ascending', limit: 5 }), from.similar({ Id: id }).catch(() => before?.similar ?? []),
     ])
     return { item, albums: albums.Items, songs: songs.Items, similar }
   },
 })
 
-export const suggestionsRequest: Request<Item[]> = { key: 'suggestions', fetch: (from) => from.suggestions('Movie,Series') }
+export const suggestionsRequest: Request<Item[]> = { key: 'suggestions', fetch: tasteSuggestions }
 /** Every film, show and collection, for searching without waiting. */
-export const titlesRequest: Request<Item[]> = {
-  key: 'titles', fetch: async (from) => (await from.items({ includeItemTypes: 'Movie,Series,BoxSet', recursive: true, sortBy: 'SortName', limit: 4000, enableTotalRecordCount: false, fields: 'PrimaryImageAspectRatio,OriginalTitle' })).Items,
-}
+export const titlesRequest: Request<Item[]> = { key: 'titles', fetch: catalogWithSets }
 
 export interface Favorites { name: string; items: Item[] }
 const KINDS = [['Movies', 'Movie'], ['Shows', 'Series'], ['Episodes', 'Episode'], ['Collections', 'BoxSet'], ['Videos', 'Video,MusicVideo'], ['Albums', 'MusicAlbum'], ['Artists', ''], ['Songs', 'Audio'], ['Playlists', 'Playlist'], ['Books', 'Book,AudioBook'], ['Photos', 'Photo'], ['Channels', ''], ['People', '']] as const
@@ -124,6 +145,7 @@ async function favorites(from: Client): Promise<Favorites[]> {
 export const favoritesRequest: Request<Favorites[]> = { key: 'favorites', fetch: favorites }
 
 export function requestFor(item: Item): Request<unknown> | null {
+  if (item.Seerr) return null
   switch (item.Type) {
     case 'Movie': case 'Series': case 'Episode': return titleRequest(item.Id, undefined, item)
     case 'BoxSet': return collectionRequest(item.Id)

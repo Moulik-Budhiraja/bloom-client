@@ -1,6 +1,8 @@
 import { ServerError } from '../api/client'
 import { canSeal, client, current, server, setPasscode, signOut } from '../state/accounts'
-import { ask, show } from '../state/app'
+import { ServerAddresses } from './server-addresses'
+import { connectSeerr, requestsEnabled, seerrIssue, seerrUser, toggleSeerr } from '../state/seerr'
+import { ask, go, show } from '../state/app'
 import { thisDevice, version } from '../state/device'
 import { FadingLine, TextOption } from '../ui/pieces'
 import { SettingsBlock, SettingsLine } from './settings-pieces'
@@ -30,7 +32,19 @@ export function AccountPart() {
       <SettingsBlock title="Server">
         <Fact title="Name" value={server.value.ServerName} />
         <Fact title="Version" value={server.value.Version} />
-        <Fact title="Address" value={location.origin} />
+        <ServerAddresses />
+        <SettingsLine title="Requests">
+          <FadingLine>
+            <TextOption title="On" isOn={requestsEnabled.value} onClick={() => toggleSeerr(true)} />
+            <TextOption title="Off" isOn={!requestsEnabled.value} onClick={() => toggleSeerr(false)} />
+            {requestsEnabled.value && !seerrUser.value && <TextOption title="Try again" onClick={() => connectSeerr(true)} />}
+          </FadingLine>
+        </SettingsLine>
+        {requestsEnabled.value && !seerrUser.value && seerrIssue.value && <SettingsLine title="Seerr"><span class="fact connection-issue">{seerrIssue.value}</span></SettingsLine>}
+        <SettingsLine title=""><FadingLine>
+          <TextOption title="Server downloads" onClick={() => go({ page: 'transfers' })} />
+          <TextOption title="Your taste" onClick={() => go({ page: 'taste' })} />
+        </FadingLine></SettingsLine>
       </SettingsBlock>
       <SettingsBlock title="You">
         <Fact title="Signed in as" value={account.userName} />

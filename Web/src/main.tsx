@@ -4,11 +4,13 @@ import './styles/music.css'
 import './styles/viewers.css'
 import './styles/livetv.css'
 import './styles/settings.css'
+import './styles/explore.css'
 import './wrapped/wrapped.css'
 import './styles/player.css'
 import { App } from './shell'
 import { followOtherTabs as followAccounts, start } from './state/accounts'
-import { startApp } from './state/app'
+import { show, startApp } from './state/app'
+import { startDownloads } from './state/downloads'
 import { canHover } from './state/device'
 import { followOtherTabs as followSettings } from './state/preferences'
 import { startRouter } from './state/router'
@@ -21,6 +23,7 @@ startMetrics()
 startRouter()
 start()
 startApp()
+startDownloads(show)
 startKeys()
 followAccounts()
 followSettings()

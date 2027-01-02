@@ -1,0 +1,35 @@
+.downloads-button { position: relative; display: flex }
+.downloads-button > svg { position: absolute; inset: 7px; pointer-events: none }
+.search-scope { display: flex; margin-left: calc(var(--margin) - 11px); margin-top: 4px }
+.explore-more { display: grid; place-items: center; padding: 30px var(--margin) }
+.category-head { display: flex; gap: 12px 24px; align-items: center; flex-wrap: wrap; margin-bottom: 22px }
+.category-head > h1 { overflow-wrap: anywhere }
+.category-vote { margin-left: auto }
+.compact .category-head { gap: 6px; justify-content: space-between }
+.compact .category-head h1 { width: 100% }
+.compact .category-head > [role=group] { margin-left: -11px }
+.see-more { display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 10px; background: rgba(var(--rgb), .07); border-radius: var(--radius); aspect-ratio: 2/3; font-size: var(--nav); font-weight: 610 }
+.see-more:hover { background: rgba(var(--rgb), .15) }
+.see-more > span { font-size: 1.6em }
+
+.quick { position: fixed; margin: min(180px, 16vh) auto 0; width: min(580px, 100% - 48px); max-height: 78vh; overflow: hidden; border-radius: 18px; border: 1px solid rgba(var(--rgb), .12); background: #242424; color: var(--ink); box-shadow: 0 8px 44px #0005 }
+.quick::backdrop { background: rgba(0,0,0,.42) }
+.quick-field { display: flex; align-items: center; gap: 14px; height: 65px; padding-inline: 22px; color: var(--soft) }
+.quick-field .field { font-size: calc(1.45 * var(--body)); font-weight: 500 }
+.quick-field .icon, .quick-field .spinner { flex: none }
+.quick > p { text-align: center; color: var(--soft); padding: 20px }
+.quick [role=listbox]:not(:empty) { margin-inline: 8px; padding-block: 8px; border-top: 1px solid rgba(var(--rgb), .1); max-height: min(515px, 78vh - 68px); overflow-y: auto; overscroll-behavior: contain }
+.quick .slow { opacity: .55 }
+.quick [role=option] { display: flex; align-items: center; min-height: 62px; gap: 12px; border-radius: 10px; padding: 6px 12px }
+.quick [role=option]:hover { background: rgba(var(--rgb), .05) }
+.quick [aria-selected=true] { background: rgba(var(--rgb), .13) }
+.quick-art { position: relative; width: 32px; height: 46px; flex: none; overflow: hidden; border-radius: 5px; display: grid; place-items: center }
+.quick .words { min-width: 0; padding: 0; flex: 1 }
+.quick .words b { font-size: var(--nav); font-weight: 560 }
+.quick .words span { min-height: 0 }
+.quick [aria-hidden=true]:last-child { color: var(--soft) }
+
+.setting .connection-issue { white-space: normal; overflow-wrap: anywhere }
+.compact .setting .connection-issue { padding-inline: 0 }
+.row-link { display: flex; align-items: center; gap: 6px }
+.row-link::before { content: ""; order: 1; flex: none; width: .55em; height: .55em; border: solid var(--soft); border-width: 0 2px 2px 0; transform: rotate(-45deg) }

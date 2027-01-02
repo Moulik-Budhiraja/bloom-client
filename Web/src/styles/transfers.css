@@ -1,0 +1,30 @@
+.server-downloads { display: flex; flex-direction: column; gap: 52px }
+.server-downloads section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px }
+.live-transfers, .small-transfers { display: grid; gap: 28px; max-width: 1440px; grid-template-columns: minmax(0, 1fr) }
+.small-transfers { grid-template-columns: repeat(auto-fill, minmax(min(100%, 470px), 1fr)); gap: 24px 64px }
+.server-download { display: grid; align-items: center; grid-template-columns: min(440px, 28vw) minmax(0, 1fr) 66px; grid-template-areas: "name parts actions"; gap: 14px 28px }
+.transfer-title { grid-area: name; display: flex; gap: 18px; align-items: center; text-align: start; min-width: 0 }
+.transfer-title .picture { flex: none; width: 80px; height: 120px; background: rgba(var(--rgb),.08) }
+.transfer-title > span + span { display: flex; flex-direction: column; gap: 3px; min-width: 0 }
+.transfer-title strong { font-weight: 620; font-size: 1.1em }
+.transfer-title strong, .transfer-title .soft { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere }
+.transfer-actions { grid-area: actions; display: flex; align-items: center; justify-content: end }
+.transfer-parts { grid-area: parts; display: flex; flex-direction: column; align-items: flex-start; gap: 18px }
+.transfer-reading { display: grid; width: 100%; gap: 8px }
+.transfer-reading strong { font-weight: 600 }
+.transfer-meter { height: 5px; background: rgba(var(--rgb),.15); border-radius: 8px; overflow: hidden }
+.transfer-meter > span { display: block; height: 100%; border-radius: 8px; background: #85b8fb; transition: width .35s ease-out }
+.transfer-meter.stopped > span { background: rgba(var(--rgb), .55) }
+.transfer-meter .moving { width: 40%; animation: measure 1.2s ease-in-out infinite alternate }
+@keyframes measure { to { transform: translateX(150%) } }
+@media (prefers-reduced-motion: reduce) { .transfer-meter .moving { animation: none; transform: translateX(75%) } }
+.transfer-measure { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 3px 12px; color: var(--soft); line-height: 1.2 }
+.transfer-measure span:first-child { color: var(--ink) }
+.server-download.short { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name actions" "parts parts"; gap: 0 4px }
+.short .transfer-title .picture { width: 64px; height: 96px }
+.short .transfer-parts { margin-top: 8px; gap: 8px }
+@media (max-width: 900px) { .server-download { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name actions" "parts parts"; gap: 14px 4px } }
+.compact .server-downloads { gap: 40px }
+.compact .small-transfers { gap: 18px }
+.compact .transfer-title { gap: 14px }
+.compact .transfer-title .picture { width: 60px; height: 90px }

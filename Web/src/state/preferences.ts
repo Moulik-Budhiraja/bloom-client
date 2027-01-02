@@ -52,6 +52,7 @@ export const usual = {
   controlsSeconds: canHover ? 3 : 4,
   /** How fast the video plays while a finger is held on it. 0 for not at all. */
   holdSpeed: 2,
+  slidesLevels: true,
   rememberSpeed: false,
   showsRemainingTime: false,
   segmentActions: { Intro: 'ask', Outro: 'ask', Recap: 'ask', Preview: 'ask', Commercial: 'ask' } as Record<string, SegmentAction>,
@@ -97,7 +98,7 @@ export const isLocal = (key: string) => Object.hasOwn(localSettings.value, key)
 
 interface Connection { client: Client; sending?: Promise<void>; edited?: boolean }
 let active: Connection | null = null
-const owner = () => active?.client.userId
+const owner = () => active?.client.accountKey
 const storageKey = () => `settings/${owner()}`
 function saved(): Saved {
   const cache = read<Saved>(storageKey())
