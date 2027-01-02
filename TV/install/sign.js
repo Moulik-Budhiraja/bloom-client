@@ -19,8 +19,9 @@ export function identity(file, password) {
   const own = certs.find(c => c.publicKey.n.equals(key.n))
   return {
     key: forge.pki.privateKeyToPem(key),
+    // Tizen 9 rejects long, unbroken certificate lines in the widget signatures.
     certs: [own, ...certs.filter(c => c != own)].map(c =>
-      forge.util.encode64(forge.asn1.toDer(forge.pki.certificateToAsn1(c)).getBytes())),
+      '\n' + forge.util.encode64(forge.asn1.toDer(forge.pki.certificateToAsn1(c)).getBytes(), 64).replace(/\r/g, '') + '\n'),
   }
 }
 

@@ -147,7 +147,10 @@ export class Client {
 
   info(wait) { return this.get('/System/Info/Public', null, wait) }
   signIn(name, password) { return this.post('/Users/AuthenticateByName', { Username: name, Pw: password }) }
-  async quickConnectEnabled() { try { return String(await this.get('/QuickConnect/Enabled')) === 'true' } catch (e) { return false } }
+  async quickConnectEnabled() {
+    try { return String(await this.get('/QuickConnect/Enabled')) === 'true' }
+    catch (e) { if (e.status === 404) return false; throw e }
+  }
   startQuickConnect() { return this.send(this.isModern ? 'POST' : 'GET', '/QuickConnect/Initiate') }
   quickConnect(secret) { return this.get('/QuickConnect/Connect', { secret }) }
   finishQuickConnect(secret) { return this.post('/Users/AuthenticateWithQuickConnect', { Secret: secret }) }

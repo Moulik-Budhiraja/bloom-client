@@ -95,10 +95,20 @@ export class SignInPage extends Page {
     put(this.code, '\u00a0')
     this.buttons.set([button('Use a password', () => open(new PasswordPage(server))), button('Change server', () => { this.buttons.at = 0; this.look(false) })])
     this.focus(this.buttons)
-    if (!(await client.quickConnectEnabled())) { if (isWanted()) { put(this.words, 'Quick Connect is off on this server'); put(this.code) } return }
     while (isWanted()) {
       let quick
-      try { quick = await client.startQuickConnect() } catch (e) { if (isWanted()) put(this.words, `${server.name || 'The server'} isn’t answering`); await wait(4000); continue }
+      try {
+        const enabled = await client.quickConnectEnabled()
+        if (!isWanted()) return
+        if (!enabled) { put(this.words, 'Quick Connect is off on this server'); put(this.code); return }
+        quick = await client.startQuickConnect()
+      } catch (e) {
+        if (!isWanted()) return
+        put(this.words, `${server.name || 'The server'} isn’t answering. Trying again…`)
+        put(this.code)
+        await wait(4000)
+        continue
+      }
       if (!isWanted()) return
       put(this.words, 'Enter this code in Bloom or Jellyfin on another device, under Quick Connect.')
       put(this.code, `${quick.Code.slice(0, 3)} ${quick.Code.slice(3)}`)
