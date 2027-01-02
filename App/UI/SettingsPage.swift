@@ -389,9 +389,14 @@ private struct AccountSettings: View {
                 }
                 SettingsLine("Seerr") {
                     if model.requests.isOn, let url = model.requests.client?.base {
-                        TextOption(title: url.absoluteString, isOn: true) { model.open(.downloads) }
+                        Text(url.absoluteString).font(.ui(metrics.menu, 550)).foregroundStyle(Theme.soft).lineLimit(1).padding(.leading, 11)
                         TextOption(title: "Disconnect") { model.requests.disconnect(); model.show("Seerr disconnected") }
                     } else { TextOption(title: "Connect…") { model.connectSeerr() } }
+                }
+                if model.requests.isOn {
+                    SettingsLine("Activity") {
+                        TextOption(title: "Server downloads", isOn: true) { model.open(.serverDownloads) }
+                    }
                 }
             }
             SettingsBlock("You") {

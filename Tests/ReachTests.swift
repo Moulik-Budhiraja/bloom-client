@@ -177,7 +177,7 @@ import XCTest
         let film = Item(try JSONDecoder().decode(SeerrTitle.self, from: Data(dune.utf8)))!, someone = Item(try JSONDecoder().decode(SeerrPerson.self, from: Data(#"{"id":2,"name":"Someone"}"#.utf8)))
         var found = 0
         show(ZStack {
-            ForEach([Route.detail(film), .person(someone), .downloads], id: \.self) { PageView(page: Page(route: $0)) }
+            ForEach([Route.detail(film), .person(someone), .downloads, .serverDownloads], id: \.self) { PageView(page: Page(route: $0)) }
             Probe(name: "search") { [requests = model.requests] _ in found = (try? await requests.client?.everything("dune"))?.found.count ?? 0 }
         })
         func asked(_ path: String) -> Int { seerr.requests(to: "/api/v1/" + path).count }

@@ -27,6 +27,7 @@ struct Transfer: Decodable, Hashable, Identifiable, Sendable {
     var speed, eta: Double?
     var quality: String?
     var episodes: [SeerrDownload.Episode]?
+    var priority: Bool?
 
     var title: TitleID { TitleID(isShow: mediaType == "tv", id: tmdbId) }
     var fraction: Double? {
@@ -88,5 +89,30 @@ extension Arrival {
         case .paused: .paused
         }
         return Transfer(mediaType: title.kind, tmdbId: title.id, id: id, stage: stage, size: state == .adding ? 0 : size, left: left, eta: until?.timeIntervalSince(now))
+    }
+}
+
+extension Transfer {
+    /// Only use a moving indicator when a step is active and its total is unknown.
+    var trackShare: Double? {
+        switch stage {
+        case .checking, .scanning: nil
+        case .importing, .downloading: fraction
+        case .ready: 1
+        default: fraction ?? 0
+        }
+    }
+
+    var measurements: [String] {
+        if let fraction, let amount { return [DownloadWords.percent(fraction), amount] }
+        if stage == .queued, size > 0, size < Double(Int64.max) { return [Format.bytes(Int64(size))] }
+        return []
+    }
+
+    var queueDetail: String { measurements.isEmpty ? "Queued" : measurements.joined(separator: " · ") }
+
+    var canPrioritize: Bool {
+        priority != nil && [.queued, .stalled, .downloading].contains(stage) &&
+            id.utf8.count == 32 && id.allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
     }
 }

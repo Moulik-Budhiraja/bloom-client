@@ -1,4 +1,4 @@
-"""Read-only companion for the native Downloads page on Media."""
+"""Authenticated companion for the native server downloads page on Media."""
 import http.client
 import json
 import os
@@ -96,14 +96,18 @@ def snapshot():
         return rows
 
 
-def transfers(auth):
+def scope_for(auth):
     if not auth or not auth.startswith('MediaBrowser ') or len(auth) > 4096 or '\n' in auth or '\r' in auth:
         raise PermissionError()
     user = jellyfin(auth, '/Users/Me')
     if not user:
         raise PermissionError()
     with database(SEERR) as db:
-        scope = access(user, db)
+        return access(user, db)
+
+
+def transfers(auth):
+    scope = scope_for(auth)
     if scope == set():
         return []
     results = []
@@ -115,8 +119,19 @@ def transfers(auth):
             if scope is not None and not jellyfin(auth, '/Items/' + row['item']):
                 continue
             result['stage'] = 'ready'
+        elif scope is None and 'priority' in row:
+            result['priority'] = row['priority']
         results.append(result)
     return results
+
+
+def change_priority(auth, identifier, enabled):
+    global _sample
+    if scope_for(auth) is not None:
+        return 403
+    with _lock:
+        _sample = None
+        return 204 if collector.set_priority(identifier, enabled) else 404
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -138,12 +153,29 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(200, rows)
 
+    def do_PUT(self):
+        match = re.fullmatch(r'/bloom/transfers/([0-9a-f]{32})/priority/([01])', self.path)
+        if not match:
+            self.reply(404)
+            return
+        if 'Transfer-Encoding' in self.headers or self.headers.get_all('Content-Length', []) not in ([], ['0']):
+            self.reply(400)
+            return
+        try:
+            status = change_priority(self.headers.get('Authorization'), match[1], match[2] == '1')
+        except PermissionError:
+            status = 401
+        except (OSError, http.client.HTTPException, sqlite3.Error, ValueError, KeyError, TypeError):
+            status = 503
+        self.reply(status)
+
     def reply(self, code, rows=None):
         body = json.dumps(rows, separators=(',', ':')).encode() if rows is not None else b''
         self.send_response(code)
-        self.send_header('Content-Type', 'application/json')
         self.send_header('Cache-Control', 'private, no-store')
-        self.send_header('Content-Length', str(len(body)))
+        if code != 204:
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 

@@ -57,9 +57,44 @@ import XCTest
         }
     }
 
+    func testOneTrackReportsOnlyTheCurrentStage() {
+        func row(_ stage: Transfer.Stage, size: Double = 100) -> Transfer {
+            Transfer(mediaType: "movie", tmdbId: 12, id: String(repeating: "b", count: 32), stage: stage, size: size, left: 25, priority: false)
+        }
+        for stage in [Transfer.Stage.downloading, .importing] {
+            XCTAssertEqual(row(stage).trackShare, 0.75)
+            XCTAssertNil(row(stage, size: 0).trackShare)
+        }
+        for stage in [Transfer.Stage.checking, .scanning] {
+            XCTAssertNil(row(stage).trackShare)
+            XCTAssertTrue(row(stage).measurements.isEmpty)
+        }
+        XCTAssertEqual(row(.downloaded).trackShare, 0)
+        XCTAssertEqual(row(.ready).trackShare, 1)
+        XCTAssertTrue(row(.queued).canPrioritize)
+        XCTAssertFalse(row(.importing).canPrioritize)
+    }
+
+    func testCollapsedShowsLeadWithActiveWorkAndQueuedPriorityComesFirst() throws {
+        func row(_ id: Int, _ stage: Transfer.Stage, high: Bool = false) -> Transfer {
+            Transfer(mediaType: "tv", tmdbId: id, id: "\(id)\(stage)", stage: stage, size: 10, left: 10, priority: high)
+        }
+        let queue = [row(1, .queued), row(2, .queued, high: true), row(3, .queued)].map {
+            Wish(title: $0.title, arrivals: [$0.arrival])
+        }
+        let copying = row(4, .importing)
+        let mixed = Wish(title: copying.title, arrivals: [row(4, .ready).arrival, row(4, .queued).arrival, copying.arrival])
+        XCTAssertFalse(mixed.isQueued)
+        XCTAssertEqual(mixed.displayParts.first, copying.arrival)
+        XCTAssertEqual(Wish.upNext(queue + [mixed]), [queue[1], queue[0], queue[2]])
+        let queued = Wish(title: copying.title, arrivals: [row(4, .ready).arrival, row(4, .queued).arrival])
+        XCTAssertTrue(queued.isQueued)
+        XCTAssertEqual(queued.displayParts, [row(4, .queued).arrival])
+    }
+
     func testActionsNeverResizeTheTrack() throws {
         for width in [350, 744, 960, 1440, 1920] {
-            func render(_ count: Int) throws -> Data {
+            func render(_ count: Int) throws -> CGRect {
                 let row = ActiveRow {
                     Color.clear.frame(height: 60)
                 } readings: {
@@ -71,9 +106,20 @@ import XCTest
                 .frame(width: CGFloat(width), height: 100)
                 .background(Color.black)
                 let image = try XCTUnwrap(ImageRenderer(content: row).cgImage)
-                return try XCTUnwrap(image.dataProvider?.data) as Data
+                // Measure the track itself. Font and colour rounding can vary between renders.
+                let context = try XCTUnwrap(CGContext(data: nil, width: width, height: 100, bitsPerComponent: 8,
+                                                      bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+                context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: 100))
+                let pixels = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+                var bounds = CGRect.null
+                for offset in 0 ..< width * 100 where pixels[offset] > 18 {
+                    bounds = bounds.union(CGRect(x: offset % width, y: offset / width, width: 1, height: 1))
+                }
+                return bounds
             }
             let empty = try render(0)
+            XCTAssertGreaterThan(empty.width, CGFloat(width) * 0.4)
+            XCTAssertEqual(empty.height, TransferLayout.thickness, accuracy: 1)
             XCTAssertEqual(empty, try render(1))
             XCTAssertEqual(empty, try render(2))
         }

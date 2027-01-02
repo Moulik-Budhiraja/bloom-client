@@ -1,10 +1,11 @@
-"""Collect Media's library transfers. Only the server uses the internal file field."""
+"""Collect Media's library transfers and manage their download priority."""
 
 import datetime as dt
 import http.cookiejar
 import http.client
 import json
 import os
+import re
 import sqlite3
 import time
 import urllib.error
@@ -17,6 +18,7 @@ from contextlib import closing
 from pathlib import Path
 
 VOLUMES = Path('/srv/media-apps/volumes')
+QBIT = 'http://127.0.0.1:9080/api/v2/'
 PORT = {'radarr': 7878, 'sonarr': 8989}
 LIBRARIES = {'radarr': {'data': 'Movies', 'data2': 'Movies 2'}, 'sonarr': {'data': 'TV Shows'}}
 UNAVAILABLE = (OSError, http.client.HTTPException, ValueError, XML.ParseError, sqlite3.Error)
@@ -38,10 +40,9 @@ _next_login = 0
 
 def _torrents():
     global _next_login
-    url = 'http://127.0.0.1:9080/api/v2/'
 
     def read():
-        with _qbit.open(url + 'torrents/info', timeout=3) as response:
+        with _qbit.open(QBIT + 'torrents/info', timeout=3) as response:
             return {item['hash'].lower(): item for item in json.load(response)}
 
     try:
@@ -58,7 +59,7 @@ def _torrents():
         return {}
     settings = json.loads(row[0])
     form = urllib.parse.urlencode({field: settings.get(field, '') for field in ('username', 'password')})
-    with _qbit.open(url + 'auth/login', data=form.encode(), timeout=3) as response:
+    with _qbit.open(QBIT + 'auth/login', data=form.encode(), timeout=3) as response:
         if response.read().strip() not in (b'', b'Ok.'):
             return {}
     return read()
@@ -116,6 +117,24 @@ def _copies(app):
 
 
 _samples = {}
+HOLDS = {'capacity-hold', 'playback-hold', 'visionquest-hold', 'streaming-disk-guard'}
+
+
+def _tags(torrent):
+    return {tag.strip() for tag in torrent.get('tags', '').split(',')}
+
+
+def _priority(torrent):
+    if not isinstance(torrent.get('tags'), str) or torrent.get('amount_left', 0) <= 0:
+        return None
+    state = torrent.get('state', '').lower()
+    tags = _tags(torrent)
+    if state in ('pauseddl', 'stoppeddl'):
+        if not HOLDS.intersection(tags):
+            return None
+    elif state not in ('downloading', 'forceddl', 'queueddl', 'metadl', 'forcedmetadl', 'stalleddl'):
+        return None
+    return 'priority' in tags
 
 
 def _progress(record, torrent, copies, samples):
@@ -151,8 +170,7 @@ def _progress(record, torrent, copies, samples):
     elif status == 'completed' or (size and not left) or tracked in ('importpending', 'imported'):
         stage = 'downloaded'
     elif state in ('pauseddl', 'stoppeddl') or (not state and status == 'paused'):
-        holds = {'capacity-hold', 'playback-hold', 'visionquest-hold', 'streaming-disk-guard'}
-        stage = 'queued' if holds.intersection(t.strip() for t in torrent.get('tags', '').split(',')) else 'paused'
+        stage = 'queued' if HOLDS.intersection(_tags(torrent)) else 'paused'
     elif state in ('queueddl', 'metadl', 'forcedmetadl') or (not state and status in ('queued', 'delay')):
         stage = 'queued'
     elif state == 'stalleddl' or status == 'downloadclientunavailable':
@@ -189,6 +207,7 @@ def _rows(app, records, torrents, samples, history=False):
         else:
             key = (title, download or record['id'])
         if key not in groups:
+            identity = f"bloom:{app}:{title}:{history}:{record['id']}"
             if history:
                 root, _, name = (data.get('importedPath') or '').lstrip('/').partition('/')
                 if root not in LIBRARIES[app] or not name:
@@ -197,8 +216,16 @@ def _rows(app, records, torrents, samples, history=False):
                 stamp = int(dt.datetime.fromisoformat(record['date'].replace('Z', '+00:00')).timestamp())
                 progress = dict(stage='scanning', size=int(data.get('size') or 0), left=0, file=path, importedAt=stamp)
             else:
-                progress = _progress(record, torrents.get(download, {}), copies, samples)
-            identifier = uuid.uuid5(uuid.NAMESPACE_URL, f"bloom:{app}:{title}:{history}:{record['id']}")
+                torrent = torrents.get(download, {})
+                progress = _progress(record, torrent, copies, samples)
+                added = torrent.get('added_on')
+                if re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', download) and isinstance(added, int) and added > 0:
+                    # Queue IDs can be reused, even for a re-added copy of the same torrent.
+                    identity += f':{download}:{added}'
+                    priority = _priority(torrent)
+                    if priority is not None and progress['stage'] in ('queued', 'downloading', 'stalled'):
+                        progress.update(priority=priority, target=(download, added))
+            identifier = uuid.uuid5(uuid.NAMESPACE_URL, identity)
             groups[key] = dict(mediaType=media, tmdbId=title, id=identifier.hex, **progress)
             resolution = ((record.get('quality') or {}).get('quality') or {}).get('resolution')
             if resolution in (480, 576, 720, 1080, 2160, 4320):
@@ -245,3 +272,27 @@ def collect():
     _samples.clear()
     _samples.update(samples)
     return rows
+
+
+def set_priority(identifier, enabled):
+    """Resolve an opaque row against fresh queues. Leave holds and all other tags intact."""
+    matches = [r for r in collect() if r['id'] == identifier and 'target' in r]
+    if len(matches) != 1:
+        return False
+    download, added = matches[0]['target']
+    # Queue discovery can take several seconds. Recheck the target immediately before writing.
+    torrent = _torrents().get(download, {})
+    current = _priority(torrent)
+    if torrent.get('added_on') != added or current is None:
+        return False
+    if current == enabled:
+        return True
+    action = 'addTags' if enabled else 'removeTags'
+    form = urllib.parse.urlencode({'hashes': download, 'tags': 'priority'})
+    with _qbit.open(QBIT + 'torrents/' + action, data=form.encode(), timeout=3) as response:
+        response.read()
+    updated = _torrents().get(download, {})
+    if updated.get('added_on') != added or not isinstance(updated.get('tags'), str) or (
+            'priority' in _tags(updated)) != enabled:
+        raise OSError('Could not verify priority')
+    return True

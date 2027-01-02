@@ -217,7 +217,7 @@ import SwiftUI
         XCTAssertTrue(isOn)
         XCTAssertEqual(requests.user?.id, 7)
         XCTAssertEqual(house.signIns, 1)
-        XCTAssertNotNil(model.lookUp(for: .downloads))
+        XCTAssertNil(model.lookUp(for: .downloads))
         // The next time it goes on with the same session.
         let again = Requests(defaults: UserDefaults(suiteName: "tests.seerr.testItConnectsByItselfAndCanBeLeft()")!)
         again.port = requests.port

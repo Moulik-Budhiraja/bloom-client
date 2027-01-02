@@ -219,3 +219,28 @@ extension Downloads {
         return [amount, brief ? nil : speed.map(Format.speed), total > 0 ? speed.map { Format.left(Double(total) * (1 - share) / $0) } : nil].compactMap { $0 }
     }
 }
+
+extension Wish {
+    var isQueued: Bool {
+        let pending = arrivals.filter { $0.transfer?.stage != .ready }
+        return !pending.isEmpty && pending.allSatisfy { $0.state == .queued }
+    }
+
+    /// Show a transfer with live measurements before any queued or completed episodes.
+    var displayParts: [Arrival] {
+        let rows = isQueued ? arrivals.filter { $0.transfer?.stage != .ready } : arrivals
+        func rank(_ row: Arrival) -> Int {
+            if row.transfer?.stage == .ready { return 4 }
+            if row.transfer?.priority == true { return 0 }
+            if row.state == .moving || row.transfer?.stage == .importing { return 1 }
+            return row.state == .queued ? 3 : 2
+        }
+        return rows.sorted { rank($0) < rank($1) }
+    }
+
+    static func upNext(_ coming: [Wish]) -> [Wish] {
+        coming.filter(\.isQueued).sorted { a, b in
+            a.arrivals.contains { $0.transfer?.priority == true } && !b.arrivals.contains { $0.transfer?.priority == true }
+        }
+    }
+}

@@ -395,7 +395,7 @@ private func list(_ titles: [SeerrTitle]) -> String { #"{"results":\#(String(dec
         XCTAssertEqual(DownloadWords.part(0.5, of: 400_000_000), "200 of 400 MB")
     }
 
-    func testTheMenuSaysHowFarEverythingIs() async throws {
+    func testServerActivityStaysOutOfDeviceDownloads() async throws {
         let requested = #"{"id":5,"status":2,"type":"movie","requestedBy":{"id":7},"media":{"id":3,"tmdbId":1,"mediaType":"movie","status":3,"downloadStatus":[{"size":1000,"sizeLeft":620,"status":"downloading","downloadId":"A"}]}}"#
         let waiting = #"{"id":6,"status":1,"type":"tv","requestedBy":{"id":9,"displayName":"Anna"},"seasons":[{"seasonNumber":2}],"media":{"id":4,"tmdbId":2,"mediaType":"tv","status":2}}"#
         let (model, _) = try await connected { request in
@@ -413,12 +413,55 @@ private func list(_ titles: [SeerrTitle]) -> String { #"{"results":\#(String(dec
         let isNamed = await eventually { model.requests.known.count == 3 }
         XCTAssertTrue(isNamed)
         let parts = model.parts(of: .downloads)
-        XCTAssertEqual(parts.map(\.title), ["To your library", "Waiting for approval", nil])
-        XCTAssertEqual(parts.map { $0.entries.map(\.title) }, [["One: 38%", "Three: Queued"], ["Two, Season 2"], ["All downloads"]])
-        XCTAssertEqual(model.downloadShare ?? 0, 0.38, accuracy: 0.001)
+        XCTAssertEqual(parts.map { $0.entries.map(\.title) }, [["Nothing is downloading"], ["All downloads"]])
+        XCTAssertNil(model.downloadShare)
+        XCTAssertNil(model.lookUp(for: .downloads))
+        XCTAssertEqual(Wish.coming(model.requests.wished).count, 2)
+        model.open(.settings)
+        model.open(.serverDownloads)
+        XCTAssertEqual(model.page.route, .serverDownloads)
+        model.back()
+        XCTAssertEqual(model.page.route, .settings)
         XCTAssertEqual(CardMark(model.requests.standing(try XCTUnwrap(Item(title(1, "One"))))), .downloading(19))
         // Cancelling takes it off at once.
         model.requests.cancel(model.requests.requests(for: film(1)))
         XCTAssertNil(model.requests.arrivals[film(1)])
+    }
+
+    func testOnlyEligibleLiveTransfersCanChangePriority() async throws {
+        let id = "1234567890abcdef1234567890abcdef"
+        let path = "/bloom/transfers/" + id + "/priority/"
+        let (model, server) = try await connected { request in
+            switch request.path {
+            case "/bloom/transfers": .json(#"[{"id":"\#(id)","mediaType":"movie","tmdbId":1,"stage":"queued","size":10,"left":10,"priority":false}]"#)
+            case path + "1": .status(204)
+            case path + "0": .status(403)
+            default: nil
+            }
+        }
+        let requests = model.requests
+        let poll = Task { await requests.followTransfers() }
+        defer { poll.cancel() }
+        let loaded = await eventually { requests.transfers[film(1)] != nil }
+        XCTAssertTrue(loaded)
+        let row = try XCTUnwrap(requests.transfers[film(1)]?.first)
+        model.user = User(id: "u", policy: UserPolicy(enableAllFolders: false))
+        await requests.togglePriority(row)
+        XCTAssertTrue(server.requests(to: path + "1").isEmpty)
+        model.user = User(id: "u", policy: UserPolicy(enableAllFolders: true))
+        await requests.togglePriority(row)
+        let changed = try XCTUnwrap(requests.transfers[film(1)]?.first)
+        XCTAssertEqual(changed.priority, true)
+        await requests.togglePriority(row)
+        let writes = server.requests(to: path + "1")
+        XCTAssertEqual(writes.count, 1)
+        XCTAssertEqual(writes.first?.method, "PUT")
+        XCTAssertNotNil(writes.first?.authorization)
+        await requests.togglePriority(changed)
+        XCTAssertEqual(requests.transfers[film(1)]?.first?.priority, true)
+        XCTAssertTrue(requests.changingPriority.isEmpty)
+        requests.stopTransfers()
+        await requests.togglePriority(changed)
+        XCTAssertEqual(server.requests(to: path + "0").count, 1)
     }
 }

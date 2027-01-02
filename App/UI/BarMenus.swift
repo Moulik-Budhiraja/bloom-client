@@ -44,11 +44,9 @@ extension AppModel {
         case .account: nil
         case .devices: devices.refresh
         case .together: playback.sync.isActive ? nil : playback.sync.lookUp
-        case .downloads: requests.isOn ? refreshRequests : nil
+        case .downloads: nil
         }
     }
-
-    private func refreshRequests() async { await requests.refresh() }
 
     private var accountParts: [BarPart] {
         let places = [BarEntry("Wrapped") { self.openWrapped() }, BarEntry("Settings") { self.jump(to: .settings) }]

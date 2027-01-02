@@ -17,7 +17,7 @@ It needs macOS 15 on an Apple silicon Mac, iOS 18, a Samsung TV from 2018 or lat
 - Explore, with [Seerr](https://github.com/seerr-team/seerr) beside Jellyfin: rows of films and shows that go on for as long as you scroll, and a search through every title there is. "See more" at the end of a row opens everything of that kind, for movies, shows or both. Without Seerr it searches your library and suggests what to watch from it.
 - Your taste, worked out from what you watched, favorited and asked for: themes, genres, people, studios, decades and languages. It decides what Explore and the suggestions show first. A thumbs up or down on any of them changes it, and is kept with your account on the server.
 - Requests for titles you don't have, by season for shows. The app finds Seerr by itself and signs in through Quick Connect.
-- A Downloads page with everything that's on its way. It shows how far each request is and when it should be done, episode by episode for a show, why something hasn't started yet, and what is being saved to the device. The arrow in the bar fills as they come in.
+- Downloads shows what’s saved on this device. The arrow in the bar fills as files arrive. Server downloads are in Settings under Account.
 - Suggestions based on what you've watched, from your library and from what isn't in it. "More like this" on a title has both, and a plus on the cover marks what you don't have.
 - Recent searches, and a way to take something out of Continue watching or Next up without marking it as watched. Both are kept with your account on the server, so every device shows the same.
 - Settings that follow your Jellyfin account. Choose the cloud beside a setting to change it on just this device. Choose the device icon to go back to the shared value or use yours everywhere. On the TV, switch between “All devices” and “This TV” at the end of the row.
@@ -53,7 +53,9 @@ The [Mac download](https://apps.moulik.dev/bloom-mac/) and its update feed use `
 
 ## Library downloads
 
-Bloom on Mac, iPhone and iPad can show download speed, import progress and the wait for Jellyfin to find each file. Without the companion it uses the progress Seerr has.
+In Settings → Account → Server downloads, Bloom on Mac, iPhone and iPad shows the download, import and library scan for each title. The speed and time left refer to the current step. Without the companion Bloom shows the progress Seerr has.
+
+On Media, request managers with access to the whole library can choose Prioritize download from a title’s menu to give it first access to disk space and bandwidth. A lightning bolt marks high priority. The same menu restores normal priority. A manual pause or a lack of space can still hold up a download.
 
 `Downloads` contains the optional companion for my Linux server. It uses Python 3.11 or later. The paths, mounts and local ports in `collector.py` and `server.py` match my setup. Run `python3 -B -m unittest discover -s Downloads` to test it.
 

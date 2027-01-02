@@ -23,6 +23,7 @@ struct PhonePage: View {
         switch page.route {
         case .home: "Home"
         case .downloads: "Downloads"
+        case .serverDownloads: "Server downloads"
         case .settings: "Settings"
         default: nil
         }
@@ -119,7 +120,7 @@ struct TabBar: View {
         return Button { model.select(tab) } label: {
             VStack(spacing: 4) {
                 Image(systemName: symbol).font(.system(size: 20, weight: .medium)).frame(height: 24).accessibilityHidden(true)
-                    .overlay(alignment: .topTrailing) { if tab == .downloads, Downloads.shared.isBusy || model.downloadShare != nil { Circle().fill(Theme.ink).frame(width: 8, height: 8).offset(x: 6, y: -2) } }
+                    .overlay(alignment: .topTrailing) { if tab == .downloads, Downloads.shared.isBusy { Circle().fill(Theme.ink).frame(width: 8, height: 8).offset(x: 6, y: -2) } }
                 Text(title).font(.ui(12, 600))
             }
             .foregroundStyle(Theme.ink.opacity(isOn ? 1 : 0.6))

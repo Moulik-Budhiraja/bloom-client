@@ -147,6 +147,8 @@ final class Requests {
     private(set) var arrivals: [TitleID: [Arrival]] = [:]
     private(set) var transfers: [TitleID: [Transfer]] = [:]
     private(set) var transferError = false
+    private(set) var changingPriority = Set<String>()
+    @ObservationIgnored private var transferRevision = 0
     private(set) var hasLoaded = false
     /// Why the requests couldn't be fetched the last time.
     private(set) var trouble: String?
@@ -241,7 +243,7 @@ final class Requests {
             connection = .looking
             client = nil; about = nil; user = nil
             library = [:]; catalog = []; copies = [:]; replaceStandings([:])
-            open = []; finished = []; failed = []; arrivals = [:]; transfers = [:]; transferError = false; known = [:]
+            open = []; finished = []; failed = []; arrivals = [:]; stopTransfers(); known = [:]
             seasons = nil
             recommending?.cancel()
             suggested = []; rows = []; tastes = []; fresh = nil; areEarly = false
@@ -380,6 +382,7 @@ final class Requests {
     private func settle(_ client: SeerrClient, _ url: URL, _ about: SeerrAbout, _ user: SeerrUser) {
         let isNew = self.user?.id != user.id || connection != .on
         if self.user != user { stopTransfers(); arrivals = [:] }
+        else if self.client !== client { changingPriority = [] }
         // What was asked at the address from before may never answer, and nobody should wait for it. All of it is asked again here.
         if let refreshing { refreshing.cancel(); refreshed = .distantPast; hasAll = false }
         refreshing = nil
@@ -420,7 +423,7 @@ final class Requests {
         write(nil)
         saved = Saved(isOff: true)
         client = nil; user = nil; about = nil
-        replaceStandings([:]); open = []; finished = []; failed = []; arrivals = [:]; transfers = [:]; transferError = false
+        replaceStandings([:]); open = []; finished = []; failed = []; arrivals = [:]; stopTransfers()
         rows = []; tastes = []; fresh = nil; areEarly = false
         explorer.reset()
         hasLoaded = false; hasAll = false; hasGathered = false
@@ -722,15 +725,40 @@ final class Requests {
         return user.manages && seesAll ? requests : requests.filter { $0.requestedBy?.id == user.id }
     }
 
-    /// Only poll the optional companion while Downloads is on screen. Do not persist these results.
+    func togglePriority(_ row: Transfer) async {
+        guard let jellyfin, let client, isOn, seesAll, user?.manages == true,
+              row.canPrioritize, let high = row.priority,
+              transfers[row.title]?.contains(where: { $0.id == row.id && $0.priority == high }) == true,
+              changingPriority.insert(row.id).inserted else { return }
+        defer {
+            if self.client === client {
+                changingPriority.remove(row.id)
+                // A sample taken before the write completed can arrive after its acknowledgement.
+                transferRevision += 1
+            }
+        }
+        do {
+            try await jellyfin.data("PUT", "/bloom/transfers/\(row.id)/priority/\(high ? 0 : 1)")
+            guard self.client === client, self.jellyfin === jellyfin,
+                  let index = transfers[row.title]?.firstIndex(where: { $0.id == row.id && $0.priority != nil }) else { return }
+            transfers[row.title]?[index].priority = !high
+        } catch {
+            if self.client === client, self.jellyfin === jellyfin {
+                model?.show("Couldn’t change download priority. Try again.")
+            }
+        }
+    }
+
+    /// Only poll the optional companion while Server downloads is on screen. Do not persist these results.
     func followTransfers() async {
         guard let jellyfin, let client else { return }
         defer { if !Task.isCancelled && self.client === client { stopTransfers() } }
         var supported = false
         while !Task.isCancelled, isOn, self.jellyfin === jellyfin, self.client === client {
+            let revision = transferRevision
             do {
                 let rows: [Transfer] = try await jellyfin.get("/bloom/transfers")
-                guard self.jellyfin === jellyfin, self.client === client, !Task.isCancelled else { continue }
+                guard revision == transferRevision, self.jellyfin === jellyfin, self.client === client, !Task.isCancelled else { continue }
                 supported = true
                 let next = Transfer.group(rows)
                 transferError = false
@@ -741,7 +769,7 @@ final class Requests {
                 guard self.jellyfin === jellyfin, self.client === client, !Task.isCancelled else { return }
                 await name(Array(next.keys), client)
             } catch {
-                guard self.jellyfin === jellyfin, self.client === client, !Task.isCancelled else { continue }
+                guard revision == transferRevision, self.jellyfin === jellyfin, self.client === client, !Task.isCancelled else { continue }
                 transfers = [:]
                 transferError = supported
                 if !supported, case JellyfinError.server(404, _) = error { return }
@@ -750,7 +778,12 @@ final class Requests {
         }
     }
 
-    func stopTransfers() { transfers = [:]; transferError = false }
+    func stopTransfers() {
+        transferRevision += 1
+        transfers = [:]
+        transferError = false
+        changingPriority = []
+    }
 
     /// When a title can first be had.
     func release(of title: TitleID) -> Date? { item(title)?.premiereDate.flatMap(parseDate) }
@@ -865,7 +898,7 @@ final class Requests {
                 guard !choice.open.isEmpty else {
                     let failed = choice.seasons.filter { $0.state == SeasonChoice.failed }
                     guard !failed.isEmpty else { model?.show("Every season is there or on its way."); return }
-                    model?.show(failed.count == 1 ? "The request for season \(failed[0].number) failed." : "The requests for \(failed.count) seasons failed.", answers: [.init(title: "Downloads") { [weak self] in self?.model?.open(.downloads) }], for: 6)
+                    model?.show(failed.count == 1 ? "The request for season \(failed[0].number) failed." : "The requests for \(failed.count) seasons failed.", answers: [.init(title: "Server downloads") { [weak self] in self?.model?.open(.serverDownloads) }], for: 6)
                     return
                 }
                 model?.dismissNotice()

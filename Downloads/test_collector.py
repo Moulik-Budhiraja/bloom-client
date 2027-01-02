@@ -110,5 +110,87 @@ class Transfers(unittest.TestCase):
             collector.collect()
 
 
+class PriorityTests(unittest.TestCase):
+    digest = 'ab' * 20
+
+    def setUp(self):
+        self.record = dict(film(), downloadId=self.digest.upper())
+        self.torrent = dict(state='stoppedDL', tags='capacity-hold, high-priority', amount_left=50, added_on=123)
+        self.queue = [self.record]
+        self.torrents = {self.digest: self.torrent}
+        self.identifier = self.row()['id']
+
+    def row(self):
+        return collector._rows('radarr', self.queue, self.torrents, {})[0]
+
+    def test_only_identified_incomplete_downloads_and_policy_holds(self):
+        for state in ('downloading', 'queuedDL', 'stoppedDL', 'stalledDL'):
+            self.torrent.update(state=state)
+            self.assertIs(self.row()['priority'], False)
+        self.torrent.update(tags='other, priority, private')
+        self.assertIs(self.row()['priority'], True)
+        self.assertEqual(self.identifier, self.row()['id'])
+        for changes in (dict(state='stoppedDL'), dict(state='unknown'), dict(state='checkingDL'),
+                        dict(state='error'), dict(state='uploading'), dict(amount_left=0), dict(added_on=0)):
+            with self.subTest(changes=changes):
+                previous = self.torrent.copy()
+                self.torrent.update(changes)
+                self.assertNotIn('priority', self.row())
+                self.torrent.update(previous)
+        self.record.update(status='completed')
+        self.assertNotIn('priority', self.row())
+        self.record.update(status='downloading', trackedDownloadState='importpending')
+        self.assertNotIn('priority', self.row())
+
+    @patch.object(collector, '_qbit')
+    def test_exact_tag_request_and_idempotence(self, client):
+        for enabled, action in ((True, 'addTags'), (False, 'removeTags')):
+            after = dict(self.torrent, tags='capacity-hold, priority' if enabled else 'capacity-hold')
+            with patch.object(collector, 'collect', return_value=[self.row()]), patch.object(
+                    collector, '_torrents', side_effect=[self.torrents, {self.digest: after}]):
+                self.assertTrue(collector.set_priority(self.identifier, enabled))
+            client.open.assert_called_once_with(collector.QBIT + 'torrents/' + action,
+                                               data=f'hashes={self.digest}&tags=priority'.encode(), timeout=3)
+            client.reset_mock()
+            self.torrent.update(after)
+            with patch.object(collector, 'collect', return_value=[self.row()]), patch.object(
+                    collector, '_torrents', return_value=self.torrents):
+                self.assertTrue(collector.set_priority(self.identifier, enabled))
+            client.open.assert_not_called()
+
+    @patch.object(collector, '_qbit')
+    def test_stale_readded_or_invalid_targets_do_not_send_commands(self, client):
+        def feed(app, since):
+            return self.queue if app == 'radarr' and not since else []
+
+        with patch.object(collector, '_records', side_effect=feed), patch.object(
+                collector, '_torrents', return_value=self.torrents):
+            self.torrent.update(added_on=124)
+            self.assertFalse(collector.set_priority(self.identifier, True))
+            self.torrent.update(added_on=123)
+            for digest in ('cd' * 20, 'all', self.digest + '|all', ''):
+                self.record.update(downloadId=digest)
+                self.torrents[digest] = self.torrent
+                self.assertFalse(collector.set_priority(self.identifier, True))
+                if digest != 'cd' * 20:
+                    self.assertFalse(collector.set_priority(self.row()['id'], True))
+            self.queue.clear()
+            self.assertFalse(collector.set_priority(self.identifier, True))
+        client.open.assert_not_called()
+
+    @patch.object(collector, '_qbit')
+    def test_race_and_unconfirmed_updates(self, client):
+        with patch.object(collector, 'collect', return_value=[self.row()]):
+            for stale in ({}, {self.digest: dict(self.torrent, amount_left=0)},
+                          {self.digest: dict(self.torrent, added_on=456)}):
+                with patch.object(collector, '_torrents', return_value=stale):
+                    self.assertFalse(collector.set_priority(self.identifier, True))
+            client.open.assert_not_called()
+            for updated in ({}, self.torrents, {self.digest: dict(self.torrent, added_on=456, tags='priority')}):
+                with patch.object(collector, '_torrents', side_effect=[self.torrents, updated]):
+                    with self.assertRaises(OSError):
+                        collector.set_priority(self.identifier, True)
+
+
 if __name__ == '__main__':
     unittest.main()
