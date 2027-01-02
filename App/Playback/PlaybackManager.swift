@@ -1612,18 +1612,16 @@ final class PlaybackManager {
         return player
     }
 
-    /// Keeps one idle sample-buffer player initialized so cold plays skip libmpv creation and handle init.
+    /// Keeps one idle player initialized so cold plays skip libmpv creation and handle init.
     func warmSpare(after delay: Double = 0) {
         spareTask?.cancel()
         guard let client else { return }
         let config = defaultConfiguration(client: client)
-        guard config.videoOutput == .sampleBuffer else { return }
         if let spare = sparePlayer, spare.configuration == config { return }
         spareTask = Task { [weak self] in
             if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
             guard !Task.isCancelled, let self, let client = self.client else { return }
             let config = self.defaultConfiguration(client: client)
-            guard config.videoOutput == .sampleBuffer else { return }
             if let existing = self.sparePlayer, existing.configuration == config { return }
             self.sparePlayer?.stop()
             let warm = self.newPlayer(config)
@@ -1771,8 +1769,11 @@ final class PlaybackManager {
     private static let speaker = "avfoundation,"
 
     private func isUsable(_ ready: Readiness, for item: Item) -> Bool {
-        ready.item.id == item.id && Self.lasting(ready.settings) == Self.lasting(preferences.settings) && !isOld(ready)
-            && (abs(ready.item.resumePosition - item.resumePosition) < 1 || item.userData == nil)
+        guard ready.item.id == item.id, Self.lasting(ready.settings) == Self.lasting(preferences.settings), !isOld(ready) else { return false }
+        if item.userData == nil { return true }
+        if ready.item.userData != nil { return abs(ready.item.resumePosition - item.resumePosition) < 1 }
+        if let full = ready.resolvedFull, full.userData != nil { return abs(full.resumePosition - item.resumePosition) < 1 }
+        return true
     }
 
     /// The next song waits for as long as this one takes, which can be an hour.
@@ -1844,9 +1845,18 @@ final class PlaybackManager {
                 ready.answer = Task {
                     // A song that follows another starts at the beginning.
                     var start = item.isAudio ? 0 : item.resumePosition
-                    if item.isVideo, item.userData == nil { start = await full.value?.resumePosition ?? 0 }
-                    start = max(0, start - Double(preferences.resumeRewind))
-                    guard let info = try? await playbackInfo(client, item: item, source: nil, start: start, audio: nil, subtitle: nil), info.errorCode == nil, info.mediaSources?.isEmpty == false else { return nil }
+                    let needsResumeFromFull = item.isVideo && item.userData == nil
+                    if !needsResumeFromFull { start = max(0, start - Double(preferences.resumeRewind)) }
+                    // Ask PlaybackInfo in parallel with item details even when the card lacked UserData; DirectPlay ignores startTimeTicks.
+                    async let askedInfo = try? playbackInfo(client, item: item, source: nil, start: start, audio: nil, subtitle: nil)
+                    if needsResumeFromFull {
+                        start = max(0, (await full.value?.resumePosition ?? 0) - Double(preferences.resumeRewind))
+                    }
+                    var info = await askedInfo
+                    if needsResumeFromFull, start > 0, info?.mediaSources?.first?.supportsDirectPlay != true {
+                        info = try? await playbackInfo(client, item: item, source: nil, start: start, audio: nil, subtitle: nil)
+                    }
+                    guard let info, info.errorCode == nil, info.mediaSources?.isEmpty == false else { return nil }
                     let answer = Readiness.Answer(info: info, start: start)
                     ready.resolvedAnswer = answer
                     return answer
@@ -1898,7 +1908,7 @@ final class PlaybackManager {
             }
             let configuration = configuration(for: source, client: client)
             @MainActor func isWanted() -> Bool { if Task.isCancelled || !ahead.contains(where: { $0 === ready }) { false } else { afterThis || !isActive } }
-            guard configuration.videoOutput == .sampleBuffer || item.isAudio, isWanted() else { return }
+            guard isWanted() else { return }
             #if os(iOS)
             await AudioSession.prepare()
             guard isWanted() else { return }
@@ -1922,7 +1932,7 @@ final class PlaybackManager {
             player.setVolume(preferences.volume)
             player.setMuted(preferences.muted)
             player.setProperty("hr-seek", to: ready.startsAtKeyFrame ? "no" : "default")
-            player.prepareWithoutView()
+            if configuration.videoOutput == .sampleBuffer { player.prepareWithoutView() }
             player.load(ready.reserve?.source(for: .film, name: "film" + source.fileExtension) ?? .init(url: url), playAutomatically: false, startTime: .seconds(answer.start))
             ready.player = player
             Stopwatch.note("ahead: opening")
@@ -2034,12 +2044,17 @@ final class PlaybackManager {
         if preferences.passthrough { options["audio-spdif"] = "ac3,eac3,dts-hd,truehd" }
         if preferences.subtitleOverrideStyled { options["sub-ass-override"] = "force" }
         if !preferences.subtitleFont.isEmpty { options["sub-font"] = preferences.subtitleFont }
+        if output == .metal {
+            options["gpu-shader-cache"] = "yes"
+            if let dir = Self.shaderCacheDirectory { options["gpu-shader-cache-dir"] = dir }
+        }
         return MPVPlayerConfiguration(
             additionalOptions: options, automaticallyPlays: true,
             cache: .init(mode: .automatic, maximumBytes: Self.cacheBytes, maximumBackBytes: Self.cacheBytes / 4),
             dolbyVisionPolicy: .profile7Compatibility,
             hardwareDecoding: preferences.hardwareDecoding ? .automatic : .disabled,
             hdrPolicy: preferences.hdr == .off ? .disabled : .automatic,
+            initialBufferDuration: .zero,
             logLevel: ProcessInfo.processInfo.environment["BLOOM_MPV_LOG"] == nil ? .warning : .verbose,
             networkCacheDuration: .seconds(60),
             // Only matters where mpv draws the picture itself. The best scaling is more than a phone can do 24 times a second in 4K.
@@ -2049,6 +2064,13 @@ final class PlaybackManager {
             videoOutput: output
         )
     }
+
+    private static let shaderCacheDirectory: String? = {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let folder = caches.appending(path: (Bundle.main.bundleIdentifier ?? "Bloom") + "/Shaders", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.path
+    }()
 
     /// How much of a video is kept in memory. The system closes an app that takes too much of a phone's.
     private static let cacheBytes = Int64(min(400 << 20, ProcessInfo.processInfo.physicalMemory / 24))

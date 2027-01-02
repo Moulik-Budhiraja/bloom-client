@@ -169,9 +169,16 @@ struct QuickSearchMenu: View {
     @Bindable var search: QuickSearch
     @FocusState private var focused: Bool
     @State private var hovered: String?
+    @State private var previewed: Item?
     @State private var showProgress = false
     private var rowHeight: CGFloat { max(62, 42 * metrics.text + 16) }
     private var top: CGFloat { min(180, metrics.height * 0.16) }
+
+    private var previewTarget: Item? {
+        let candidate = hovered.flatMap { id in search.displayedRows.first { $0.id == id }?.item } ?? search.choice?.item
+        guard let candidate, !candidate.isListed, candidate.isVideo || candidate.isAudio || candidate.type == "Series" else { return nil }
+        return candidate
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -208,6 +215,14 @@ struct QuickSearchMenu: View {
         .task(id: Catalog(words: search.words, titles: model.requests.catalog)) { await search.match(model.requests.catalog, in: model) }
         .task(id: Query(words: search.words, address: model.client?.base, includesSeerr: model.requests.isOn)) {
             await search.search(in: model)
+        }
+        .onChange(of: previewTarget?.id, initial: true) { _, _ in
+            if let old = previewed, old.id != previewTarget?.id { model.prefetcher.point(at: old, false, plays: false) }
+            previewed = previewTarget
+            if let target = previewTarget { model.prefetcher.point(at: target, true, plays: false) }
+        }
+        .onDisappear {
+            if let old = previewed { model.prefetcher.point(at: old, false, plays: false); previewed = nil }
         }
     }
 

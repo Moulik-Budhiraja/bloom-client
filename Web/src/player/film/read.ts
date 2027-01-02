@@ -17,7 +17,7 @@ interface Ways { say: (said: Said, given?: Transferable[]) => void; takes: (type
 
 /** The server couldn't be reached. */
 class Away extends Error {}
-const START = 65536, STEP = 8_000_000, FIRST = 1_500_000
+const START = 131_072, STEP = 8_000_000, FIRST = 1_500_000
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 export class Reader {

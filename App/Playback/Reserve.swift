@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Parts of a file, kept in order and without gaps between neighbours.
 struct Spans: Equatable, Sendable {
@@ -108,7 +109,7 @@ final class Reserve: @unchecked Sendable {
     private var trouble: Trouble?
     private var isClosed = false
 
-    private struct Need { var offset: Int64, purpose: Purpose, since: TimeInterval }
+    private struct Need { var offset: Int64, end: Int64?, purpose: Purpose, since: TimeInterval }
     private var needs: [ObjectIdentifier: Need] = [:]
     private var jobs: [Job] = []
     /// What the server says about the file's age and content.
@@ -148,6 +149,10 @@ final class Reserve: @unchecked Sendable {
     /// How long a place that the player gave up, or that never came, isn't tried again.
     private let rest: Double
     private let lanes: Int
+
+    /// Last measured line speed and round-trip delay per server so later movies don't start throttled at 4 MB/s.
+    private static let rememberedLines = OSAllocatedUnfairLock(initialState: [String: (rate: Double, delay: Double)]())
+    private static func hostKey(_ url: URL) -> String { "\(url.host() ?? ""):\(url.port ?? 0)" }
 
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -191,6 +196,10 @@ final class Reserve: @unchecked Sendable {
         mind.place = start
         mind.reach = reach
         mind.room = allowed
+        if let known = Self.rememberedLines.withLock({ $0[Self.hostKey(url)] }) {
+            mind.rate = min(80_000_000, max(2_000_000, known.rate))
+            mind.delay = min(0.5, max(0.005, known.delay))
+        }
         let pressure = DispatchSource.makeMemoryPressureSource(eventMask: .all, queue: .global(qos: .utility))
         pressure.setEventHandler { [weak self, weak pressure] in
             guard let self, let event = pressure?.data else { return }
@@ -443,7 +452,7 @@ final class Reserve: @unchecked Sendable {
         fileprivate init(_ reserve: Reserve, _ purpose: Purpose) { self.reserve = reserve; self.purpose = purpose }
 
         /// Reads what there is at a place, and waits when there's nothing.
-        func read(at offset: Int64, into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
+        func read(at offset: Int64, into buffer: UnsafeMutableRawBufferPointer, until end: Int64? = nil) throws -> Int {
             let me = ObjectIdentifier(self), gate = reserve.gate
             gate.lock()
             defer { gate.unlock() }
@@ -461,11 +470,11 @@ final class Reserve: @unchecked Sendable {
                     }
                     abandoned = nil
                 }
-                let end = reserve.have.end(from: offset)
-                if end >= wanted {
+                let available = reserve.have.end(from: offset)
+                if available >= wanted {
                     // Whoever reads one part goes on with the next one, so whatever is just bringing that stays.
                     if reserve.needs.removeValue(forKey: me) != nil { reserve.arrange(drops: false) }
-                    let count = pread(reserve.file, buffer.baseAddress, min(buffer.count, Int(end - offset)), off_t(offset))
+                    let count = pread(reserve.file, buffer.baseAddress, min(buffer.count, Int(available - offset)), off_t(offset))
                     guard count > 0 else { throw Trouble.noSpace }
                     run.end = offset + Int64(count)
                     if purpose == .film { reserve.gaveUp = false }
@@ -480,7 +489,11 @@ final class Reserve: @unchecked Sendable {
                     abandoned = (offset, now + reserve.rest, .abandoned)
                     continue
                 }
-                if reserve.needs[me]?.offset != offset { reserve.needs[me] = Need(offset: offset, purpose: purpose, since: now); reserve.notBefore = 0; reserve.arrange() }
+                if reserve.needs[me]?.offset != offset || reserve.needs[me]?.end != end {
+                    reserve.needs[me] = Need(offset: offset, end: end, purpose: purpose, since: now)
+                    reserve.notBefore = 0
+                    reserve.arrange()
+                }
                 let began = max(reserve.needs[me]?.since ?? now, woke)
                 if now - max(began, reserve.lastByte) > patience || now - began > patience * 1.5 {
                     reserve.needs[me] = nil
@@ -516,12 +529,12 @@ final class Reserve: @unchecked Sendable {
         }
 
         /// A whole part, without holding up the thread that asks.
-        fileprivate func all(of range: Range<Int64>) async throws -> Data {
+        func all(of range: Range<Int64>) async throws -> Data {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async { [self] in
                     var data = Data(count: range.count), at = 0
                     do {
-                        while at < data.count { at += try data.withUnsafeMutableBytes { try read(at: range.lowerBound + Int64(at), into: UnsafeMutableRawBufferPointer(rebasing: $0[at...])) } }
+                        while at < data.count { at += try data.withUnsafeMutableBytes { try read(at: range.lowerBound + Int64(at), into: UnsafeMutableRawBufferPointer(rebasing: $0[at...]), until: range.upperBound) } }
                         continuation.resume(returning: data)
                     } catch { continuation.resume(throwing: error) }
                 }
@@ -599,7 +612,15 @@ final class Reserve: @unchecked Sendable {
         // In this order: who waits (0), the place itself, what comes right after it, what's under a hand, the landings along with pictures and what was left behind, further ahead, and behind.
         // Without an index the place is as much of a guess as the others, and what the player reads says where it really is.
         func level(of wish: Foresight.Wish, isFirst: Bool = false) -> Int { wish.reason != .place ? wish.reason.rawValue + 2 : film?.isExact != true ? 4 : isFirst ? 1 : 2 }
+        var indexGoals: Set<Range<Int64>> = []
         for need in urgent.sorted(by: { ($0.purpose == .picture ? 1 : 0) < ($1.purpose == .picture ? 1 : 0) }) {
+            if let end = need.end, end > need.offset {
+                let capped = min(size, max(need.offset + much(for: need.purpose), min(need.offset + (48 << 20), end)))
+                let range = need.offset ..< capped
+                wanted.append((range, 0))
+                if need.purpose == .index { indexGoals.insert(range) }
+                continue
+            }
             // Whoever reads one part goes on with the next one.
             let most = need.offset + much(for: need.purpose) * (need.purpose == .film ? 4 : 1)
             let some = film.map { max(need.offset + (128 << 10), $0.byte(at: $0.time(at: need.offset) + near)) } ?? most
@@ -624,7 +645,7 @@ final class Reserve: @unchecked Sendable {
             // When the index came from cache, fetch any missing pins outside the opening span (such as moov/cues at EOF) in parallel on the first round trip.
             let placeRange = list.first(where: { $0.reason == .place })?.range
             let missingPins = film.pins.filter { pin in
-                !have.contains(pin) && Int64(pin.count) <= (4 << 20)
+                !have.contains(pin) && Int64(pin.count) <= (16 << 20)
                     && !(placeRange.map { $0.lowerBound <= pin.lowerBound && $0.upperBound >= pin.upperBound } ?? false)
             }
             asides = missingPins + list.filter { $0.isAside && $0.reason == .place }.map(\.range)
@@ -650,6 +671,11 @@ final class Reserve: @unchecked Sendable {
             wanted += list[first ..< pictures].map { ($0.range, level(of: $0)) }
             for need in needs.values where need.purpose == .picture { wanted.append((some(of: need), 4)) }
             wanted += list[pictures...].map { ($0.range, level(of: $0)) }
+        } else if mind.place == 0 {
+            // Before the index is parsed, keep one opening chunk in flight so jumping to EOF for Cues/moov
+            // never cancels the opening transfer and leaves lanes free for the index fetch.
+            let openingSpan: Int64 = min(long, mind.reach == .peek ? (512 << 10) : (2 << 20))
+            wanted.append((0 ..< min(size, openingSpan), 1))
         }
         for need in needs.values { wanted.append((some(of: need), 4)) }
         // Every small read asks for a little more beyond it. On a fast line those extensions can start
@@ -704,7 +730,8 @@ final class Reserve: @unchecked Sendable {
                             isExtra = true
                         }
                     }
-                    let longest = reason > 2 || isExtra ? piece : firstPart != nil ? size : long
+                    let isWholeIndex = reason == 0 && indexGoals.contains(range)
+                    let longest = isWholeIndex ? min(16 << 20, max(long, Int64(gap.upperBound - at))) : reason > 2 || isExtra ? piece : firstPart != nil ? size : long
                     // The player asks for a little more on every read. Combine those reads while
                     // the film plays so that a slow round trip doesn't leave the connection idle.
                     let watching = !isExtra && !isAside && forward > piece && (0 ..< mind.nextStretch).contains(ahead(at))
@@ -788,6 +815,7 @@ final class Reserve: @unchecked Sendable {
             if !jobs.contains(where: { $0.responseEnd != nil && !$0.rest.isEmpty }) { lastByte = now }
             job.responseEnd = end
             mind.delay += (min(2, now - job.began) - mind.delay) * 0.25
+            Self.rememberedLines.withLock { $0[Self.hostKey(url)] = (mind.rate, mind.delay) }
             return true
         }
     }
@@ -830,6 +858,7 @@ final class Reserve: @unchecked Sendable {
         let seen = min(125_000_000, Double(windowBytes) / max(0.004, windowTime))
         // A pause on the way says less than what came through.
         mind.rate += (seen - mind.rate) * (seen > mind.rate ? 0.4 : 0.25)
+        Self.rememberedLines.withLock { $0[Self.hostKey(url)] = (mind.rate, mind.delay) }
         windowTime = 0
         windowBytes = 0
     }

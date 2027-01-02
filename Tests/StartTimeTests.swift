@@ -530,4 +530,146 @@ final class StartTimeTests: XCTestCase {
         let openedFresh = await eventually { self.manager.openedID == "ep-2" }
         XCTAssertTrue(openedFresh, "openedID was \(manager.openedID ?? "nil")")
     }
+
+    func testMetalPreOpenWarmsReserveCachesShadersAndStartsFastInWindow() async throws {
+        let film = try await TestFilm.data(startsWithIndex: false)
+        let server = try makeServer(film: film, rttMs: 25)
+        try await setupApp(server: server)
+        model.preferences.renderer = .metal
+
+        let movie = makeItem("movie-metal", "Movie Metal", "Movie")
+        manager.getReady(for: movie, opens: true)
+        let warmed = await eventually {
+            self.manager.isReady(for: movie).open
+                && server.requests.contains { $0.path.contains("/stream") }
+        }
+        XCTAssertTrue(warmed)
+        try await Task.sleep(for: .milliseconds(300))
+
+        #if os(macOS)
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 360), styleMask: [.titled], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        var surface: MPVPlatformVideoPlayer?
+        defer {
+            surface?.detach()
+            win.close()
+        }
+        #endif
+
+        let start = ContinuousClock.now
+        manager.play(movie)
+        XCTAssertEqual(manager.openedID, movie.id)
+        let config = try XCTUnwrap(manager.player?.configuration)
+        XCTAssertEqual(config.videoOutput, .metal)
+        XCTAssertEqual(config.initialBufferDuration, .zero)
+        XCTAssertEqual(config.additionalOptions["gpu-shader-cache"], "yes")
+        XCTAssertNotNil(config.additionalOptions["gpu-shader-cache-dir"])
+
+        #if os(macOS)
+        let deadline = ContinuousClock.now + .seconds(10)
+        var initialPos: Double?
+        var advancing = false
+        while ContinuousClock.now < deadline {
+            if surface == nil, let p = manager.player {
+                let view = MPVPlatformVideoPlayer(player: p)
+                view.frame = NSRect(x: 0, y: 0, width: 640, height: 360)
+                win.contentView = view
+                win.layoutIfNeeded()
+                surface = view
+            }
+            if manager.openedID == movie.id, manager.hasStarted, manager.player?.state == .playing {
+                let pos = manager.player?.currentPosition.seconds ?? 0
+                if initialPos == nil { initialPos = pos }
+                else if pos > initialPos! + 0.02 { advancing = true; break }
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(advancing, "Metal pre-opened movie did not advance in \(start.duration(to: .now))")
+        XCTAssertNil(manager.error)
+        #else
+        _ = start
+        #endif
+    }
+
+    func testHoveringMoviePosterWarmsStreamBytesBeforeBackdropFinishes() async throws {
+        let film = try await TestFilm.data(startsWithIndex: false)
+        let backdrop = Data(repeating: 0xAA, count: 64_000)
+        let server = try FakeServer { request in
+            if request.path.hasPrefix("/Sessions") { return .json("") }
+            if request.path.hasPrefix("/MediaSegments/") { return .json(#"{"Items":[]}"#) }
+            if request.path.contains("/Images/") { return .after(0.8, .data(backdrop)) }
+            if request.path.contains("/stream") { return .part(film, after: 0.01) }
+            if request.path.hasSuffix("/PlaybackInfo") {
+                return .after(0.01, .json(#"{"MediaSources":[{"Id":"movie-bg","Container":"mp4","Size":\#(film.count),"Bitrate":800000,"RunTimeTicks":400000000,"SupportsDirectPlay":true,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":640,"Height":360},{"Index":1,"Type":"Audio","Codec":"aac","Language":"eng"}]}],"PlaySessionId":"s-bg"}"#))
+            }
+            if request.path.contains("/Items/") {
+                return .after(0.01, .json(#"{"Id":"movie-bg","Name":"Movie BG","Type":"Movie","RunTimeTicks":400000000,"BackdropImageTags":["t1"]}"#))
+            }
+            return .json(#"{"Items":[]}"#)
+        }
+        try await setupApp(server: server)
+
+        var movie = makeItem("movie-bg", "Movie BG", "Movie")
+        movie.backdropImageTags = ["t1"]
+        let began = ContinuousClock.now
+        model.prefetcher.point(at: movie, true, plays: false)
+        let warmed = await eventually(within: 0.6) {
+            server.requests.contains { $0.path.contains("/stream") }
+        }
+        XCTAssertTrue(warmed, "Hovering a movie poster should warm stream bytes before a slow backdrop finishes")
+        XCTAssertLessThan(began.duration(to: .now), .milliseconds(600))
+        model.prefetcher.point(at: movie, false, plays: false)
+    }
+
+    func testPartialItemPreOpenFetchesPlaybackInfoInParallelAndAdoptsWithResume() async throws {
+        let film = try await TestFilm.data(startsWithIndex: true)
+        let itemHold = FakeServer.Hold()
+        defer { itemHold.release() }
+        let server = try FakeServer { request in
+            if request.path.hasPrefix("/Sessions") { return .json("") }
+            if request.path.hasPrefix("/MediaSegments/") { return .json(#"{"Items":[]}"#) }
+            if request.path.contains("/stream") { return .part(film, after: 0.01) }
+            if request.path.hasSuffix("/PlaybackInfo") {
+                return .after(0.01, .json(#"{"MediaSources":[{"Id":"movie-part","Container":"mp4","Size":\#(film.count),"Bitrate":800000,"RunTimeTicks":400000000,"SupportsDirectPlay":true,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":640,"Height":360},{"Index":1,"Type":"Audio","Codec":"aac","Language":"eng"}]}],"PlaySessionId":"s-part"}"#))
+            }
+            if request.path.contains("/Items/") {
+                return .held(.json(#"{"Id":"movie-part","Name":"Partial","Type":"Movie","RunTimeTicks":400000000,"UserData":{"PlaybackPositionTicks":80000000,"LastPlayedDate":"2026-02-01T00:00:00Z"}}"#), by: itemHold)
+            }
+            return .json(#"{"Items":[]}"#)
+        }
+        try await setupApp(server: server)
+
+        let partial = Item(id: "movie-part", name: "Partial", type: "Movie")
+        manager.getReady(for: partial, opens: true)
+        // PlaybackInfo must be sent even while GET /Items/:id is still held.
+        let askedInfo = await eventually { server.requests.contains { $0.path.hasSuffix("/PlaybackInfo") } }
+        XCTAssertTrue(askedInfo, "PlaybackInfo should be requested in parallel with GET /Items/:id")
+        itemHold.release()
+        let ready = await eventually { self.manager.isReady(for: partial).open }
+        XCTAssertTrue(ready)
+        try await Task.sleep(for: .milliseconds(300))
+
+        let full = makeItem("movie-part", "Partial", "Movie", resumeTicks: 80_000_000)
+        let state = manager.isReady(for: full)
+        XCTAssertTrue(state.known)
+        XCTAssertTrue(state.open)
+        let timing = await measureVideo(full.id) {
+            manager.play(full)
+            XCTAssertEqual(manager.openedID, full.id)
+            XCTAssertFalse(manager.isPreparing)
+            XCTAssertTrue(manager.hasStarted)
+        }
+        XCTAssertLessThan(timing.startedMs, 100)
+    }
+
+    func testHomePageLikelyFallsBackToLatestVideosWhenNothingIsInProgress() {
+        let book = Item(id: "book-1", name: "Book", type: "Book")
+        let m1 = makeItem("m-1", "Movie 1", "Movie")
+        let m2 = makeItem("m-2", "Movie 2", "Movie")
+        let m3 = makeItem("m-3", "Movie 3", "Movie")
+        let m4 = makeItem("m-4", "Movie 4", "Movie")
+        let shelf = HomeData.Shelf(library: Item(id: "s1", name: "Latest Movies", type: "CollectionFolder"), items: [book, m1, m2, m3, m4])
+        let data = HomeData(latest: [shelf])
+        XCTAssertEqual(HomePage.likely(data).map(\.id), ["m-1", "m-2", "m-3"])
+    }
 }

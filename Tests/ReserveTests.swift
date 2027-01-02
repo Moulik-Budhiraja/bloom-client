@@ -1639,6 +1639,46 @@ final class ReserveTests: XCTestCase {
         XCTAssertEqual(Reserve.room(most: 3 << 30, free: 1 << 30), 64 << 20)
         XCTAssertEqual(Reserve.room(most: 3 << 30, free: 100 << 20), 0)
     }
+
+    /// A large index at the end of a file is fetched in one range request instead of serial 400 KB chunks,
+    /// and reading it does not cancel the opening bytes transfer.
+    @MainActor func testLargeIndexAtEndIsFetchedInOneRequestWithoutCancellingStart() async throws {
+        // 1.5 MB cues/padding at the end of a Matroska file with 4 MB of body before it.
+        let body = FilmIndexTests.matroska(clusters: 80, weight: 50_000, line: 2000)
+        let server = try FakeServer { _ in .part(body, after: 0.02) }
+        let reserve = try XCTUnwrap(Reserve(url: server.url.appending(path: "big-cues.mkv"), headers: [:], size: Int64(body.count), duration: 320, start: 0, reach: .start, room: 1 << 30))
+        addTeardownBlock { reserve.close(); withExtendedLifetime(server) {} }
+        let parsed = await eventually { reserve.index?.isExact == true }
+        XCTAssertTrue(parsed)
+        let asked = ranges(server)
+        // Opening range starts at 0 and is never re-requested from 0 or cancelled mid-way.
+        XCTAssertEqual(asked.filter { $0.lowerBound == 0 }.count, 1, "Opening range should only be requested once: \(asked)")
+        // Reading a 1.5 MB contiguous slice through Reader.all fetches it in one range request.
+        let reader = reserve.reader(for: .index)
+        let from = Int64(body.count) - 1_500_000
+        let before = ranges(server).count
+        let slice = try await reader.all(of: from ..< Int64(body.count))
+        XCTAssertEqual(slice.count, 1_500_000)
+        let indexRanges = ranges(server).dropFirst(before).filter { $0.lowerBound >= from }
+        XCTAssertLessThanOrEqual(indexRanges.count, 1, "Reader.all should fetch the whole index range in one request: \(indexRanges)")
+    }
+
+    /// Measured speed and round-trip delay are remembered per server host for the next film.
+    @MainActor func testMeasuredLineIsRememberedForNextFilmOnSameHost() async throws {
+        let film = Self.film
+        let server = try FakeServer { _ in .part(film, after: 0.01) }
+        let first = try XCTUnwrap(Reserve(url: server.url.appending(path: "a.mkv"), headers: [:], size: Int64(film.count), duration: 2400, start: 0, reach: .start, room: 1 << 30))
+        addTeardownBlock { first.close(); withExtendedLifetime(server) {} }
+        let done = await eventually { first.index != nil && first.has(0, seconds: 5) }
+        XCTAssertTrue(done)
+        let measuredRate = first.line.rate
+        let second = try XCTUnwrap(Reserve(url: server.url.appending(path: "b.mkv"), headers: [:], size: Int64(film.count), duration: 2400, start: 0, reach: .start, room: 1 << 30))
+        addTeardownBlock { second.close() }
+        // The second Reserve immediately starts with the remembered line rate rather than the 4 MB/s cold default.
+        if measuredRate > 6_000_000 {
+            XCTAssertGreaterThan(second.line.rate, 5_000_000)
+        }
+    }
 }
 
 /// Skipping in a film that's read through its reserve, as the player really does it.

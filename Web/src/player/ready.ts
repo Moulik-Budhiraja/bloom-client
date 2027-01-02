@@ -29,7 +29,13 @@ export class Readiness {
 
   private find(owner: Client, item: Item) {
     const key = this.ways.key()
-    return this.all.findLast((one) => one.owner === owner && one.item.Id === item.Id && one.key === key && Date.now() - one.made < KNOWN_FOR && (!item.UserData || Math.abs(resumePosition(one.item) - resumePosition(item)) < 1))
+    return this.all.findLast((one) => {
+      if (one.owner !== owner || one.item.Id !== item.Id || one.key !== key || Date.now() - one.made >= KNOWN_FOR) return false
+      if (!item.UserData) return true
+      if (one.item.UserData) return Math.abs(resumePosition(one.item) - resumePosition(item)) < 1
+      if (one.resolvedFull?.UserData) return Math.abs(resumePosition(one.resolvedFull) - resumePosition(item)) < 1
+      return true
+    })
   }
   /** Whether anything is known about it, and whether its film is open. */
   state(owner: Client, item: Item) { const ready = this.find(owner, item); return { isKnown: !!ready, isOpen: !!ready?.film } }
@@ -54,9 +60,16 @@ export class Readiness {
     for (const other of this.all) if (other !== ready) this.shut(other)
     const isWanted = () => this.all.includes(ready) && ready.opening === job
     const job: Promise<void> = ready.opening = (async () => {
-      const [info, full, intros] = await Promise.all([ready.info, ready.full, ready.intros])
+      const [info, intros] = await Promise.all([ready.info, ready.intros])
       // A trailer goes before the film, so the film itself can wait.
       if (!isWanted() || !info || intros?.length) return
+      // Don't let a slow /Items/:id response stall opening the film when the card already carries UserData.
+      let full: Item | null = ready.resolvedFull ?? null
+      if (ready.resolvedFull === undefined) {
+        if (!ready.item.UserData) full = await ready.full
+        else full = await Promise.race([ready.full, new Promise<null>((resolve) => setTimeout(() => resolve(null), 60))])
+      }
+      if (!isWanted()) return
       const way = this.ways.way(ready.owner, ready.item, full, info)
       if (!way) return
       const film = ready.film = this.ways.open(way)

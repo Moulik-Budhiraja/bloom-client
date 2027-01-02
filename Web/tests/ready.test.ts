@@ -90,3 +90,39 @@ test('it only remembers a few', async () => {
   assert.equal(readiness.state(owner, item('11')).isKnown, false)
   assert.equal(readiness.state(owner, item('10')).isKnown, true)
 })
+test('a pre-opened partial item still matches once its saved place arrives', async () => {
+  const partial = { Id: 'p1', Type: 'Movie' } as Item
+  const full = item('p1', 120)
+  let resolveFull = (_: Item | null) => {}
+  const pending = new Promise<Item | null>((resolve) => { resolveFull = resolve })
+  const r = new Readiness({
+    key: () => '',
+    ask: (o) => ({ owner: o, queue: Promise.resolve(null), intros: null, full: pending, info: Promise.resolve(info) }),
+    way: (_, { Id }, detail) => way(Id, { start: detail?.UserData?.PlaybackPositionTicks ? detail.UserData.PlaybackPositionTicks / 1e7 : 0 }),
+    open: (made) => new Reel(made) as unknown as Film,
+  })
+  const job = r.prepare(owner, partial, true)
+  // While full is still in flight, a card with UserData matches the partial entry.
+  assert.equal(r.state(owner, full).isKnown, true)
+  resolveFull(full)
+  await job
+  // Once full resolves to 120s, matching against 120s succeeds and 300s is rejected.
+  assert.equal(r.state(owner, full).isOpen, true)
+  assert.equal(r.state(owner, item('p1', 300)).isKnown, false)
+})
+test('a slow item detail response does not stall pre-opening when UserData is already known', async () => {
+  let resolveFull = (_: Item | null) => {}
+  const slow = new Promise<Item | null>((resolve) => { resolveFull = resolve })
+  const r = new Readiness({
+    key: () => '',
+    ask: (o) => ({ owner: o, queue: Promise.resolve(null), intros: null, full: slow, info: Promise.resolve(info) }),
+    way: (_, { Id }) => way(Id),
+    open: (made) => new Reel(made) as unknown as Film,
+  })
+  const began = performance.now()
+  await r.prepare(owner, item('fast', 0), true)
+  const elapsed = performance.now() - began
+  assert.ok(elapsed < 250, `expected < 250ms, got ${elapsed.toFixed(1)}ms`)
+  assert.equal(r.state(owner, item('fast', 0)).isOpen, true)
+  resolveFull(null)
+})

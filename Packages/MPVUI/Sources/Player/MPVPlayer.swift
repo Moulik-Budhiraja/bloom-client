@@ -1023,8 +1023,14 @@ extension MPVPlayer {
     }
 
     /// Starts reading and decoding what's loaded before there's a view to show it in, so that the first picture is ready by the time there is one.
-    /// Only the sample-buffer output can do this, because its layer belongs to the player. The others wait for a view.
-    public func prepareWithoutView() { attachSampleBufferOutput() }
+    /// Sample-buffer output attaches its own layer; Metal output initializes the libmpv handle ahead of time so attaching a view resumes immediately.
+    public func prepareWithoutView() {
+        if videoOutput == .sampleBuffer {
+            attachSampleBufferOutput()
+        } else {
+            engine?.prepareHandle()
+        }
+    }
 
     func attachSampleBufferOutput() {
         guard videoOutput == .sampleBuffer, !hasAttachedSampleBufferOutput else { return }
