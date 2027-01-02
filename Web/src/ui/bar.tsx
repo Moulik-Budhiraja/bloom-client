@@ -1,5 +1,5 @@
 // The bar at the top, the places at the foot of a phone, and the menus under the icons.
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { SyncGroup } from '../api/types'
 import { playback } from '../player/playback'
 import { sync } from '../player/syncplay'
@@ -82,7 +82,7 @@ export function MenuButton({ icon, label, isOn, size = 23, box = 40, parts, look
 export function BarIcons({ showsSearch = true }: { showsSearch?: boolean }) {
   const canSync = user.value?.Policy?.SyncPlayAccess !== 'None', isOpen = menu.value?.label === 'Account'
   // Close the old menu instead of moving a different action under the pointer.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (isOpen) return watchWrappedSeason(() => { if (menu.peek()?.label === 'Account') closeMenu(true) })
   }, [isOpen])
   return (

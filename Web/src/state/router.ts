@@ -110,8 +110,10 @@ function arrive() {
   }
   closeLayers(entry.layer)
   if (entry.at !== at.value) {
-    const there = pages.value.find((one) => one.at === entry.at)
-    if (there && same(there.route, parse(location.hash))) { batch(() => { pages.value = pages.value.filter((one) => one.at <= entry.at); at.value = entry.at }); hooks.turned() } else show(make(parse(location.hash), entry.at, entry.key))
+    const there = pages.value.find((one) => one.at === entry.at), next = parse(location.hash)
+    // An old Wrapped address can now lead home.
+    if (next.page === 'home' && location.hash !== '#/') history.replaceState(entry, '', '#/')
+    if (there && same(there.route, next)) { batch(() => { pages.value = pages.value.filter((one) => one.at <= entry.at); at.value = entry.at }); hooks.turned() } else show(make(next, entry.at, entry.key))
   }
   // Forward leads to a film or a picture that was closed, which isn't there to go to anymore.
   if (entry.layer > layers.length) return history.go(layers.length - entry.layer)
