@@ -11,7 +11,7 @@ import XCTest
         private var broken: [String] = []
         private var once: [String] = []
         private var answers: [String: String] = [:]
-        private var asked: [(address: String, time: Date)] = []
+        private var asked: [(address: String, time: ContinuousClock.Instant)] = []
         /// Answers everything with this status, or nothing out of the ordinary.
         func say(_ status: Int?) { lock.withLock { self.status = status } }
         /// Can't be reached for requests with one of these in their address.
@@ -30,9 +30,9 @@ import XCTest
                 return answers.first { address.contains($0.key) }.map { .json($0.value) }
             }
         }
-        func times(_ part: String) -> [Date] { lock.withLock { asked.filter { $0.address.contains(part) }.map(\.time) } }
+        func times(_ part: String) -> [ContinuousClock.Instant] { lock.withLock { asked.filter { $0.address.contains(part) }.map(\.time) } }
         /// How long it was from one request for something to the next.
-        func pauses(_ part: String) -> [TimeInterval] { let all = times(part); return zip(all, all.dropFirst()).map { $1.timeIntervalSince($0) } }
+        func pauses(_ part: String) -> [Duration] { let all = times(part); return zip(all, all.dropFirst()).map { $1 - $0 } }
     }
 
     /// Which page is in front, for the tests to change.
@@ -409,15 +409,20 @@ import XCTest
         XCTAssertEqual(pages(), before)
     }
 
+    // Measure the same clock as Task.sleep, once the server has recorded all four request times.
+    private func checkRetryDelays() async {
+        let recorded = await eventually(within: 60) { self.mood.times("/Items/film?").count >= 4 }
+        guard recorded else { return XCTFail("Expected four attempts to load the film") }
+        let pauses = mood.pauses("/Items/film?")
+        for (pause, least) in zip(pauses, [1, 2, 4]) { XCTAssertGreaterThanOrEqual(pause, .seconds(least)) }
+    }
+
     func testWithoutLibrariesTheWaitsGrowAsWell() async throws {
         model.libraries = []
         mood.say(503)
         // The libraries are asked for along with the page, and that has every page load again.
         show(Probe(name: "film", follows: true))
-        let isAsked = await eventually(within: 60) { self.asked("/Items/film") > 3 }
-        XCTAssertTrue(isAsked)
-        let pauses = mood.pauses("/Items/film")
-        for (place, least) in [1.0, 2, 4].enumerated() { XCTAssertGreaterThanOrEqual(pauses[place], least) }
+        await checkRetryDelays()
         mood.say(nil)
         model.reconnections += 1
         let areThere = await eventually(within: 60) { !self.model.libraries.isEmpty }
@@ -686,13 +691,13 @@ import XCTest
         XCTAssertTrue(isThere)
         mood.say(503)
         list.look(at: 290 ..< 330)
-        let isMissed = await eventually(within: 60) { asked(300) > 2 }
-        XCTAssertTrue(isMissed)
+        let isMissed = await eventually(within: 60) { self.mood.times("startIndex=300").count > 2 }
+        guard isMissed else { return XCTFail("Expected three attempts to fill the gap") }
         // The wait starts with whichever of the two pages in view fails first, and the other one can be much later on a busy Mac.
         let third = mood.times("startIndex=300"), both = (mood.times("startIndex=200") + third).sorted()
-        func pause(_ time: Int) -> TimeInterval { third[time + 1].timeIntervalSince(both.first { time == 0 || $0 > third[time - 1] }!) }
-        XCTAssertGreaterThan(pause(0), 0.9)
-        XCTAssertGreaterThan(pause(1), 1.9, "The waits grow")
+        func pause(_ time: Int) -> Duration { third[time + 1] - both.first { time == 0 || $0 > third[time - 1] }! }
+        XCTAssertGreaterThan(pause(0), .milliseconds(900))
+        XCTAssertGreaterThan(pause(1), .milliseconds(1900), "The waits grow")
         XCTAssertNil(list.items[310])
         XCTAssertNotNil(list.items[0], "What's there stays")
         mood.say(nil)
@@ -748,15 +753,13 @@ import XCTest
         mood.say(503)
         show(Probe(name: "film"))
         // Eight seconds until the next one.
-        let isAsked = await eventually(within: 60) { self.asked("/Items/film") == 4 }
-        XCTAssertTrue(isAsked)
-        for (place, least) in [1.0, 2, 4].enumerated() { XCTAssertGreaterThanOrEqual(mood.pauses("/Items/film")[place], least) }
+        await checkRetryDelays()
         mood.say(nil)
-        let start = Date()
+        let start = ContinuousClock.now
         model.reconnections += 1
         let isThere = await eventually(within: 60) { self.asked("/Items/film") == 5 }
         XCTAssertTrue(isThere)
-        XCTAssertLessThan(Date().timeIntervalSince(start), 7)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(7))
         // And once it's there, another one changes nothing.
         model.reconnections += 1
         try await Task.sleep(for: .seconds(1))
