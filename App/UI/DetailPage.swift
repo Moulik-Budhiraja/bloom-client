@@ -337,9 +337,7 @@ struct DetailPage: View {
                     .frame(maxWidth: metrics.width * (metrics.isTall ? 0.6 : 0.4), maxHeight: metrics.height * 0.42, alignment: .leading).padding(.bottom, 34).transition(.opacity)
             }
             title
-            HStack(spacing: metrics.isCompact ? 14 : 18) { ForEach(facts, id: \.self) { Text($0).lineLimit(1) } }
-                .font(.ui(min(22, max(17, metrics.width * 0.0125)), 550)).foregroundStyle(Theme.ink).artShadow()
-                .padding(.top, metrics.isCompact ? 14 : 22).padding(.bottom, metrics.isCompact ? 16 : 20)
+            TitleFacts(item: item, target: playTarget, seasons: data.value?.seasons.count).id(item.id)
             if metrics.isCompact { compactActions } else { actions }
         }
         .padding(.horizontal, metrics.margin)
@@ -350,20 +348,6 @@ struct DetailPage: View {
     /// An episode has the name of its show over its own, which leads there.
     @ViewBuilder private var title: some View {
         if item.type == "Episode", let series = item.seriesId { TitleArt(item: item) { model.open(id: series, name: item.seriesName, type: "Series") } } else { TitleArt(item: item) }
-    }
-
-    private var facts: [String] {
-        var list: [String] = []
-        if item.type == "Episode" {
-            if let code = item.episodeCode { list.append(code) }
-            if let date = item.premiereDate.flatMap(parseDate) { list.append(date.formatted(.dateTime.day().month(.wide).year())) }
-        } else if let year = item.yearLine { list.append(year) }
-        if isShow, let count = item.isListed ? item.childCount : data.value?.seasons.count, count > 1 { list.append("\(count) seasons") }
-        if !isShow, !item.isBook, item.runtime > 0 { list.append(Format.runtime(item.runtime)) }
-        if let rating = item.officialRating, !rating.isEmpty { list.append(rating) }
-        // Whether it's any good matters most for something that isn't there yet.
-        if item.isListed, let score = item.communityRating, score > 0 { list.append(score.formatted(.number.precision(.fractionLength(1)))) }
-        return list
     }
 
     private struct Playable: Equatable { let id: String; let isActive: Bool }
@@ -603,7 +587,7 @@ struct DetailPage: View {
     /// The episode to carry on with: one that's half watched, then the next one, then the first.
     /// - Parameter before: the page as it was the last time. Its episode is better than the next best while the server is away.
     static func upNext(_ client: JellyfinClient, series: String, before: DetailData?) async -> (episode: Item?, isGuess: Bool) {
-        let base: Query = ["parentId": series, "recursive": "true", "includeItemTypes": "Episode", "limit": "1", "fields": "Overview", "isMissing": "false"]
+        let base: Query = ["parentId": series, "recursive": "true", "includeItemTypes": "Episode", "limit": "1", "fields": "Overview,MediaSources", "isMissing": "false"]
         async let next = client.nextUp(series: series, limit: 1).first
         let last: (episode: Item?, isGuess: Bool)? = before?.upNext == nil ? nil : (before?.upNext, before?.isGuess == true)
         var isGuess = false, failed = false
