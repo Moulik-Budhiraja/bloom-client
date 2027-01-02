@@ -272,3 +272,55 @@ test('owned shows offer more seasons in both menus even when only the catalog ha
   await toggleSeerr(false)
   assert.equal(action(item), undefined)
 })
+
+test('each arrival survives temporary listing and library errors without repeating a verified arrival', async (t) => {
+  const { followRequests } = await import('../src/state/request-actions')
+  const { notice, dismissNotice } = await import('../src/state/app')
+  const open = [31, 32, 33].map((id) => ({ ...order, id, media: { ...order.media, tmdbId: id } }))
+  let poll = 0
+  const listings: number[] = [], copies: number[] = []
+  serve(({ path, query }) => {
+    if (path.endsWith('/connect')) return me
+    if (path.endsWith('/request')) {
+      const filter = query.get('filter')
+      if (filter === 'unavailable') return { results: poll === 1 ? open : [] }
+      return { results: poll > 1 && filter === 'available' ? [{ ...open[0], status: 5 }] : [] }
+    }
+    if (path.includes('/movie/')) {
+      const id = Number(path.split('/').at(-1))
+      listings.push(id)
+      if (id === 31 && poll === 2) return new Response('{}', { status: 500 })
+      return { id, title: 'Film ' + id, mediaInfo: { status: 5 } }
+    }
+    if (path === '/Items' && query.has('anyProviderIdEquals')) {
+      const id = Number(query.get('anyProviderIdEquals')!.split('.')[1])
+      copies.push(id)
+      if (id === 32 && poll === 2) return new Response(null, { status: 500 })
+      return { Items: [{ Id: String(id), Type: 'Movie', ProviderIds: { Tmdb: String(id) } }] }
+    }
+    return { Items: [] }
+  })
+  await connectSeerr()
+  Object.defineProperty(navigator, 'onLine', { configurable: true, value: true })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  dismissNotice()
+  const stop = followRequests()
+  const advance = async (ms: number) => {
+    poll++
+    t.mock.timers.tick(ms)
+    await new Promise<void>((done) => setImmediate(done))
+  }
+  try {
+    await advance(1000)
+    await advance(60000)
+    assert.deepEqual(listings, [31, 32, 33])
+    assert.equal(notice.peek()?.text, 'Film 33 is in your library now.')
+    dismissNotice()
+    await advance(60000)
+    assert.deepEqual(listings, [31, 32, 33, 31, 32])
+    assert.deepEqual(copies, [32, 33, 31, 32])
+    assert.equal(notice.peek()?.text, 'Film 31 is in your library now.')
+    await advance(300000)
+    assert.equal(listings.length, 5)
+  } finally { stop(); dismissNotice(); Reflect.deleteProperty(navigator, 'onLine') }
+})

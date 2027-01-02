@@ -136,18 +136,24 @@ export function followRequests() {
         const pending = rows.filter((one) => [1, 2].includes(one.status) && one.media?.status !== 5)
         seconds = pending.some((one) => one.media?.downloadStatus?.length) ? 15 : pending.length ? 60 : 300
         const gone = arrived(previous, rows, user.id)
-        previous = rows
+        // Keep the original open row until both services have answered. A refresh can interrupt the loop, too.
+        previous = [...pending, ...gone]
         for (const one of gone) {
           if (!current()) return
-          const item = await getListing(requestPath(one).slice(1).replace('/', '-'))
-          if (!current()) return
-          const media = item.Seerr!.mediaInfo
-          const available = new Set(media?.seasons?.filter((season) => season.status === 5).map((season) => season.seasonNumber))
-          const parts = one.seasons?.filter((season) => available.has(season.seasonNumber)) ?? []
-          if (item.Type === 'Series' ? !parts.length : media?.status !== 5) continue
-          if (!await copyInLibrary(item) || !current()) continue
-          libraryChanged()
-          if (!notice.peek()) show((parts.length === 1 ? 'Season ' + parts[0].seasonNumber + ' of ' : '') + title(item) + ' is in your library now.')
+          try {
+            const item = await getListing(requestPath(one).slice(1).replace('/', '-'))
+            if (!current()) return
+            const media = item.Seerr!.mediaInfo
+            const available = new Set(media?.seasons?.filter((season) => season.status === 5).map((season) => season.seasonNumber))
+            const parts = one.seasons?.filter((season) => available.has(season.seasonNumber)) ?? []
+            const ready = item.Type === 'Series' ? parts.length > 0 : media?.status === 5
+            const copy = ready && await copyInLibrary(item)
+            if (!current()) return
+            previous = previous.filter((row) => row.id !== one.id)
+            if (!copy) continue
+            libraryChanged()
+            if (!notice.peek()) show((parts.length === 1 ? 'Season ' + parts[0].seasonNumber + ' of ' : '') + title(item) + ' is in your library now.')
+          } catch { seconds = Math.min(seconds, 60) }
         }
       } catch { /* Retry when the server is back. */ }
       finally { if (current()) timer = window.setTimeout(update, seconds * 1000) }

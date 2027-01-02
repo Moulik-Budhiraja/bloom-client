@@ -219,19 +219,19 @@ test('a temporary outage marks the opening episode as a guess until resume infor
   assert.ok(!confirmed.isGuess)
 })
 
-test('a permanent refusal of one lookup cannot keep a stale episode over a fresh Next Up result', async () => {
+for (const status of [403, 500]) test(`a resume error (${status}) cannot keep a stale episode over a fresh Next Up result`, async () => {
   const request = titleRequest(series.Id, undefined, series)
   store.set('ada/' + request.key, { item: series, upNext: { ...episode, Id: 'stale' }, seasons: [] })
   try {
     serve(({ path, query }) => {
       if (path === '/Items/show') return series
       if (path === '/Shows/NextUp') return { Items: [episode] }
-      if (query.get('filters') === 'IsResumable') return new Response(null, { status: 403 })
+      if (query.get('filters') === 'IsResumable') return new Response(null, { status })
       return { Items: [] }
     })
     const page = await request.fetch(owner, new AbortController().signal)
     assert.equal(page.upNext?.Id, episode.Id)
-    assert.ok(!page.isGuess)
+    assert.equal(!!page.isGuess, status === 500)
   } finally { store.clear() }
 })
 
@@ -240,4 +240,24 @@ test('listed shows credit their creators and cast, movies combine screenplay and
   const details = { id: 4, name: 'Show', createdBy: [made], credits: { crew: [{ ...made, job: 'Screenplay' }, { ...made, job: 'Writer' }], cast } }
   assert.deepEqual(oneTileEach(listed(details, 'tv')!.People!).map((one) => one.roles), [['Creator'], ['Jan']])
   assert.deepEqual(oneTileEach(listed(details, 'movie')!.People!).map((one) => one.roles), [['Writer'], ['Jan']])
+})
+
+test('when resume is empty, a temporary Next Up failure keeps the last season but a refusal clears it', async () => {
+  const request = titleRequest(series.Id, undefined, series), saved = { ...episode, Id: 'later', SeasonId: 'two' }
+  store.set('ada/' + request.key, { item: series, upNext: saved, seasons: [] })
+  try {
+    for (const status of [500, 503, 429, 408, 403, 404]) {
+      serve(({ path, query }) => {
+        if (path === '/Items/show') return series
+        if (path === '/Shows/NextUp') return new Response(null, { status })
+        if (path === '/Shows/show/Seasons') return { Items: [{ Id: 'one', IndexNumber: 1 }, { Id: 'two', IndexNumber: 2 }] }
+        if (path === '/Shows/show/Episodes') return { Items: [{ ...episode, Id: 'first', SeasonId: query.get('seasonId') }] }
+        return { Items: [] }
+      })
+      const page = await request.fetch(owner, new AbortController().signal)
+      const refused = status === 403 || status === 404
+      assert.equal(page.upNext?.Id, refused ? 'first' : 'later', String(status))
+      assert.deepEqual(Object.keys(page.episodes!), [refused ? 'one' : 'two'])
+    }
+  } finally { store.clear() }
 })

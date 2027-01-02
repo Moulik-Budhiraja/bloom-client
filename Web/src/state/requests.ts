@@ -80,22 +80,18 @@ const anEpisode = (series: string) => ({ parentId: series, recursive: true, incl
 /** A half-watched episode never waits for Next Up. If a lookup fails, keep the last place instead of starting the show again. */
 async function startedIn(from: Client, series: string, previous?: TitleData) {
   const next = from.nextUp({ series, limit: 1 }).then((found) => ({ episode: found[0] }), (error: unknown) => ({ error }))
+  const temporary = (error: unknown) => error instanceof ServerError &&
+    (error.kind === 'unreachable' || error.status >= 500 || error.status === 408 || error.status === 429)
   let isGuess = false
-  const fallback = (error: unknown) => {
-    if (!(error instanceof ServerError) || error.kind !== 'unreachable') return
-    isGuess = true
-    if (previous?.upNext) return { episode: previous.upNext, isGuess: previous.isGuess }
-  }
   try {
     const half = await from.items({ ...anEpisode(series), filters: 'IsResumable', sortBy: 'DatePlayed', sortOrder: 'Descending' })
     if (half.Items[0]) return { episode: half.Items[0], isGuess: false }
-  } catch (error) {
-    const last = fallback(error)
-    if (last) return last
-  }
+  } catch (error) { isGuess = temporary(error) }
   const result = await next
-  if ('episode' in result) return { episode: result.episode, isGuess }
-  return fallback(result.error) ?? { episode: undefined, isGuess }
+  if ('episode' in result && result.episode) return { episode: result.episode, isGuess }
+  if ('error' in result && temporary(result.error)) isGuess = true
+  if (isGuess && previous?.upNext) return { episode: previous.upNext, isGuess: previous.isGuess }
+  return { episode: undefined, isGuess }
 }
 async function firstOf(from: Client, series: string, previous?: Item | null): Promise<Item | null> {
   const first = await from.items({ ...anEpisode(series), sortBy: 'ParentIndexNumber,IndexNumber', limit: 40 }).then((found) => found.Items, () => null)
