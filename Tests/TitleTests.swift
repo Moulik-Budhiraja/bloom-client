@@ -253,6 +253,39 @@ import XCTest
         try await look(page)
     }
 
+    func testTheDetailsAndRatingsShareOneButton() async throws {
+        let server = try server([
+            "film": .json(#"{"Id":"film","Name":"Film","Type":"Movie","ProductionYear":2026,"CommunityRating":3,"ProviderIds":{"Tmdb":"7"},"MediaStreams":[{"Type":"Video","Width":3840,"Height":1600,"VideoRangeType":"HDR10"},{"Type":"Audio","Channels":6}]}"#),
+            "public": .json(#"{"initialized":true,"applicationTitle":"Seerr","mediaServerType":2}"#),
+            "initiate": .json(#"{"code":"123456","secret":"test"}"#),
+            "Authorize": .json("true"),
+            "authenticate": .signed(#"{"id":7,"permissions":32,"displayName":"Test"}"#, cookie: "connect.sid=title"),
+            "me": .json(#"{"id":7,"permissions":32,"displayName":"Test"}"#),
+            "request": .json(#"{"results":[]}"#),
+            "media": .json(#"{"results":[]}"#),
+            "ratingscombined": .json(#"{"rt":{"criticsScore":73,"audienceScore":92},"imdb":{"criticsScore":8.2}}"#)
+        ]), model = try await signedIn(server, monitorsNetwork: false)
+        defer { model.requests.disconnect(); model.accounts.all.forEach(model.accounts.signOut) }
+        model.requests.port = try XCTUnwrap(server.url.port)
+        model.requests.use(model.client, account: model.accounts.current)
+        try await opened(film, model) { page in
+            @MainActor func button(_ words: String) -> NSObject? { elements(page).first { $0.words.contains(words) }?.element }
+            let formats = "4K, HDR10, 5.1"
+            let ready = await eventually { button(formats) != nil && asked(server).contains("ratingscombined") }
+            XCTAssertTrue(ready)
+            _ = try XCTUnwrap(button(formats)).perform(NSSelectorFromString("accessibilityPerformPress"))
+            let visible = await eventually { button("Popcornmeter 92") != nil }
+            XCTAssertTrue(visible, "\(elements(page).map(\.words))")
+            XCTAssertNil(button(formats))
+            XCTAssertNotNil(button("Tomatometer 73"))
+            XCTAssertNotNil(button("IMDb 8"))
+            _ = try XCTUnwrap(button("Popcornmeter 92")).perform(NSSelectorFromString("accessibilityPerformPress"))
+            let back = await eventually { button(formats) != nil && button("Tomatometer") == nil }
+            XCTAssertTrue(back)
+            XCTAssertEqual(asked(server).filter { $0 == "ratingscombined" }.count, 1)
+        }
+    }
+
     /// The page of a show whose collections never come still has its next episodes.
     func testAShowOpensItsSeasonWithoutWaitingForARow() async throws {
         let title = FakeServer.Hold(), row = FakeServer.Hold()

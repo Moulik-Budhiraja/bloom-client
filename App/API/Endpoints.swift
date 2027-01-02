@@ -114,7 +114,7 @@ extension JellyfinClient {
     func nextUp(series: String? = nil, limit: Int = 20, cutoffDays: Int? = nil, rewatching: Bool = false) async throws -> [Item] {
         let cutoff = cutoffDays.map { isoString(Date().addingTimeInterval(-Double($0) * 86400)) }
         let result: ItemsResult = try await get("/Shows/NextUp", [
-            "userId": userID, "seriesId": series, "limit": "\(limit)", "fields": Self.rowFields,
+            "userId": userID, "seriesId": series, "limit": "\(limit)", "fields": series == nil ? Self.rowFields : Self.rowFields + ",MediaSources",
             "enableImageTypes": Self.imageTypes, "nextUpDateCutoff": cutoff,
             "enableRewatching": rewatching ? "true" : nil,
             "enableResumable": isModern ? "false" : nil, "disableFirstEpisode": "true",
