@@ -136,7 +136,7 @@ export function followRequests() {
         const pending = rows.filter((one) => [1, 2].includes(one.status) && one.media?.status !== 5)
         seconds = pending.some((one) => one.media?.downloadStatus?.length) ? 15 : pending.length ? 60 : 300
         const gone = arrived(previous, rows, user.id)
-        // Keep the original open row until both services have answered. A refresh can interrupt the loop, too.
+        // Keep each open row until we can confirm its arrival or rule it out.
         previous = [...pending, ...gone]
         for (const one of gone) {
           if (!current()) return
@@ -149,6 +149,8 @@ export function followRequests() {
             const ready = item.Type === 'Series' ? parts.length > 0 : media?.status === 5
             const copy = ready && await copyInLibrary(item)
             if (!current()) return
+            // Seerr can finish before Jellyfin's scan makes the copy visible.
+            if (ready && !copy) { seconds = Math.min(seconds, 60); continue }
             previous = previous.filter((row) => row.id !== one.id)
             if (!copy) continue
             libraryChanged()

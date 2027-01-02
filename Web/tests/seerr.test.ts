@@ -273,10 +273,11 @@ test('owned shows offer more seasons in both menus even when only the catalog ha
   assert.equal(action(item), undefined)
 })
 
-test('each arrival survives temporary listing and library errors without repeating a verified arrival', async (t) => {
+test('arrivals survive lookup failures and delayed library scans without repeating a verified arrival', async (t) => {
   const { followRequests } = await import('../src/state/request-actions')
   const { notice, dismissNotice } = await import('../src/state/app')
-  const open = [31, 32, 33].map((id) => ({ ...order, id, media: { ...order.media, tmdbId: id } }))
+  const { revision } = await import('../src/state/pages')
+  const open = [31, 32, 33, 34].map((id) => ({ ...order, id, media: { ...order.media, tmdbId: id } }))
   let poll = 0
   const listings: number[] = [], copies: number[] = []
   serve(({ path, query }) => {
@@ -290,11 +291,14 @@ test('each arrival survives temporary listing and library errors without repeati
       const id = Number(path.split('/').at(-1))
       listings.push(id)
       if (id === 31 && poll === 2) return new Response('{}', { status: 500 })
-      return { id, title: 'Film ' + id, mediaInfo: { status: 5 } }
+      // A removed request without an available listing should stop here.
+      return { id, title: 'Film ' + id, mediaInfo: { status: id === 34 ? 1 : 5 } }
     }
     if (path === '/Items' && query.has('anyProviderIdEquals')) {
       const id = Number(query.get('anyProviderIdEquals')!.split('.')[1])
       copies.push(id)
+      if (id === 31 && poll === 3) return { Items: [] }
+      if (id === 31 && poll === 4) return { Items: [{ Id: 'placeholder', Type: 'Movie', LocationType: 'Virtual', ProviderIds: { Tmdb: '31' } }] }
       if (id === 32 && poll === 2) return new Response(null, { status: 500 })
       return { Items: [{ Id: String(id), Type: 'Movie', ProviderIds: { Tmdb: String(id) } }] }
     }
@@ -313,14 +317,23 @@ test('each arrival survives temporary listing and library errors without repeati
   try {
     await advance(1000)
     await advance(60000)
-    assert.deepEqual(listings, [31, 32, 33])
+    assert.deepEqual(listings, [31, 32, 33, 34])
     assert.equal(notice.peek()?.text, 'Film 33 is in your library now.')
     dismissNotice()
     await advance(60000)
-    assert.deepEqual(listings, [31, 32, 33, 31, 32])
+    assert.deepEqual(listings, [31, 32, 33, 34, 31, 32])
     assert.deepEqual(copies, [32, 33, 31, 32])
+    assert.equal(notice.peek()?.text, 'Film 32 is in your library now.')
+    dismissNotice()
+    await advance(60000)
+    assert.deepEqual(copies, [32, 33, 31, 32, 31])
+    assert.equal(notice.peek(), null)
+    const before = revision.peek()
+    await advance(60000)
     assert.equal(notice.peek()?.text, 'Film 31 is in your library now.')
     await advance(300000)
-    assert.equal(listings.length, 5)
+    assert.equal(revision.peek(), before + 1)
+    assert.deepEqual(listings, [31, 32, 33, 34, 31, 32, 31, 31])
+    assert.deepEqual(copies, [32, 33, 31, 32, 31, 31])
   } finally { stop(); dismissNotice(); Reflect.deleteProperty(navigator, 'onLine') }
 })
