@@ -72,6 +72,7 @@ const open = () => start(new SettingsPage()) || top()
 
 test('the remote gets to every setting, and everything a line offers does what it says', async (t) => {
   await begin(t)
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2027, 0, 1).getTime() })
   const page = open(), seen = {}
   assert.equal(page.line, page.tabs)
   for (const tab of ['Playback', 'Sound', 'Subtitles', 'Look', 'Home', 'Account']) {
@@ -111,8 +112,39 @@ test('the remote gets to every setting, and everything a line offers does what i
     Subtitles: ['Subtitles', 'Preferred language', 'Remember what you pick', 'Size', 'Height', 'Font', 'Color', 'Bold', 'Outline', 'Text strength', 'Background', 'Burn in when converting'],
     Look: ['Posters', 'Text', 'Names underneath', 'Mark what’s watched', 'Titles'],
     Home: ['Continue watching and next up', 'Recording now', 'Recently added', 'Continue listening', 'On now', 'Forget shows after', 'Include shows you’re rewatching', 'Films', 'Shows', 'Live', 'Songs', 'Show missing episodes'],
-    Account: ['Other addresses', 'Accounts', 'Passcode', 'Wrapped', 'Password', 'Quick Connect', 'Requests', '', 'Saved artwork'],
+    Account: ['Other addresses', 'Accounts', 'Passcode', 'Password', 'Quick Connect', 'Requests', '', 'Saved artwork'],
   })
+})
+
+test('December adds Wrapped without moving focus, even with Account already open', async (t) => {
+  await begin(t)
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: new Date(2027, 10, 30, 23, 59, 59).getTime() })
+  const page = open()
+  go(page, 'Account', 'Passcode')
+  press(page, 'down')
+  assert.equal(label(page), 'Password')
+  t.mock.timers.tick(1000)
+  assert.equal(label(page), 'Password')
+  press(page, 'up')
+  assert.equal(label(page), 'Wrapped')
+  assert.ok(!page.line.el.classList.contains('gone'))
+})
+
+test('at New Year the TV drops Wrapped, including a press still loading the show', async (t) => {
+  await begin(t)
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: new Date(2027, 11, 31, 23, 59, 59).getTime() })
+  const page = open()
+  go(page, 'Account', 'Wrapped')
+  const { line } = page, opening = at(page).run()
+  t.mock.timers.tick(1000)
+  await opening
+  assert.equal(top(), page)
+  assert.equal(page.line, page.tabs)
+  assert.ok(line.el.classList.contains('gone'))
+  assert.ok(!page.lines.includes(line))
+  go(page, 'Account', 'Passcode')
+  press(page, 'down')
+  assert.equal(label(page), 'Password')
 })
 
 test('a setting can be kept on this TV and given back, and Down goes along the ends of the lines', async (t) => {

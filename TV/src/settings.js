@@ -11,6 +11,7 @@ import { useClient } from './art.js'
 import { remove } from './store.js'
 import { refreshAddress } from './accountPages.js'
 import { canLock, checkAddress, locations, remember, seal } from './accounts.js'
+import { isWrappedSeason, watchWrappedSeason } from './wrapped/season.js'
 
 const SWITCH = [[true, 'On'], [false, 'Off']]
 const seconds = (...all) => all.map((x) => [x, `${x} s`])
@@ -222,7 +223,7 @@ const TABS = {
       named('set', button(app.account.lock ? 'Change it…' : 'Set a passcode…', () => page.passcode())),
     ].filter(Boolean)),
     // It brings along a long list of scenes and songs, which nothing else needs.
-    action('Wrapped', 'View your year', () => import('./wrapped.js').then((one) => one.openWrapped())),
+    Object.assign(action('Wrapped', 'View your year', () => import('./wrapped.js').then((one) => one.openWrapped(page))), { isWanted: isWrappedSeason }),
     action('Password', 'Change it…', () => page.changePassword()),
     action('Quick Connect', 'Sign in another device…', () => page.letIn()),
     action('Requests', 'Seerr…', () => import('./seerr.js').then((module) => module.seerrSettings())),
@@ -265,7 +266,7 @@ export class SettingsPage extends Page {
     if (isNew || this.tab === 'Account') this.update()
     refreshPreferences()
   }
-  closed() { refused.tell = null; clearTimeout(this.saying) }
+  closed() { refused.tell = null; clearTimeout(this.saying); if (this.stopSeason) this.stopSeason() }
 
   show(name) {
     if (this.tab === name) return
@@ -276,6 +277,9 @@ export class SettingsPage extends Page {
       const all = TABS[name](this), el = h('div', '', all.map((x) => (typeof x === 'string' ? h('h2', '', x) : x.el)))
       built[name] = { el, lines: all.filter((x) => x.make) }
       for (const line of built[name].lines) line.page = this
+      if (name === 'Account') this.stopSeason = watchWrappedSeason(() => {
+        if (this.tab === 'Account') { this.update(); this.reveal(true) }
+      })
     }
     this.el.classList.toggle('previews', name === 'Subtitles')
     this.lines = [this.tabs].concat(built[name].lines)

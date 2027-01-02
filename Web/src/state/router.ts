@@ -1,6 +1,7 @@
 // Where someone is. Every page has an address after the #, so the browser's own Back and Forward, reloading and links all work.
 import { batch, computed, signal } from '@preact/signals'
 import type { Item } from '../api/types'
+import { isWrappedSeason } from '../wrapped/season.js'
 import { session } from './storage'
 
 export type Route =
@@ -20,6 +21,7 @@ export function hashOf(route: Route): string {
 export function parse(hash: string): Route {
   const [path, query] = hash.replace(/^#\/?/, '').split('?'), [page, id] = path.split('/')
   const known = /^[0-9a-f-]{8,}$/i.test(id ?? '') ? id.replaceAll('-', '') : ''
+  if (page === 'wrapped' && !isWrappedSeason()) return { page: 'home' }
   if ((PLAIN as readonly string[]).includes(page)) return { page } as Route
   if (known && (WITH_ID as readonly string[]).includes(page)) return { page, id: known } as Route
   if (known && page === 'genre') return { page, id: known, library: new URLSearchParams(query).get('in') ?? undefined }
@@ -108,8 +110,10 @@ function arrive() {
   }
   closeLayers(entry.layer)
   if (entry.at !== at.value) {
-    const there = pages.value.find((one) => one.at === entry.at)
-    if (there && same(there.route, parse(location.hash))) { batch(() => { pages.value = pages.value.filter((one) => one.at <= entry.at); at.value = entry.at }); hooks.turned() } else show(make(parse(location.hash), entry.at, entry.key))
+    const there = pages.value.find((one) => one.at === entry.at), next = parse(location.hash)
+    // An old Wrapped address can now lead home.
+    if (next.page === 'home' && location.hash !== '#/') history.replaceState(entry, '', '#/')
+    if (there && same(there.route, next)) { batch(() => { pages.value = pages.value.filter((one) => one.at <= entry.at); at.value = entry.at }); hooks.turned() } else show(make(next, entry.at, entry.key))
   }
   // Forward leads to a film or a picture that was closed, which isn't there to go to anymore.
   if (entry.layer > layers.length) return history.go(layers.length - entry.layer)
