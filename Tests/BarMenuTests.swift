@@ -33,14 +33,26 @@ import XCTest
 
     func testTheAccountMenuLeadsEverywhere() throws {
         let model = try model()
-        XCTAssertEqual(titles(model.parts(of: .account)), [["Wrapped", "Settings"], ["Test", "Add account"], ["Sign out"]])
+        let calendar = Calendar(identifier: .gregorian)
+        let newYear = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 1)))
+        var now = newYear.addingTimeInterval(-1)
+        let december = model.parts(of: .account, now: { now })
+        XCTAssertEqual(titles(december), [["Wrapped", "Settings"], ["Test", "Add account"], ["Sign out"]])
         XCTAssertNil(model.lookUp(for: .account))
-        try pick("Wrapped", model.parts(of: .account))
+        try pick("Wrapped", december)
         // It lies over the page, which stays as it was.
         XCTAssertNotNil(model.wrapped)
         XCTAssertEqual(model.page.route, .home)
         model.wrapped = nil
-        try pick("Settings", model.parts(of: .account))
+        now = newYear
+        try pick("Wrapped", december)
+        XCTAssertNil(model.wrapped, "An action left over from December must expire too")
+        let january = model.parts(of: .account, now: { now })
+        XCTAssertEqual(titles(january), [["Settings"], ["Test", "Add account"], ["Sign out"]])
+        let nextDecember = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 12, day: 1)))
+        XCTAssertFalse(WrappedShow.isInSeason(nextDecember.addingTimeInterval(-1)))
+        XCTAssertTrue(WrappedShow.isInSeason(nextDecember))
+        try pick("Settings", january)
         XCTAssertEqual(model.page.route, .settings)
         try pick("Add account", model.parts(of: .account))
         XCTAssertNil(model.client)

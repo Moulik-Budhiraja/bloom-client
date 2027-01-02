@@ -1,5 +1,5 @@
 // The bar at the top, the places at the foot of a phone, and the menus under the icons.
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { SyncGroup } from '../api/types'
 import { playback } from '../player/playback'
 import { sync } from '../player/syncplay'
@@ -10,7 +10,8 @@ import { settings } from '../state/preferences'
 import { nameOf } from '../state/remote'
 import { back, hashOf, page, pages, route, same, type Route } from '../state/router'
 import { Icon, type IconName } from './icons'
-import { menu, openUnder, type Entry, type Part } from './menu'
+import { isWrappedSeason, watchWrappedSeason } from '../wrapped/season.js'
+import { closeMenu, menu, openUnder, type Entry, type Part } from './menu'
 import { isCompact } from './metrics'
 import { Avatar, BackOption, FadingLine, IconButton, TextOption } from './pieces'
 import { glass } from './scroll'
@@ -21,8 +22,11 @@ const inOrder = (entries: Entry[]) => entries.sort((a, b) => a.title.localeCompa
 
 export function accountParts(): Part[] {
   const now = current.value
+  const entries: Entry[] = [{ title: 'Settings', run: () => go({ page: 'settings' }) }]
+  if (isWrappedSeason()) entries.unshift({ title: 'Wrapped', run: () => { if (isWrappedSeason()) go({ page: 'wrapped' }) } })
+  if (isAdmin.value) entries.push({ title: 'Admin dashboard', run: openDashboard })
   return [
-    { entries: [{ title: 'Wrapped', run: () => go({ page: 'wrapped' }) }, { title: 'Settings', run: () => go({ page: 'settings' }) }, ...(isAdmin.value ? [{ title: 'Admin dashboard', run: openDashboard }] : [])] },
+    { entries },
     { entries: [...accounts.value.map((account): Entry => ({ id: account.userId, title: account.userName, isOn: account.userId === now?.userId, run: () => { if (account.userId !== now?.userId) openAccount(account) } })), { title: 'Add account', run: addAccount }] },
     { entries: [{ title: 'Sign out', run: () => { if (now) signOut(now) } }] },
   ]
@@ -77,6 +81,10 @@ export function MenuButton({ icon, label, isOn, size = 23, box = 40, parts, look
 
 export function BarIcons({ showsSearch = true }: { showsSearch?: boolean }) {
   const canSync = user.value?.Policy?.SyncPlayAccess !== 'None', isOpen = menu.value?.label === 'Account'
+  // Close the old menu instead of moving a different action under the pointer.
+  useLayoutEffect(() => {
+    if (isOpen) return watchWrappedSeason(() => { if (menu.peek()?.label === 'Account') closeMenu(true) })
+  }, [isOpen])
   return (
     <div class="icons">
       {canSync && <MenuButton icon="group" label="SyncPlay" isOn={sync.isActive.value} parts={togetherParts} lookUp={sync.isActive.value ? undefined : sync.lookUp} />}

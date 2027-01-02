@@ -19,12 +19,14 @@ function begin(t) {
   t.after(() => { start(new Page()); useAccount(null); globalThis.fetch = real })
 }
 
-test('the remote opens Wrapped from Account, and Back ends it', async (t) => {
+test('the remote opens Wrapped in December and it can finish after New Year', async (t) => {
   begin(t)
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 31, 23, 59, 59).getTime() })
   const settings = open(new SettingsPage())
   settings.key('up')
   while (settings.tab !== 'Account') settings.key('right')
   for (let i = 0; i < settings.lines.length && settings.line.el.firstChild.children[0]?.words !== 'Wrapped'; i++) settings.key('down')
+  const wrapped = settings.line
   settings.key('ok')
   await until(() => top() !== settings)
   const page = top(), { story } = page
@@ -34,9 +36,11 @@ test('the remote opens Wrapped from Account, and Back ends it', async (t) => {
   assert.deepEqual([story.W, story.H, story.u], [1280, 720, 1.5])
   // Whoever has watched nothing yet gets a way back.
   await until(() => story.stage.choices)
+  t.mock.timers.tick(1000)
   assert.ok(!story.isGone)
   page.key('ok')
   assert.equal(top(), settings)
+  assert.ok(!settings.lines.includes(wrapped))
   assert.ok(story.isGone)
 })
 test('what another device starts here comes first, and the show waits', (t) => {

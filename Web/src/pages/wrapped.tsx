@@ -6,9 +6,10 @@ import { playback } from '../player/playback'
 import { sync } from '../player/syncplay'
 import { client, current } from '../state/accounts'
 import { canHover } from '../state/device'
-import { back, pageTitle } from '../state/router'
+import { back, pageTitle, replace } from '../state/router'
 import { Viewer } from '../viewers/frame'
 import moments from '../wrapped/moments.json'
+import { isWrappedSeason } from '../wrapped/season.js'
 import { Story, type Host, type Moments } from '../wrapped/story.js'
 
 const KEYS: Record<string, Parameters<Story['key']>[0]> = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', Enter: 'ok', ' ': 'space', m: 'mute', M: 'mute' }
@@ -27,6 +28,8 @@ export function WrappedPage() {
   const root = useRef<HTMLDivElement>(null), story = useRef<Story | null>(null), owner = client.value
   useEffect(() => {
     if (!owner) return
+    // Signing in or loading this page can take until after midnight.
+    if (!isWrappedSeason()) return replace({ page: 'home' })
     pageTitle.value = 'Wrapped'
     const host: Host = {
       user: owner.userId, name: current.value?.userName ?? '', device: owner.deviceId, moments: moments as Moments, save,

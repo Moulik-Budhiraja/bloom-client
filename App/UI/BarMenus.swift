@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// The icons in the bar that open a menu.
@@ -29,9 +30,9 @@ struct BarPart {
 
 extension AppModel {
     /// What a menu holds, going by what's known now. The part that the server fills in comes last, so nothing is under it to be pushed away.
-    func parts(of menu: BarMenu, isLooking: Bool = false) -> [BarPart] {
+    func parts(of menu: BarMenu, isLooking: Bool = false, now: @escaping () -> Date = Date.init) -> [BarPart] {
         switch menu {
-        case .account: accountParts
+        case .account: accountParts(now: now)
         case .devices: deviceParts(isLooking)
         case .together: playback.sync.isActive ? groupParts : togetherParts(isLooking)
         case .downloads: downloadParts
@@ -48,8 +49,11 @@ extension AppModel {
         }
     }
 
-    private var accountParts: [BarPart] {
-        let places = [BarEntry("Wrapped") { self.openWrapped() }, BarEntry("Settings") { self.jump(to: .settings) }]
+    private func accountParts(now: @escaping () -> Date) -> [BarPart] {
+        var places = [BarEntry("Settings") { self.jump(to: .settings) }]
+        if WrappedShow.isInSeason(now()) {
+            places.insert(BarEntry("Wrapped") { if WrappedShow.isInSeason(now()) { self.openWrapped() } }, at: 0)
+        }
         let people = accounts.all.map { account in
             let isOn = account.id == accounts.current?.id
             return BarEntry(name(account), id: account.id, isOn: isOn) { if !isOn { self.accounts.open(account) } }
@@ -132,9 +136,19 @@ extension [BarPart] {
 final class OpenMenu {
     private(set) var parts: [BarPart]
 
-    init(_ menu: BarMenu, _ model: AppModel, changed: @escaping @MainActor ([BarPart]) -> Void) {
+    private var calendarChanges: AnyCancellable?
+
+    init(_ menu: BarMenu, _ model: AppModel, close: @escaping @MainActor () -> Void = {}, changed: @escaping @MainActor ([BarPart]) -> Void) {
         let lookUp = model.lookUp(for: menu)
         parts = model.parts(of: menu, isLooking: lookUp != nil)
+        if menu == .account {
+            // Don't move another action under the pointer when December starts or ends.
+            let showing = WrappedShow.isInSeason(.now)
+            calendarChanges = NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
+                .merge(with: NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange))
+                .receive(on: DispatchQueue.main)
+                .sink { _ in if WrappedShow.isInSeason(.now) != showing { close() } }
+        }
         guard let lookUp else { return }
         // The answer is kept for the next time, also when the menu is closed before it comes.
         Task { [weak self] in
@@ -217,7 +231,7 @@ private struct MenuOpener: PlatformViewRepresentable {
 
     private func make() -> MenuButton {
         let button = MenuButton()
-        button.content = { [menu, model] changed in OpenMenu(menu, model, changed: changed) }
+        button.content = { [menu, model, weak button] changed in OpenMenu(menu, model, close: { button?.close() }, changed: changed) }
         return button
     }
 

@@ -4,6 +4,10 @@ import WebKit
 
 /// Someone's year as a show. It's the same one on every device, made for a web page, and lives in Wrapped/.
 @MainActor final class WrappedShow: NSObject {
+    static func isInSeason(_ date: Date) -> Bool {
+        Calendar(identifier: .gregorian).component(.month, from: date) == 12
+    }
+
     let page: WKWebView
     private weak var model: AppModel?
     private let files: WrappedFiles
