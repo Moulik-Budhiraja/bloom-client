@@ -1,23 +1,33 @@
 name: Release
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+'
+      - 'v-mac-[0-9]+.[0-9]+.[0-9]+'
+      - 'v-mac-[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+'
 permissions:
   contents: read
+
+# Only builds can be cancelled. Keep the existing publish groups so a release
+# started by the old workflow can finish. A retry must never cancel a newer tag.
 jobs:
-  mac:
+  build-mac:
+    if: ${{ !github.event.deleted }}
     runs-on: [self-hosted, macos-ephemeral]
-    environment: production
+    environment:
+      name: production
+      deployment: false
     timeout-minutes: 90
     concurrency:
-      group: release-mac-${{ github.repository }}
-      cancel-in-progress: false
+      group: build-mac-${{ contains(github.ref_name, '-beta.') && 'beta' || 'stable' }}
+      cancel-in-progress: ${{ github.run_attempt == 1 }}
     steps:
-      - uses: Moulik-Budhiraja/app-hosting/actions/release-mac@main
+      - uses: Moulik-Budhiraja/app-hosting/actions/release-mac@961110ad2db3eb650499df82e1db88870b619307
         with:
+          stage: build
           directory: MacRelease
           apps-token: ${{ secrets.MAC_APPS_TOKEN }}
-          sparkle-private-key: ${{ secrets.SPARKLE_PRIVATE_KEY }}
           apple-certificate-base64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           apple-certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           apple-api-key-base64: ${{ secrets.APPLE_API_KEY_BASE64 }}
@@ -25,9 +35,55 @@ jobs:
           apple-issuer-id: ${{ secrets.APPLE_ISSUER_ID }}
           build-env: |
             UPDATE_KEY=${{ secrets.UPDATE_KEY }}
-  ios:
-    if: "!startsWith(github.ref_name, 'v-mac-')"
-    uses: Moulik-Budhiraja/app-hosting/.github/workflows/release-ios.yml@main
-    secrets: inherit
-    with:
-      build-secrets: UPDATE_FEED_IOS
+
+  publish-mac:
+    needs: build-mac
+    runs-on: [self-hosted, macos-ephemeral]
+    environment: production
+    timeout-minutes: 30
+    concurrency:
+      group: release-mac-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: Moulik-Budhiraja/app-hosting/actions/release-mac@961110ad2db3eb650499df82e1db88870b619307
+        with:
+          stage: publish
+          directory: MacRelease
+          apps-token: ${{ secrets.MAC_APPS_TOKEN }}
+          sparkle-private-key: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+
+  build-ios:
+    if: ${{ !github.event.deleted && !startsWith(github.ref_name, 'v-mac-') }}
+    runs-on: [self-hosted, macos-ephemeral]
+    environment:
+      name: production
+      deployment: false
+    timeout-minutes: 90
+    concurrency:
+      group: build-ios-${{ contains(github.ref_name, '-beta.') && 'beta' || 'stable' }}
+      cancel-in-progress: ${{ github.run_attempt == 1 }}
+    steps:
+      - uses: Moulik-Budhiraja/app-hosting/actions/release-ios@961110ad2db3eb650499df82e1db88870b619307
+        with:
+          stage: build
+          apps-token: ${{ secrets.APPS_TOKEN }}
+          ios-certificate-base64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          ios-certificate-password: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          ios-profile-base64: ${{ secrets.IOS_PROFILE_BASE64 }}
+          ios-extension-profiles-base64: ${{ secrets.IOS_EXTENSION_PROFILES_BASE64 }}
+          build-env: |
+            UPDATE_FEED_IOS=${{ secrets.UPDATE_FEED_IOS }}
+
+  publish-ios:
+    needs: build-ios
+    runs-on: [self-hosted, macos-ephemeral]
+    environment: production
+    timeout-minutes: 30
+    concurrency:
+      group: release-ios-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: Moulik-Budhiraja/app-hosting/actions/release-ios@961110ad2db3eb650499df82e1db88870b619307
+        with:
+          stage: publish
+          apps-token: ${{ secrets.APPS_TOKEN }}

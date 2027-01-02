@@ -25,14 +25,35 @@ def xcodebuild(*words, **options):
                           stderr=subprocess.STDOUT, **options)
 
 
+def test_cases(nodes):
+    for node in nodes:
+        if node["nodeType"] == "Test Case":
+            yield node
+        else:
+            yield from test_cases(node.get("children", []))
+
+
+def test_id(identifier):
+    # Enumeration includes the test target, while xcresult uses Class/method().
+    return "/".join(identifier.removesuffix("()").split("/")[-2:])
+
+
 def test(name, mine):
     log = folder / f"{name}.log"
+    bundle = folder / f"{name}.xcresult"
     with log.open("w") as output:
-        end = xcodebuild("-resultBundlePath", folder / f"{name}.xcresult", *(f"-only-testing:{one}" for one in mine),
+        end = xcodebuild("-resultBundlePath", bundle, *(f"-only-testing:{one}" for one in mine),
                          stdout=output, env=os.environ | {"TEST_RUNNER_TEST_COPY": name}).returncode
     text = log.read_text(errors="replace")
-    # The app writes to the same place and can cut a line in two, but each test also ends with its time.
-    ends = {name: (how, float(time)) for name, how, time in re.findall(r"'-\[\S+?\.?(\w+ \w+)\]' (passed|failed|skipped) \(([\d.]+) seconds", text)}
+    # Bloom can write to the console in the middle of an XCTest result line.
+    # Count completed tests from the bundle and keep the console for diagnostics.
+    report = subprocess.run(["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", bundle, "--compact"],
+                            stdout=subprocess.PIPE)
+    if report.returncode:
+        print(f"error: could not read {bundle}\n{text[-3000:]}", flush=True)
+        return 1, mine, {}, text
+    ends = {test_id(case["nodeIdentifier"]): (case.get("result"), case.get("durationInSeconds", 0))
+            for case in test_cases(json.loads(report.stdout)["testNodes"])}
     print(f"{name}: {len(ends)} of {len(mine)} tests, done after {time.time() - started:.0f} s", flush=True)
     return end, mine, ends, text
 
@@ -51,10 +72,11 @@ results.append(test("alone", alone))
 
 failed, times = not tests, []
 for end, mine, ends, text in results:
-    missing = [name for name in mine if " ".join(name.removesuffix("()").split("/")[-2:]) not in ends]
+    missing = [name for name in mine if test_id(name) not in ends]
     for name in missing: print(f"error: {name} didn't run to its end")
     for line in re.findall(r"^.*error: -\[.*$", text, re.M): print(line)
-    bad = [name for name, (how, _) in ends.items() if how == "failed"]
+    bad = [name for name, (how, _) in ends.items() if how not in ("Passed", "Skipped", "Expected Failure")]
+    for name in bad: print(f"error: {name} finished with result {ends[name][0]}")
     if end and not missing and not bad: print(text[-3000:])
     failed |= bool(end or missing or bad)
     times += [(time, name) for name, (_, time) in ends.items()]
