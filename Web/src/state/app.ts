@@ -1,14 +1,19 @@
 // What the whole app knows and does: libraries, what's been watched, messages at the foot of the window, and what can be done to an item.
 import { batch, computed, effect, signal, untracked } from '@preact/signals'
 import { Client, ServerError } from '../api/client'
-import { isAudio, isBook, isChannel, isLookedAt, isPhoto, isPlayableFolder, isVideo, progress, title, versionNames } from '../api/item'
+import { isAudio, isBook, isChannel, isLookedAt, isMissing, isPhoto, isPlayableFolder, isVideo, progress, title, versionNames } from '../api/item'
 import { Socket, type Message } from '../api/socket'
 import { TICKS, type Item, type User, type UserData } from '../api/types'
+import { offerExternal } from '../player/external'
+import { enlarged } from './enlarged'
+import { canSave, downloadFor, pauseDownload, removeDownload, saveOffline } from './downloads'
+import { connectSeerr, markFor } from './seerr'
+import { dismiss, invalidateTaste, isDismissed, refreshTaste } from './taste'
 import { controls } from '../player/controls'
 import { contents, sent } from '../player/queue'
 import { playback } from '../player/playback'
 import { NEAR, sync } from '../player/syncplay'
-import { beforeSignOut, client, current, expire, openDashboard, returnToLast, showSignIn, update } from './accounts'
+import { accountKey, beforeSignOut, refreshAddress, client, current, expire, openDashboard, returnToLast, showSignIn, update } from './accounts'
 import { devices } from './devices'
 import { refreshSettings, settings } from './preferences'
 import type { PagedItems } from './paged'
@@ -30,7 +35,7 @@ const isOffline = signal(false)
 /** The server has said which libraries there are, or that it can't. */
 export const knowsLibraries = signal(false)
 
-const hiddenKey = (library: Item) => `${current.value?.userId}/${library.Id}`
+const hiddenKey = (library: Item) => `${accountKey(current.value)}/${library.Id}`
 export const isLibraryHidden = (library: Item) => settings.value.hiddenLibraries.includes(hiddenKey(library))
 export const hiddenLibraries = (library: Item, isHidden: boolean) => [...settings.value.hiddenLibraries.filter((one) => one !== hiddenKey(library)), ...(isHidden ? [hiddenKey(library)] : [])]
 export const visibleLibraries = computed(() => libraries.value.filter((one) => !isLibraryHidden(one)))
@@ -65,12 +70,12 @@ const isPlace = (one: Route) => one.page === 'home' || one.page === 'favorites' 
 
 /** What was found by searching has no place in the bar. Everything else belongs to the place it was opened from. */
 export function placeOf(routes: Route[]): Route | null {
-  for (const one of [...routes].reverse()) { if (one.page === 'search') return null; if (isPlace(one)) return one }
+  for (const one of [...routes].reverse()) { if (one.page === 'search') return one; if (isPlace(one)) return one }
   return null
 }
 export const showsBack = computed(() => !isPlace(route.value) && route.value.page !== 'search')
 /** Pages that are about one thing hide the bar and leave the art alone. */
-export const isImmersive = computed(() => route.value.page === 'title' || route.value.page === 'playing' || route.value.page === 'elsewhere')
+export const isImmersive = computed(() => route.value.page === 'title' || (route.value.page === 'request' && !route.value.id.startsWith('person-')) || route.value.page === 'playing' || route.value.page === 'elsewhere')
 
 /** `like` is a page that was left earlier, to go on there. */
 export function go(to: Route, like?: number) {
@@ -78,7 +83,10 @@ export function go(to: Route, like?: number) {
   if (to.page === 'library' || to.page === 'livetv') if (libraries.value.some((one) => one.Id === to.id) && current.value) rememberLibrary(to.id)
   openRoute(to, like)
 }
-const rememberLibrary = (id: string) => import('./preferences').then(({ change }) => change({ lastLibrary: { ...settings.value.lastLibrary, [current.value!.userId]: id } }))
+function rememberLibrary(id: string) {
+  const key = accountKey(current.value)
+  import('./preferences').then(({ change }) => { if (key === accountKey(current.value)) change({ lastLibrary: { ...settings.value.lastLibrary, [key]: id } }) })
+}
 
 /** Opens the page about an item, or plays what has none. */
 export async function open(item: Item) {
@@ -99,7 +107,7 @@ export const photo = signal<PhotoShow | null>(null)
 export const book = signal<Item | null>(null)
 /** A trailer that lives on the web. */
 export const trailer = signal<string | null>(null)
-export const isCovered = computed(() => playback.showsPlayer.value || !!photo.value || !!book.value || !!trailer.value || route.value.page === 'wrapped')
+export const isCovered = computed(() => !!enlarged.value || playback.showsPlayer.value || !!photo.value || !!book.value || !!trailer.value || route.value.page === 'wrapped')
 
 /** Shows a photo among others. The rest of a long list comes in around it once it's there. */
 export function showPhoto(items: Item[], item: Item, rest?: Promise<Item[]>) {
@@ -139,6 +147,7 @@ export function play(item: Item, options: PlayOptions = {}) {
   if (devices.target.value) return playThere(item, options)
   // There may be only pictures or books in it.
   if ((item.Type === 'PhotoAlbum' || item.Type === 'BoxSet') && !options.shuffled) return void playFound(client.value ? contents(client.value, item) : undefined)
+  if (offerExternal(item, options.source, () => playback.play(item, options))) return
   playback.play(item, options)
 }
 const look = (items: Item[], chosen: Item) => (isPhoto(chosen) ? showPhoto(items, chosen) : openBook(chosen))
@@ -187,7 +196,7 @@ const setData = (item: Item, data: UserData | undefined) => {
 }
 const notSaved = () => show("The server didn't save that.")
 /** Whether the person who began something is still here once it's done. */
-const isStill = (owner: Client | null) => owner?.userId === client.value?.userId
+const isStill = (owner: Client | null) => owner?.accountKey === client.value?.accountKey
 
 export async function setPlayed(played: boolean, item: Item) {
   const before = dataOf(item), owner = client.value
@@ -197,7 +206,7 @@ export async function setPlayed(played: boolean, item: Item) {
 export async function setFavorite(favorite: boolean, item: Item) {
   const before = dataOf(item), owner = client.value
   setData(item, { ...before, IsFavorite: favorite })
-  try { await owner?.setFavorite(favorite, item.Id); store.expire() } catch { if (isStill(owner)) { setData(item, before); notSaved() } }
+  try { await owner?.setFavorite(favorite, item.Id); invalidateTaste(); store.expire() } catch { if (isStill(owner)) { setData(item, before); notSaved() } }
 }
 
 // MARK: Taking things out of the rows on the home page
@@ -253,6 +262,11 @@ interface ActionOptions { onPage?: boolean; plays?: boolean; extra?: Action[] }
 /** `extra` is what only makes sense where the item is shown. It goes above the longer list of things that are always there. */
 export function actionsFor(item: Item, { onPage = false, plays = false, extra = [] }: ActionOptions = {}): Action[] {
   const list: Action[] = [], add = (name: string, run: () => void) => list.push({ title: name, run })
+  if (item.Seerr) {
+    if (!onPage) add('Details', () => open(item))
+    if (markFor(item) === '+' && !isDismissed(item)) add('Not interested', () => dismiss(item))
+    return [...list, ...extra]
+  }
   const isMedia = isVideo(item) || isAudio(item) || isPlayableFolder(item), hasPlace = (dataOf(item)?.PlaybackPositionTicks ?? 0) > 0
   if (!onPage && (isMedia || isChannel(item) || isBook(item))) add(isBook(item) ? 'Read' : hasPlace ? 'Resume' : 'Play', () => play(item))
   if (isVideo(item) && hasPlace) add('Play from the start', () => play(item, { from: 0 }))
@@ -286,7 +300,10 @@ export function actionsFor(item: Item, { onPage = false, plays = false, extra = 
   if (item.Type === 'Audio' && item.AlbumId) add('Go to album', () => openId(item.AlbumId, 'MusicAlbum', item.Album))
   const artist = item.AlbumArtists?.[0] ?? item.ArtistItems?.[0]
   if ((item.Type === 'Audio' || item.Type === 'MusicAlbum') && artist) add('Go to artist', () => openId(artist.Id, 'MusicArtist', artist.Name))
-  if (canDownload.value && (isMedia || isBook(item)) && item.Type !== 'Playlist') add('Download', () => download([item]))
+  if (canDownload.value && (isMedia || isLookedAt(item)) && !isMissing(item) && item.Type !== 'Playlist') {
+    list.push(saveAction(item))
+    if (canSave()) add('Download original', () => download([item]))
+  }
   if (isVideo(item) || isAudio(item)) add('Copy stream URL', () => copyStream(item))
   if (item.CanDelete) add('Delete', () => confirmDelete([item]))
   return list
@@ -303,7 +320,13 @@ export const selectionActions = computed((): Action[] => {
     { title: 'Add to playlist', children: listChoices(items).map((one) => ({ ...one, run: after(one.run!) })) },
   ]
   if (canEditCollections.value) list.push({ title: 'Add to collection', children: setChoices(items).map((one) => ({ ...one, run: after(one.run!) })) })
-  if (canDownload.value) list.push({ title: 'Download', run: after(() => download(items)) })
+  if (canDownload.value && items.some((item) => !isMissing(item))) {
+    if (canSave()) {
+      const save = items.length === 1 ? saveAction(items[0]) : { title: 'Save offline', run: () => download(items, true) }
+      list.push({ title: save.title, run: after(save.run) })
+    }
+    list.push({ title: canSave() ? 'Download original' : 'Download', run: after(() => download(items)) })
+  }
   if (isAdmin.value) list.push({ title: 'Delete', run: () => confirmDelete(items) })
   return list
 })
@@ -366,8 +389,19 @@ async function copyStream(item: Item) {
   try { await navigator.clipboard.writeText(client.value!.streamUrl(item, isAudio(item))); show('Copied') } catch { show("Your browser didn't let Bloom copy that.") }
 }
 
-/** Hands the files to the browser, which saves them where it saves everything. */
-export async function download(items: Item[]) {
+export function saveAction(item: Item): Answer {
+  const entry = downloadFor(item)
+  if (entry?.complete) return { title: 'Remove download', run: () => show(`Remove the download of ${title(item)}?`, [
+    { title: 'Remove', run: () => removeDownload(entry).catch((error) => show(error.message)) },
+    { title: 'Keep', run: dismissNotice },
+  ]) }
+  if (entry?.paused || entry?.error) return { title: 'Resume download', run: () => pauseDownload(entry, false).catch((error) => show(error.message)) }
+  if (entry) return { title: 'Manage download', run: () => go({ page: 'downloads' }) }
+  const offline = canSave()
+  return { title: offline ? 'Save offline' : 'Download', run: () => download([item], offline) }
+}
+
+export async function download(items: Item[], offline = false) {
   const owner = client.value
   if (!owner) return
   const found = await inside(items).catch((problem: Error) => problem)
@@ -375,9 +409,14 @@ export async function download(items: Item[]) {
   if (found instanceof Error) return show(found.message)
   const all = found.filter((item) => item.LocationType !== 'Virtual')
   if (!all.length) return show("There's nothing to download.")
+  if (offline) {
+    try { await saveOffline(all, owner) } catch (error) { if (isStill(owner)) show((error as Error).message) }
+    return
+  }
   const start = async () => {
     show(all.length === 1 ? `Downloading ${title(all[0])}` : `Downloading ${all.length} files`)
     for (const item of all) {
+      if (client.value !== owner) break
       const link = document.createElement('a')
       link.href = owner.downloadUrl(item.Id)
       link.download = ''
@@ -420,6 +459,7 @@ let socket: Socket | null = null, reload = 0
 export function libraryChanged() {
   clearTimeout(reload)
   reload = window.setTimeout(() => {
+    invalidateTaste()
     store.expire()
     revision.value++
     refreshData()
@@ -447,7 +487,7 @@ async function refreshData() {
   userData.value = all
 }
 /** The connection was gone for a while, or this browser was. What's on the screen is from before, and what changed in the meantime was never heard of. */
-function catchUp() { hasMissed = true; returns.value++; libraryChanged(); remembered.refresh(); refreshSettings(); playback.locate() }
+function catchUp() { hasMissed = true; returns.value++; refreshTaste(); connectSeerr(); libraryChanged(); remembered.refresh(); refreshSettings(); playback.locate() }
 
 /** `saved` is done once those from last time are in. */
 async function loadLibraries(saved?: Promise<void>) {
@@ -459,12 +499,15 @@ async function loadLibraries(saved?: Promise<void>) {
     isOffline.value = false
     knowsLibraries.value = true
     if (JSON.stringify(views) !== JSON.stringify(libraries.value)) libraries.value = views
-    disk.write(`${account.userId}/views`, views)
+    disk.write(`${accountKey(account)}/views`, views)
   } catch (error) {
     // Those from last time are still good, and may only just be coming in.
     await saved
     if (client.value !== owner) return
-    if (error instanceof ServerError && error.kind === 'unauthorized') { show('Your sign-in has expired.'); expire() } else {
+    if (error instanceof ServerError && error.kind === 'unauthorized') {
+      if (account.addresses) await refreshAddress()
+      if (client.peek() === owner) { show('Your sign-in has expired.'); expire() }
+    } else {
       if (!isOffline.value && libraries.value.length) show("Can't reach the server.")
       isOffline.value = true
       knowsLibraries.value = true
@@ -496,9 +539,11 @@ async function connect() {
   const owner = client.value, account = current.value
   if (owner === opened) return
   opened = owner
+  connectSeerr()
+  refreshTaste()
   socket?.stop()
   socket = null
-  const isSame = openedFor !== null && openedFor === account?.userId
+  const isSame = openedFor !== null && openedFor === accountKey(account)
   if (isSame && owner) { dropLayer('sign-in'); playback.renew() }
   if (!isSame) {
     playback.leave()
@@ -509,18 +554,19 @@ async function connect() {
     batch(() => { libraries.value = []; playlists.value = []; collections.value = []; userData.value = {}; withdrawn.value = []; selection.value = []; user.value = null; isOffline.value = false; knowsLibraries.value = false })
     // The first page may have been asked for by its address. After a reload, those before it can still be someone else's.
     const whose = openedFor ?? session.get('bloom.pages')
-    if (account && whose !== null && whose !== account.userId) restart()
-    if (account) { openedFor = account.userId; session.set('bloom.pages', openedFor) }
+    if (account && whose !== null && whose !== accountKey(account)) restart()
+    if (account) { openedFor = accountKey(account); session.set('bloom.pages', openedFor) }
   }
   remembered.refresh()
   refreshSettings()
   if (!owner || !account) return
-  const saved = isSame ? undefined : disk.read<Item[]>(`${account.userId}/views`).then((saved) => { if (client.value === owner && saved && !knowsLibraries.value) libraries.value = saved })
+  const saved = isSame ? undefined : disk.read<Item[]>(`${accountKey(account)}/views`).then((saved) => { if (client.value === owner && saved && !knowsLibraries.value) libraries.value = saved })
   const isIn = loadLibraries(saved), isKnown = loadUser()
   await isIn
   if (client.value !== owner) return
   await isKnown
   if (client.value !== owner) return
+  if (!owner.token) return
   socket = new Socket(owner)
   // Someone who signed in anew had a connection before, and the server took them out of their group with it.
   let isFirst = !isSame
@@ -531,6 +577,7 @@ async function connect() {
     devices.follow()
     isFirst = false
   }
+  socket.onDisconnect = () => Client.onUnreachable(owner)
   socket.onMessage = handle
   socket.start()
   loadLists()
@@ -553,13 +600,20 @@ export function startApp() {
   // After a reload the page about another device waits to hear what's on there.
   effect(() => { if (route.value.page === 'elsewhere' && devices.isKnown.value && !devices.shown.value) devices.leavePage() })
   let away = 0
-  document.addEventListener('visibilitychange', () => {
+  document.addEventListener('visibilitychange', async () => {
     if (document.hidden) { away = Date.now(); return }
-    if (client.value) devices.follow()
+    const owner = client.peek()
+    if (current.peek()?.addresses) await refreshAddress()
+    if (client.peek() !== owner || document.hidden) return
+    if (owner) devices.follow()
     // Time passed, and the connection may have been cut without anyone noticing.
     if (away && Date.now() - away > 60_000) { socket?.check(); catchUp() } else refreshSettings()
   })
-  addEventListener('online', () => { socket?.restart(); catchUp() })
+  addEventListener('online', async () => {
+    const owner = client.peek()
+    if (current.peek()?.addresses) await refreshAddress()
+    if (client.peek() === owner) { socket?.restart(); catchUp() }
+  })
   // At once, or the last person's page would be drawn for the next one before it's gone.
   effect(() => { client.value; untracked(connect) })
 }

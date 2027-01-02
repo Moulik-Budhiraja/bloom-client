@@ -18,6 +18,7 @@
     "hls.js": "^1.6.5",
     "jassub": "2.5.39",
     "libarchive.js": "^2.0.2",
+    "mediabunny": "1.66.8",
     "pdfjs-dist": "^6.5.438",
     "preact": "^10.26.9"
   },

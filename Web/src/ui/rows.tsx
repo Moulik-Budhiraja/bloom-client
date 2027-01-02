@@ -11,7 +11,7 @@ import { metrics } from './metrics'
 import { IconButton, RowTitle } from './pieces'
 import { useScroller } from './scroll'
 
-interface RowProps<T> { title: ComponentChildren; items: T[]; width: number; /** The place to start at, such as the next episode of a season. */ start?: number; id?: (item: T) => string; card: (item: T, index: number) => CardProps }
+interface RowProps<T> { more?: () => void; title: ComponentChildren; items: T[]; width: number; /** The place to start at, such as the next episode of a season. */ start?: number; id?: (item: T) => string; card: (item: T, index: number) => CardProps }
 /** How high a card will be, give or take a few dots. */
 const heightOf = (card: CardProps, width: number) => width / RATIOS[card.shape ?? shapeOf(card.item)] + (showsWords(card) ? 14 + metrics.peek().body * (card.overview == null ? 2.7 : 6) : 0)
 
@@ -29,9 +29,9 @@ function useCards(): (key: string, card: CardProps, width?: number) => VNode {
 const isSame = (one: CardProps, other: CardProps) => { const names = Object.keys(one) as (keyof CardProps)[]; return names.length === Object.keys(other).length && names.every((name) => one[name] === other[name]) }
 
 /** A titled line of cards that scrolls sideways. A page can have hundreds of them, so it opens with those that are on the screen, and the rest are made after that. */
-export function Row<T extends Item = Item>({ title, items, width, start = 0, id = rowId as (item: T) => string, card }: RowProps<T>) {
+export function Row<T extends Item = Item>({ title, items, width, more, start = 0, id = rowId as (item: T) => string, card }: RowProps<T>) {
   const { gap, margin } = metrics.value, step = width + gap, line = useRef<HTMLDivElement>(null)
-  const [reach, setReach] = useState({ offset: 0, view: 0 }), length = items.length * step - gap + 2 * margin
+  const [reach, setReach] = useState({ offset: 0, view: 0 }), length = (items.length + (more ? 1 : 0)) * step - gap + 2 * margin
   const look = useCallback(() => { const element = line.current; if (element) setReach((old) => (old.offset === element.scrollLeft && old.view === element.clientWidth ? old : { offset: element.scrollLeft, view: element.clientWidth })) }, [])
   useLayoutEffect(() => { const watcher = new ResizeObserver(look); watcher.observe(line.current!); return () => watcher.disconnect() }, [])
   // The browser itself only fetches a picture once it's on the screen, as every row and page scrolls by itself.
@@ -70,6 +70,7 @@ export function Row<T extends Item = Item>({ title, items, width, start = 0, id 
       <div class="line-of-cards" ref={line} onScroll={look} style={{ scrollPaddingInline: margin }}>
         <div class="track" style={isPart ? { width: length, paddingLeft: margin + from * step, minHeight: to > from || !items.length ? undefined : heightOf(card(items[0], 0), width) } : undefined}>
           {items.slice(from, to).map((item, i) => make(id(item), card(item, from + i), width))}
+          {more && items.length > 0 && to === items.length && <button class="see-more" style={{ width, aspectRatio: String(RATIOS[card(items[0], 0).shape ?? shapeOf(items[0])]) }} onClick={more}><span aria-hidden="true">→</span>See more</button>}
         </div>
       </div>
     </section>

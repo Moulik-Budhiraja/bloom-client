@@ -12,6 +12,7 @@ import { ActionLine } from '../ui/action-line'
 import { ahead } from '../ui/ahead'
 import { pixels, poster } from '../ui/art'
 import { LongText } from '../ui/long-text'
+import { Enlargeable } from '../ui/enlargeable'
 import { metrics } from '../ui/metrics'
 import { Cover } from '../ui/picture'
 import { EmptyMessage, IconButton, PageTitle, RowTitle, SolidButton } from '../ui/pieces'
@@ -46,7 +47,7 @@ export function ArtistPage({ id }: { id: string }) {
     <PageScroll>
       <div class="stack">
         <div class="artist-top inset-x" style={{ gap: all.gap * 1.6 }}>
-          {owner && item.ImageTags?.Primary && <span class="picture round" style={{ width: size, height: size }}><Cover item={item} art={poster(item, owner, pixels(size))} isEager /></span>}
+          {owner && item.ImageTags?.Primary && <Enlargeable title={title(item)} class="picture round" style={{ width: size, height: size }}><Cover item={item} art={poster(item, owner, pixels(size))} isEager /></Enlargeable>}
           <div>
             <PageTitle text={title(item)} />
             <div class="music-actions">

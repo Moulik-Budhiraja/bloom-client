@@ -56,7 +56,7 @@ export async function outline(start: Uint8Array, fetch: Fetch): Promise<Outline 
   hurry(table.times)
   if (!keys.length) return null
   return {
-    duration: length / tick, tracks,
+    duration: length / tick, tracks, keys,
     begin(time, wanted) {
       const key = keyAt(keys, time), start = startOf(key, time), lanes: Lane[] = []
       for (const one of wanted) {

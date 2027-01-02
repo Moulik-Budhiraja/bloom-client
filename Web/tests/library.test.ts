@@ -75,3 +75,26 @@ test('the letters of a list that is all here are the ones the server would count
   // Nothing can be told without the names that the list goes by.
   assert.equal(lettersIn([...names, { Id: 'x' }]), null)
 })
+
+test('music and Live TV reopen on the right tab for this library and account', async () => {
+  const { lastTab, LIVE_TABS, savedQuery, saveTab } = await import('../src/state/library')
+  const { saveLibraryOptions } = await import('../src/state/preferences')
+  const music = { Id: 'music', CollectionType: 'music' }
+  const albums = savedQuery(music, 'ada')
+  assert.equal(albums.tab, 'Albums')
+  saveTab('ada/music', 'Songs')
+  saveTab('ada/live', 'Scheduled')
+  saveLibraryOptions('ada/music', { ...usualOptions(music), sort: 'played', descending: true, favorite: true })
+  const songs = savedQuery(music, 'ada')
+  assert.equal(songs.tab, 'Songs')
+  assert.equal(songs.options.sort, 'played')
+  assert.equal(songs.options.favorite, true)
+  assert.notEqual(listKey(albums), listKey(songs))
+  for (const from of [0, 100]) assert.equal(libraryQuery(songs, from, 100).includeItemTypes, 'Audio')
+  assert.equal(savedQuery(music, 'bob').tab, 'Albums')
+  assert.equal(savedQuery({ ...music, Id: 'other' }, 'ada').tab, 'Albums')
+  assert.equal(lastTab('ada/live', LIVE_TABS), 'Scheduled')
+  assert.equal(lastTab('bob/live', LIVE_TABS), 'On now')
+  // An ID that was reassigned to a different library type doesn't leave it on a nonexistent tab.
+  assert.equal(lastTab('ada/music', LIVE_TABS), 'On now')
+})

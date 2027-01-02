@@ -7,6 +7,7 @@ export class Socket {
   onMessage?: (message: Message) => void
   /** Called after each connection, also when it was cut and is back. */
   onConnect?: () => void
+  onDisconnect?: () => void
   private socket: WebSocket | null = null
   private beat = 0
   private retry = 0
@@ -43,12 +44,14 @@ export class Socket {
   }
 
   private connect() {
-    const url = new URL(withQuery('/socket', { ApiKey: this.client.token }), location.href)
+    if (!this.client.token) return
+    const url = new URL(withQuery((this.client.base ?? '') + '/socket', { ApiKey: this.client.token }), location.href)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     const socket = this.socket = new WebSocket(url)
     const started = Date.now()
-    socket.onopen = () => { this.heard = Date.now(); this.send('KeepAlive'); this.onConnect?.() }
+    socket.onopen = () => { if (this.socket !== socket) return; this.heard = Date.now(); this.send('KeepAlive'); this.onConnect?.() }
     socket.onmessage = (event) => {
+      if (this.socket !== socket) return
       this.heard = Date.now()
       let message: { MessageType?: string; Data?: unknown }
       try { message = JSON.parse(event.data) } catch { return }
@@ -60,6 +63,7 @@ export class Socket {
       this.socket = null
       clearInterval(this.beat)
       if (!this.isOn) return
+      this.onDisconnect?.()
       if (Date.now() - started > 30_000) this.delay = 1000
       this.retry = window.setTimeout(() => this.connect(), this.delay)
       this.delay = Math.min(this.delay * 2, 30_000)

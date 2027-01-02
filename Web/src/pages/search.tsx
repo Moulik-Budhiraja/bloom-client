@@ -2,6 +2,11 @@ import { useContext, useEffect, useRef, useState } from 'preact/hooks'
 import type { Client } from '../api/client'
 import { episodeCode, isAudio, isChannel, isProgram, stillOn, title } from '../api/item'
 import type { Item } from '../api/types'
+import { distinct } from '../api/listing'
+import { owned } from '../state/discovery'
+import { connectSeerr, requestsEnabled, searchSeerr, seerrIssue, seerrUser, toggleSeerr } from '../state/seerr'
+import { tasteRevision } from '../state/taste'
+import { Explore } from './explore'
 import { client } from '../state/accounts'
 import { open, play, playAll, type Action } from '../state/app'
 import { canHover } from '../state/device'
@@ -23,14 +28,43 @@ import { KeyContext, PageScroll } from '../ui/scroll'
 export interface Group { title: string; items: Item[] }
 const plain = (text: string) => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
 /** What matches among the titles that are already here, with the ones that start with it first. */
-export function matches(term: string, titles: Item[]): Group[] {
-  const wanted = plain(term)
+export function matching(term: string, titles: Item[], type?: string): Item[] {
+  const wanted = plain(term), buckets: Item[][] = [[], [], []]
   const rank = (name?: string) => { const own = plain(name ?? ''), at = own.indexOf(wanted); return at < 0 ? null : at === 0 ? 0 : /[\p{L}\p{N}]/u.test(own[at - 1]) ? 2 : 1 }
+  for (const item of titles) {
+    if (type && item.Type !== type) continue
+    const place = rank(item.Name) ?? rank(item.OriginalTitle)
+    if (place != null && buckets[place].length < 24) buckets[place].push(item)
+    if (buckets[0].length === 24) break
+  }
+  return buckets.flat().slice(0, 24)
+}
+export function matches(term: string, titles: Item[]): Group[] {
   return ([['Movies', 'Movie'], ['Shows', 'Series'], ['Collections', 'BoxSet']] as const).flatMap(([name, type]) => {
-    const found = titles.flatMap((item, index) => { const place = item.Type === type ? rank(item.Name) ?? rank(item.OriginalTitle) : null; return place == null ? [] : [{ place, index, item }] })
-    return found.length ? [{ title: name, items: found.sort((a, b) => a.place - b.place || a.index - b.index).slice(0, 24).map((one) => one.item) }] : []
+    const items = matching(term, titles, type)
+    return items.length ? [{ title: name, items }] : []
   })
 }
+
+export function everything(term: string, titles: Item[], remote: Item[]): Group[] {
+  const resolve = owned(titles), mine = matching(term, titles), groups = new Map<string, Item[]>()
+  for (const item of distinct(remote)) {
+    const copy = resolve(item)
+    if (!copy.Seerr) { mine.push(copy); continue }
+    const info = copy.Seerr
+    if (!info.posterPath && !info.profilePath && plain(title(copy)) !== plain(term)) continue
+    const kind = copy.Type === 'Movie' ? 'Movies' : copy.Type === 'Series' ? 'Shows' : 'People'
+    if (!groups.has(kind)) groups.set(kind, [])
+    groups.get(kind)!.push(copy)
+  }
+  return [...(mine.length ? [{ title: 'In your library', items: distinct(mine) }] : []), ...Array.from(groups, ([title, items]) => ({ title, items }))]
+}
+
+export function rememberResult(item: Item, term: string) {
+  if (item.Seerr) { if (term) remembered.searched(term) }
+  else if (!isProgram(item)) remembered.opened(item, term)
+}
+
 /** A group with an exact match goes first. */
 export function bestFirst(groups: Group[], term: string): Group[] {
   const exact = groups.find((one) => one.items.some((item) => plain(title(item)) === plain(term)))
@@ -49,74 +83,104 @@ async function ask(from: Client, searchTerm: string, signal: AbortSignal): Promi
 
 const WIDE = ['Episodes', 'Videos', 'On TV'], SQUARE = ['Albums', 'Artists', 'Songs', 'Playlists', 'Channels']
 
-export function SearchPage() {
+export function SearchPage({ focusOnOpen }: { focusOnOpen?: boolean }) {
   const page = useContext(KeyContext), [text, write] = useState(() => memoryOf(page).words ?? ''), [failure, setFailure] = useState<string | null>(null), now = revision.value, [results, setResults] = useState<Group[]>([]), [searched, setSearched] = useState(''), field = useRef<HTMLInputElement>(null)
-  /** What's shown stays until there's something newer, so it can belong to fewer words than there are by now. Return waits for its own. */
+  /** Return waits for results that belong to the words submitted. */
   const shown = useRef(''), awaited = useRef<string | null>(null)
   const { isCompact, poster: posterWidth, person, width } = metrics.value, isActive = useIsActive(), owner = client.value, term = text.trim()
-  const suggestions = useLoaded(suggestionsRequest, { age: 60, stays: true }).value, titles = useLoaded(titlesRequest).value
-  usePageTitle('Search')
-  const setText = (words: string) => { remember(page, { words }); write(words) }
-  useEffect(() => { if (!isActive) { awaited.current = null; field.current?.blur(); return } remembered.refresh(); if (!canHover) return; const timer = setTimeout(() => field.current?.focus({ preventScroll: true }), 150); return () => clearTimeout(timer) }, [isActive])
-  const asked = topRequests.value, wasAsked = useRef(asked)
-  useEffect(() => { if (asked !== wasAsked.current && isActive) field.current?.focus({ preventScroll: true }); wasAsked.current = asked }, [asked])
-  const showFor = (groups: Group[]) => {
-    setResults(groups)
-    shown.current = term
-    if (awaited.current === term) { awaited.current = null; openFirst(groups) }
+  const [chosen, choose] = useState(memoryOf(page).tab), [focused, focus] = useState(false), [retry, again] = useState(0)
+  const connected = !!seerrUser.value, scope = chosen ?? (connected ? 'Everything' : 'Library'), all = scope === 'Everything'
+  const suggestions = useLoaded(all ? null : suggestionsRequest, { depends: String(tasteRevision.value) }).value, titles = useLoaded(titlesRequest).value
+  usePageTitle('Explore')
+  const select = (tab: string) => {
+    if (scope === tab) return
+    remember(page, { tab }); choose(tab); setResults([]); setFailure(null); setSearched(''); awaited.current = null; shown.current = ''
+  }
+  const setText = (words: string) => {
+    if (!chosen && words.trim()) { choose(scope); remember(page, { tab: scope }) }
+    remember(page, { words }); write(words)
   }
   useEffect(() => {
+    if (!isActive) { awaited.current = null; field.current?.blur(); return }
+    remembered.refresh(); connectSeerr()
+  }, [isActive])
+  useEffect(() => {
+    if (focusOnOpen && isActive) field.current?.focus({ preventScroll: true })
+  }, [])
+  const asked = topRequests.value, wasAsked = useRef(asked)
+  useEffect(() => { if (asked !== wasAsked.current && isActive) field.current?.focus({ preventScroll: true }); wasAsked.current = asked }, [asked])
+  useEffect(() => {
     if (awaited.current !== term) awaited.current = null
-    if (!term || !owner) { shown.current = ''; return setResults([]) }
-    const known = matches(term, titles ?? [])
+    if (!term || !owner || all && !connected) { shown.current = ''; setSearched(''); setResults([]); return }
+    if (!isActive) return
+    const stop = new AbortController()
+    const showFor = (groups: Group[], final = false) => {
+      if (stop.signal.aborted || client.peek() !== owner) return
+      setResults(groups)
+      shown.current = term
+      if (final) setSearched(term)
+      if (awaited.current === term && (groups.length || final)) { awaited.current = null; openFirst(groups) }
+    }
+    const known = all ? everything(term, titles ?? [], []) : matches(term, titles ?? [])
+    setFailure(null)
     if (known.length) showFor(known)
-    const stop = new AbortController(), timer = setTimeout(async () => {
+    const timer = setTimeout(async () => {
       try {
-        const found = await ask(owner, term, stop.signal)
-        if (stop.signal.aborted) return
-        showFor(bestFirst(found, term))
-        setFailure(null)
+        if (all) {
+          const [first, second] = await Promise.all([searchSeerr(term), searchSeerr(term, 2).catch(() => [])])
+          showFor(everything(term, titles ?? [], [...first, ...second]), true)
+        } else {
+          showFor(bestFirst(await ask(owner, term, stop.signal), term), true)
+        }
       } catch (error) {
         if (stop.signal.aborted) return
-        // The titles that are here already still say something.
-        showFor(known)
+        showFor(known, true)
         setFailure((error as Error).message)
       }
-      setSearched(term)
     }, 180)
     return () => { stop.abort(); clearTimeout(timer) }
-    // It asks again by itself once the server is back.
-  }, [term, owner, failure ? now : 0])
+  }, [term, owner, all, connected, titles, retry, now, isActive])
 
-  // Keeps what was opened, which says more than the words that led to it.
-  const note = (item: Item) => { if (!isProgram(item)) remembered.opened(item, term) }
+  const note = (item: Item) => rememberResult(item, term)
   const openFirst = (groups: Group[]) => { const first = groups[0]?.items[0]; if (first) { note(first); open(first) } }
   const submit = () => {
-    if (!canHover) { field.current?.blur(); if (term && results.length) remembered.searched(term); return }
+    if (!canHover) { field.current?.blur(); if (term && shown.current === term && results.length) remembered.searched(term); return }
     if (shown.current === term) openFirst(results); else awaited.current = term
   }
   const recent = remembered.memory.value.recent.slice(0, isCompact ? 8 : 12)
   return (
     <PageScroll class="search-page">
       <div class="stack">
+        <div>
         <form class="search-field inset-x" role="search" onSubmit={(event) => { event.preventDefault(); submit() }}>
-          <input ref={field} class="field" type="search" enterkeyhint="search" placeholder="Search" aria-label="Search" value={text} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck={false} style={{ fontSize: Math.min(64, Math.max(34, width * 0.036)) }} onInput={(event) => setText(event.currentTarget.value)} />
+          <input ref={field} onFocus={() => focus(true)} class="field" type="search" enterkeyhint="search" placeholder="Search" aria-label="Search" value={text} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck={false} style={{ fontSize: Math.min(64, Math.max(34, width * 0.036)) }} onInput={(event) => setText(event.currentTarget.value)} />
           {!canHover && text && <IconButton icon="close" label="Clear" size={22} box={44} onClick={() => { setText(''); field.current?.focus() }} />}
         </form>
-        {!term ? (
+        <div class="search-scope" role="group" aria-label="Search in">
+          {['Everything', 'Library'].map((option) => <TextOption key={option} title={option} isOn={scope === option} size={metrics.value.heading} dim={0.5} onClick={() => select(option)} />)}
+        </div>
+        </div>
+        {all && !connected ? <div class="inset-x"><EmptyMessage text={seerrIssue.value || 'Connecting to Seerr…'} button={requestsEnabled.value ? 'Try again' : 'Turn on requests'} onClick={() => toggleSeerr(true)} /></div> : !term ? (
           <>
-            {recent.length > 0 && <RecentList entries={recent} onSearch={setText} />}
-            {!!suggestions?.length && (
+            {(!all || focused) && recent.length > 0 && <RecentList entries={recent} onSearch={setText} />}
+            {all ? <Explore key={owner?.base} /> : !!suggestions?.length && (
               <section class="inset-x suggested">
-                {recent.length > 0 && <RowTitle text="Suggested" />}
+                <RowTitle text="Suggested" />
                 <CardGrid count={suggestions.length} width={posterWidth} shape="poster" card={(i) => ({ item: suggestions[i], shape: 'poster', opened: () => note(suggestions[i]) })} />
               </section>
             )}
           </>
-        ) : results.length ? results.map((group) => {
+        ) : <>
+          {shown.current === term && results.map((group) => {
           const shape = WIDE.includes(group.title) ? 'wide' : SQUARE.includes(group.title) ? 'square' : 'poster', size = group.title === 'People' ? person : cardWidth(shape)
-          return <Row key={group.title} title={group.title} items={group.items} width={size} card={(item) => (isProgram(item) ? programCard(item, size) : { item, shape, width: size, plays: item.Type === 'Episode' || isChannel(item), isNamed: true, isFromTop: group.title === 'People', context: () => (isAudio(item) ? [item] : []), opened: () => note(item) })} />
-        }) : searched === term && <div class="inset-x"><EmptyMessage text={failure ?? `Nothing found for “${term}”.`} /></div>}
+          return <Row key={group.title} title={group.title} items={group.items} width={size} card={(item) => (isProgram(item) ? programCard(item, size) : { item, shape, width: size, plays: item.Type === 'Episode' || isChannel(item), isNamed: !all || group.title === 'People', isFromTop: group.title === 'People', context: () => (isAudio(item) ? [item] : []), opened: () => note(item) })} />
+        })}
+          {searched === term && (!results.length || failure) && <div class="inset-x">
+            {failure ? <EmptyMessage text={failure} button="Try again" onClick={() => again(retry + 1)} />
+              : all ? <EmptyMessage text={`Nothing found for “${term}”.`} />
+              : <EmptyMessage text={`“${term}” isn’t in your library.`} button="Search everything" onClick={() => select('Everything')} />}
+          </div>}
+        </>}
       </div>
     </PageScroll>
   )
@@ -157,7 +221,7 @@ function RecentLine({ entry, item, onSearch }: { entry: remembered.Recent; item?
     </div>
   )
 }
-function kindLine(item: Item): string {
+export function kindLine(item: Item): string {
   const kinds: Record<string, string> = { Movie: 'Movie', Series: 'Show', Episode: item.SeriesName ?? 'Episode', Person: 'Person', BoxSet: 'Collection', MusicAlbum: item.AlbumArtist ?? 'Album', MusicArtist: 'Artist', Audio: item.AlbumArtist ?? 'Song', Playlist: 'Playlist', Book: 'Book', AudioBook: 'Audiobook', TvChannel: 'Channel', LiveTvChannel: 'Channel', Video: 'Video', MusicVideo: 'Video' }
   return [kinds[item.Type ?? ''], item.Type === 'Episode' ? episodeCode(item) : item.Type === 'Movie' || item.Type === 'Series' ? item.ProductionYear : null].filter(Boolean).join(' · ')
 }

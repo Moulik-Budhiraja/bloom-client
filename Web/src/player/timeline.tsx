@@ -7,7 +7,7 @@ import { date } from '../api/item'
 import { TICKS } from '../api/types'
 import { change, settings } from '../state/preferences'
 import { controls } from './controls'
-import { playback } from './playback'
+import { engine, playback } from './playback'
 import { follow, previews, type Still } from './previews'
 
 /** Holds on to the last time shown, so that nothing jumps while the controls fade. */
@@ -43,6 +43,12 @@ export function Timeline() {
   const pointer = isLive ? null : drag.current && dragged != null ? width * dragged / Math.max(1, duration) : slide != null ? width * slide / Math.max(1, duration) : hover.value
   const isActive = pointer != null, isPeeking = isActive && controls.isVisible.value
   useEffect(() => { controls.isPeeking.value = isPeeking }, [isPeeking])
+  useEffect(() => {
+    if (!isPeeking || !duration) return
+    const film = engine.currentFilm, target = Math.max(0, Math.min(duration, pointer / width * duration))
+    film?.expect(target)
+    return () => film?.expect(null)
+  }, [isPeeking, pointer, duration, width])
 
   const timeAt = (event: JSX.TargetedPointerEvent<HTMLDivElement>) => { const box = event.currentTarget.getBoundingClientRect(); return Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)) * duration }
   const down = (event: JSX.TargetedPointerEvent<HTMLDivElement>) => {
@@ -76,10 +82,11 @@ export function Timeline() {
     controls.wake()
     // A finger that didn't move has nothing to go to.
     if (!now.hasMoved || target == null || event.type === 'pointercancel') return setDragged(null)
-    playback.seek(target)
+    const slack = Math.min(4, 1.5 * duration / width)
+    playback.seek(target, slack)
     // It stays where it was let go until the video gets there, rather than jumping back first.
     let rounds = 0
-    wait.current = window.setInterval(() => { if (++rounds > 20 || Math.abs(playback.now() - target) < 1) { clearInterval(wait.current); setDragged(null) } }, 100)
+    wait.current = window.setInterval(() => { if (++rounds > 20 || Math.abs(playback.now() - target) < 1 + slack) { clearInterval(wait.current); setDragged(null) } }, 100)
   }
 
   const percent = (part: number) => `${Math.min(100, Math.max(0, part * 100)).toFixed(3)}%`

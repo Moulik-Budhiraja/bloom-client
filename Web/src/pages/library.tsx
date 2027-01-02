@@ -2,15 +2,16 @@ import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } fro
 import type { Query } from '../api/client'
 import { title } from '../api/item'
 import type { Filters, Item } from '../api/types'
-import { client, current } from '../state/accounts'
+import { accountKey, client, current } from '../state/accounts'
 import { libraries, libraryChanged, newestFirst, playFrom, showsBack } from '../state/app'
-import { fetchLetters, fetchLibrary, isByFolder, kindOf, lettersIn, listKey, MUSIC_TABS, queryKey, shapeIn, shuffleAgain, sortsFor, typesOf, usualOptions, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
+import { fetchLetters, fetchLibrary, isByFolder, kindOf, lettersIn, listKey, MUSIC_TABS, queryKey, savedQuery, saveTab, shapeIn, shuffleAgain, sortsFor, typesOf, usualOptions, type Letter, type LibraryQuery, type MusicTab } from '../state/library'
 import { PagedItems, USUAL } from '../state/paged'
 import { keyFor, revision, store, useIsActive, useLoaded, usePageTitle } from '../state/pages'
 import { filterCount, libraryOptions, saveLibraryOptions, SORTS, withoutFilters, type LibraryOptions } from '../state/preferences'
 import { lookUp, memoryOf, remember } from '../state/router'
 import { ahead } from '../ui/ahead'
 import { pixels, shapeOf } from '../ui/art'
+import { useUnfolded } from '../ui/keys'
 import { cardWidth, metrics } from '../ui/metrics'
 import { Choices, EmptyMessage, FadingLine, LabelledRow, Lines, PageTitle, TextOption } from '../ui/pieces'
 import { CardGrid } from '../ui/rows'
@@ -28,21 +29,23 @@ export function LibraryPage({ id }: { id: string }) {
 }
 /** Stands in for a page that couldn't be fetched. */
 export const NotThere = ({ failure }: { failure: string | null }) => (failure ? <PageScroll><div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div></PageScroll> : null)
-/** What one genre has in it. */
+/** Everything of one genre or from one studio. */
 export function GenrePage({ id, library }: { id: string; library?: string }) {
   const { item: genre, failure } = useItem(id), isMusic = genre?.Type === 'MusicGenre'
-  const fixed = useMemo((): Query => ({ genreIds: id, parentId: library, recursive: true, includeItemTypes: isMusic ? 'MusicAlbum' : 'Movie,Series' }), [id, library, isMusic])
+  const fixed = useMemo((): Query => ({ [genre?.Type === 'Studio' ? 'studioIds' : 'genreIds']: id, parentId: library, recursive: true, includeItemTypes: isMusic ? 'MusicAlbum' : 'Movie,Series' }), [id, library, genre?.Type, isMusic])
   return genre ? <Library library={{ Id: id, Name: title(genre), Type: genre.Type, CollectionType: 'favorites' }} fixed={fixed} /> : <NotThere failure={failure} />
 }
 
 function Library({ library, fixed }: { library: Item; fixed?: Query }) {
-  const owner = client.value, isActive = useIsActive(), all = metrics.value, { isCompact } = all, kind = kindOf(library), isMusic = kind === 'music', account = current.value?.userId
+  const owner = client.value, isActive = useIsActive(), all = metrics.value, { isCompact } = all, kind = kindOf(library), isMusic = kind === 'music', account = accountKey(current.value)
   const saved = `${account}/${fixed ? 'genre' : library.Id}`, passing = useRef(false)
   const newest = (): LibraryOptions => ({ ...usualOptions(library), sort: 'added', descending: true })
-  const [options, set] = useState<LibraryOptions>(() => (!fixed && newestFirst.peek() === library.Id ? newest() : libraryOptions(saved) ?? usualOptions(library)))
-  const page = useContext(KeyContext), [tab, setTab] = useState(() => (memoryOf(page).tab ?? 'Albums') as MusicTab), [filters, setFilters] = useState<Filters>(), [showsFilters, setShowsFilters] = useState(false), [letters, setLetters] = useState<Letter[]>([]), [goTo, setGoTo] = useState({ index: 0, asked: 0 })
+  const [initial] = useState(() => savedQuery(library, account))
+  const [options, set] = useState<LibraryOptions>(() => fixed ? libraryOptions(saved) ?? usualOptions(library) : newestFirst.peek() === library.Id ? newest() : initial.options)
+  const page = useContext(KeyContext), [tab, setTab] = useState<MusicTab>(() => MUSIC_TABS.find((one) => one === memoryOf(page).tab) ?? initial.tab), [filters, setFilters] = useState<Filters>(), [showsFilters, setShowsFilters] = useState(false), [letters, setLetters] = useState<Letter[]>([]), [goTo, setGoTo] = useState({ index: 0, asked: 0 })
   const list = useMemo(() => new PagedItems(listKey({ library, options, fixed, tab })), []), count = list.count.value, items = list.items.value, failure = list.failure.value, now = revision.value
   usePageTitle(title(library))
+  useUnfolded(showsFilters, () => setShowsFilters(false))
 
   // The order it's opened in from the home page only becomes the library's own once something is changed.
   const wanted = newestFirst.value
@@ -73,7 +76,7 @@ function Library({ library, fixed }: { library: Item; fixed?: Query }) {
   useEffect(() => { if (showsFilters || filterCount(options)) owner?.filters(fixed ? undefined : library.Id, types).then(setFilters, () => {}) }, [showsFilters, types])
 
   const chosen = filterCount(options), hasTitle = !isCompact || showsBack.value, toggle = () => setShowsFilters(!showsFilters)
-  const tabs = isMusic && <Choices options={MUSIC_TABS.map((one) => [one, one] as const)} value={tab} onChange={(next) => { setTab(next); remember(page, { tab: next }) }} size={isCompact ? undefined : all.nav} isTabs label="Music" />
+  const tabs = isMusic && <Choices options={MUSIC_TABS.map((one) => [one, one] as const)} value={tab} onChange={(next) => { setTab(next); saveTab(saved, next); remember(page, { tab: next }) }} size={isCompact ? undefined : all.nav} isTabs label="Music" />
   const top = (
     <div class="library-top">
       {isCompact && hasTitle && <PageTitle text={title(library)} />}

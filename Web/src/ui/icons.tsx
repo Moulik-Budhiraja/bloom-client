@@ -1,5 +1,7 @@
 // Every icon in one style, on a square of 24 with lines of 1.7. What's filled has the class f.
 const paths = {
+  thumbsUp: '<path d="M6.5 10.5H3V21h3.5m0-10.5v10.2l2.8.3h8.1c1 0 1.7-.6 2-1.6l1.7-7A2 2 0 0 0 19 10h-6l.9-4.3C14.3 3.9 13 2.5 11 2.5L8.5 8z"/>',
+  thumbsDown: '<path transform="rotate(180 12 12)" d="M6.5 10.5H3V21h3.5m0-10.5v10.2l2.8.3h8.1c1 0 1.7-.6 2-1.6l1.7-7A2 2 0 0 0 19 10h-6l.9-4.3C14.3 3.9 13 2.5 11 2.5L8.5 8z"/>',
   play: '<path class="f" d="M7 4.6v14.8c0 .9 1 1.4 1.7.9l11-7.4c.7-.4.7-1.4 0-1.8l-11-7.4C8 3.200 7 3.700 7 4.600z"/>',
   pause: '<rect class="f" x="6" y="4" width="4.300" height="16" rx="1.200"/><rect class="f" x="13.700" y="4" width="4.300" height="16" rx="1.200"/>',
   stop: '<rect class="f" x="5.500" y="5.500" width="13" height="13" rx="2"/>',

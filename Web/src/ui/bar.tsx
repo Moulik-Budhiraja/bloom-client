@@ -3,7 +3,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { SyncGroup } from '../api/types'
 import { playback } from '../player/playback'
 import { sync } from '../player/syncplay'
-import { accounts, current, open as openAccount, openDashboard, signOut } from '../state/accounts'
+import { canSave, downloadGroups, downloadProgress, downloads } from '../state/downloads'
+import { accountKey, accountName, accounts, current, open as openAccount, openDashboard, signOut } from '../state/accounts'
 import { addAccount, devices, go, hasBrightArt, isAdmin, isImmersive, place, placeOf, selection, selectionActions, show, showsBack, user, visibleLibraries } from '../state/app'
 import { thisDevice } from '../state/device'
 import { settings } from '../state/preferences'
@@ -27,7 +28,7 @@ export function accountParts(): Part[] {
   if (isAdmin.value) entries.push({ title: 'Admin dashboard', run: openDashboard })
   return [
     { entries },
-    { entries: [...accounts.value.map((account): Entry => ({ id: account.userId, title: account.userName, isOn: account.userId === now?.userId, run: () => { if (account.userId !== now?.userId) openAccount(account) } })), { title: 'Add account', run: addAccount }] },
+    { entries: [...accounts.value.map((account): Entry => ({ id: accountKey(account), title: accountName(account), isOn: accountKey(account) === accountKey(now), run: () => { if (accountKey(account) !== accountKey(now)) openAccount(account) } })), { title: 'Add account', run: addAccount }] },
     { entries: [{ title: 'Sign out', run: () => { if (now) signOut(now) } }] },
   ]
 }
@@ -89,10 +90,32 @@ export function BarIcons({ showsSearch = true }: { showsSearch?: boolean }) {
     <div class="icons">
       {canSync && <MenuButton icon="group" label="SyncPlay" isOn={sync.isActive.value} parts={togetherParts} lookUp={sync.isActive.value ? undefined : sync.lookUp} />}
       <MenuButton icon="cast" label="Play on" isOn={devices.target.value !== null} parts={deviceParts} lookUp={() => devices.refresh()} />
-      {showsSearch && <IconButton icon="search" label="Search" isOn={route.value.page === 'search'} onClick={() => (route.value.page === 'search' ? back() : go({ page: 'search' }))} />}
+      {showsSearch && <IconButton icon="search" label="Search" isOn={route.value.page === 'search'} onClick={() => go({ page: 'search', focus: true })} />}
+      {!isCompact.value && canSave() && <DownloadsButton />}
       <button type="button" class="avatar-button" title="Account" aria-label="Account" aria-haspopup="menu" aria-expanded={isOpen} onClick={(event) => openUnder(event.currentTarget, accountParts(), { label: 'Account', isEnd: true })}><Avatar name={current.value?.userName ?? ''} user={user.value} size={30} /></button>
     </div>
   )
+}
+
+function downloadParts(): Part[] {
+  const active = downloadGroups(downloads.peek()).slice(0, 10)
+  const run = () => go({ page: 'downloads' })
+  const entries = active.map(({ entry, title }) => {
+    const state = entry.error ? 'Needs attention' : entry.paused ? 'Paused' : entry.retryAt ? 'Waiting for the server' : Math.round(100 * entry.progress) + '%'
+    return { id: entry.file, title: title + ' · ' + state, run }
+  })
+  return [{ entries: entries.length ? entries : [{ title: 'Nothing is downloading' }] }, { entries: [{ title: 'All downloads', run }] }]
+}
+
+function DownloadsButton() {
+  const progress = downloadProgress.value
+  return <span class="downloads-button">
+    <IconButton icon="download" label="Downloads" size={18} hasMenu expanded={menu.value?.label === 'Downloads'} isOn={route.value.page === 'downloads'} onClick={(event) => openUnder(event.currentTarget, downloadParts(), { label: 'Downloads', isEnd: true })} />
+    <svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true">
+      <circle cx="14" cy="14" r="12" fill="none" stroke="currentColor" opacity=".35" />
+      {progress != null && <circle cx="14" cy="14" r="12" fill="none" stroke="currentColor" stroke-width="2" pathLength={1} stroke-dasharray={`${progress} 1`} transform="rotate(-90 14 14)" />}
+    </svg>
+  </span>
 }
 
 /** A place in the bar. It's a link, so that it can be opened in a tab of its own. */
@@ -106,6 +129,7 @@ function Places({ hasHome }: { hasHome: boolean }) {
   return (
     <FadingLine class="places" at={now ? hashOf(now) : null}>
       {hasHome && <PlaceLink title="Home" to={{ page: 'home' }} isOn={isAt({ page: 'home' })} />}
+      {hasHome && <PlaceLink title="Explore" to={{ page: 'search' }} isOn={isAt({ page: 'search' })} />}
       {visibleLibraries.value.map((library) => <PlaceLink key={library.Id} title={library.Name ?? ''} to={place(library)} isOn={isAt(place(library))} />)}
       <PlaceLink title="Favorites" to={{ page: 'favorites' }} isOn={isAt({ page: 'favorites' })} />
     </FadingLine>
@@ -149,11 +173,11 @@ export function TopBar() {
 /** Where each of a phone's places was left. */
 const left = new Map<string, { to: Route; key: number }>()
 export function TabBar() {
-  const now = currentPlace(), account = current.value?.userId ?? '', last = settings.value.lastLibrary[account], all = visibleLibraries.value
+  const now = currentPlace(), account = accountKey(current.value), last = settings.value.lastLibrary[account], all = visibleLibraries.value
   // Something to watch, before anyone has chosen.
   const library = all.find((one) => one.Id === last) ?? all.find((one) => ['movies', 'tvshows'].includes(one.CollectionType ?? '')) ?? all[0]
-  const isSearch = pages.value.some((one) => one.at <= page.value.at && one.route.page === 'search') && !now
-  const lit = isSearch ? 'Search' : !now ? '' : now.page === 'home' ? 'Home' : 'Library'
+  const isSearch = pages.value.some((one) => one.at <= page.value.at && one.route.page === 'search') && now?.page === 'search'
+  const lit = page.value.route.page === 'downloads' ? 'Downloads' : isSearch ? 'Explore' : !now ? '' : now.page === 'home' ? 'Home' : 'Library'
   // The place that's open goes to its first page, or to the top of it. The others are as they were left.
   const press = (title: string, to: Route) => {
     if (title === lit) return go(to)
@@ -167,7 +191,8 @@ export function TabBar() {
       <nav>
         {tab('Home', 'home', { page: 'home' })}
         {tab('Library', 'library', library ? place(library) : { page: 'favorites' })}
-        {tab('Search', 'search', { page: 'search' })}
+        {tab('Explore', 'search', { page: 'search' })}
+        {canSave() && tab('Downloads', 'download', { page: 'downloads' })}
       </nav>
     </footer>
   )

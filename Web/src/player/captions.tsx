@@ -1,5 +1,5 @@
 // Subtitles over the picture. Plain text is written by the page, and the rest is drawn by parts that are only fetched when a film has such subtitles.
-import { effect, signal } from '@preact/signals'
+import { effect } from '@preact/signals'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { isVideo, subtitlesOf } from '../api/item'
 import type { MediaStream } from '../api/types'
@@ -7,10 +7,10 @@ import { client } from '../state/accounts'
 import { show } from '../state/app'
 import { settings } from '../state/preferences'
 import { metrics } from '../ui/metrics'
-import { controls } from './controls'
+import { controls, openedFile, showsFile } from './controls'
 import { at, fromBlock, fromFile, fromServer, fromStyled, type Cue, type TrackEvents } from './cues'
 import { EmbeddedSubtitles, isMatroska } from './mkv'
-import { engine, playback, trackKey } from './playback'
+import { engine, localMedia, playback, trackKey } from './playback'
 import { isDvdSubtitle, isPictureSubtitle, isStyledSubtitle, isTextSubtitle } from './profile'
 import type { Rect, Renderer, RendererOptions } from './renderer'
 import { subtitleStyle } from './subtitle-style'
@@ -18,19 +18,19 @@ import { subtitleStyle } from './subtitle-style'
 interface Track { key: string; codec: string; url: string; /** The video's own file, and which of its tracks this is, for subtitles that can be read right out of it. */ file?: { url: string; place: number }; /** Whether getting it out of a file this large would take the server too long. */ isSlow?: boolean; /** For what the server has as lines of text. */ lines?: string; fonts?: { url: string; name: string }[]; isOwn?: boolean }
 
 /** A file from this computer, which only this tab knows. */
-export const openedFile = signal<{ name: string; codec: string; url: string } | null>(null)
 export function openSubtitleFile(file: File) {
   const codec = file.name.split('.').at(-1)!.toLowerCase()
   if (!isTextSubtitle(codec) && codec !== 'sup') return show("That file can't be opened.")
   playback.selectSubtitle(null)
   dropFile()
   openedFile.value = { name: file.name, codec: codec === 'sup' ? 'pgssub' : codec, url: URL.createObjectURL(file) }
+  showsFile.value = true
 }
-export function dropFile() { if (openedFile.peek()) URL.revokeObjectURL(openedFile.peek()!.url); openedFile.value = null }
+export function dropFile() { if (openedFile.peek()) URL.revokeObjectURL(openedFile.peek()!.url); openedFile.value = null; showsFile.value = false }
 if (typeof document !== 'undefined') {
   let last: string | undefined
   // It belongs to the video it was opened for, and to nothing that's chosen after it.
-  effect(() => { const now = playback.item.value?.Id; if (now !== last) { last = now; dropFile() } })
+  effect(() => { const now = `${client.value?.accountKey}/${playback.item.value?.Id}`; if (now !== last) { last = now; dropFile() } })
   effect(() => { if (playback.subtitleIndex.value != null) dropFile() })
 }
 
@@ -38,11 +38,13 @@ function trackOf(at: number | null): Track | null {
   const owner = client.value, item = playback.item.value, source = playback.source.value, stream = at == null ? undefined : subtitlesOf(source ?? undefined).find((one) => one.Index === at)
   if (!owner || !item || !source || !stream || !isVideo(item)) return null
   const start = `/Videos/${item.Id}/${source.Id}/Subtitles/${stream.Index}/0/Stream`, codec = (stream.Codec ?? '').toLowerCase()
+  const saved = localMedia.value?.subtitles[stream.Index]
+  if (saved) return { key: saved, url: saved, codec, isOwn: true }
   const fonts = (source.MediaAttachments ?? []).filter((one) => /ttf|otf|ttc|font|opentype|truetype/i.test(`${one.Codec} ${one.MimeType} ${one.FileName?.split('.').at(-1)}`))
   const place = (source.MediaStreams ?? []).filter((one) => !one.IsExternal).findIndex((one) => one.Index === stream.Index), isInside = !stream.IsExternal && place >= 0
   return {
-    file: isInside && isMatroska(source) ? { url: owner.mediaUrl(`/Videos/${item.Id}/stream.mkv`, { static: true, mediaSourceId: source.Id, tag: source.ETag }), place } : undefined, isSlow: isInside && (source.Size ?? 0) > 4e9,
-    key: trackKey(source, stream), codec, lines: `${start}.js`,
+    file: isInside && isMatroska(source) ? { url: localMedia.value?.file ?? owner.mediaUrl(`/Videos/${item.Id}/stream.mkv`, { static: true, mediaSourceId: source.Id, tag: source.ETag }), place } : undefined, isSlow: isInside && (source.Size ?? 0) > 4e9,
+    key: (localMedia.value?.file ?? '') + '/' + trackKey(source, stream), codec, lines: `${start}.js`,
     url: owner.mediaUrl(`${start}.${isPictureSubtitle(codec) ? 'sup' : codec === 'ssa' ? 'ssa' : 'ass'}`),
     fonts: fonts.map((one) => ({ url: owner.mediaUrl(`/Videos/${item.Id}/${source.Id}/Attachments/${one.Index}`), name: one.FileName ?? '' })),
   }
@@ -130,7 +132,7 @@ function TextCaptions({ track, isSecond }: { track: Track; isSecond?: boolean })
     } else cuesOf(track).then((found) => { if (!isOver) setCues(found) }, () => { if (!isOver) show("Those subtitles couldn't be read.") })
     return () => { isOver = true }
   }, [embedded])
-  useNativeCaptions(isSecond ? [] : cues)
+  useNativeCaptions(cues, !!isSecond)
   const shown = useLines(cues), { width, height } = metrics.value
   if (!shown.length) return null
   const shape = (engine.video.videoHeight || 9) / (engine.video.videoWidth || 16), base = parseFloat(subtitleStyle(settings.value, height, { width, shape }).bottom)
@@ -163,20 +165,25 @@ function useOwnPlayer() {
 }
 
 /** An iPhone's own player and the small window know nothing of this page, so they get the lines in their own way. */
-function useNativeCaptions(cues: Cue[]) {
-  const isOn = useOwnPlayer()
+function useNativeCaptions(cues: Cue[], second: boolean) {
+  const isOn = useOwnPlayer(), delay = playback.subtitleDelay.value, label = second ? 'Bloom 2' : 'Bloom'
   useEffect(() => {
     const video = engine.video as OwnPlayer
     if (!cues.length || !('webkitDisplayingFullscreen' in video) || typeof VTTCue === 'undefined') return
-    const list = [...video.textTracks].find((one) => one.label === 'Bloom') ?? video.addTextTrack('subtitles', 'Bloom')
+    const list = [...video.textTracks].find((one) => one.label === label) ?? video.addTextTrack('subtitles', label)
     list.mode = isInOwnPlayer() ? 'showing' : 'hidden'
-    for (const one of cues) list.addCue(new VTTCue(one.start, one.end, one.text))
+    for (const one of cues) {
+      if (one.end + delay <= 0) continue
+      const cue = new VTTCue(Math.max(0, one.start + delay), one.end + delay, one.text)
+      if (second || one.place === 'top') cue.line = 1
+      list.addCue(cue)
+    }
     return () => { for (const one of [...list.cues ?? []]) list.removeCue(one); list.mode = 'disabled' }
-  }, [cues])
+  }, [cues, delay, label])
   useEffect(() => {
-    const list = [...engine.video.textTracks].find((one) => one.label === 'Bloom')
+    const list = [...engine.video.textTracks].find((one) => one.label === label)
     if (list && cues.length) list.mode = isOn ? 'showing' : 'hidden'
-  }, [isOn, cues])
+  }, [isOn, cues, label])
 }
 
 // MARK: Drawn
@@ -229,14 +236,14 @@ function Captions({ track, isSecond }: { track: Track; isSecond?: boolean }) {
 export const canBeSecond = (stream: MediaStream) => isTextSubtitle(stream.Codec)
 
 export function CaptionLayer() {
-  const own = openedFile.value, first: Track | null = own ? { key: own.url, codec: own.codec, url: own.url, isOwn: true } : playback.isBurnt() ? null : trackOf(playback.subtitleIndex.value), second = trackOf(playback.secondSubtitleIndex.value)
+  const own = showsFile.value && openedFile.value, first: Track | null = own ? { key: own.url, codec: own.codec, url: own.url, isOwn: true } : playback.isBurnt() ? null : trackOf(playback.subtitleIndex.value), second = trackOf(playback.secondSubtitleIndex.value)
   const { height } = metrics.value
   // On a phone the options need the whole picture, and so does a place on the timeline that's being looked at.
   const isAway = controls.isPeeking.value || (height < 500 && lift() > height * 0.64)
   return (
     <div class={`caption-layer ${isAway ? 'away' : ''}`} aria-live="off">
       {first && <Captions key={first.key} track={first} />}
-      {second && playback.subtitleIndex.value != null && <Captions key={`second ${second.key}`} track={second} isSecond />}
+      {second && (own || playback.subtitleIndex.value != null) && <Captions key={`second ${second.key}`} track={second} isSecond />}
     </div>
   )
 }

@@ -5,12 +5,13 @@ import { time } from '../api/format'
 import { programEnd, programStart, title } from '../api/item'
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
-import { libraryChanged, notice, play, selection, show, type Action } from '../state/app'
+import { libraryChanged, play, show, type Action } from '../state/app'
 import { useIsActive, useLoaded } from '../state/pages'
 import { poster } from '../ui/art'
 import { openItemMenu, useItemMenu } from '../ui/card'
 import { Icon } from '../ui/icons'
-import { menu, openAt, partOf } from '../ui/menu'
+import { useUnfolded } from '../ui/keys'
+import { openAt, partOf } from '../ui/menu'
 import { metrics } from '../ui/metrics'
 import { Picture } from '../ui/picture'
 import { Choices, EmptyMessage, IconButton, SolidButton, TextOption, usePresence } from '../ui/pieces'
@@ -174,10 +175,10 @@ function GuideCell({ slot: { program, from, to }, left, width, elapsed, isSelect
 interface ProgramLineProps { program: Item | null; now: number; /** Whether it was opened with the keyboard, which then goes on in here. */ takesFocus: { current: boolean }; onClose: (returnsFocus: boolean) => void; /** Told how much of the guide it covers. */ onRoom: (height: number) => void }
 /** The chosen program, along the bottom of the guide. */
 function ProgramLine({ program, now, takesFocus, onClose, onRoom }: ProgramLineProps) {
-  const { isThere, isShown } = usePresence(!!program), kept = useRef(program), box = useRef<HTMLDivElement>(null), [full, setFull] = useState<Item | null>(null), isActive = useIsActive()
+  const { isThere, isShown } = usePresence(!!program), kept = useRef(program), box = useRef<HTMLDivElement>(null), [full, setFull] = useState<Item | null>(null)
   if (program) kept.current = program
-  const shown = kept.current, close = () => onClose(!!box.current?.contains(document.activeElement)), latest = useRef(close)
-  latest.current = close
+  const shown = kept.current, close = () => onClose(!!box.current?.contains(document.activeElement))
+  useUnfolded(!!program, close)
   useEffect(() => {
     if (!program) return
     let isOver = false
@@ -191,13 +192,6 @@ function ProgramLine({ program, now, takesFocus, onClose, onRoom }: ProgramLineP
     watcher.observe(box.current!)
     return () => watcher.disconnect()
   }, [!program])
-  useEffect(() => {
-    if (!program || !isActive) return
-    // It lies over the page, so it goes before Escape leads back from the page.
-    const press = (event: KeyboardEvent) => { if (event.key !== 'Escape' || menu.peek() || notice.peek()?.answers.length || notice.peek()?.placeholder || selection.peek().length) return; event.preventDefault(); latest.current() }
-    addEventListener('keydown', press, true)
-    return () => removeEventListener('keydown', press, true)
-  }, [!program, isActive])
   if (!isThere || !shown) return null
   const { isCompact } = metrics.value, begins = programStart(shown), ends = programEnd(shown), isOn = !!begins && !!ends && begins.getTime() <= now && ends.getTime() > now
   const { TimerId: timer, SeriesTimerId: series } = shown, then = (run: () => void) => () => { run(); close() }

@@ -94,6 +94,9 @@ export interface MediaSource {
 /** Every field is optional, because each list the server sends has a different set. */
 export interface Item {
   Id: string
+  ProviderIds?: Record<string, string>
+  /** A catalog entry, not a Jellyfin file. */
+  Seerr?: import('./listing').SeerrTitle
   Name?: string
   OriginalTitle?: string
   Type?: string

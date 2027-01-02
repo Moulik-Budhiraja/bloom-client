@@ -1,11 +1,12 @@
 import { useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { Query } from '../api/client'
-import { date, programStart, title } from '../api/item'
+import { date, programStart, stillOn, title } from '../api/item'
 import type { Item, RecordingTimer } from '../api/types'
-import { client } from '../state/accounts'
-import { libraries, libraryChanged, show, showsBack } from '../state/app'
-import { useLoaded, usePageTitle, type Request } from '../state/pages'
-import { lookUp } from '../state/router'
+import { accountKey, client, current } from '../state/accounts'
+import { libraries, libraryChanged, openId, show, showsBack } from '../state/app'
+import { lastTab, LIVE_TABS as TABS, saveTab, type LiveTab as Tab } from '../state/library'
+import { keyFor, store, useLoaded, usePageTitle, type Request } from '../state/pages'
+import { hashOf, lookUp } from '../state/router'
 import type { CardProps } from '../ui/card'
 import { metrics } from '../ui/metrics'
 import { Choices, EmptyMessage, PageTitle, RowTitle, TextOption } from '../ui/pieces'
@@ -14,17 +15,15 @@ import { CardGrid, Row } from '../ui/rows'
 import { PageScroll } from '../ui/scroll'
 import { Guide, useNow } from './livetv-guide'
 
-const TABS = ['On now', 'Guide', 'Recordings', 'Scheduled'] as const
-type Tab = (typeof TABS)[number]
-
 export function LiveTVPage({ id }: { id: string }) {
+  const key = `${accountKey(current.value)}/${id}`
   const known = libraries.value.find((one) => one.Id === id) ?? lookUp(id), { value, failure } = useLoaded<Item>(known?.Name ? null : { key: `item/${id}`, fetch: (from) => from.item(id) })
-  const library = known?.Name ? known : value, { isCompact, nav } = metrics.value, [tab, setTab] = useState<Tab>('On now'), page = useRef<HTMLDivElement>(null), wasOnTab = useRef(false)
+  const library = known?.Name ? known : value, { isCompact, nav } = metrics.value, [tab, setTab] = useState<Tab>(() => lastTab(key, TABS)), page = useRef<HTMLDivElement>(null), wasOnTab = useRef(false)
   usePageTitle(library && title(library))
   // The guide has a frame of its own, so the tabs are made anew. The keyboard stays on the one that was chosen.
   useLayoutEffect(() => { if (wasOnTab.current) page.current?.querySelector<HTMLElement>('[role=tab][aria-selected=true]')?.focus({ preventScroll: true }) }, [tab])
   if (!library) return failure ? <PageScroll><div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div></PageScroll> : null
-  const choose = (next: Tab) => { wasOnTab.current = document.activeElement?.getAttribute('role') === 'tab'; setTab(next) }
+  const choose = (next: Tab) => { wasOnTab.current = document.activeElement?.getAttribute('role') === 'tab'; saveTab(key, next); setTab(next) }
   const top = (
     <div class="live-top">
       {(!isCompact || showsBack.value) && <PageTitle text={title(library)} />}
@@ -52,7 +51,8 @@ const KINDS: [string, Query][] = [
 ]
 const onNowRequest: Request<Shelf[]> = {
   key: 'live', fetch: async (from) => {
-    const [channels, ...lists] = await Promise.all([from.channels(), ...KINDS.map(([, query]) => from.programs(query).catch(() => [] as Item[]))])
+    const old = store.get<Shelf[]>(keyFor('live'))
+    const [channels, ...lists] = await Promise.all([from.channels(), ...KINDS.map(([name, query]) => from.programs(query).catch(() => stillOn(old?.find((row) => row.name === name)?.items ?? [])))])
     const [now, ...later] = KINDS.map(([name], i): Shelf => ({ name, items: lists[i] }))
     return [now, { name: 'Channels', items: channels }, ...later].filter((one) => one.items.length)
   },
@@ -89,9 +89,12 @@ function Recordings() {
 }
 
 interface Timers { single: RecordingTimer[]; series: RecordingTimer[] }
-const timersRequest: Request<Timers> = {
+export const timersRequest: Request<Timers> = {
   key: 'timers', fetch: async (from) => {
-    const [single, series] = await Promise.all([from.timers(), from.seriesTimers()])
+    const old = store.get<Timers>(keyFor('timers'))
+    const [one, many] = await Promise.allSettled([from.timers(), from.seriesTimers()])
+    if (one.status === 'rejected' && many.status === 'rejected') throw one.reason
+    const single = one.status === 'fulfilled' ? one.value : old?.single ?? [], series = many.status === 'fulfilled' ? many.value : old?.series ?? []
     // One episode of a series that isn't wanted stays with the server, so that it isn't set to record again.
     return { single: single.filter((one) => one.Status !== 'Cancelled').sort((a, b) => (a.StartDate ?? '').localeCompare(b.StartDate ?? '')), series }
   },
@@ -116,12 +119,12 @@ function Scheduled() {
   return (
     <div class="scheduled">
       {!single.length && !series.length && <EmptyMessage text="Nothing is set to record. Choose a program in the guide to record it." />}
-      {single.length > 0 && <TimerLines name="Coming up" timers={single} when={startOf} onCancel={(id) => cancel(id, false)} />}
+      {single.length > 0 && <TimerLines name="Coming up" opens timers={single} when={startOf} onCancel={(id) => cancel(id, false)} />}
       {series.length > 0 && <TimerLines name="Series" timers={series} when={(timer) => (timer.RecordNewOnly ? 'New episodes' : 'Every episode')} onCancel={(id) => cancel(id, true)} />}
     </div>
   )
 }
-function TimerLines({ name, timers, when, onCancel }: { name: string; timers: RecordingTimer[]; when: (timer: RecordingTimer) => string; onCancel: (id: string) => void }) {
+function TimerLines({ name, timers, when, onCancel, opens }: { name: string; opens?: boolean; timers: RecordingTimer[]; when: (timer: RecordingTimer) => string; onCancel: (id: string) => void }) {
   const { isCompact, body } = metrics.value
   return (
     <section>
@@ -129,7 +132,9 @@ function TimerLines({ name, timers, when, onCancel }: { name: string; timers: Re
       <ul>
         {timers.map((timer) => (
           <li key={timer.Id}>
-            <div><b>{timer.Name}</b>{!isCompact && <span>{timer.ChannelName}</span>}<span>{when(timer)}</span></div>
+            <div><b>{opens && timer.ProgramId
+              ? <a class="word-link" href={hashOf({ page: 'title', id: timer.ProgramId })} onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey) return; event.preventDefault(); openId(timer.ProgramId, 'Program', timer.Name) }}>{timer.Name}</a>
+              : timer.Name}</b>{!isCompact && <span>{timer.ChannelName}</span>}<span>{when(timer)}</span></div>
             <TextOption title="Cancel" label={`Cancel ${timer.Name ?? ''}`} size={body} onClick={() => { if (timer.Id) onCancel(timer.Id) }} />
           </li>
         ))}

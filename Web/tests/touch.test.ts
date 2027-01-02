@@ -2,12 +2,13 @@ import { tell } from './setup'
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { controls } from '../src/player/controls'
+import { change, settings } from '../src/state/preferences'
 import { playback } from '../src/player/playback'
 import { followFingers } from '../src/player/touch'
 
 function player(t: TestContext, width = 400, height = 800) {
   const listeners = new Map<string, (event: unknown) => void>()
-  const parentElement = { addEventListener: listeners.set.bind(listeners), removeEventListener: listeners.delete.bind(listeners) }
+  const parentElement = { querySelector: () => ({ style: {} }), addEventListener: listeners.set.bind(listeners), removeEventListener: listeners.delete.bind(listeners) }
   const surface = { parentElement, clientWidth: width, clientHeight: height, setPointerCapture() {} }
   const stop = followFingers(surface as unknown as HTMLElement)
   playback.showsPlayer.value = true
@@ -136,4 +137,30 @@ test('what another device asks for doesn’t bring up the controls', (t) => {
   t.mock.method(performance, 'now', () => now + 5000)
   controls.paused()
   assert.equal(controls.isVisible.value, true)
+})
+
+
+test('the sides dim the picture and adjust volume unless gestures are off or locked', (t) => {
+  const point = player(t)
+  const before = settings.value
+  t.after(() => { settings.value = before })
+  change({ slidesLevels: true, volume: 100 })
+  const swipe = (x: number) => {
+    point('pointerdown', x, 400)
+    point('pointermove', x, 490)
+    point('pointerup', x, 490)
+  }
+  swipe(60)
+  assert.equal(controls.flashed.value?.text, 'Brightness 70%')
+  assert.equal(settings.value.volume, 100)
+  swipe(360)
+  assert.equal(settings.value.volume, 70)
+  assert.equal(playback.showsPlayer.value, true)
+  change({ slidesLevels: false })
+  swipe(360)
+  assert.equal(settings.value.volume, 70)
+  change({ slidesLevels: true })
+  controls.isLocked.value = true
+  swipe(360)
+  assert.equal(settings.value.volume, 70)
 })

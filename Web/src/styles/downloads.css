@@ -1,0 +1,48 @@
+.downloads-page section { max-width: 1440px }
+.download-heading { display: flex; align-items: baseline; gap: 14px; margin-bottom: 10px }
+.download-heading > span, .download-text > span, .download-reading > span, .download-sizes span { color: var(--soft); font-variant-numeric: tabular-nums }
+.download-heading > span { white-space: nowrap }
+.download-heading h2 { font-size: var(--heading); font-weight: 620; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.download-row { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) auto; gap: 18px; padding-block: 12px }
+.download-row.loading { grid-template-columns: minmax(0, 35%) minmax(0, 1fr) 80px }
+.download-item { min-width: 0; display: flex; align-items: center; gap: 18px }
+.download-text { display: grid; gap: 3px; min-width: 0 }
+.download-text > * { white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
+.download-text strong { font-size: 1.05em; font-weight: 620 }
+.download-cover { position: relative; width: 128px; height: 72px; flex: none; overflow: hidden; border-radius: 5px }
+.loading .download-cover { width: 80px; height: 120px }
+.download-row .download-cover.square { width: 72px; height: 72px }
+.download-cover > .icon { position: absolute; inset: 0; margin: auto; opacity: 0; filter: drop-shadow(0 1px 6px #000) }
+.download-item:is(:hover, :focus-visible) .download-cover > .icon { opacity: 1 }
+.download-reading { display: grid; gap: 8px }
+.download-details { display: grid; gap: 8px; min-width: 0 }
+.download-details .option { justify-self: start }
+.download-part { display: flex; align-items: center; color: var(--soft) }
+.download-part > span { margin-right: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.download-reading > * { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap }
+.download-reading strong { font-weight: 600 }
+.download-reading progress { display: block; width: 100%; height: 5px; appearance: none; border: none; background: rgba(var(--rgb), .15); border-radius: 10px; overflow: hidden }
+.download-reading progress::-webkit-progress-bar { background: transparent }
+.download-reading progress::-webkit-progress-value { background: #85b8fa }
+.download-reading progress::-moz-progress-bar { background: #85b8fa }
+.download-actions { display: flex; justify-content: flex-end }
+.download-options { position: fixed; margin: auto 0 0; max-width: 100%; width: 100%; background: transparent; color: var(--ink); border: none; padding-top: 100px; background-image: linear-gradient(transparent, var(--background) 100px) }
+.download-options::backdrop { background: rgb(0 0 0 / .35) }
+.download-options > div { padding-bottom: max(var(--safe-bottom), 34px) }
+.download-options .option { margin-left: auto }
+.download-sizes { display: flex; gap: calc(2 * var(--gap)); overflow-x: auto; font-size: var(--menu) }
+.download-sizes button { display: grid; gap: 3px; padding-block: 8px; white-space: nowrap; opacity: .85 }
+.download-sizes button:is(:hover, :focus-visible) { opacity: 1; outline-offset: -2px }
+.download-sizes button:disabled { opacity: .35 }
+@media (max-width: 900px) {
+  .download-row.loading { grid-template-columns: minmax(0, 1fr) auto; gap: 12px }
+  .download-actions { grid-area: 1 / 2 }
+  .download-details { grid-column: 1 / -1 }
+}
+.compact .download-row, .compact .download-item { gap: 12px }
+.compact .loading .download-cover { width: 60px; height: 90px }
+.compact .saved .download-cover:not(.square) { width: min(112px, 25vw); height: min(63px, 14vw) }
+.compact .download-sizes { display: grid; gap: 0 }
+.compact .download-sizes button { display: flex; align-items: center; justify-content: space-between; min-height: 52px }
+.compact .download-options .download-heading { flex-wrap: wrap; gap: 0 12px }
+.compact .download-options h2 { width: 100% }

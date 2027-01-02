@@ -43,6 +43,7 @@ function pass(incoming, response, change) {
 const web = createServer((incoming, response) => {
   const { pathname } = new URL(incoming.url, 'http://bloom')
   if (pathname === '/') return file(response, out + 'index.html')
+  if (pathname === '/bloom/offline.js') response.setHeader('Service-Worker-Allowed', '/')
   if (pathname === '/bloom/native.js') return file(response, native.pathname)
   if (pathname.startsWith('/bloom/')) return file(response, join(out, normalize(pathname)))
   if (pathname === '/web/' || pathname === '/web/index.html') return pass(incoming, response, (page) => page.replace('<head>', '<head><script src="/bloom/native.js"></script>'))

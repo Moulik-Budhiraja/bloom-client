@@ -65,10 +65,10 @@ export const disk = {
   },
   /** Takes away everything about one person. */
   async forget(owner: string) {
-    for (const key of [...waiting.keys()]) if (key.includes(owner)) waiting.delete(key)
+    for (const key of [...waiting.keys()]) if (key.startsWith(owner + '/')) waiting.delete(key)
     try {
       const store = (await open()).transaction('pages', 'readwrite').objectStore('pages')
-      for (const key of await done(store.getAllKeys())) if (String(key).includes(owner)) store.delete(key)
+      for (const key of await done(store.getAllKeys())) if (String(key).startsWith(owner + '/')) store.delete(key)
     } catch { /* There's nothing to take away. */ }
   },
 }

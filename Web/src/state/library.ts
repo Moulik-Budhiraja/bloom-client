@@ -1,10 +1,27 @@
 // What a library's page asks for.
 import type { Client, Query } from '../api/client'
 import type { Item, ItemsResult } from '../api/types'
-import { filterCount, optionsQuery, plainOptions, SORTS, type LibraryOptions, type SortKey } from './preferences'
+import { read, write } from './storage'
+import { filterCount, libraryOptions, optionsQuery, plainOptions, SORTS, type LibraryOptions, type SortKey } from './preferences'
 
 export type MusicTab = 'Albums' | 'Artists' | 'Songs' | 'Genres'
 export const MUSIC_TABS: MusicTab[] = ['Albums', 'Artists', 'Songs', 'Genres']
+
+export const LIVE_TABS = ['On now', 'Guide', 'Recordings', 'Scheduled'] as const
+export type LiveTab = (typeof LIVE_TABS)[number]
+
+// Local to the device, like the last library. Signing out removes the tab along with the library's filters.
+export function lastTab<T extends string>(key: string, choices: readonly T[]): T {
+  const tab = read<string>(`library/${key}/tab`)
+  return choices.find((choice) => choice === tab) ?? choices[0]
+}
+export const saveTab = (key: string, tab: MusicTab | LiveTab) => write(`library/${key}/tab`, tab)
+
+/** A preload and a fresh visit both start from the same order, filters and kind of list. */
+export function savedQuery(library: Item, account: string): LibraryQuery {
+  const key = `${account}/${library.Id}`
+  return { library, options: libraryOptions(key) ?? usualOptions(library), tab: kindOf(library) === 'music' ? lastTab(key, MUSIC_TABS) : 'Albums' }
+}
 
 export interface LibraryQuery { library: Item; options: LibraryOptions; /** Overrides the library's own query, for genres. */ fixed?: Query; tab: MusicTab }
 
@@ -52,7 +69,7 @@ export const listKey = (asked: LibraryQuery) => queryKey(asked) + (asked.options
 const loadedAt = Date.now()
 export const shuffleAgain = () => { shuffles++; orders.clear() }
 async function fetchShuffled(asked: LibraryQuery, from: Client, start: number, limit: number): Promise<ItemsResult> {
-  const key = `${from.userId}/${listKey(asked)}`, plain = { enableImages: false, enableUserData: false, fields: undefined, enableImageTypes: undefined }
+  const key = `${from.accountKey}/${listKey(asked)}`, plain = { enableImages: false, enableUserData: false, fields: undefined, enableImageTypes: undefined }
   const isArtists = kindOf(asked.library) === 'music' && asked.tab === 'Artists', { startIndex: _, limit: __, ...query } = libraryQuery(asked, 0, 0)
   const order = orders.get(key) ?? (isArtists ? from.artists(asked.library.Id, true, { ...optionsQuery(asked.options), ...plain }) : from.items({ ...query, ...plain })).then((all) => all.Items.map((one) => one.Id))
   orders.set(key, order)
@@ -66,7 +83,7 @@ async function fetchShuffled(asked: LibraryQuery, from: Client, start: number, l
 /** The server gives all genres at once, so the parts of a list come out of the answer that its beginning came from. */
 let genres: { key: string; all: Promise<Item[]> } | null = null
 async function fetchGenres(library: string, from: Client, start: number, limit: number): Promise<ItemsResult> {
-  const key = `${from.userId}/${library}`, made = start > 0 && genres?.key === key ? genres : { key, all: from.musicGenres(library) }
+  const key = `${from.accountKey}/${library}`, made = start > 0 && genres?.key === key ? genres : { key, all: from.musicGenres(library) }
   genres = made
   made.all.catch(() => { if (genres === made) genres = null })
   const all = await made.all

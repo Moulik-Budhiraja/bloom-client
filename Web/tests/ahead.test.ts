@@ -4,6 +4,8 @@ import { after, beforeEach, test } from 'node:test'
 import type { Item } from '../src/api/types'
 import { playback } from '../src/player/playback'
 import * as accounts from '../src/state/accounts'
+import { libraries } from '../src/state/app'
+import { listKey, savedQuery, saveTab } from '../src/state/library'
 import { fetchAhead, have, keyFor, pressing, store } from '../src/state/pages'
 import { favoritesRequest, titleRequest } from '../src/state/requests'
 import { note } from '../src/state/router'
@@ -21,6 +23,16 @@ asked = serve(answer)
 accounts.add({ User: { Id: 'ada', Name: 'Ada' }, AccessToken: 'token-a' } as never)
 beforeEach(async () => { ahead?.reset(); ahead?.away(true); playback.forget(); store.clear(); await wait(20); asked = serve(answer); ahead = new Ahead() })
 after(() => { ahead.reset(); ahead.away(true); playback.stop(); accounts.showSignIn() })
+
+test('the first page warmed for a music library matches its saved tab', async (t) => {
+  const music = { Id: 'music', CollectionType: 'music' }
+  libraries.value = [music]
+  t.after(() => { libraries.value = [] })
+  saveTab('ada/music', 'Songs')
+  ahead.places()
+  await until(() => store.get(keyFor(listKey(savedQuery(music, 'ada')))))
+  assert.deepEqual(asked.filter(({ query }) => query.get('parentId') === music.Id).map(({ query }) => query.get('includeItemTypes')), ['Audio'])
+})
 
 test("what's on the screen comes before what isn't", async () => {
   ahead.further([film('far1'), film('far2')], 'poster' as never, 200, true)

@@ -69,8 +69,15 @@ function louder(by: number) { playback.setVolume(settings.value.volume + by); fl
 export const speedText = (speed: number) => `${speed.toLocaleString('en', { maximumFractionDigits: 2 })}×`
 function faster(by: number) { if (!playback.canChangeSpeed.value) return; playback.setSpeed(playback.speed.value + by); flash(speedText(playback.speed.value)) }
 function resize(by: number) { resizeSubtitles(by); flash(`Subtitles ${Math.round(settings.value.subtitleSize)}%`) }
+/** Keep a local subtitle ready when the keyboard switches it off. */
+export const openedFile = signal<{ name: string; codec: string; url: string } | null>(null)
+export const showsFile = signal(false)
 let lastSubtitle: number | null = null
 function toggleSubtitles() {
+  if (openedFile.value) {
+    showsFile.value = !showsFile.value
+    return flash(showsFile.value ? openedFile.value.name : 'Subtitles off')
+  }
   const now = playback.subtitleIndex.value, all = subtitlesOf(playback.source.value ?? undefined)
   if (now != null) { lastSubtitle = now; playback.selectSubtitle(null); return flash('Subtitles off') }
   const stream = all.find((one) => one.Index === lastSubtitle) ?? all[0]
@@ -117,8 +124,8 @@ export function pressKey(event: KeyboardEvent): boolean {
     case '=': case '+': resize(10); break
     case 'i': showsStats.value = !showsStats.value; break
     case 'a': nextFit(); break
-    case '.': playback.step(1); break
-    case ',': playback.step(-1); break
+    case '.': if (shiftKey) faster(0.25); else playback.step(1); break
+    case ',': if (shiftKey) faster(-0.25); else playback.step(-1); break
     case '>': faster(0.25); break
     case '<': faster(-0.25); break
     case ']': playback.nextChapter(); break

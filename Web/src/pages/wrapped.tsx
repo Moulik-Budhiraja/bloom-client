@@ -36,7 +36,7 @@ export function WrappedPage() {
       // The server makes the first piece of a scene when it's asked for.
       fetch: (path, query) => owner.send('GET', path, query, undefined, undefined, 60),
       remove: (path, query) => owner.remove(path, query),
-      picture: withQuery,
+      picture: (path, query = {}) => withQuery(owner.base + path, query),
       // Two songs at once are one too many.
       began: () => { if (!playback.isActive.value) return; if (sync.isShared.value) playback.stop(); else playback.pause() },
       close: back,

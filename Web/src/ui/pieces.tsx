@@ -124,8 +124,8 @@ export const EmptyMessage = ({ text, button, onClick }: { text: string; button?:
 /** The same muted colour for the same name every time. */
 const COLORS = ['#b5664a', '#547a6b', '#596b99', '#8c6185', '#998047']
 const colorOf = (name: string) => COLORS[[...name].reduce((sum, one) => (sum * 31 + one.codePointAt(0)!) & 0xffff, 0) % COLORS.length]
-export function Avatar({ name, user, size }: { name: string; user?: User | null; size: number }) {
-  const url = user ? (client.value ?? new Client()).userImageUrl(user) : null
+export function Avatar({ name, user, size, from }: { from?: Client; name: string; user?: User | null; size: number }) {
+  const url = user ? (from ?? client.value ?? new Client()).userImageUrl(user) : null
   return <span class="avatar" style={{ width: size, height: size, background: colorOf(name), fontSize: size * 0.46 }}>{[...name][0]?.toUpperCase()}{url && <Picture url={url} isEager />}</span>
 }
 

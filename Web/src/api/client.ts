@@ -19,12 +19,24 @@ export function withQuery(path: string, query: Query): string {
   return parts.length ? path + (path.includes('?') ? '&' : '?') + parts.join('&') : path
 }
 
-/** Talks to the server that this page came from, as one user. */
+/** One sign-in at one address. An empty base keeps the URLs of the server hosting Bloom relative. */
 export class Client {
   /** Told when the server doesn't take a sign-in anymore. */
   static onRefused = (_client: Client) => {}
 
-  constructor(readonly token: string | null = null, readonly userId = '', readonly deviceId = ownDevice()) {}
+  static onUnreachable = (_client: Client) => {}
+
+  constructor(readonly token: string | null = null, readonly userId = '', readonly deviceId = ownDevice(), readonly base = '', readonly accountKey = userId) {}
+
+  /** Jellyfin can include the reverse proxy's path in its answer. */
+  playbackUrl(path: string) {
+    const base = new URL(this.base || location.origin)
+    const prefix = base.pathname === '/' ? '' : base.pathname
+    const url = new URL(path, base.origin + prefix + '/')
+    if (url.origin !== base.origin) throw new Error('The stream belongs to another server.')
+    if (prefix && !url.pathname.startsWith(prefix + '/')) url.pathname = prefix + url.pathname
+    return this.base ? url.href : url.pathname + url.search + url.hash
+  }
 
   get authorization() {
     // The server knows which app and device a sign-in belongs to. A browser can't say it when it opens the live connection, so any other name here would make two sessions, and remote control and SyncPlay would talk to the wrong one.
@@ -33,9 +45,10 @@ export class Client {
   }
 
   /** For what a browser loads by itself, where no header can go along. */
-  mediaUrl(path: string, query: Query = {}) { return withQuery(path, { ...query, ApiKey: this.token }) }
+  mediaUrl(path: string, query: Query = {}) { return withQuery(this.base + path, { ...query, ApiKey: this.token }) }
 
   async send(method: string, path: string, query: Query = {}, body?: unknown, signal?: AbortSignal, seconds = 20): Promise<Response> {
+    if (this.userId && !this.token) throw unreachable()
     const late = new AbortController(), timer = setTimeout(() => late.abort(), seconds * 1000)
     const stop = () => late.abort()
     signal?.addEventListener('abort', stop)
@@ -44,16 +57,17 @@ export class Client {
       if (body !== undefined) headers['Content-Type'] = 'application/json'
       let response: Response
       try {
-        response = await fetch(withQuery(path, query), { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), signal: late.signal, credentials: 'omit', cache: path === '/GetUtcTime' ? 'no-store' : 'default' })
+        response = await fetch(withQuery(this.base + path, query), { method, headers, redirect: this.base ? 'error' : 'follow', body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), signal: late.signal, credentials: 'omit', cache: ['/GetUtcTime', '/System/Info/Public', '/Users/Me'].includes(path) ? 'no-store' : 'default' })
       } catch (error) {
         if (signal?.aborted) throw error
+        Client.onUnreachable(this)
         throw unreachable()
       }
       if (response.ok) return response
       if (response.status === 401 && this.token) Client.onRefused(this)
       if (response.status === 401) throw new ServerError('unauthorized', 'Your sign-in has expired.', 401)
       // What stands in front of the server answers for it while it's off.
-      if ([502, 503, 504].includes(response.status)) throw unreachable()
+      if ([502, 503, 504].includes(response.status)) { Client.onUnreachable(this); throw unreachable() }
       const isText = response.headers.get('Content-Type')?.includes('text/plain')
       const text = isText ? (await response.text()).slice(0, 200) : ''
       throw new ServerError('refused', text || `The server returned error ${response.status}.`, response.status)
@@ -98,7 +112,7 @@ export class Client {
 
   nextUp({ series, limit = 20, days, rewatching }: { series?: string; limit?: number; days?: number; rewatching?: boolean } = {}) {
     return this.list('/Shows/NextUp', {
-      seriesId: series, limit, fields: ROW_FIELDS, enableImageTypes: IMAGE_TYPES, nextUpDateCutoff: days ? new Date(Date.now() - days * 86400e3).toISOString() : undefined,
+      seriesId: series, limit, fields: series ? ROW_FIELDS + ',MediaSources' : ROW_FIELDS, enableImageTypes: IMAGE_TYPES, nextUpDateCutoff: days ? new Date(Date.now() - days * 86400e3).toISOString() : undefined,
       enableRewatching: rewatching || undefined, enableResumable: false, disableFirstEpisode: true,
     })
   }
@@ -140,7 +154,7 @@ export class Client {
   collectionsWith(id: string) { return this.list(`/Items/${id}/Collections`) }
   themeMedia(id: string) { return this.get<ThemeMedia>(`/Items/${id}/ThemeMedia`, { userId: this.userId, inheritFromParent: true }) }
   seasons(series: string, missing = false) { return this.list(`/Shows/${series}/Seasons`, { fields: GRID_FIELDS, isMissing: missing ? undefined : false }) }
-  episodes(series: string, season?: string, missing = false) { return this.list(`/Shows/${series}/Episodes`, { seasonId: season, fields: 'Overview,PrimaryImageAspectRatio,Chapters', isMissing: missing ? undefined : false }) }
+  episodes(series: string, season?: string, missing = false) { return this.list(`/Shows/${series}/Episodes`, { seasonId: season, fields: 'Overview,PrimaryImageAspectRatio,Chapters,MediaSources', isMissing: missing ? undefined : false }) }
   filters(parentId?: string, includeItemTypes?: string) { return this.get<Filters>('/Items/Filters', { userId: this.userId, parentId, includeItemTypes }) }
   genres(parentId?: string, includeItemTypes?: string) { return this.list('/Genres', { parentId, includeItemTypes, sortBy: 'SortName', enableTotalRecordCount: false }) }
 
@@ -238,10 +252,10 @@ export class Client {
 
   // MARK: Pictures and files
 
-  imageUrl(id: string, kind: ImageKind, tag: string | undefined, width: number) { return withQuery(`/Items/${id}/Images/${kind}${kind === 'Backdrop' ? '/0' : ''}`, { maxWidth: width, quality: kind === 'Logo' ? 100 : 90, tag }) }
-  chapterUrl(id: string, index: number, tag: string | undefined, width: number) { return withQuery(`/Items/${id}/Images/Chapter/${index}`, { maxWidth: width, quality: 90, tag }) }
+  imageUrl(id: string, kind: ImageKind, tag: string | undefined, width: number) { return withQuery(this.base + `/Items/${id}/Images/${kind}${kind === 'Backdrop' ? '/0' : ''}`, { maxWidth: width, quality: kind === 'Logo' ? 100 : 90, tag }) }
+  chapterUrl(id: string, index: number, tag: string | undefined, width: number) { return withQuery(this.base + `/Items/${id}/Images/Chapter/${index}`, { maxWidth: width, quality: 90, tag }) }
   async remoteImages(id: string) { return (await this.get<{ Images?: RemoteImage[] }>(`/Items/${id}/RemoteImages`)).Images ?? [] }
-  userImageUrl(user: User) { return user.PrimaryImageTag ? withQuery('/UserImage', { userId: user.Id, tag: user.PrimaryImageTag }) : null }
+  userImageUrl(user: User) { return user.PrimaryImageTag ? withQuery(this.base + '/UserImage', { userId: user.Id, tag: user.PrimaryImageTag }) : null }
   downloadUrl(id: string) { return this.mediaUrl(`/Items/${id}/Download`) }
   /** A link that works by itself, for opening the file in another app. */
   streamUrl(item: Item, isAudio: boolean, source?: MediaSource) { return new URL(this.mediaUrl(`/${isAudio ? 'Audio' : 'Videos'}/${item.Id}/stream`, { static: true, mediaSourceId: source?.Id }), location.origin).href }

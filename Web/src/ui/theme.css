@@ -217,7 +217,7 @@ ul, ol { list-style: none }
 /* Signing in */
 .sign-in { display: flex; flex-direction: column; justify-content: center; min-height: 100%; padding: calc(var(--bar) + 20px) var(--margin) 80px }
 .sign-in > div { width: 100%; max-width: 760px; margin-inline: auto; display: flex; flex-direction: column; align-items: flex-start }
-.sign-in .page-title { margin-bottom: 26px; white-space: normal }
+.sign-in .page-title { margin-bottom: 26px; white-space: normal; max-width: 100%; overflow-wrap: anywhere }
 .sign-in form { width: 100% }
 .sign-in .chosen-name { height: 56px; line-height: 56px; font-size: clamp(28px, 2.4vw, 40px); font-weight: 600 }
 .sign-in .answers { display: flex; align-items: center; gap: 16px; margin-top: 26px }
@@ -231,7 +231,7 @@ ul, ol { list-style: none }
 .sign-in .people .avatar { transition: transform .25s cubic-bezier(.2, .9, .3, 1) }
 .sign-in .accounts { width: 100%; margin: 0 0 44px }
 .sign-in .accounts .row-title { margin-bottom: 10px }
-.sign-in .accounts button { display: flex; align-items: center; width: 100%; height: 46px; font-size: calc(var(--reading) * .95); font-weight: 600; opacity: .86 }
+.sign-in .accounts button { display: flex; align-items: center; width: 100%; min-height: 46px; padding-block: 6px; overflow-wrap: anywhere; text-align: left; font-size: calc(var(--reading) * .95); font-weight: 600; opacity: .86 }
 .sign-in.locked > div { align-items: center; gap: 20px }
 .sign-in.locked .field { width: 340px; max-width: 100%; text-align: center; font-size: 30px }
 .sign-in.locked .problem { color: var(--soft-on-art); min-height: 1.3em }

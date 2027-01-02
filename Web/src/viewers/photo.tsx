@@ -3,6 +3,7 @@ import { date, title } from '../api/item'
 import { longDate } from '../api/format'
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
+import { fileOf, savedFile } from '../state/downloads'
 import { closePhoto, isFavorite, photo, setFavorite } from '../state/app'
 import { canHover } from '../state/device'
 import { isCompact } from '../ui/metrics'
@@ -40,7 +41,15 @@ export function PhotoViewer() {
     return () => clearTimeout(timer)
   }, [isPlaying, index, items])
 
-  const address = (one: Item, width = 3840) => owner && owner.imageUrl(one.Id, 'Primary', one.ImageTags?.Primary, width)
+  const [saved, setSaved] = useState<{ id: string; url: string }>()
+  useLayoutEffect(() => {
+    const entry = owner && savedFile(owner, item.Id)
+    if (!entry) return
+    let closed = false, url = ''
+    fileOf(entry).then((file) => { if (!closed) setSaved({ id: item.Id, url: url = URL.createObjectURL(file) }) }).catch(() => {})
+    return () => { closed = true; if (url) URL.revokeObjectURL(url) }
+  }, [item.Id, owner])
+  const address = (one: Item, width = 3840) => saved?.id === one.Id ? saved.url : owner && owner.imageUrl(one.Id, 'Primary', one.ImageTags?.Primary, width)
   // The next one is fetched ahead, once this one is here.
   const [ready, setReady] = useState(''), following = ready === item.Id ? items[index + 1] : undefined
   const details = detailsOf(item), favorite = isFavorite(item)

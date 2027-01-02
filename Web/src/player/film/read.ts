@@ -2,12 +2,14 @@
 import { fragment, opening, Order, VIDEO_SCALE, videoKind, type Kind, type Sample } from './boxes'
 import { isMatroska, LATE, outline as outlineMatroska, type Outline, type Track } from './matroska'
 import { isMp4, outline as outlineMp4 } from './mp4'
+import { still } from './still'
 import { soundOf, type Decoder, type DecoderName, type Sound } from './sound'
 
 export type Lane = 'video' | 'audio'
-export interface Wanted { url: string; /** Which of the file's tracks to hear. */ sound: number | null; start: number; until: number; most: number; /** Which speakers the sound is for, as the server calls it. */ layout?: string }
+export interface Wanted { url: string; /** Which of the file's tracks to hear. */ sound: number | null; /** Shift sound relative to the picture, in seconds. */ delay?: number; start: number; until: number; most: number; /** Which speakers the sound is for, as the server calls it. */ layout?: string }
 export type Said =
-  | { what: 'known'; duration: number; types: Partial<Record<Lane, string>>; /** Bytes in a second, on average. */ weight: number }
+  | { what: 'still'; request: number; picture: ImageBitmap | null }
+  | { what: 'known'; keys: Float64Array; duration: number; types: Partial<Record<Lane, string>>; /** Bytes in a second, on average. */ weight: number }
   | { what: 'piece'; lane: Lane; turn: number; data: ArrayBuffer; /** Where it begins and ends. */ from: number; to: number; /** When its pictures are that stand by themselves. */ keys?: number[] }
   /** What the pieces after it are. It's needed whatever part of the film they're from. */
   | { what: 'kind'; lane: Lane; type: string; data: ArrayBuffer }
@@ -32,6 +34,8 @@ export class Reader {
   /** Up to where the file's sound was read, or silence put in its place. */
   private heard = 0
   private size = Infinity
+  /** The start of a likely jump, kept separate from the uninterrupted read. */
+  private guess?: { at: number; stop: AbortController; arriving: Promise<Uint8Array | null>; bytes?: Uint8Array }
   private count = 0
   private shape!: Kind
   private opened = new Map<Lane, Kind>()
@@ -57,14 +61,16 @@ export class Reader {
         if (!this.sound) throw new Error("The browser can't play this sound")
         this.soundTrack = track
       }
-      this.ways.say({ what: 'known', duration: found.duration, types: { video: kind.type, ...(this.sound ? { audio: this.sound.type } : {}) }, weight: Number.isFinite(this.size) && found.duration ? this.size / found.duration : 1e6 })
+      const keys = Float64Array.from(found.keys, (key) => key.time)
+      this.ways.say({ what: 'known', keys, duration: found.duration, types: { video: kind.type, ...(this.sound ? { audio: this.sound.type } : {}) }, weight: Number.isFinite(this.size) && found.duration ? this.size / found.duration : 1e6 }, [keys.buffer])
       await this.run(this.wanted.start)
     } catch (problem) { this.fail(problem as Error) }
   }
 
   /** How far to read. */
   reach(until: number) { this.until = until; this.wake() }
-  seek(turn: number, time: number, until: number, isNew = false) {
+  seek(turn: number, time: number, until: number, isNew = false, delay = this.wanted.delay) {
+    this.wanted.delay = delay
     this.turn = turn
     this.until = until
     if (isNew) this.opened.clear()
@@ -75,7 +81,46 @@ export class Reader {
     this.wake()
     this.run(time).catch((problem) => this.fail(problem))
   }
-  close() { this.isOver = true; this.turn = -1; this.stop.abort(); this.sound?.close(); this.wake() }
+  close() { this.guess?.stop.abort(); this.guess = undefined; this.isOver = true; this.turn = -1; this.stop.abort(); this.sound?.close(); this.wake() }
+
+  /** One low-priority read at most. A missed guess or an unsupported picture never interrupts playback. */
+  async expect(time: number, request?: number) {
+    let picture: ImageBitmap | null = null
+    try {
+      if (!this.outline || this.isOver) return
+      const begin = this.outline.begin(time, this.soundTrack ? [this.video, this.soundTrack] : [this.video]), at = begin.at
+      if (at >= this.size || !Number.isSafeInteger(at) || at < 0) return
+      if (this.guess?.at !== at) {
+        this.guess?.stop.abort()
+        const stop = new AbortController(), end = Math.min(at + FIRST, this.size)
+        const timer = setTimeout(() => stop.abort(), 5000)
+        const arriving = fetch(this.wanted.url, { headers: { Range: `bytes=${at}-${end - 1}` }, signal: stop.signal, priority: 'low', cache: 'no-store' }).then(async (answer) => {
+          const range = /^bytes (\d+)-(\d+)\//.exec(answer.headers.get('Content-Range') ?? '')
+          if (answer.status !== 206 || !answer.body || !range || Number(range[1]) !== at || Number(range[2]) !== end - 1) { stop.abort(); return null }
+          const stream = answer.body.getReader(), bytes = new Uint8Array(end - at)
+          let length = 0
+          for (;;) {
+            const { done, value } = await stream.read()
+            if (done) return length === bytes.length ? bytes : null
+            if (length + value.length > bytes.length) { stop.abort(); return null }
+            bytes.set(value, length)
+            length += value.length
+          }
+        }).catch(() => null).finally(() => clearTimeout(timer))
+        this.guess = { at, stop, arriving }
+      }
+      const guess = this.guess, bytes = await guess.arriving
+      if (guess !== this.guess || !bytes) return
+      guess.bytes = bytes
+      if (request == null) return
+      const key = begin.tape.push(bytes).find((block) => block.track === this.video.number && block.isKey)
+      if (key?.frames[0]) picture = await still(this.video, key.frames[0])
+    } catch { /* The chapter image, if any, will do. */ }
+    finally {
+      if (this.isOver) picture?.close()
+      else if (request != null) this.ways.say({ what: 'still', request, picture }, picture ? [picture] : [])
+    }
+  }
 
   private fail(problem: Error) {
     if (this.isOver) return
@@ -84,7 +129,9 @@ export class Reader {
   }
 
   private async run(time: number) {
-    const { turn, outline, video, sound, soundTrack } = this, { signal } = this.stop, begin = outline.begin(time, soundTrack ? [video, soundTrack] : [video])
+    const { turn, outline, video, sound, soundTrack } = this, { signal } = this.stop
+    // When sound is late, the part we need after a jump belongs to an earlier picture.
+    const delay = sound ? this.wanted.delay ?? 0 : 0, begin = outline.begin(Math.max(0, time - Math.max(0, delay)), soundTrack ? [video, soundTrack] : [video])
     this.order = new Order()
     sound?.reset(begin.time)
     this.reached = this.heard = begin.time
@@ -108,10 +155,15 @@ export class Reader {
           hasBegun = true
           shown = Math.max(shown, block.time)
           for (const one of block.frames) this.order.push(one, at, block.isKey)
-        } else if (block.time >= begin.time - 0.05) { sound!.push(block.frames, block.time); this.heard = Math.max(this.heard, block.time) }
+        } else {
+          const at = block.time + delay
+          if (at < begin.time - 0.05 || (delay < 0 && at < 0) || (delay > 0 && outline.duration && at >= outline.duration)) continue
+          sound!.push(block.frames, at)
+          this.heard = Math.max(this.heard, at)
+        }
       }
       // The sound can begin long after the picture, or end long before it. A Matroska file doesn't say so, but has what belongs together within a few seconds.
-      const rest = soundTrack ? Math.min(shown, begin.tape.coming?.(soundTrack.number) ?? shown - 3) : 0
+      const rest = soundTrack ? Math.min(shown, (begin.tape.coming?.(soundTrack.number) ?? shown - 3) + delay) : 0
       if (sound && rest > this.heard + 2) { sound.rest(rest); this.heard = rest }
       say(false)
       while (Math.min(this.reached, sound ? this.heard : Infinity) >= this.until && turn === this.turn) await new Promise<void>((resolve) => { this.wake = resolve })
@@ -120,7 +172,7 @@ export class Reader {
     if (turn !== this.turn) return
     say(true)
     // Safari shows nothing of an end that has no sound at all.
-    if (sound && shown > this.heard + 0.25) sound.rest(shown)
+    if (sound && shown > this.heard + (delay < 0 ? 0 : 0.25)) sound.rest(shown)
     await sound?.finish()
     if (turn === this.turn) this.ways.say({ what: 'end', turn })
   }
@@ -164,6 +216,15 @@ export class Reader {
   /** The rest of the file from a place on. It's asked for in parts, so that nothing has to be thrown away while a film is paused. */
   private async *pieces(at: number, signal: AbortSignal): AsyncGenerator<Uint8Array> {
     let step = FIRST, breaks = 0
+    const found = this.guess
+    // Don't wait for a slow guess. A real seek has priority.
+    this.guess = undefined
+    found?.stop.abort()
+    if (found?.at === at && found.bytes) {
+      yield found.bytes
+      at += found.bytes.length
+      step = STEP
+    }
     while (at < this.size) {
       const answer = await this.ask(at, Math.min(this.size, at + step) - 1, signal).catch((problem) => { if (signal.aborted) return null; throw problem }), body = answer?.body?.getReader()
       if (!body) return

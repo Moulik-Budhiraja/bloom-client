@@ -1,18 +1,18 @@
-import { useEffect } from 'preact/hooks'
+import { useEffect, useState } from 'preact/hooks'
 import type { Client } from '../api/client'
-import { episodeCode, isBook, runtime, subtitle, title, yearLine } from '../api/item'
+import { artistLine, episodeCode, isBook, isVideo, runtime, stillOn, subtitle, title, yearLine } from '../api/item'
 import { left } from '../api/format'
 import { TICKS, type Item } from '../api/types'
-import { artistLine } from '../api/item'
+import { downloads } from '../state/downloads'
 import { dataOf, go, isShown, knowsLibraries, libraryChanged, newestFirst, place, play, settle, user, visibleLibraries, withdrawing, type Action } from '../state/app'
-import { useIsActive, useLoaded } from '../state/pages'
+import { keyFor, store, useIsActive, useLoaded } from '../state/pages'
 import { settings, type HomeSection } from '../state/preferences'
 import { hashOf } from '../state/router'
 import { ahead, placesOf } from '../ui/ahead'
 import { pixels, shapeOf } from '../ui/art'
 import type { CardProps } from '../ui/card'
 import { cardWidth, metrics } from '../ui/metrics'
-import { EmptyMessage } from '../ui/pieces'
+import { EmptyMessage, TextOption } from '../ui/pieces'
 import { Row, RowLink } from '../ui/rows'
 import { PageScroll } from '../ui/scroll'
 
@@ -49,28 +49,70 @@ export function withoutVersions(items: Item[]): Item[] {
 
 // Something to watch comes before things to read or hear.
 const ORDER: Record<string, number> = { movies: 0, tvshows: 1, homevideos: 3, music: 4, musicvideos: 5, books: 6 }
-async function shelves(libraries: Item[], from: Client): Promise<Shelf[]> {
-  const wanted = libraries.filter((one) => !['livetv', 'boxsets', 'playlists', 'folders'].includes(one.CollectionType ?? '')).map((library, i) => ({ library, rank: (ORDER[library.CollectionType ?? ''] ?? 2) * 1000 + i })).sort((a, b) => a.rank - b.rank)
-  const found = await Promise.all(wanted.map(async ({ library }) => ({ library, items: await from.latest(library).catch(() => []) })))
-  return found.filter((one) => one.items.length)
-}
-
-async function load(from: Client): Promise<HomeData> {
+/** Keep each row's last good answer independently. A slow library needn't hold up Continue watching. */
+export async function loadHome(from: Client, before?: HomeData, show?: (data: HomeData) => void): Promise<HomeData> {
   const { homeSections, nextUpDays, nextUpRewatching } = settings.peek(), has = (one: HomeSection) => homeSections.includes(one), libraries = visibleLibraries.peek(), excluded = user.peek()?.Configuration?.LatestItemsExcludes ?? []
-  const hasLive = libraries.some((one) => one.CollectionType === 'livetv'), isWatching = has('continueWatching'), quiet = (asked: Promise<Item[]>) => asked.catch(() => [])
-  const [resume, next, listen, recording, onNow, latest] = await Promise.all([
-    isWatching ? from.resume() : [], isWatching ? from.nextUp({ days: nextUpDays, rewatching: nextUpRewatching }) : [], has('resumeAudio') ? quiet(from.resume('Audio')) : [],
-    has('recordings') && hasLive ? quiet(from.recordings(true)) : [], has('liveTV') && hasLive ? quiet(from.programs({ isAiring: true })) : [], has('latest') ? shelves(libraries.filter((one) => !excluded.includes(one.Id)), from) : [],
-  ])
-  const resumed = withoutVersions(resume), seen = new Set(resumed.map((one) => one.Id))
-  return { resume: resumed, next: next.filter((one) => !seen.has(one.Id)), listen, recording, onNow, latest }
+  const hasLive = libraries.some((one) => one.CollectionType === 'livetv')
+  const data: HomeData = { resume: [], next: [], listen: [], recording: [], onNow: [], latest: [] }
+  const arranged = () => {
+    const seen = new Set(data.resume.map((one) => one.Id))
+    return { ...data, next: data.next.filter((one) => !seen.has(one.Id)), latest: data.latest.filter((one) => one.items.length).map((one) => ({ ...one })) }
+  }
+  const jobs: Promise<void>[] = []
+  let timer = 0, failure: Error | undefined
+  function ask(request: Promise<Item[]>, update: (items: Item[]) => void) {
+    jobs.push(request.then((items) => {
+      update(items)
+      if (show && !timer) timer = window.setTimeout(() => { timer = 0; show(arranged()) }, 400)
+    }, (error) => { failure = error }))
+  }
+  if (has('continueWatching')) {
+    data.resume = before?.resume ?? []
+    data.next = before?.next ?? []
+    ask(from.resume(), (items) => { data.resume = withoutVersions(items) })
+    ask(from.nextUp({ days: nextUpDays, rewatching: nextUpRewatching }), (items) => { data.next = items })
+  }
+  if (has('resumeAudio')) {
+    data.listen = before?.listen ?? []
+    ask(from.resume('Audio'), (items) => { data.listen = items })
+  }
+  if (has('recordings') && hasLive) ask(from.recordings(true), (items) => { data.recording = items })
+  if (has('liveTV') && hasLive) {
+    data.onNow = stillOn(before?.onNow ?? [])
+    ask(from.programs({ isAiring: true }), (items) => { data.onNow = items })
+  }
+  if (has('latest')) {
+    const wanted = libraries.filter((one) => !excluded.includes(one.Id) && !['livetv', 'boxsets', 'playlists', 'folders'].includes(one.CollectionType ?? ''))
+    wanted.sort((a, b) => (ORDER[a.CollectionType ?? ''] ?? 2) - (ORDER[b.CollectionType ?? ''] ?? 2))
+    for (const library of wanted) {
+      const shelf = { library, items: before?.latest.find((one) => one.library.Id === library.Id)?.items ?? [] }
+      data.latest.push(shelf)
+      ask(from.latest(library), (items) => { shelf.items = items })
+    }
+  }
+  try { await Promise.all(jobs) } finally { clearTimeout(timer) }
+  const made = arranged()
+  if (failure && !Object.values(made).some((row) => row.length)) throw failure
+  return made
 }
 
 export function HomePage() {
   const { wide, still, square, isCompact } = metrics.value, { homeSections, nextUpDays, nextUpRewatching } = settings.value
-  const { value, failure } = useLoaded<HomeData>({
-    key: 'home', fetch: async (from, signal) => { const made = await load(from); if (!signal.aborted) { settle('Continue watching', made.resume); settle('Next up', made.next); settle('Continue listening', made.listen) } return made },
+  const [early, setEarly] = useState<{ data: HomeData; signal: AbortSignal }>()
+  const { value: loaded, failure } = useLoaded<HomeData>({
+    key: 'home', fetch: async (from, signal) => {
+      const made = await loadHome(from, store.get<HomeData>(keyFor('home')), (data) => {
+        if (!signal.aborted && Object.values(data).some((row) => row.length)) setEarly({ data, signal })
+      })
+      if (!signal.aborted) {
+        setEarly(undefined)
+        settle('Continue watching', made.resume); settle('Next up', made.next); settle('Continue listening', made.listen)
+      }
+      return made
+    },
   }, { age: 20, every: visibleLibraries.value.some((one) => one.CollectionType === 'livetv') ? 60 : 300, waits: !knowsLibraries.value, depends: JSON.stringify([visibleLibraries.value.map((one) => one.Id), homeSections, nextUpDays, nextUpRewatching, user.value?.Configuration?.LatestItemsExcludes ?? []]) })
+  // A failed load has already tried each saved row. Don't bring back an excluded library or an expired broadcast.
+  const value = early && !early.signal.aborted ? early.data : failure ? undefined : loaded
   const rows = value ? homeSections.flatMap((section) => {
     switch (section) {
       case 'continueWatching': {
@@ -93,7 +135,8 @@ export function HomePage() {
       default: return null
     }
   }).filter(Boolean) : []
-  const isActive = useIsActive(), likely = (row: 'Continue watching' | 'Next up', items: Item[] = []) => (homeSections.includes('continueWatching') ? items.filter((one) => isShown(one, row)).slice(0, 3) : []), offered = [...likely('Continue watching', value?.resume), ...likely('Next up', value?.next)]
+  const isActive = useIsActive(), likely = (row: 'Continue watching' | 'Next up', items: Item[] = []) => (homeSections.includes('continueWatching') ? items.filter((one) => isShown(one, row)).slice(0, 3) : []), offered = [...likely('Continue watching', value?.resume), ...likely('Next up', value?.next)].filter(isVideo)
+  if (!offered.length && homeSections.includes('latest') && value) offered.push(...value.latest.flatMap((row) => row.items).filter(isVideo).slice(0, 3))
   useEffect(() => { ahead.offer(isActive ? offered : []) }, [isActive, placesOf(offered)])
   useEffect(() => () => ahead.offer([]), [])
   // What's further along the rows. What's in them opens as fast as what's on the screen.
@@ -107,7 +150,10 @@ export function HomePage() {
     <PageScroll>
       {!isCompact && <h1 class="unseen">Home</h1>}
       <div class="stack">
-        {rows.length ? rows : failure ? <div class="inset-x"><EmptyMessage text={failure} button="Try again" onClick={libraryChanged} /></div> : value && <div class="inset-x"><EmptyMessage text="This server has nothing to watch yet." /></div>}
+        {rows.length ? rows : failure ? <div class="inset-x">
+          <EmptyMessage text={failure} button="Try again" onClick={libraryChanged} />
+          {!!downloads.value.length && <TextOption title="Open downloads" isOn onClick={() => go({ page: 'downloads' })} />}
+        </div> : value && <div class="inset-x"><EmptyMessage text="This server has nothing to watch yet." /></div>}
       </div>
     </PageScroll>
   )

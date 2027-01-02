@@ -1,7 +1,7 @@
 // What Bloom keeps with the account on the server, so that it's the same here, on the Mac, the phone and the TV: what was opened from search, and episodes taken out of Next up.
 import { signal } from '@preact/signals'
 import type { Item } from '../api/types'
-import { client, current } from './accounts'
+import { accountKey, client, current } from './accounts'
 import { read, write } from './storage'
 
 export interface Recent { words?: string; item?: string; type?: string; name?: string }
@@ -25,7 +25,7 @@ function keep(next: Memory) {
 
 /** Gets what other devices have changed, and passes on what changed here. */
 export function refresh(): Promise<void> {
-  const user = current.value?.userId ?? '', from = client.value
+  const user = accountKey(current.value), from = client.value
   if (owner !== user) { owner = user; pending = []; sending = null; memory.value = tidy(user ? read(`remembered/${user}`) : null) }
   if (sending) return sending
   if (!from) return Promise.resolve()

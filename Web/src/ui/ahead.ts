@@ -3,13 +3,13 @@ import { resumePosition } from '../api/item'
 import type { Item, ItemsResult } from '../api/types'
 import { playback } from '../player/playback'
 import { warm } from '../player/film'
-import { client, current } from '../state/accounts'
+import { accountKey, client, current } from '../state/accounts'
 import { devices, visibleLibraries } from '../state/app'
 import { canHover } from '../state/device'
-import { fetchLibrary, listKey, shapeIn, usualOptions, type LibraryQuery } from '../state/library'
+import { fetchLibrary, listKey, savedQuery, shapeIn } from '../state/library'
 import { PAGE } from '../state/paged'
 import { fetchAhead, have, keyFor, pressing, store } from '../state/pages'
-import { libraryOptions, settings } from '../state/preferences'
+import { settings } from '../state/preferences'
 import { favoritesRequest, requestFor, suggestionsRequest, titlesRequest, type TitleData } from '../state/requests'
 import { artOf, behind, behindAtFirst, hasOnlyCover, logo, pixels, poster, RATIOS, shapeOf, type AnyArt, type Shape } from './art'
 import { frostOf } from './frost'
@@ -167,7 +167,7 @@ export class Ahead {
   }
   private titleOf = (item: Item) => store.get<TitleData>(keyFor(`title/${item.Id}`))
   /** What Play would start. For a show that's an episode, which its page knows. */
-  private targetOf(item: Item): Item | null { return item.Type === 'Series' ? this.titleOf(item)?.upNext ?? null : item }
+  private targetOf(item: Item): Item | null { return item.Seerr ? null : item.Type === 'Series' ? this.titleOf(item)?.upNext ?? null : item }
 
   // MARK: What someone reaches for
 
@@ -304,14 +304,15 @@ export class Ahead {
 
   /** The first part of each library with its covers, and the favourites. */
   places() {
-    const owner = client.peek(), account = current.peek()?.userId
+    const owner = client.peek(), account = accountKey(current.peek())
     if (!owner || !account) return
     for (const library of visibleLibraries.peek()) {
-      const options = libraryOptions(`${account}/${library.Id}`) ?? usualOptions(library)
-      if (library.CollectionType === 'livetv' || options.sort === 'random') continue
+      if (library.CollectionType === 'livetv') continue
       this.add(`library/${library.Id}`, PLACES, async () => {
-        const asked: LibraryQuery = { library, options, tab: 'Albums' }, request = { key: listKey(asked), fetch: () => fetchLibrary(asked, owner, 0, PAGE) }
-        if (!await fetchAhead(request, owner, 600)) return false
+        const asked = savedQuery(library, account)
+        if (asked.options.sort === 'random') return false
+        const request = { key: listKey(asked), fetch: () => fetchLibrary(asked, owner, 0, PAGE) }
+        if (!await fetchAhead(request, owner, 600) || request.key !== listKey(savedQuery(library, account))) return false
         const found = client.peek() === owner ? store.get<ItemsResult>(keyFor(request.key))?.Items ?? [] : []
         if (!found.length) return
         const { poster: width, gap, width: across, height } = metrics.peek(), shape = shapeIn(asked) ?? shapeOf(found[0]), seen = Math.ceil(across / (width + gap)) * Math.ceil(height / (width / RATIOS[shape]))
