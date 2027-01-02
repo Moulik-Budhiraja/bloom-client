@@ -1,6 +1,7 @@
 // Where someone is. Every page has an address after the #, so the browser's own Back and Forward, reloading and links all work.
 import { batch, computed, signal } from '@preact/signals'
 import type { Item } from '../api/types'
+import { isWrappedSeason } from '../wrapped/season.js'
 import { session } from './storage'
 
 export type Route =
@@ -20,6 +21,7 @@ export function hashOf(route: Route): string {
 export function parse(hash: string): Route {
   const [path, query] = hash.replace(/^#\/?/, '').split('?'), [page, id] = path.split('/')
   const known = /^[0-9a-f-]{8,}$/i.test(id ?? '') ? id.replaceAll('-', '') : ''
+  if (page === 'wrapped' && !isWrappedSeason()) return { page: 'home' }
   if ((PLAIN as readonly string[]).includes(page)) return { page } as Route
   if (known && (WITH_ID as readonly string[]).includes(page)) return { page, id: known } as Route
   if (known && page === 'genre') return { page, id: known, library: new URLSearchParams(query).get('in') ?? undefined }

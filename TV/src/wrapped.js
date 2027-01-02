@@ -3,6 +3,7 @@ import { app, close, open, top } from './app.js'
 import { pause } from './art.js'
 import { drop } from './player.js'
 import { Page } from './ui.js'
+import { isWrappedSeason } from './wrapped/season.js'
 import moments from './wrapped/moments.json' with { type: 'json' }
 import { Story } from './wrapped/story.js'
 
@@ -29,4 +30,5 @@ export class WrappedPage extends Page {
   covered() { this.story.sleep() }
   closed() { pause('wrapped', false); this.story.destroy() }
 }
-export const openWrapped = () => { if (!(top() instanceof WrappedPage)) open(new WrappedPage()) }
+// The date or the page can change while the show is loading.
+export const openWrapped = (settings) => { if (top() === settings && isWrappedSeason()) open(new WrappedPage()) }
