@@ -28,6 +28,19 @@ server {
     add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self' data: blob: ws: wss: https://itunes.apple.com https://*.itunes.apple.com; frame-src 'self' blob: https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'" always;
   }
 
+  location ~ "^/bloom/transfers(?:/[a-f0-9]{32}/priority/[01])?$" {
+    set $transfers "${TRANSFERS}";
+    if ($transfers = off) { return 404; }
+    limit_except GET PUT { deny all; }
+    proxy_pass_request_headers off;
+    proxy_set_header Authorization $http_authorization;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_connect_timeout 2s;
+    proxy_read_timeout 10s;
+    proxy_pass http://$transfers$uri;
+  }
+
   # The TV sends its usual Jellyfin authorization. Only the companion talks to Seerr.
   location ^~ /bloom/seerr/ {
     set $requests "${REQUESTS}";

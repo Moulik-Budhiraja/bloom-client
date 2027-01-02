@@ -7,7 +7,8 @@ services:
     environment:
       # Where that machine reaches Jellyfin.
       JELLYFIN: ${BLOOM_WEB_JELLYFIN:?Set BLOOM_WEB_JELLYFIN to the Jellyfin URL}
-      NGINX_ENVSUBST_FILTER: "^(JELLYFIN|REQUESTS)"
+      NGINX_ENVSUBST_FILTER: "^(JELLYFIN|REQUESTS|TRANSFERS)"
+      TRANSFERS: ${BLOOM_TRANSFERS:-off}
       REQUESTS: ${REQUESTS:-off}
     volumes:
     - ./web:/srv/web:ro

@@ -62,7 +62,7 @@ import XCTest
     func testTheDownloadsMenuLeadsToAllOfThem() throws {
         let model = try model()
         XCTAssertEqual(titles(model.parts(of: .downloads)), [["Nothing is downloading"], ["All downloads"]])
-        XCTAssertNil(model.lookUp(for: .downloads), "Without Seerr there's nothing to ask for")
+        XCTAssertNil(model.lookUp(for: .downloads), "The device menu needs no server request")
         XCTAssertNil(model.downloadShare)
         try pick("All downloads", model.parts(of: .downloads))
         XCTAssertEqual(model.page.route, .downloads)

@@ -1,0 +1,15 @@
+[Unit]
+Description=Bloom download progress
+After=docker.service
+
+[Service]
+WorkingDirectory=/srv/media-apps/hosting/bloom-transfers
+EnvironmentFile=%h/.config/bloom-transfers.env
+ExecStart=/usr/bin/python3 -B server.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

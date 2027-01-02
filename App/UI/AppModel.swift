@@ -3,7 +3,7 @@ import Network
 import SwiftUI
 
 enum Route: Hashable {
-    case home, search, favorites, downloads, settings
+    case home, search, favorites, downloads, settings, serverDownloads
     /// Everything of one kind, also what isn't in the library.
     case category(Category)
     /// What someone likes, going by what they watch.

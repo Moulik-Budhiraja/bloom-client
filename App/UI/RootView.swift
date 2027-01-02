@@ -227,6 +227,7 @@ struct PageView: View {
             case .search: SearchPage()
             case .favorites: FavoritesPage()
             case .downloads: DownloadsPage()
+            case .serverDownloads: ServerDownloadsPage()
             case let .category(category): CategoryPage(category)
             case .taste: TastePage()
             case .settings: SettingsPage()

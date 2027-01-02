@@ -217,7 +217,7 @@ import SwiftUI
         XCTAssertTrue(isOn)
         XCTAssertEqual(requests.user?.id, 7)
         XCTAssertEqual(house.signIns, 1)
-        XCTAssertNotNil(model.lookUp(for: .downloads))
+        XCTAssertNil(model.lookUp(for: .downloads))
         // The next time it goes on with the same session.
         let again = Requests(defaults: UserDefaults(suiteName: "tests.seerr.testItConnectsByItselfAndCanBeLeft()")!)
         again.port = requests.port
@@ -942,6 +942,24 @@ import SwiftUI
         let asked = server.requests.filter { $0.path.hasPrefix("/api/v1/discover/") }
         XCTAssertFalse(asked.isEmpty)
         XCTAssertTrue(asked.allSatisfy { $0.cookie?.contains("connect.sid=s1") == false }, "It went on asking over the connection that was given up")
+    }
+
+    func testDownloadsFallbackKeepsOnlyOwnSeasonsAndRequests() async throws {
+        let house = House(), (model, _) = try await connected(house), requests = model.requests
+        house.set("requests/unavailable", #"""
+        {"results":[
+            {"id":1,"status":2,"type":"tv","requestedBy":{"id":7},"seasons":[{"seasonNumber":1}],
+             "media":{"tmdbId":9,"mediaType":"tv","status":3,"downloadStatus":[
+                {"downloadId":"a","episode":{"seasonNumber":1,"episodeNumber":3}},
+                {"downloadId":"b","episode":{"seasonNumber":2,"episodeNumber":1}}]}},
+            {"id":2,"status":2,"type":"movie","requestedBy":{"id":8},"media":{"tmdbId":9,"mediaType":"movie","status":3}}
+        ]}
+        """#)
+        house.set("/api/v1/media", #"{"results":[{"tmdbId":3,"mediaType":"movie","status":3,"downloadStatus":[{"downloadId":"c"}]}]}"#)
+        await requests.refresh(now: true)
+        XCTAssertEqual(requests.wished.map(\.title), [TitleID(isShow: true, id: 9)])
+        XCTAssertEqual(requests.wished.first?.seasons, [1])
+        XCTAssertEqual(requests.wished.first?.arrivals.map(\.id), ["a"])
     }
 
     func testWhatNobodyHereAskedForIsFollowedToo() async throws {

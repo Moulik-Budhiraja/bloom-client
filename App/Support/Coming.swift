@@ -14,6 +14,7 @@ struct Arrival: Hashable, Identifiable, Sendable {
     var size = 0.0, left = 0.0
     var state = State.queued
     var until: Date?
+    var transfer: Transfer?
     /// From 0 to 1.
     var share: Double { size > 0 ? 1 - left / size : 0 }
 
@@ -82,6 +83,9 @@ extension [Arrival] {
 
     /// How it's going, all of them taken together.
     func text(now: Date = .now) -> String {
+        if count == 1, let transfer = first?.transfer {
+            return [transfer.stage.label, transfer.fraction.map(DownloadWords.percent), transfer.rate, transfer.remaining].compactMap { $0 }.joined(separator: " · ")
+        }
         let percent = share.flatMap { $0 >= 0.01 ? DownloadWords.percent($0) : nil }
         switch state {
         case .adding: return DownloadWords.adding
@@ -128,9 +132,13 @@ struct Wish: Identifiable, Equatable {
     /// The same without what still has to be approved.
     var decided: Wish { var wish = self; wish.requests.removeAll { $0.standing == .waiting }; return wish }
 
+    /// The companion remembers recent imports even after the last transfer has finished.
+    var recentlyImported: Bool { !arrivals.isEmpty && arrivals.allSatisfy { $0.transfer?.stage == .ready } }
+
     /// What comes in, with what moves at the top.
     static func coming(_ all: [Wish]) -> [Wish] {
-        all.enumerated().filter { !$0.element.arrivals.isEmpty }.sorted { ($0.element.arrivals.state.rawValue, $0.offset) < ($1.element.arrivals.state.rawValue, $1.offset) }.map(\.element)
+        all.enumerated().filter { !$0.element.arrivals.isEmpty && !$0.element.recentlyImported }
+            .sorted { ($0.element.arrivals.state.rawValue, $0.offset) < ($1.element.arrivals.state.rawValue, $1.offset) }.map(\.element)
     }
 
     /// What nothing comes in for yet: first what someone has to do something about, and last what isn't out.
@@ -142,7 +150,17 @@ struct Wish: Identifiable, Equatable {
             default: release(wish.title).map { $0 > now ? (3, $0) : (2, .distantPast) } ?? (2, .distantPast)
             }
         }
-        return all.filter(\.arrivals.isEmpty).enumerated().map { (wish: $0.element, rank: rank($0.element), place: $0.offset) }.sorted { ($0.rank.0, $0.rank.1, $0.place) < ($1.rank.0, $1.rank.1, $1.place) }.map(\.wish)
+        let waiting = all.compactMap { wish -> Wish? in
+            if wish.arrivals.isEmpty { return wish }
+            guard wish.recentlyImported else { return nil }
+            // An imported episode doesn't settle other requests for this show. Only the
+            // outstanding requests should supply the season labels and actions here.
+            let outstanding = wish.requests.filter { request in
+                request.status == 1 || request.status == 4 || (wish.title.isShow && request.status == 2)
+            }
+            return outstanding.isEmpty ? nil : Wish(title: wish.title, requests: outstanding)
+        }
+        return waiting.enumerated().map { (wish: $0.element, rank: rank($0.element), place: $0.offset) }.sorted { ($0.rank.0, $0.rank.1, $0.place) < ($1.rank.0, $1.rank.1, $1.place) }.map(\.wish)
     }
 
     /// Why nothing comes in for it yet.
@@ -199,5 +217,30 @@ extension Downloads {
         let total = going.contains { $0.bytes == 0 } ? 0 : going.reduce(0) { $0 + $1.bytes }
         let amount = brief || total == 0 || going.contains { $0.size != nil } ? DownloadWords.percent(share) : DownloadWords.part(share, of: total)
         return [amount, brief ? nil : speed.map(Format.speed), total > 0 ? speed.map { Format.left(Double(total) * (1 - share) / $0) } : nil].compactMap { $0 }
+    }
+}
+
+extension Wish {
+    var isQueued: Bool {
+        let pending = arrivals.filter { $0.transfer?.stage != .ready }
+        return !pending.isEmpty && pending.allSatisfy { $0.state == .queued }
+    }
+
+    /// Show a transfer with live measurements before any queued or completed episodes.
+    var displayParts: [Arrival] {
+        let rows = isQueued ? arrivals.filter { $0.transfer?.stage != .ready } : arrivals
+        func rank(_ row: Arrival) -> Int {
+            if row.transfer?.stage == .ready { return 4 }
+            if row.transfer?.priority == true { return 0 }
+            if row.state == .moving || row.transfer?.stage == .importing { return 1 }
+            return row.state == .queued ? 3 : 2
+        }
+        return rows.sorted { rank($0) < rank($1) }
+    }
+
+    static func upNext(_ coming: [Wish]) -> [Wish] {
+        coming.filter(\.isQueued).sorted { a, b in
+            a.arrivals.contains { $0.transfer?.priority == true } && !b.arrivals.contains { $0.transfer?.priority == true }
+        }
     }
 }
