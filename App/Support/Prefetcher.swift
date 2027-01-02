@@ -198,7 +198,7 @@ final class Prefetcher {
             settle(after: 1)
             return
         }
-        guard !isResting, pointed?.id != item.id else { return }
+        guard !isAway, !isResting, pointed?.id != item.id else { return }
         pointed?.task.cancel()
         pointed = (item.id, Task { [weak self] in
             // Passing over it on the way to something else isn't interest.
@@ -206,7 +206,13 @@ final class Prefetcher {
             guard !Task.isCancelled, let self else { return }
             let knownTarget = self.playTarget(item)
             if plays, let knownTarget, self.canPlayHere {
-                // Direct-play card: start opening the stream right away in parallel with page prep.
+                // Continue Watching cards can scroll past a stationary pointer.
+                // Look up the details first. Pressing the card skips this wait.
+                if Platform.isMac, knownTarget.isVideo {
+                    self.model?.playback.getReady(for: knownTarget, opens: false)
+                    try? await Task.sleep(for: .milliseconds(105))
+                    guard !Task.isCancelled, !self.isResting, self.canPlayHere else { return }
+                }
                 self.leaveTask?.cancel()
                 self.keepTask?.cancel()
                 self.model?.playback.getReady(for: knownTarget, opens: !self.isSaving)
@@ -215,6 +221,16 @@ final class Prefetcher {
                 await self.decode(item)
                 return
             }
+            #if os(macOS)
+            // A poster opens a page. Leave the video for the Play button.
+            if let knownTarget, self.canPlayHere { self.model?.playback.getReady(for: knownTarget, opens: false) }
+            await Reach().follow { await self.preparePage(item, .next) }
+            guard !Task.isCancelled else { return }
+            if knownTarget == nil, let episode = self.playTarget(item), self.canPlayHere {
+                self.model?.playback.getReady(for: episode, opens: false)
+            }
+            await self.decode(item)
+            #else
             if let knownTarget, self.canPlayHere {
                 // Warm PlaybackInfo, index, and opening bytes right away instead of waiting for full-res backdrops.
                 self.model?.playback.getReady(for: knownTarget, opens: false, warmBytes: !self.isSaving)
@@ -241,6 +257,7 @@ final class Prefetcher {
             try? await Task.sleep(for: .milliseconds(60))
             if !Task.isCancelled, let target, self.canPlayHere { self.leaveTask?.cancel(); self.keepTask?.cancel(); self.model?.playback.getReady(for: target, opens: !self.isSaving) }
             await picture
+            #endif
         })
     }
 
@@ -251,12 +268,12 @@ final class Prefetcher {
             if !whilePlaying { settle(after: 1) }
             return
         }
-        guard canPlayHere, whilePlaying || !isResting, let target = playTarget(item) else { return }
+        guard !isAway, canPlayHere, whilePlaying || !isResting, let target = playTarget(item) else { return }
         let key = "play/" + item.id
         guard pointed?.id != key else { return }
         pointed?.task.cancel()
         pointed = (key, Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(40))
+            try? await Task.sleep(for: .milliseconds(Platform.isMac && target.isVideo ? 120 : 40))
             guard !Task.isCancelled, let self, self.canPlayHere else { return }
             if !whilePlaying { self.leaveTask?.cancel(); self.keepTask?.cancel() }
             self.model?.playback.getReady(for: target, opens: !self.isSaving, afterThis: whilePlaying)
@@ -267,9 +284,8 @@ final class Prefetcher {
     /// That's for a title that has its small pictures already, because those go first.
     func opening(_ item: Item) {
         guard let client, !isResting else { return }
-        if canPlayHere, let target = playTarget(item) {
-            // Start PlaybackInfo and first bytes while the detail page transition is still animating in.
-            model?.playback.getReady(for: target, opens: Platform.isMac && !isMetered, warmBytes: !isSaving)
+        if !isAway, canPlayHere, let target = playTarget(item) {
+            preparePagePlayback(target)
         }
         guard !isSaving else { return }
         let full = page(item, client.userID)?.item ?? item
@@ -300,13 +316,17 @@ final class Prefetcher {
         if !whilePlaying { settle(after: 5) }
     }
 
+    /// On Mac the Play button can start the video on hover. A page needs only the playback details.
+    private func preparePagePlayback(_ target: Item) {
+        model?.playback.getReady(for: target, opens: Platform.isMac && target.isAudio && !isMetered, warmBytes: !Platform.isMac && !isSaving)
+    }
+
     /// A title's page is open, where playing it is the most likely thing to happen.
     func open(_ target: Item) {
         opened = target
-        leaveTask?.cancel()
-        // On a title page, start metadata/peek immediately even on iOS, and open after a short settle so scrolling stays smooth.
+        if !Platform.isMac { leaveTask?.cancel() }
         if canPlayHere, !isResting, !isAway {
-            model?.playback.getReady(for: target, opens: Platform.isMac ? !isMetered : false, warmBytes: !isSaving)
+            preparePagePlayback(target)
         }
         keepReady(target, after: Platform.isMac ? 0 : 0.15)
     }
@@ -326,7 +346,8 @@ final class Prefetcher {
 
     /// Goes back to what's most likely to be played, or to nothing.
     private func settle(after delay: Double = Platform.isMac ? 0 : 0.4) {
-        if let likely { leaveTask?.cancel(); keepReady(likely, after: delay) } else { keepTask?.cancel(); dropSoon() }
+        if let likely { keepReady(likely, after: delay) } else { keepTask?.cancel() }
+        if Platform.isMac || likely == nil { dropSoon() } else { leaveTask?.cancel() }
     }
 
     /// The connection changed, or a video ended, and what was ready may be gone.
@@ -341,13 +362,15 @@ final class Prefetcher {
             if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
             for _ in 0 ..< 8 {
                 guard !Task.isCancelled, !isResting, !isAway else { return }
+                let metadataOnly = Platform.isMac && target.isVideo
                 // On the home page nobody has shown any interest yet, so that can wait for a charged battery.
-                model?.playback.getReady(for: target, opens: opened == nil ? !isSaving : !isMetered)
+                model?.playback.getReady(for: target, opens: !metadataOnly && (opened == nil ? !isSaving : !isMetered))
                 if opened == nil {
                     try? await Task.sleep(for: .milliseconds(350))
                     guard !Task.isCancelled else { return }
-                    for other in others { model?.playback.getReady(for: other, opens: false, warmBytes: !isSaving) }
+                    for other in others { model?.playback.getReady(for: other, opens: false, warmBytes: !Platform.isMac && !isSaving) }
                 }
+                if metadataOnly { return }
                 try? await Task.sleep(for: .seconds(PlaybackManager.readyFor + 1))
             }
         }
@@ -358,16 +381,33 @@ final class Prefetcher {
     func away(_ on: Bool) {
         guard isAway != on else { return }
         isAway = on
-        if on { ImageLoader.shared.away(true); keepTask?.cancel(); model?.playback.dropReadiness(); model?.playback.dropSpare() }
-        else { model?.playback.warmSpare(after: 0.1); again() }
+        if on {
+            ImageLoader.shared.away(true)
+            releaseIdleVideo()
+        } else { model?.playback.warmSpare(after: 0.1); again() }
     }
 
-    /// A film that's open but not playing takes memory, so it's let go once it's no longer likely to be played.
+    /// Cancel pending hovers as well, or they can open a new player after we release it.
+    func releaseIdleVideo() {
+        pointed?.task.cancel()
+        pointed = nil
+        keepTask?.cancel()
+        leaveTask?.cancel()
+        if !Platform.isMac || (model?.playback.isActive == false && model?.playback.isPreparing == false) {
+            model?.playback.dropReadiness()
+        }
+        model?.playback.dropSpare()
+    }
+
+    /// Scrolling over more posters should not keep extending a previous player's lifetime.
     private func dropSoon() {
+        if Platform.isMac, let leaveTask, !leaveTask.isCancelled { return }
         leaveTask?.cancel()
         leaveTask = Task {
             try? await Task.sleep(for: .seconds(4))
-            if !Task.isCancelled, likely == nil, !isResting { model?.playback.closeReadiness() }
+            guard !Task.isCancelled else { return }
+            leaveTask = nil
+            if !isResting, Platform.isMac || likely == nil { model?.playback.closeReadiness() }
         }
     }
 

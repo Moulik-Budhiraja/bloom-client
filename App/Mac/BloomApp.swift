@@ -28,15 +28,29 @@ struct BloomApp: App {
     /// Tests wait for the reply without quitting the app.
     var reply: @MainActor () -> Void = { NSApp.reply(toApplicationShouldTerminate: true) }
 
-    /// The tests run where someone may be working, so they stay out of the Dock and never come to the front.
-    func applicationWillFinishLaunching(_: Notification) { if BloomApp.isTesting { NSApp.setActivationPolicy(.prohibited) } }
+    private var pressure: DispatchSourceMemoryPressure?
+
+    func applicationWillFinishLaunching(_: Notification) {
+        // Tests run in the background and never take focus.
+        if BloomApp.isTesting { NSApp.setActivationPolicy(.prohibited); return }
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            ImageLoader.forget()
+            self?.model?.prefetcher.releaseIdleVideo()
+        }
+        source.activate()
+        pressure = source
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { !BloomApp.isTesting }
 
     /// Hidden, minimized, behind other windows or with the screen off.
     func applicationDidChangeOcclusionState(_: Notification) {
         // The tests go on behind other windows.
-        if !BloomApp.isTesting { ImageLoader.shared.away(!NSApp.occlusionState.contains(.visible)) }
+        guard !BloomApp.isTesting else { return }
+        let hidden = !NSApp.occlusionState.contains(.visible)
+        if !hidden || model == nil { ImageLoader.shared.away(hidden) }
+        model?.prefetcher.away(hidden)
     }
 
     /// Gives the server the last position before quitting, and puts away what's still being downloaded.

@@ -142,7 +142,7 @@ struct ElsewherePage: View {
         .onChange(of: isActive, initial: true) { _, isActive in
             model.devices.isWatched = isActive
             if isActive, let item = (model.devices.shown ?? last)?.item {
-                model.playback.getReady(for: item, opens: false, warmBytes: !model.prefetcher.isMetered)
+                model.playback.getReady(for: item, opens: false, warmBytes: !Platform.isMac && !model.prefetcher.isMetered)
             }
         }
         .onDisappear { model.devices.isWatched = false }

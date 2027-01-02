@@ -1137,7 +1137,7 @@ private struct RecentLine: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(PlainPress(scale: 0.985) { if let item { model.prefetcher.press(item) } })
+            .buttonStyle(PlainPress(scale: 0.985) { if let item, !Platform.isMac || item.isAudio || item.isChannel || item.type == "Episode" { model.prefetcher.press(item) } })
             .contextMenu { if let item { ItemMenu(items: [item], extra: [ItemAction(title: "Remove from Recent", run: remove)]) } else { Button("Remove from Recent", action: remove) } }
             IconButton("xmark", "Remove \(entry.words ?? item?.title ?? "") from Recent", size: 14, box: 36, action: remove).opacity(Platform.isMac ? hovering ? 0.8 : 0.35 : 0.6).padding(.trailing, metrics.isCompact ? -11 : 0)
         }
