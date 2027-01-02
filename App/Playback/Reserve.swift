@@ -219,9 +219,17 @@ final class Reserve: @unchecked Sendable {
 
     /// Whether that's done. Until then it goes by a guess.
     private func readIndex(onIndex: (@Sendable (FilmIndex) -> Void)? = nil) async -> Bool {
-        let reader = reader(for: .index)
         do {
-            let parsed = try await FilmIndex.read(size: size, duration: duration) { try await reader.all(of: $0) }
+            // Give each fetch its own reader so parallel index reads (MKV info/tracks/cues)
+            // register independent needs instead of overwriting one shared reader slot.
+            let parsed = try await FilmIndex.read(size: size, duration: duration) { [self] range in
+                let reader = reader(for: .index)
+                return try await withTaskCancellationHandler {
+                    try await reader.all(of: range)
+                } onCancel: {
+                    reader.cancel()
+                }
+            }
             learn(parsed)
             if parsed.isExact { onIndex?(parsed) }
             return true

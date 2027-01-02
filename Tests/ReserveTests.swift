@@ -1679,6 +1679,55 @@ final class ReserveTests: XCTestCase {
             XCTAssertGreaterThan(second.line.rate, 5_000_000)
         }
     }
+
+    /// Parallel Matroska info/tracks/cues reads use independent readers so uncached sections far from byte 0 do not cancel each other.
+    @MainActor func testParallelMatroskaIndexReadsDoNotInterfere() async throws {
+        // Build an MKV whose Info and Tracks sit past the opening 2 MB chunk and whose Cues sit at EOF,
+        // forcing FilmIndex.read to issue concurrent uncached reads through Reserve.readIndex.
+        func num(_ v: Int) -> [UInt8] { (0 ..< 4).reversed().map { UInt8(truncatingIfNeeded: v >> ($0 * 8)) } }
+        func box(_ id: [UInt8], _ body: [UInt8]) -> [UInt8] {
+            id + [UInt8(0x10 | body.count >> 24), UInt8(truncatingIfNeeded: body.count >> 16), UInt8(truncatingIfNeeded: body.count >> 8), UInt8(truncatingIfNeeded: body.count)] + body
+        }
+        let info = box([0x15, 0x49, 0xA9, 0x66], box([0x2A, 0xD7, 0xB1], num(1_000_000)) + box([0x44, 0x89], withUnsafeBytes(of: Double(40_000).bitPattern.bigEndian) { Array($0) }))
+        let tracks = box([0x16, 0x54, 0xAE, 0x6B], box([0xAE], box([0xD7], [1]) + box([0x83], [1])))
+        let seekHead = { (places: [([UInt8], Int)]) in
+            box([0x11, 0x4D, 0x9B, 0x74], places.flatMap { box([0x4D, 0xBB], box([0x53, 0xAB], $0.0) + box([0x53, 0xAC], num($0.1))) })
+        }
+        let headLen = seekHead([([0x15, 0x49, 0xA9, 0x66], 0), ([0x16, 0x54, 0xAE, 0x6B], 0), ([0x1C, 0x53, 0xBB, 0x6B], 0)]).count
+        let pad1 = box([0xEC], [UInt8](repeating: 0, count: 2_300_000))
+        let pad2 = box([0xEC], [UInt8](repeating: 0, count: 500_000))
+        let infoAt = headLen + pad1.count
+        let tracksAt = infoAt + info.count + pad2.count
+        let firstCluster = tracksAt + tracks.count
+        var body: [UInt8] = [], cues: [UInt8] = []
+        for index in 0 ..< 10 {
+            let place = firstCluster + body.count, time = index * 4000
+            cues += box([0xBB], box([0xB3], num(time)) + box([0xB7], box([0xF7], [1]) + box([0xF1], num(place))))
+            body += box([0x1F, 0x43, 0xB6, 0x75], box([0xE7], num(time)) + box([0xEC], [UInt8](repeating: UInt8(index), count: 80_000)))
+        }
+        let cuesAt = firstCluster + body.count
+        let head = seekHead([([0x15, 0x49, 0xA9, 0x66], infoAt), ([0x16, 0x54, 0xAE, 0x6B], tracksAt), ([0x1C, 0x53, 0xBB, 0x6B], cuesAt)])
+        var segmentBody: [UInt8] = []
+        segmentBody.append(contentsOf: head)
+        segmentBody.append(contentsOf: pad1)
+        segmentBody.append(contentsOf: info)
+        segmentBody.append(contentsOf: pad2)
+        segmentBody.append(contentsOf: tracks)
+        segmentBody.append(contentsOf: body)
+        segmentBody.append(contentsOf: box([0x1C, 0x53, 0xBB, 0x6B], cues))
+        let ebml = box([0x1A, 0x45, 0xDF, 0xA3], box([0x42, 0x82], Array("matroska".utf8)))
+        let segment = box([0x18, 0x53, 0x80, 0x67], segmentBody)
+        let data = Data(ebml + segment)
+
+        let server = try FakeServer { _ in .part(data, after: 0.04) }
+        let reserve = try XCTUnwrap(Reserve(url: server.url.appending(path: "parallel-mkv.mkv"), headers: [:], size: Int64(data.count), duration: 40, start: 0, reach: .start, room: 1 << 30))
+        addTeardownBlock { reserve.close(); withExtendedLifetime(server) {} }
+        let parsed = await eventually { reserve.index?.isExact == true }
+        XCTAssertTrue(parsed)
+        let asked = ranges(server)
+        let duplicates = Dictionary(grouping: asked, by: { $0.lowerBound }).values.filter { $0.count > 1 }
+        XCTAssertTrue(duplicates.isEmpty, "Concurrent index reads should not cancel and retry each other: \(asked)")
+    }
 }
 
 /// Skipping in a film that's read through its reserve, as the player really does it.
