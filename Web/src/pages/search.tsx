@@ -46,18 +46,26 @@ export function matches(term: string, titles: Item[]): Group[] {
   })
 }
 
+/** Rank the leading kind first, then movies, shows and people. A missing picture is fine for an exact title. */
+export function listingGroups(term: string, remote: Item[]): Group[] {
+  const shown = distinct(remote).filter((one) => one.Seerr?.posterPath || one.Seerr?.profilePath || plain(title(one)) === plain(term))
+  const rows = [['Movies', 'Movie'], ['Shows', 'Series'], ['People', 'Person']]
+  const first = rows.findIndex(([, kind]) => kind === shown[0]?.Type)
+  if (first > 0) rows.unshift(...rows.splice(first, 1))
+  return rows.map(([title, kind]) => ({ title, items: shown.filter((one) => one.Type === kind) })).filter((row) => row.items.length)
+}
+
 export function everything(term: string, titles: Item[], remote: Item[]): Group[] {
-  const resolve = owned(titles), mine = matching(term, titles), groups = new Map<string, Item[]>()
-  for (const item of distinct(remote)) {
-    const copy = resolve(item)
-    if (!copy.Seerr) { mine.push(copy); continue }
-    const info = copy.Seerr
-    if (!info.posterPath && !info.profilePath && plain(title(copy)) !== plain(term)) continue
-    const kind = copy.Type === 'Movie' ? 'Movies' : copy.Type === 'Series' ? 'Shows' : 'People'
-    if (!groups.has(kind)) groups.set(kind, [])
-    groups.get(kind)!.push(copy)
+  const resolve = owned(titles), mine = matching(term, titles), groups: Group[] = []
+  for (const group of listingGroups(term, remote)) {
+    const items: Item[] = []
+    for (const item of group.items) {
+      const copy = resolve(item)
+      if (copy.Seerr) items.push(copy); else mine.push(copy)
+    }
+    if (items.length) groups.push({ title: group.title, items })
   }
-  return [...(mine.length ? [{ title: 'In your library', items: distinct(mine) }] : []), ...Array.from(groups, ([title, items]) => ({ title, items }))]
+  return [...(mine.length ? [{ title: 'In your library', items: distinct(mine) }] : []), ...groups]
 }
 
 export function rememberResult(item: Item, term: string) {
@@ -71,14 +79,48 @@ export function bestFirst(groups: Group[], term: string): Group[] {
   return exact ? [exact, ...groups.filter((one) => one !== exact)] : groups
 }
 const KINDS = [['Movies', 'Movie'], ['Shows', 'Series'], ['Episodes', 'Episode'], ['Collections', 'BoxSet'], ['Videos', 'Video,MusicVideo'], ['Albums', 'MusicAlbum'], ['Songs', 'Audio'], ['Artists', ''], ['Playlists', 'Playlist'], ['Books', 'Book,AudioBook'], ['On TV', 'LiveTvProgram'], ['Channels', 'LiveTvChannel'], ['People', '']] as const
-async function ask(from: Client, searchTerm: string, signal: AbortSignal): Promise<Group[]> {
-  const failures: Error[] = [], found = await Promise.all(KINDS.map(async ([name, includeItemTypes]): Promise<Group> => {
-    const items = name === 'People' ? from.people(searchTerm, 12, signal) : name === 'Artists' ? from.artists(undefined, false, { searchTerm, limit: 12 }).then((all) => all.Items)
-      : from.items({ searchTerm, includeItemTypes, recursive: true, limit: 24, enableTotalRecordCount: false, ...(name === 'On TV' ? { limit: 300, sortBy: 'StartDate', fields: 'ChannelInfo,PrimaryImageAspectRatio' } : {}) }, signal).then((all) => (name === 'On TV' ? stillOn(all.Items).slice(0, 24) : all.Items))
-    return { title: name, items: await items.catch((error) => { failures.push(error); return [] }) }
+/** A lost endpoint must not hide the other rows or replace a known match with an empty result. */
+export async function searchRows(from: Client, term: string, all: boolean, catalog: Item[], signal: AbortSignal,
+  display: (rows: Group[], done: boolean, issue?: string) => void) {
+  if (signal.aborted) return
+  const pending = new AbortController(), stop = () => pending.abort()
+  signal.addEventListener('abort', stop)
+  const answers = new Map<string, Item[]>(), remote: Item[][] = [[], []]
+  const kinds = KINDS.filter(([name]) => !all || !['Movies', 'Shows', 'Collections', 'People'].includes(name))
+  let failures = 0, pages = 0, late = false, finished = false
+  const known = all ? [] : matches(term, catalog)
+  function publish(done = false) {
+    if (signal.aborted || finished || (all && !pages && !late && !done)) return
+    const rows = kinds.map(([title]) => ({ title, items: answers.get(title) ?? known.find((row) => row.title === title)?.items ?? [] })).filter((row) => row.items.length)
+    const result = all ? [...everything(term, catalog, remote.flat()), ...rows] : bestFirst(rows, term)
+    finished = done
+    const missing = failures || answers.size < kinds.length || (all && pages < 2)
+    display(result, done, done && missing ? (result.length || answers.size ? "Part of the search didn't work." : "Can't reach the server.") : undefined)
+  }
+  const partial = setTimeout(() => { late = true; publish() }, all ? 2500 : 1000)
+  const timeout = setTimeout(stop, all ? 4000 : 8000)
+  const jobs = kinds.map(async ([name, includeItemTypes]) => {
+    const query = { searchTerm: term, limit: 12 }
+    const items = name === 'People' ? await from.people(term, 12, pending.signal)
+      : name === 'Artists' ? (await from.artists(undefined, false, query, pending.signal)).Items
+      : (await from.items({ searchTerm: term, includeItemTypes, recursive: true, limit: 24, enableTotalRecordCount: false,
+        ...(name === 'On TV' ? { minEndDate: new Date().toISOString(), sortBy: 'StartDate', fields: 'ChannelInfo,PrimaryImageAspectRatio' } : {}) }, pending.signal)).Items
+    answers.set(name, name === 'On TV' ? stillOn(items) : items)
+    if (late) publish()
+  })
+  if (all) for (const page of [1, 2]) jobs.push(searchSeerr(term, page, pending.signal).then((items) => {
+    remote[page - 1] = items
+    pages++
+    if (page === 1 || late) publish()
   }))
-  if (failures.length === KINDS.length) throw failures[0]
-  return found.filter((one) => one.items.length)
+  try {
+    await Promise.race([Promise.allSettled(jobs).then((outcomes) => { failures = outcomes.filter((one) => one.status === 'rejected').length }),
+      new Promise<void>((resolve) => pending.signal.addEventListener('abort', () => resolve(), { once: true }))])
+    publish(true)
+  } finally {
+    clearTimeout(partial); clearTimeout(timeout)
+    signal.removeEventListener('abort', stop)
+  }
 }
 
 const WIDE = ['Episodes', 'Videos', 'On TV'], SQUARE = ['Albums', 'Artists', 'Songs', 'Playlists', 'Channels']
@@ -97,6 +139,7 @@ export function SearchPage({ focusOnOpen }: { focusOnOpen?: boolean }) {
     remember(page, { tab }); choose(tab); setResults([]); setFailure(null); setSearched(''); awaited.current = null; shown.current = ''
   }
   const setText = (words: string) => {
+    if (words.trim() !== term) awaited.current = null
     if (!chosen && words.trim()) { choose(scope); remember(page, { tab: scope }) }
     remember(page, { words }); write(words)
   }
@@ -114,30 +157,19 @@ export function SearchPage({ focusOnOpen }: { focusOnOpen?: boolean }) {
     if (!term || !owner || all && !connected) { shown.current = ''; setSearched(''); setResults([]); return }
     if (!isActive) return
     const stop = new AbortController()
-    const showFor = (groups: Group[], final = false) => {
-      if (stop.signal.aborted || client.peek() !== owner) return
-      setResults(groups)
-      shown.current = term
-      if (final) setSearched(term)
-      if (awaited.current === term && (groups.length || final)) { awaited.current = null; openFirst(groups) }
+    const showFor = (groups: Group[], final = false, issue?: string) => {
+      if (stop.signal.aborted || client.peek() !== owner || field.current?.value.trim() !== term) return
+      if (final || groups.length) {
+        setResults(groups)
+        shown.current = term
+      }
+      if (final) { setSearched(term); setFailure(issue ?? null) }
+      if (awaited.current === term && (final || groups[0]?.title === 'In your library')) { awaited.current = null; openFirst(groups) }
     }
     const known = all ? everything(term, titles ?? [], []) : matches(term, titles ?? [])
-    setFailure(null)
+    setFailure(null); setSearched('')
     if (known.length) showFor(known)
-    const timer = setTimeout(async () => {
-      try {
-        if (all) {
-          const [first, second] = await Promise.all([searchSeerr(term), searchSeerr(term, 2).catch(() => [])])
-          showFor(everything(term, titles ?? [], [...first, ...second]), true)
-        } else {
-          showFor(bestFirst(await ask(owner, term, stop.signal), term), true)
-        }
-      } catch (error) {
-        if (stop.signal.aborted) return
-        showFor(known, true)
-        setFailure((error as Error).message)
-      }
-    }, 180)
+    const timer = setTimeout(() => searchRows(owner, term, all, titles ?? [], stop.signal, showFor), 180)
     return () => { stop.abort(); clearTimeout(timer) }
   }, [term, owner, all, connected, titles, retry, now, isActive])
 
@@ -145,7 +177,7 @@ export function SearchPage({ focusOnOpen }: { focusOnOpen?: boolean }) {
   const openFirst = (groups: Group[]) => { const first = groups[0]?.items[0]; if (first) { note(first); open(first) } }
   const submit = () => {
     if (!canHover) { field.current?.blur(); if (term && shown.current === term && results.length) remembered.searched(term); return }
-    if (shown.current === term) openFirst(results); else awaited.current = term
+    if (shown.current === term && (!all || searched === term || results[0]?.title === 'In your library')) openFirst(results); else awaited.current = term
   }
   const recent = remembered.memory.value.recent.slice(0, isCompact ? 8 : 12)
   return (
@@ -171,10 +203,12 @@ export function SearchPage({ focusOnOpen }: { focusOnOpen?: boolean }) {
             )}
           </>
         ) : <>
-          {shown.current === term && results.map((group) => {
-          const shape = WIDE.includes(group.title) ? 'wide' : SQUARE.includes(group.title) ? 'square' : 'poster', size = group.title === 'People' ? person : cardWidth(shape)
-          return <Row key={group.title} title={group.title} items={group.items} width={size} card={(item) => (isProgram(item) ? programCard(item, size) : { item, shape, width: size, plays: item.Type === 'Episode' || isChannel(item), isNamed: !all || group.title === 'People', isFromTop: group.title === 'People', context: () => (isAudio(item) ? [item] : []), opened: () => note(item) })} />
-        })}
+          <div style={{ display: 'contents' }} inert={shown.current !== term}>
+            {results.map((group) => {
+              const shape = WIDE.includes(group.title) ? 'wide' : SQUARE.includes(group.title) ? 'square' : 'poster', size = group.title === 'People' ? person : cardWidth(shape)
+              return <Row key={group.title} title={group.title} items={group.items} width={size} card={(item) => (isProgram(item) ? programCard(item, size) : { item, shape, width: size, plays: item.Type === 'Episode' || isChannel(item), isNamed: !all || group.title === 'People', isFromTop: group.title === 'People', context: () => (isAudio(item) ? [item] : []), opened: () => note(item) })} />
+            })}
+          </div>
           {searched === term && (!results.length || failure) && <div class="inset-x">
             {failure ? <EmptyMessage text={failure} button="Try again" onClick={() => again(retry + 1)} />
               : all ? <EmptyMessage text={`Nothing found for “${term}”.`} />

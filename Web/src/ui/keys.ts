@@ -76,6 +76,25 @@ function shortcut(event: KeyboardEvent): boolean {
   return false
 }
 
+/** The scrolling page is nested inside a fixed viewport. Without focus the browser scrolls the document instead. */
+export function nextScroll(key: string, top: number, height: number, total: number, bar: number) {
+  const byPage = Math.max(60, height - bar - 60)
+  const end = Math.max(0, total - height)
+  const up = key === 'ArrowUp' || key === 'PageUp'
+  const by = key === 'PageUp' || key === 'PageDown' ? byPage : 60
+  return key === 'Home' ? 0 : key === 'End' ? end : Math.max(0, Math.min(end, top + (up ? -by : by)))
+}
+
+function scrollPage(event: KeyboardEvent) {
+  if (event.shiftKey || isAsking.value || document.querySelector('dialog[open]')) return false
+  if (event.target instanceof Element && event.target.closest('select,input,[role=slider],[role=tablist],[role=listbox],[role=grid]')) return false
+  const page = document.querySelector<HTMLElement>('main.front:not([inert]) .scroll')
+  if (!page || page.scrollHeight <= page.clientHeight) return false
+  const bar = document.querySelector('.bar')?.clientHeight ?? 0
+  page.scrollTop = nextScroll(event.key, page.scrollTop, page.clientHeight, page.scrollHeight, bar)
+  return true
+}
+
 function press(event: KeyboardEvent): boolean {
   if (event.isComposing || menu.value) return false
   if (event.key === 'Escape' && isAsking.value && !(event.target instanceof Element && event.target.closest('dialog[open]'))) { dismissNotice(); return true }
@@ -84,6 +103,7 @@ function press(event: KeyboardEvent): boolean {
   const top = handlers.at(-1)
   if (top) return top(event)
   switch (event.key) {
+    case 'ArrowUp': case 'ArrowDown': case 'Home': case 'End': case 'PageUp': case 'PageDown': return scrollPage(event)
     case 'Escape':
       if (selection.value.length) { selection.value = []; return true }
       if (trailer.value) { closeTrailer(); return true }

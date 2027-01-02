@@ -6,7 +6,7 @@ import { TICKS, type Item } from '../src/api/types'
 import { engine, localMedia, playback } from '../src/player/playback'
 import { client } from '../src/state/accounts'
 import { optionsFor, resume, sizes } from '../src/state/download-file'
-import { companions, downloadGroups, downloads, fileOf, savedFile, sendPlace, type Download } from '../src/state/downloads'
+import { companions, downloadGroups, downloadName, downloads, fileOf, savedFile, sendPlace, type Download } from '../src/state/downloads'
 import { change } from '../src/state/preferences'
 
 const movie: Item = { Id: 'movie', Type: 'Movie', RunTimeTicks: 600 * TICKS }
@@ -116,4 +116,12 @@ test('only report an offline viewing to its own server and never overwrite a new
   assert.equal(asked.at(-1)?.path, '/Sessions/Playing/Stopped')
   assert.equal(asked.at(-1)?.body.PositionTicks, 20 * TICKS)
   client.value = null
+})
+
+test('size choices name a season or album and count mixed downloads', () => {
+  const show = { Id: 'one', Type: 'Episode', SeriesName: 'Homecoming' }, song = { Id: 'three', Type: 'Audio', Album: 'Bloom' }
+  assert.equal(downloadName([show, { ...show, Id: 'two' }]), 'Homecoming')
+  assert.equal(downloadName([song, { ...song, Id: 'four' }]), 'Bloom')
+  assert.equal(downloadName([show, song]), '2 downloads')
+  assert.equal(downloadName([movie, { ...movie, Id: 'other' }]), '2 movies')
 })

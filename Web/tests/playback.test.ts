@@ -1278,3 +1278,75 @@ test("Pause works in a group when the server can't be reached", async () => {
   playback.pause()
   await until(() => video.paused)
 })
+
+test('quick skips accumulate while the group processes the first one, even if an earlier command arrives', async () => {
+  await together()
+  let release!: () => void
+  server([film('one')], ({ path }) => {
+    if (path === '/SyncPlay/Seek' && !release) return new Promise((resolve) => { release = () => resolve({}) })
+  })
+  playback.skip(10)
+  playback.skip(10)
+  command('Seek', 10)
+  playback.skip(10)
+  assert.deepEqual(sentTo('/SyncPlay/Seek').map(({ body }) => body.PositionTicks), [10 * TICKS])
+  release()
+  await until(() => sentTo('/SyncPlay/Seek').length === 2)
+  assert.equal(sentTo('/SyncPlay/Seek')[1].body.PositionTicks, 30 * TICKS)
+  command('Seek', 30)
+  assert.equal(playback.now(), 30)
+})
+test('a group cannot be paused or put out of step by a frame key', async () => {
+  await together()
+  command('Unpause', 7)
+  playback.step(1)
+  playback.step(-1)
+  assert.deepEqual([video.paused, video.currentTime, sentTo('/SyncPlay/Pause').length], [false, 7, 0])
+})
+test('a failed playback command leaves the group with an explanation, instead of starting alone', async () => {
+  await together()
+  server([film('one')], ({ path }) => path === '/SyncPlay/Unpause' ? new Response(null, { status: 502 }) : undefined)
+  playback.resume()
+  await wait(30)
+  assert.equal(sync.isActive.value, false)
+  assert.equal(playback.message.value, 'Lost contact with the group.')
+  assert.equal(video.paused, true)
+})
+test('a frame still missing after the deadline is never reported as ready', async (t) => {
+  let now = 1000
+  t.mock.method(performance, 'now', () => now)
+  await together()
+  video.readyState = 2
+  command('Seek', 30)
+  now += 31_000
+  await wait(280)
+  assert.equal(sentTo('/SyncPlay/Ready').length, 1)
+  assert.equal(sync.canRejoin.value, true)
+  assert.equal(sentTo('/SyncPlay/SetIgnoreWait').at(-1)?.body.IgnoreWait, true)
+})
+test('a late group list from another account never becomes visible', async () => {
+  let release!: () => void
+  server([], ({ path }) => {
+    if (path === '/SyncPlay/List') return new Promise((resolve) => { release = () => resolve([{ GroupName: 'Private' }]) })
+  })
+  const asking = sync.lookUp()
+  await until(() => !!release)
+  accounts.add({ User: { Id: 'leo', Name: 'Leo' }, AccessToken: 'token-b' } as never)
+  sync.reset()
+  release()
+  await asking
+  assert.deepEqual(sync.groups.peek(), [])
+})
+test('stepping away discards any unsent skips', async () => {
+  await together()
+  let release!: () => void
+  server([film('one')], ({ path }) => {
+    if (path === '/SyncPlay/Seek' && !release) return new Promise((resolve) => { release = () => resolve({}) })
+  })
+  playback.skip(10)
+  playback.skip(10)
+  sync.stepAway()
+  release()
+  await wait(20)
+  assert.equal(sentTo('/SyncPlay/Seek').length, 1)
+})

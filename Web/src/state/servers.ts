@@ -13,11 +13,42 @@ export function address(text: string): string {
   try { url = new URL(input.includes('://') ? input : 'https://' + input) } catch { throw invalid() }
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw invalid()
   if (url.protocol === 'http:' && url.origin !== location.origin) throw new Error('Use an HTTPS address for another server.')
-  const base = url.origin + url.pathname.replace(/\/web(?:\/index\.html)?\/?$/i, '').replace(/\/+$/, '')
+  const base = url.origin + url.pathname.replace(/\/web(?:\/.*)?$/i, '').replace(/\/+$/, '')
   return base === location.origin ? '' : base
 }
 
-export const guestAt = (base: string) => new Client(null, '', undefined, base)
+/** Jellyfin also listens on 8920 for TLS. A fully specified address always wins. */
+export function candidates(text: string): string[] {
+  const base = address(text)
+  if (!base || text.includes('://') || /^[^/?#]+:\d+(?:[/?#]|$)/.test(text.trim())) return [base]
+  const other = new URL(base)
+  other.port = '8920'
+  return [base, other.href.replace(/\/$/, '')]
+}
+
+/** Choose a reachable address before asking for a password. A saved address may now serve another library. */
+export async function reach(bases: string[], id?: string): Promise<Server> {
+  const stop = new AbortController()
+  try {
+    const jobs = bases.map(async (base) => {
+      const found = await findServer(base, stop.signal)
+      if (id && !sameId(id, found.info.Id)) throw new Error("That's a different server.")
+      return found
+    })
+    const first = await Promise.any(jobs)
+    if (first.base === bases[0]) return first
+    return await Promise.race([jobs[0].catch(() => first), new Promise<Server>((resolve) => setTimeout(() => resolve(first), 1500))])
+  } catch (error) {
+    if (error instanceof AggregateError) throw error.errors[0]
+    throw error
+  } finally { stop.abort() }
+}
+
+export function guestAt(base: string, version?: string) {
+  const guest = new Client(null, '', undefined, base)
+  guest.serverVersion = version
+  return guest
+}
 
 export async function findServer(base: string, signal?: AbortSignal): Promise<Server> {
   const info = await guestAt(base).get<PublicInfo>('/System/Info/Public', {}, signal)

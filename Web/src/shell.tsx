@@ -11,6 +11,7 @@ import { PasscodePage, SignInPage } from './pages/signin'
 import { TitlePage } from './pages/title'
 import { playback } from './player/playback'
 import { enlarged } from './state/enlarged'
+import { SeasonPicker } from './pages/request'
 import { QuickSearch } from './ui/quick-search'
 import { CategoryPage } from './pages/explore'
 import { accountKey, client, current, expired, locked } from './state/accounts'
@@ -150,6 +151,7 @@ export function App() {
       {page.value.route.page === 'wrapped' && <WrappedPage />}
       <Player />
       <SizeOptions />
+      <SeasonPicker />
       <QuickSearch />
       <NoticeLine />
       <MenuLayer />

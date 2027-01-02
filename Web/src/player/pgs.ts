@@ -183,8 +183,13 @@ async function read(url: string, signal: AbortSignal, take: (chunk: Uint8Array) 
   }
 }
 
+/** Move the whole group together so two lines and their outlines stay aligned. */
+export function secondOffset(pictures: { y: number }[], height: number) {
+  return pictures.length ? Math.min(0, Math.round(height * 0.08) - Math.min(...pictures.map((one) => one.y))) : 0
+}
+
 /** Doesn't wait for the file, so whatever goes wrong goes to `onFailure`. */
-export async function openPgs({ url, embedded, host, box, time, isMoving, onFailure }: RendererOptions): Promise<Renderer> {
+export async function openPgs({ url, embedded, isSecond, host, box, time, isMoving, onFailure }: RendererOptions): Promise<Renderer> {
   const over = layer(host), reader = new Reader(), blocks = new WeakMap<object, Moment[]>(), unpacked: Unpacked = new Map(), stop = new AbortController()
   let moments = reader.moments, version = -1, isWhole = false, shown: Moment | null = null, look = ''
   let ready: { of: Moment; width: number; height: number; pictures: { rect: Rect; canvas: HTMLCanvasElement }[] } | null = null
@@ -203,10 +208,11 @@ export async function openPgs({ url, embedded, host, box, time, isMoving, onFail
     const of = moments[index]
     if (ready?.of === of) return ready
     const { width, height, pictures } = screenAt(moments, index, { unpacked, hasGaps: !!embedded })
+    const offset = isSecond ? secondOffset(pictures, height) : 0
     return ready = { of, width, height, pictures: pictures.map(({ pixels, ...rect }) => {
       const canvas = Object.assign(document.createElement('canvas'), { width: rect.width, height: rect.height })
       canvas.getContext('2d')!.putImageData(new ImageData(pixels, rect.width, rect.height), 0, 0)
-      return { rect, canvas }
+      return { rect: { ...rect, y: rect.y + offset }, canvas }
     }) }
   }
   /** What's shown now. Where the end of it may not be here yet, it only counts for as long as one usually stays. */

@@ -14,4 +14,5 @@
 .first .only-cover img { display: block; border-radius: inherit; object-fit: contain }
 .first .title-art a { cursor: pointer }
 .person-top .person-name { flex-wrap: wrap }
+.person-name .page-title { white-space: normal; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text }
 .card .request-mark { width: 26px; height: 26px; font-size: 16px; font-weight: 700; background: rgba(43,44,47,.85); color: var(--ink) }

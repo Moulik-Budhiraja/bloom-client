@@ -7,6 +7,7 @@ export interface SeerrUser {
   displayName?: string
   seesAll?: boolean
   permissions?: number
+  applicationUrl?: string
   partialRequestsEnabled?: boolean
   enableSpecialEpisodes?: boolean
 }
@@ -94,7 +95,8 @@ export function pathOf(id: string) {
 export function creditsFor(info: SeerrTitle): Item[] {
   const crew = info.credits?.crew?.filter((one) => ['Director', 'Writer', 'Screenplay'].includes(one.job ?? '')) ?? []
   const creators = info.createdBy?.map((one) => ({ ...one, profilePath: one.profilePath ?? one.profile_path, job: 'Creator' })) ?? []
-  const people = [...creators, ...crew, ...info.credits?.cast?.slice(0, 30) ?? []]
+  const makers = info.mediaType === 'tv' ? creators : crew.map((one) => ({ ...one, job: one.job === 'Director' ? 'Director' : 'Writer' }))
+  const people = [...makers, ...info.credits?.cast?.slice(0, 30) ?? []]
   return people.flatMap((one) => listed({ ...one, mediaType: 'person' }) ?? [])
 }
 
@@ -125,7 +127,7 @@ export function listed(info: SeerrTitle, fallbackKind = 'movie'): Item | null {
   if (kind === 'tv') {
     item.ChildCount = info.seasons?.filter((one) => one.seasonNumber > 0).length
     item.Status = ['Returning Series', 'In Production'].includes(info.status ?? '') ? 'Continuing' : info.status
-    if (item.Status === 'Ended') item.EndDate = info.lastAirDate
+    if (item.Status !== 'Continuing') item.EndDate = info.lastAirDate
   }
   const imdb = info.externalIds?.imdbId
   if (imdb && /^tt\d+$/.test(imdb)) {
@@ -136,7 +138,7 @@ export function listed(info: SeerrTitle, fallbackKind = 'movie'): Item | null {
   if (minutes) item.RunTimeTicks = minutes * 60 * TICKS
   item.Genres = info.genres?.flatMap((one) => one.name ? [one.name] : [])
   item.Studios = (kind === 'tv' ? info.networks : info.productionCompanies)?.map((one) => ({ Name: one.name }))
-  if (info.credits || info.createdBy) item.People = creditsFor(info).map(({ Id, Name, Seerr }) => ({ Id, Name, Type: Seerr?.job ?? 'Actor', Role: Seerr?.character, PrimaryImageTag: Seerr?.profilePath }))
+  if (info.credits || info.createdBy) item.People = creditsFor(item.Seerr!).map(({ Id, Name, Seerr }) => ({ Id, Name, Type: Seerr?.job ?? 'Actor', Role: Seerr?.character, PrimaryImageTag: Seerr?.profilePath }))
   const videos = info.relatedVideos?.filter((one) => one.site === 'YouTube' && /^[\w-]{11}$/.test(one.key ?? '')).reverse() ?? []
   const trailer = videos.find((one) => one.type === 'Trailer' && /official/i.test(one.name ?? '')) ?? videos.find((one) => one.type === 'Trailer') ?? videos.find((one) => one.type === 'Teaser')
   if (trailer) item.RemoteTrailers = [{ Name: trailer.name, Url: 'https://www.youtube.com/watch?v=' + trailer.key }]

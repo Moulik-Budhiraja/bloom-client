@@ -56,6 +56,10 @@ export const disk = {
     try { return (await done((await open()).transaction('pages').objectStore('pages').get(key)))?.value } catch { return undefined }
   },
   write(key: string, value: unknown) { waiting.set(key, { value, used: Date.now() }); putAway() },
+  async remove(key: string) {
+    waiting.delete(key)
+    try { await done((await open()).transaction('pages', 'readwrite').objectStore('pages').delete(key)) } catch { /* Storage isn't available. */ }
+  },
   /** Leaves the copies that were used last. */
   async tidy(most = 400) {
     try {

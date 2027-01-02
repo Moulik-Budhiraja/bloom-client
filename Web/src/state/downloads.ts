@@ -34,6 +34,13 @@ export interface Download {
 export const downloads = signal<Download[]>([])
 export const activeDownload = signal<{ file: string; speed: number } | null>(null)
 export const streaming = signal(false)
+export function downloadName(items: Item[]) {
+  const first = items[0]
+  if (items.length === 1) return (first.Type === 'Episode' && first.SeriesName) || title(first)
+  if (first?.SeriesName && items.every((one) => one.SeriesName === first.SeriesName)) return first.SeriesName
+  if (first?.Album && items.every((one) => one.Album === first.Album)) return first.Album
+  return items.length + (items.every(isAudio) ? ' songs' : items.every((one) => one.Type === 'Movie') ? ' movies' : ' downloads')
+}
 export interface DownloadGroup { title: string; entry: Download; items: Download[] }
 /** One transfer per show or album, with each file still cancellable on its own. */
 export function downloadGroups(all: Download[]): DownloadGroup[] {

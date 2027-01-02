@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'preact/hooks'
 import type { Client } from '../api/client'
-import { artistLine, episodeCode, isBook, isVideo, runtime, stillOn, subtitle, title, yearLine } from '../api/item'
+import { artistLine, episodeCode, isBook, isVideo, runtime, resumeKey, stillOn, subtitle, title, yearLine } from '../api/item'
 import { left } from '../api/format'
 import { TICKS, type Item } from '../api/types'
 import { downloads } from '../state/downloads'
 import { dataOf, go, isShown, knowsLibraries, libraryChanged, newestFirst, place, play, settle, user, visibleLibraries, withdrawing, type Action } from '../state/app'
+import { whileBrowsing } from '../state/library'
 import { keyFor, store, useIsActive, useLoaded } from '../state/pages'
 import { settings, type HomeSection } from '../state/preferences'
 import { hashOf } from '../state/router'
@@ -39,9 +40,8 @@ export function latestLine(item: Item): string {
 /** The server can list a title once for each of its files that was started, and again for the title itself. The one with the progress is the one to carry on. */
 export function withoutVersions(items: Item[]): Item[] {
   const best = new Map<string, Item>()
-  const keyOf = (item: Item) => (item.Type !== 'Episode' ? [item.Type, title(item), item.ProductionYear ?? 0] : item.IndexNumber == null ? [item.Id] : [item.SeriesId ?? item.SeriesName ?? item.Id, item.ParentIndexNumber ?? -1, item.IndexNumber]).join('/')
   for (const item of items) {
-    const key = keyOf(item), other = best.get(key)
+    const key = resumeKey(item), other = best.get(key)
     if (!other || (!other.UserData?.PlaybackPositionTicks && item.UserData?.PlaybackPositionTicks)) best.set(key, item)
   }
   return [...best.values()]
@@ -50,7 +50,7 @@ export function withoutVersions(items: Item[]): Item[] {
 // Something to watch comes before things to read or hear.
 const ORDER: Record<string, number> = { movies: 0, tvshows: 1, homevideos: 3, music: 4, musicvideos: 5, books: 6 }
 /** Keep each row's last good answer independently. A slow library needn't hold up Continue watching. */
-export async function loadHome(from: Client, before?: HomeData, show?: (data: HomeData) => void): Promise<HomeData> {
+export async function loadHome(from: Client, before?: HomeData, show?: (data: HomeData) => void, signal?: AbortSignal): Promise<HomeData> {
   const { homeSections, nextUpDays, nextUpRewatching } = settings.peek(), has = (one: HomeSection) => homeSections.includes(one), libraries = visibleLibraries.peek(), excluded = user.peek()?.Configuration?.LatestItemsExcludes ?? []
   const hasLive = libraries.some((one) => one.CollectionType === 'livetv')
   const data: HomeData = { resume: [], next: [], listen: [], recording: [], onNow: [], latest: [] }
@@ -60,8 +60,8 @@ export async function loadHome(from: Client, before?: HomeData, show?: (data: Ho
   }
   const jobs: Promise<void>[] = []
   let timer = 0, failure: Error | undefined
-  function ask(request: Promise<Item[]>, update: (items: Item[]) => void) {
-    jobs.push(request.then((items) => {
+  function ask(request: () => Promise<Item[]>, update: (items: Item[]) => void) {
+    jobs.push(whileBrowsing(request, signal).then((items) => {
       update(items)
       if (show && !timer) timer = window.setTimeout(() => { timer = 0; show(arranged()) }, 400)
     }, (error) => { failure = error }))
@@ -69,17 +69,17 @@ export async function loadHome(from: Client, before?: HomeData, show?: (data: Ho
   if (has('continueWatching')) {
     data.resume = before?.resume ?? []
     data.next = before?.next ?? []
-    ask(from.resume(), (items) => { data.resume = withoutVersions(items) })
-    ask(from.nextUp({ days: nextUpDays, rewatching: nextUpRewatching }), (items) => { data.next = items })
+    ask(() => from.resume(), (items) => { data.resume = withoutVersions(items) })
+    ask(() => from.nextUp({ days: nextUpDays, rewatching: nextUpRewatching }), (items) => { data.next = items })
   }
   if (has('resumeAudio')) {
     data.listen = before?.listen ?? []
-    ask(from.resume('Audio'), (items) => { data.listen = items })
+    ask(() => from.resume('Audio'), (items) => { data.listen = items })
   }
-  if (has('recordings') && hasLive) ask(from.recordings(true), (items) => { data.recording = items })
+  if (has('recordings') && hasLive) ask(() => from.recordings(true), (items) => { data.recording = items })
   if (has('liveTV') && hasLive) {
     data.onNow = stillOn(before?.onNow ?? [])
-    ask(from.programs({ isAiring: true }), (items) => { data.onNow = items })
+    ask(() => from.programs({ isAiring: true }), (items) => { data.onNow = items })
   }
   if (has('latest')) {
     const wanted = libraries.filter((one) => !excluded.includes(one.Id) && !['livetv', 'boxsets', 'playlists', 'folders'].includes(one.CollectionType ?? ''))
@@ -87,7 +87,7 @@ export async function loadHome(from: Client, before?: HomeData, show?: (data: Ho
     for (const library of wanted) {
       const shelf = { library, items: before?.latest.find((one) => one.library.Id === library.Id)?.items ?? [] }
       data.latest.push(shelf)
-      ask(from.latest(library), (items) => { shelf.items = items })
+      ask(() => from.latest(library), (items) => { shelf.items = items })
     }
   }
   try { await Promise.all(jobs) } finally { clearTimeout(timer) }
@@ -103,7 +103,7 @@ export function HomePage() {
     key: 'home', fetch: async (from, signal) => {
       const made = await loadHome(from, store.get<HomeData>(keyFor('home')), (data) => {
         if (!signal.aborted && Object.values(data).some((row) => row.length)) setEarly({ data, signal })
-      })
+      }, signal)
       if (!signal.aborted) {
         setEarly(undefined)
         settle('Continue watching', made.resume); settle('Next up', made.next); settle('Continue listening', made.listen)

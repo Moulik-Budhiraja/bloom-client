@@ -47,7 +47,13 @@ async function signIn(seerr, jellyfin, headers, user) {
   requireThat(me.id && plain(me.jellyfinUserId) === user, 403, 'That Seerr account belongs to a different user.')
   const { id, permissions, displayName, jellyfinUserId } = me
   const { enableSpecialEpisodes, partialRequestsEnabled } = info
-  return { send, info: { id, permissions, displayName, jellyfinUserId, enableSpecialEpisodes, partialRequestsEnabled } }
+  // Link only to the address the administrator published. The relay's own upstream may be private.
+  let applicationUrl
+  try {
+    const link = new URL(info.applicationUrl)
+    if (link.protocol === 'https:' && !link.username && !link.password && !link.search && !link.hash) applicationUrl = link.href
+  } catch { /* No public page configured. */ }
+  return { send, info: { id, permissions, displayName, jellyfinUserId, enableSpecialEpisodes, partialRequestsEnabled, applicationUrl } }
 }
 
 async function read(req) {

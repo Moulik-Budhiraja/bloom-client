@@ -442,7 +442,7 @@ async function askFor(owner: Client, target: Item, { version, from, audio, burns
   const { audioChannels } = settings.value, limit = limitFor(target), isBurning = burns != null
   const ask = (MediaSourceId?: string) => owner.playbackInfo(target.Id, {
     UserId: owner.userId, MaxStreamingBitrate: limit || 1_000_000_000, StartTimeTicks: Math.round(from * TICKS), AudioStreamIndex: audio, SubtitleStreamIndex: burns ?? -1, MediaSourceId,
-    MaxAudioChannels: audioChannels || undefined, DeviceProfile: deviceProfile(abilities(), limit, settings.value, isBurning),
+    MaxAudioChannels: audioChannels || undefined, DeviceProfile: deviceProfile(abilities(), limit, settings.value, isBurning, owner.legacy),
     EnableDirectPlay: tries < 1 && !isBurning, EnableDirectStream: tries < 2, EnableTranscoding: true, AllowVideoStreamCopy: tries < 2, AllowAudioStreamCopy: tries < 2, AutoOpenLiveStream: !isEarly, LiveStreamId: open ?? undefined,
     AlwaysBurnInSubtitleWhenTranscoding: isBurning || undefined,
   })
@@ -704,14 +704,15 @@ function applySeek(target: number, isSkip = false) {
 }
 function skip(seconds: number) {
   const film = engine.currentFilm
-  if (!film?.landing || sync.isShared.value || !film.duration || isLive.value || openedId !== item.value?.Id) return seek(now() + seconds)
+  if (sync.isShared.value) return seek((sync.pendingSeek() ?? now()) + seconds)
+  if (!film?.landing || !film.duration || isLive.value || openedId !== item.value?.Id) return seek(now() + seconds)
   const { place, next } = film.landing.skip(now(), seconds, film.duration, performance.now())
   applySeek(place, true)
   film.expect(next)
 }
 /** One picture forward or back, and stays there. */
 function step(direction: 1 | -1) {
-  if (isLive.value || !isFilm.value) return
+  if (isLive.value || !isFilm.value || sync.isShared.value) return
   if (!isPaused.value) pause()
   const picture = videoOf(source.value ?? undefined)
   applySeek(Math.min(duration.value, Math.max(0, now() + direction / (picture?.RealFrameRate || picture?.AverageFrameRate || 24))))

@@ -6,7 +6,7 @@ import { isFavorite, setFavorite } from '../state/app'
 import { useLoaded, usePageTitle } from '../state/pages'
 import { personRequest } from '../state/requests'
 import { knownFor, seerrUser } from '../state/seerr'
-import { keyOf, tasteCatalog } from '../state/taste'
+import { isDismissed, keyOf, tasteCatalog } from '../state/taste'
 import { lookUp } from '../state/router'
 import { pixels, poster } from '../ui/art'
 import { LongText } from '../ui/long-text'
@@ -28,7 +28,7 @@ export function PersonPage({ id }: { id: string }) {
   const { value, failure } = useLoaded(personRequest(id)), item = value?.item ?? lookUp(id), all = metrics.value, owner = client.value, width = all.poster * 1.15
   usePageTitle(item?.Name)
   const number = Number(item?.ProviderIds?.Tmdb), lookup = !!seerrUser.value && Number.isSafeInteger(number) && number > 0
-  const { value: others } = useLoaded(lookup && item ? {
+  const { value: work } = useLoaded(lookup && item ? {
     key: `work/${number}`,
     fetch: async (from) => {
       const [work, library] = await Promise.all([knownFor(item), tasteCatalog(from)])
@@ -36,6 +36,7 @@ export function PersonPage({ id }: { id: string }) {
       return work.filter((one) => !here.has(keyOf(one))).slice(0, 60)
     },
   } : null, { age: 86400 })
+  const others = work?.filter((one) => !isDismissed(one))
   if (!item) return <NotThere failure={failure} />
   return (
     <PageScroll>

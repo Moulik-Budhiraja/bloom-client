@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { bytes, left } from '../api/format'
-import { episodeCode, isAudio, isBook, isPhoto, subtitle, title } from '../api/item'
-import { open, openId, playAll, saveAction } from '../state/app'
-import { activeDownload, canSave, companions, downloadGroups, downloads, finishChoice, pauseDownload, removeDownload, sizeChoice, streaming, type Download, type DownloadGroup } from '../state/downloads'
+import { episodeCode, isAudio, isBook, isLookedAt, isPhoto, subtitle, title } from '../api/item'
+import { playback } from '../player/playback'
+import { open, openId, play as view, saveAction } from '../state/app'
+import { activeDownload, canSave, companions, downloadGroups, downloadName, downloads, finishChoice, pauseDownload, removeDownload, sizeChoice, streaming, type Download, type DownloadGroup } from '../state/downloads'
 import { usePageTitle } from '../state/pages'
+import { openItemMenu, useItemMenu } from '../ui/card'
 import { Icon } from '../ui/icons'
 import { takeKeys } from '../ui/keys'
 import { isCompact } from '../ui/metrics'
@@ -30,29 +32,34 @@ function Section({ heading, items, amount }: { heading: string; items: DownloadG
   if (!items.length) return null
   return <section>
     <div class="download-heading"><RowTitle text={heading} />{amount && <span>{amount}</span>}</div>
-    {items.map((group) => <DownloadRow key={group.entry.file} {...group} />)}
+    {items.map((group) => <DownloadRow key={group.items.length > 1 ? group.entry.item.SeriesId || group.entry.item.AlbumId : group.entry.file} {...group} />)}
   </section>
 }
 function DownloadRow({ entry, items, title: name }: DownloadGroup) {
   const { item, complete, error, paused, file } = entry
   const group = items.length > 1
+  const { swallow, ...menu } = useItemMenu((x, y) => openItemMenu(item, x, y, { canSelect: false }), !complete)
   const [url, setUrl] = useState('')
   useEffect(() => {
-    if (!entry.cover) return
+    if (!entry.cover) { setUrl(''); return }
     const url = URL.createObjectURL(entry.cover)
     setUrl(url)
     return () => URL.revokeObjectURL(url)
   }, [file, !!entry.cover])
   const start = () => {
-    if (group) return isAudio(item) ? openId(item.AlbumId, 'MusicAlbum', name) : openId(item.SeriesId, 'Series', name)
+    if (swallow()) return
+    if (!complete && isAudio(item) && item.AlbumId) return openId(item.AlbumId, 'MusicAlbum', item.Album)
+    if (group) return openId(item.SeriesId, 'Series', name)
     if (!complete) return void open(item)
+    if (isLookedAt(item)) return view(item)
+    // A saved file plays on the device that has it even if a remote player is selected.
     const all = companions(item)
-    playAll(all, all.findIndex((one) => one.Id === item.Id))
+    playback.playList(all, all.findIndex((one) => one.Id === item.Id))
   }
   const remove = () => saveAction(item).run?.()
   const play = isPhoto(item) ? 'Open' : isBook(item) && !isAudio(item) ? 'Read' : 'Play'
   return <div class={`download-row ${complete ? 'saved' : 'loading'}`}>
-    <button class="download-item" onClick={start} aria-label={`${complete ? play : 'Open'} ${name}`}>
+    <button class="download-item" {...menu} onClick={start} aria-label={`${complete ? play : 'Open'} ${name}`}>
       <span class={`download-cover ${isAudio(item) ? 'square' : ''}`}>
         <Cover item={item} art={url ? { url } : null} />
         {complete && play === 'Play' && <Icon name="play" size={21} />}
@@ -72,7 +79,7 @@ function DownloadRow({ entry, items, title: name }: DownloadGroup) {
   </div>
 }
 function Files({ items }: { items: Download[] }) {
-  const [expanded, expand] = useState(false)
+  const [expanded, expand] = useState(false), failed = items.filter((one) => one.error)
   const shown = items.filter((one) => one.error || one.bytes || one.file === activeDownload.value?.file)
   return <>
     {(expanded ? items : shown).map((one) => {
@@ -83,6 +90,7 @@ function Files({ items }: { items: Download[] }) {
         <IconButton icon="close" size={13} box={32} label={'Cancel ' + name} onClick={() => removeDownload(one)} />
       </div>
     })}
+    {failed.length > 1 && failed.length < items.length && <TextOption title="Retry failed downloads" padding={0} onClick={() => pauseDownload(failed, false)} />}
     {shown.length < items.length && <TextOption title={expanded ? 'Show less' : items.length - shown.length + ' more queued'} padding={0} onClick={() => expand(!expanded)} />}
   </>
 }
@@ -112,7 +120,7 @@ export function SizeOptions() {
   return <dialog ref={panel} class="download-options" aria-labelledby="download-title" onCancel={(event) => { event.preventDefault(); finishChoice() }} onClick={(event) => { if (event.currentTarget === event.target) finishChoice() }}>
     <div class="inset-x">
       <div class="download-heading">
-        <h2 id="download-title">Download {items.length === 1 ? title(items[0]) : items.length + ' files'}</h2>
+        <h2 id="download-title">Download {downloadName(items)}</h2>
         {free != null && <span>{bytes(free)} free</span>}
         <TextOption title="Cancel" padding={0} onClick={() => finishChoice()} />
       </div>

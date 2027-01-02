@@ -41,3 +41,13 @@ test('shifted punctuation changes speed with either keyboard event spelling', ()
   for (const key of [',', '<']) assert.ok(press(key, true))
   assert.equal(playback.speed.value, 1)
 })
+
+test('a .sub file opened in a different account while still reading is discarded', async () => {
+  client.value = new Client('token', 'one')
+  await openSubtitleFile(new File(['{0}{50}Current'], 'text.SUB'))
+  assert.equal(openedFile.peek()?.codec, 'sub')
+  const later = openSubtitleFile(new File(['{0}{50}Stale'], 'stale.sub'))
+  client.value = new Client('token', 'two')
+  await later
+  assert.equal(openedFile.peek(), null)
+})

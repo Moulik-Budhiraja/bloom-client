@@ -17,6 +17,7 @@ export interface RendererOptions {
   url: string
   /** Read instead of the address when it's there. */
   embedded?: Embedded
+  isSecond?: boolean
   /** Covers the whole player, over the picture and under the controls. It takes no clicks. */
   host: HTMLElement
   /** Where the picture is inside the host right now, in CSS pixels. It leaves out black bars, and reaches past the host when the picture fills it. */

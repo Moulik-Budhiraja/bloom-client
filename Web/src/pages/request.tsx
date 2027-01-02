@@ -6,8 +6,9 @@ import { client } from '../state/accounts'
 import { actionsFor, go, openTrailer, show } from '../state/app'
 import { owned } from '../state/discovery'
 import { useLoaded, usePageTitle } from '../state/pages'
-import { addLayer, dropLayer, lookUp, page, replace } from '../state/router'
-import { canAskAgain, canRequest, choicesFor, connectSeerr, copyInLibrary, distinct, getListing, knownFor, latestRequest, listed, markFor, pathFor, requestId, requestsEnabled, requestTitle, seerrGet, seerrUser, type SeerrTitle, type SeerrUser } from '../state/seerr'
+import { picking, pickSeasons, finishSeasons, requestStatus, submitRequest, transfers } from '../state/request-actions'
+import { lookUp, page, replace } from '../state/router'
+import { canAskAgain, canRequest, choicesFor, connectSeerr, copyInLibrary, getListing, knownFor, latestRequest, markFor, requestId, requestsEnabled, decide, decisions, ordersFor, seerrUser, type SeerrUser } from '../state/seerr'
 import { tasteCatalog } from '../state/taste'
 import { ActionLine } from '../ui/action-line'
 import { pixels, poster } from '../ui/art'
@@ -43,18 +44,7 @@ export function RequestPage({ id }: { id: string }) {
     {failure || !enabled ? <EmptyMessage text={!enabled ? 'Requests are off in this browser.' : failure!} button={enabled ? 'Try again' : 'Settings'} onClick={again} />
       : <div class="empty"><Spinner /></div>}
   </div></PageScroll>
-  return value.Type === 'Person' ? <Person item={value} /> : <Title item={value}><Collection item={value} /></Title>
-}
-
-function Collection({ item }: { item: Item }) {
-  const { poster: width } = metrics.value, collection = item.Seerr?.collection
-  const { value } = useLoaded(collection?.id ? { key: 'parts/' + collection.id, fetch: async (from) => {
-    const [info, catalog] = await Promise.all([seerrGet<{ parts?: SeerrTitle[] }>('/collection/' + collection.id), tasteCatalog(from).catch(() => [])])
-    const items = distinct((info.parts ?? []).sort((a, b) => (a.releaseDate || '9').localeCompare(b.releaseDate || '9')).map((one) => listed(one)))
-    return items.map(owned(catalog))
-  } } : null)
-  const others = value?.filter((one) => pathFor(one) !== pathFor(item))
-  return others?.length ? <Row title={collection?.name || 'Collection'} items={others} width={width} card={(one) => ({ item: one, width, shape: 'poster' })} /> : null
+  return value.Type === 'Person' ? <Person item={value} /> : <Title item={value} />
 }
 
 function Person({ item }: { item: Item }) {
@@ -80,42 +70,30 @@ function Person({ item }: { item: Item }) {
   </div></PageScroll>
 }
 
-const transfers = () => go({ page: 'transfers' })
-function useOrder(item: Item) {
-  const [again, setAgain] = useState(false)
-  const [busy, setBusy] = useState(false), [choosing, setChoosing] = useState(false), owner = client.value
-  const order = async (seasons?: number[], recover = false) => {
-    if (busy || !owner || owner !== client.peek()) return
-    setBusy(true)
-    try {
-      const response = await requestTitle(item, seasons, recover)
-      if (owner === client.peek()) show(response.status === 1 ? 'Waiting for approval' : 'Requested ' + title(item), [{ title: 'Server downloads', run: transfers }], 6)
-    } catch (error) { if (owner === client.peek()) show((error as Error).message) }
-    finally { setBusy(false) }
-  }
-  const choose = () => { if (!choosing) { setChoosing(true); addLayer('seasons', () => { setChoosing(false); setAgain(false) }) } }
-  const askAgain = () => {
-    if (item.Type !== 'Series') return order(undefined, true)
-    setAgain(true)
-    choose()
-  }
-  const close = () => dropLayer('seasons')
-  const choice = again && item.Seerr ? { ...item, Seerr: { ...item.Seerr, mediaInfo: undefined } } : item
-  const panel = choosing && seerrUser.value && <Seasons item={choice} user={seerrUser.value} close={close} request={(seasons) => { close(); order(seasons, again) }} />
-  return { busy, choose, order, panel, askAgain }
+export function SeasonPicker() {
+  const choice = picking.value, user = seerrUser.value
+  if (!choice || !user || choice.owner !== client.value) return null
+  const { again, item } = choice
+  const source = again && item.Seerr ? { ...item, Seerr: { ...item.Seerr, mediaInfo: undefined } } : item
+  return <Seasons item={source} user={user} close={() => finishSeasons()} request={finishSeasons} />
 }
 
 /** Available shows can still be missing seasons. */
 export function SeasonRequests({ item }: { item: Item }) {
   const user = seerrUser.value, id = requestId(item)
   const { value } = useLoaded(id && canRequest(user, true) ? { key: 'seasonChoices/' + id, fetch: () => getListing(id) } : null, { depends: String(latestRequest.value) })
-  const { busy, choose, panel } = useOrder(value ?? item)
   if (!value || !user || value.Seerr?.mediaInfo?.status === 5 || !choicesFor(value.Seerr!, user).some((one) => !one.state)) return null
-  return <><IconButton icon="plus" label="Request seasons" box={48} isDisabled={busy} onClick={choose} />{panel}</>
+  return <IconButton icon="plus" label="Request seasons" box={48} onClick={() => pickSeasons(value)} />
 }
 
 export function RequestActions({ item }: { item: Item }) {
-  const { busy, choose, order, panel, askAgain } = useOrder(item), user = seerrUser.value, isShow = item.Type === 'Series'
+  const [busy, setBusy] = useState(false), user = seerrUser.value, isShow = item.Type === 'Series'
+  const order = async (again = false) => {
+    if (busy) return
+    if (isShow) return pickSeasons(item, again)
+    setBusy(true)
+    try { await submitRequest(item, undefined, again) } finally { setBusy(false) }
+  }
   const [checking, setChecking] = useState(false)
   const owner = client.value, mark = markFor(item), info = item.Seerr!, isWide = metrics.value.isCompact, trailer = item.RemoteTrailers?.[0]?.Url
   const available = !!user && canRequest(user, isShow) && mark !== 'Available' && (isShow ? info.mediaInfo?.status !== 5 && choicesFor(info, user).some((one) => !one.state) : mark === '+')
@@ -128,22 +106,28 @@ export function RequestActions({ item }: { item: Item }) {
     if (copy === undefined) return show('Bloom couldn’t check the library.')
     if (copy) replace({ page: 'title', id: copy.Id })
     else if (canAskAgain(item, user)) show('Clear Seerr’s old record for ' + title(item) + ' and request it again?', [
-      { title: isShow ? 'Choose seasons' : 'Request again', run: () => { if (here === page.peek()) askAgain() } }, { title: 'Cancel', run: () => {} },
+      { title: isShow ? 'Choose seasons' : 'Request again', run: () => { if (here === page.peek() && owner === client.peek()) order(true) } }, { title: 'Cancel', run: () => {} },
     ])
     else show('This title isn’t in your library yet.')
   }
-  const status = mark === 'Pending' ? 'Waiting for approval' : mark === 'Failed' ? 'Request failed' : mark === 'Available' ? 'Check library' : mark
+  const failed = mark === 'Failed' && ordersFor(item).find((one) => decisions(one, user).includes('retry'))
+  const status = failed ? 'Request failed, try again' : requestStatus(item, mark)
+  const retry = async () => {
+    if (!failed || checking || owner !== client.peek()) return
+    setChecking(true)
+    try { await decide(failed, 'retry') } catch (error) { if (owner === client.peek()) show((error as Error).message) }
+    finally { setChecking(false) }
+  }
   const buttons = <>
     {available && mark !== '+' && <IconButton icon="download" label="Server downloads" box={48} onClick={transfers} />}
     {trailer && <IconButton icon="clapper" label="Trailer" box={48} onClick={() => openTrailer(trailer)} />}
     {!!actionsFor(item, { onPage: true }).length && <ActionLine item={item} onPage />}
   </>
   return <div class="actions">
-    {available || busy ? <SolidButton title={busy ? 'Sending request…' : isShow ? 'Request seasons' : 'Request'} icon="plus" isWide={isWide} isDisabled={busy} onClick={isShow ? choose : () => order()} />
-      : mark !== '+' ? <SolidButton title={checking ? 'Checking…' : status} isWide={isWide} isDisabled={checking} onClick={mark === 'Available' ? check : transfers} />
+    {available || busy ? <SolidButton title={busy ? 'Sending request…' : isShow ? 'Request seasons' : 'Request'} icon="plus" isWide={isWide} isDisabled={busy} onClick={() => order()} />
+      : mark !== '+' ? <SolidButton title={checking ? 'Checking…' : status} isWide={isWide} isDisabled={checking} onClick={mark === 'Available' ? check : failed ? retry : transfers} />
       : !user ? <TextOption title="Requests settings" onClick={() => go({ page: 'settings', account: true })} /> : <span class="soft">Not available to request</span>}
     {isWide ? <div class="spread">{buttons}</div> : buttons}
-    {panel}
   </div>
 }
 

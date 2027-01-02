@@ -1,5 +1,5 @@
 // What can be said about an item from what the server sent.
-import { TICKS, type Item, type MediaSource, type MediaStream, type UserData } from './types'
+import { TICKS, type Item, type MediaSource, type MediaStream, type NamedId, type UserData } from './types'
 
 const VIDEOS = new Set(['Movie', 'Episode', 'Video', 'MusicVideo', 'Trailer', 'Recording'])
 const PLAYABLE_FOLDERS = new Set(['Series', 'Season', 'BoxSet', 'Playlist', 'MusicAlbum', 'MusicArtist', 'MusicGenre', 'Genre', 'PhotoAlbum'])
@@ -41,6 +41,16 @@ export function episodeCode(item: Item): string | null {
   return item.ParentIndexNumber === 0 ? `Special ${item.IndexNumber}${end}` : `S${item.ParentIndexNumber} E${item.IndexNumber}${end}`
 }
 
+// A collaboration can have both track and album credits. Only split a line when its names match.
+export function linkedArtists(item: Item): NamedId[] {
+  const line = artistLine(item)
+  if (!line) return []
+  for (const credits of [item.ArtistItems, item.AlbumArtists]) {
+    if (credits?.length && credits.map((one) => one.Name).join(', ') === line) return credits
+  }
+  const first = item.ArtistItems?.[0] ?? item.AlbumArtists?.[0]
+  return first ? [{ ...first, Name: line }] : []
+}
 export const artistLine = (item: Item) => (item.Artists?.length ? item.Artists.join(', ') : item.AlbumArtist ?? '')
 
 export function yearLine(item: Item): string | null {
@@ -178,3 +188,6 @@ export function formatBadges(item: Item, local?: MediaSource): string[] {
   const sound = codec === 'Atmos' || codec === 'DTS:X' ? codec : channelLabel(audio?.Channels) ?? codec
   return [resolution(video), range === 'Dolby Vision' ? 'DV' : range, sound].filter((one): one is string => !!one)
 }
+
+/** Jellyfin can put every edition of the same title in Continue watching. */
+export const resumeKey = (item: Item) => JSON.stringify(item.Type !== 'Episode' ? [item.Type, title(item), item.ProductionYear ?? 0] : item.IndexNumber == null ? [item.Id] : [item.SeriesId ?? item.SeriesName ?? item.Id, item.ParentIndexNumber ?? -1, item.IndexNumber])

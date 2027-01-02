@@ -66,3 +66,45 @@ function unpack(data: Uint8Array, start: number, pixels: Uint32Array, width: num
 
 /** Puts them in a row. One that begins ends the one before it, so an end that comes later has no meaning any more. */
 export const inTurn = (all: Moment[]) => all.filter((one, i) => one.parts.length || !all[i + 1] || all[i + 1].time > one.time)
+
+/** Standalone VobSub. Each picture can span several DVD packets. The matching
+ * .idx, when selected too, supplies the original colours, size and timing. */
+export function vobSub(file: Uint8Array, setup: Uint8Array | null) {
+  const blocks: { time: number; duration: number; data: Uint8Array }[] = []
+  const times = new Map<number, number>()
+  if (setup) {
+    const index = new TextDecoder().decode(setup)
+    for (const match of index.matchAll(/^timestamp:\s*(\d+):(\d+):(\d+):(\d+),\s*filepos:\s*([0-9a-f]+)/gim)) {
+      times.set(parseInt(match[5], 16), Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]) + Number(match[4]) / 1000)
+    }
+  }
+  let stream: number | undefined, packet: Uint8Array | undefined, copied = 0, time = 0, pack = 0
+  for (let at = 0; at + 9 <= file.length;) {
+    if (file[at] !== 0 || file[at + 1] !== 0 || file[at + 2] !== 1) { at++; continue }
+    const kind = file[at + 3]
+    if (kind === 0xba) { pack = at; at += 14 + (file[at + 13] & 7); continue }
+    if (kind !== 0xbd) { at++; continue }
+    const start = at + 9, end = at + 6 + two(file, at + 4), header = file[at + 8], id = file[start + header]
+    const stamp = (file[at + 7] & 128) && header >= 5
+    at = end
+    if (start + header >= end || end > file.length || id < 0x20 || id > 0x3f) continue
+    stream ??= id
+    if (id !== stream) continue
+    const bytes = file.subarray(start + header + 1, end)
+    if (stamp) {
+      const pts = (file[start] >> 1 & 7) * 2 ** 30 + (two(file, start + 1) >> 1) * 2 ** 15 + (two(file, start + 3) >> 1)
+      time = times.get(pack) ?? pts / 90000
+      const size = two(bytes, 0)
+      copied = 0
+      packet = size >= 4 ? new Uint8Array(size) : undefined
+    }
+    if (!packet) continue
+    const part = bytes.subarray(0, packet.length - copied)
+    packet.set(part, copied)
+    copied += part.length
+    if (copied === packet.length) { blocks.push({ time, duration: 0, data: packet }); packet = undefined }
+  }
+  if (!blocks.length) throw Error('No DVD subtitles')
+  blocks.sort((a, b) => a.time - b.time)
+  return { kind: 'dvd' as const, setup, blocks: () => blocks, version: () => 1 }
+}

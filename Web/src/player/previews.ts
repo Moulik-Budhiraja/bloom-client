@@ -89,8 +89,32 @@ function chapterPictures(owner: Client, id: string, chapters: Chapter[], aspect:
   }
 }
 
+/** Jellyscrub on Jellyfin 10.8 stores an index followed by the JPEG frames. Read only the frame being shown. */
+export function bif(data: ArrayBuffer) {
+  const view = new DataView(data)
+  if (view.byteLength < 80 || view.getUint32(0) !== 0x89424946) return null
+  const word = (offset: number) => view.getUint32(offset, true)
+  const count = word(12), interval = word(16) || 1000, first = 64 + (count + 1) * 8
+  if (!count || first > data.byteLength) return null
+  return (time: number) => {
+    const index = Math.min(count - 1, Math.max(0, Math.floor(time * 1000 / interval)))
+    const start = word(68 + index * 8), end = word(76 + index * 8)
+    return start >= first && start < end && end <= data.byteLength ? new Blob([data.slice(start, end)], { type: 'image/jpeg' }) : null
+  }
+}
+
+async function jellyscrub(owner: Client, id: string, signal: AbortSignal) {
+  const path = `/Trickplay/${id}/`
+  const manifest = await owner.get<{ WidthResolutions?: number[] }>(path + 'GetManifest', {}, signal)
+  const widths = manifest.WidthResolutions?.filter((width) => Number.isInteger(width) && width > 0).sort((a, b) => a - b) ?? []
+  const width = widths.find((one) => one >= 320) ?? widths.at(-1)
+  if (!width || signal.aborted) return null
+  const answer = await owner.send('GET', path + width + '/GetBIF', {}, undefined, signal, 60)
+  return bif(await answer.arrayBuffer())
+}
+
 /** When there are no sheets, take a frame from the file without moving the player or asking for a transcode. */
-function frames(aspect: number, chapters: Previews | null): Previews {
+function frames(aspect: number, chapters: Previews | null, picture?: (time: number) => Blob | null): Previews {
   const ready = new Map<number, Still>()
   let isOver = false, asked = 0
   return {
@@ -102,7 +126,9 @@ function frames(aspect: number, chapters: Previews | null): Previews {
       // A fast drag across the whole timeline should never read the whole movie.
       await new Promise((resolve) => setTimeout(resolve, 85))
       if (isOver || request !== asked) return null
-      const from = await engine.currentFilm?.picture(time)
+      const jpeg = picture?.(time)
+      const decoded = jpeg ? await createImageBitmap(jpeg).catch(() => null) : null
+      const from = decoded ?? (isOver ? null : await engine.currentFilm?.picture(time))
       if (isOver) { from?.close(); return null }
       if (!from) return chapters?.at(time) ?? null
       const still = { from, x: 0, y: 0, width: from.width, height: from.height }
@@ -123,11 +149,11 @@ export function follow(time: number) {
   followedAt = Date.now()
   playback.applySeek(time)
 }
-let madeFor = ''
+let madeFor = '', pending: AbortController | undefined
 if (typeof document !== 'undefined') effect(() => {
   const owner = client.value, item = playback.item.value, source = playback.source.value
   const saved = localMedia.value, key = playback.isVideo.value && item && source ? `${owner?.accountKey}/${item.Id}/${source.Id}/${saved?.file ?? ''}/${!!item.Trickplay}` : ''
-  if (key !== madeFor) { previews.peek()?.close(); previews.value = null; madeFor = '' }
+  if (key !== madeFor) { pending?.abort(); previews.peek()?.close(); previews.value = null; madeFor = '' }
   // The film itself comes first: nothing else is read until it's playing.
   if (!key || madeFor === key || !owner || !item || !source || !playback.hasStarted.value || playback.isLive.value) return
   madeFor = key
@@ -136,4 +162,10 @@ if (typeof document !== 'undefined') effect(() => {
   const chapters = !best && navigator.onLine !== false && item.Chapters?.some((one) => one.ImageTag) ? chapterPictures(owner, item.Id, item.Chapters, aspect) : null
   previews.value = best ? sheets(owner, item.Id, source.Id ?? item.Id, best) : engine.currentFilm?.canTakePictures ? frames(aspect, chapters) : chapters
   previews.peek()?.fill(playback.now())
+  if (!best && !saved && navigator.onLine !== false && owner.legacy) {
+    const stop = pending = new AbortController()
+    jellyscrub(owner, item.Id, stop.signal).then((picture) => {
+      if (picture && !stop.signal.aborted) previews.value = frames(aspect, previews.peek(), picture)
+    }).catch(() => {}) // The plugin is optional. Keep the file or chapter previews.
+  }
 })

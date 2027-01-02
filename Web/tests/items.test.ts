@@ -62,3 +62,12 @@ test("programs that are over aren't found", () => {
   const at = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString(), program = (Id: string, from: number, to?: number) => ({ Id, Type: 'LiveTvProgram', StartDate: at(from), EndDate: to == null ? undefined : at(to) }) as Item
   assert.deepEqual(item.stillOn([program('morning', -8, -7), program('now', -0.5, 0.5), program('open', -1), program('later', 2, 3)]).map((one) => one.Id), ['now', 'open', 'later'])
 })
+
+test('music credits keep each matching artist and fall back to the whole line for an alias', () => {
+  const artists = [{ Id: 'a', Name: 'Ana' }, { Id: 'b', Name: 'Bo' }]
+  const song: Item = { Id: 'song', Artists: ['Ana', 'Bo'], ArtistItems: artists, AlbumArtists: [{ Id: 'c', Name: 'Cast' }] }
+  assert.deepEqual(item.linkedArtists(song), artists)
+  assert.deepEqual(item.linkedArtists({ ...song, ArtistItems: [], AlbumArtists: artists }), artists)
+  assert.deepEqual(item.linkedArtists({ ...song, Artists: ['The Duo'] }), [{ Id: 'a', Name: 'The Duo' }])
+  assert.deepEqual(item.linkedArtists({ Id: 'one', Artists: ['Solo'] }), [])
+})

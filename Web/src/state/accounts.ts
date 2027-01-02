@@ -2,7 +2,7 @@ import { batch, computed, signal } from '@preact/signals'
 import { Client } from '../api/client'
 import type { AuthResult, PublicInfo } from '../api/types'
 import { sameId } from './remote'
-import { address, checkServer, quickest, type Server } from './servers'
+import { candidates, checkServer, quickest, reach, type Server } from './servers'
 import { deviceId } from './device'
 import { disk, forgetAll, local, read, session, write } from './storage'
 
@@ -75,7 +75,13 @@ export async function start() {
   // A tab stays with its person, whoever is in front in another one.
   const find = (id: string | null) => accounts.value.find((one) => accountKey(one) === id), account = find(session.get('bloom.current')) ?? find(read<string>('current'))
   const opened = account && open(account)
-  const asked = new Client().publicInfo().then((info) => { hosted.value = info; write('server', info); return info })
+  const asked = new Client().publicInfo().then((info) => {
+    hosted.value = info
+    const owner = client.peek()
+    if (owner && !current.peek()?.addresses) owner.serverVersion = info.Version
+    write('server', info)
+    return info
+  })
   if (!accounts.value.length) await adopt(asked).catch(() => {})
   else asked.catch(() => {})
   await opened
@@ -131,6 +137,7 @@ function close(next?: Account) {
 
 function activate(account: Account, token: string | null, base: string) {
   const owner = new Client(token, account.userId, account.device, base, accountKey(account))
+  owner.serverVersion = (account.info ?? hosted.peek()).Version
   batch(() => {
     close(account)
     expired.value = null
@@ -169,6 +176,8 @@ async function resume(account: Account, token: string) {
 function rememberAddress(found: Server) {
   const account = current.peek()
   if (!account?.addresses) return
+  const owner = client.peek()
+  if (owner && owner.base === found.base) owner.serverVersion = found.info.Version
   // Keep the result in this tab. Two tabs may choose different addresses at the same time.
   if (account.info?.ServerName !== found.info.ServerName || account.info?.Version !== found.info.Version) current.value = { ...account, info: found.info }
 }
@@ -185,12 +194,15 @@ export async function verifyAddress(owner: Client, base: string) {
 }
 
 export async function addAddress(owner: Client, input: string) {
-  const base = address(input)
-  if (base === owner.base || alternatives(owner).includes(base)) throw new Error('That address is already here.')
+  const choices = candidates(input)
+  const known = (base: string) => base === owner.base || alternatives(owner).includes(base)
+  if (known(choices[0])) throw new Error('That address is already here.')
+  const base = choices.length === 1 ? choices[0] : (await reach(choices, server.peek().Id)).base
   await verifyAddress(owner, base)
-  if (client.peek() !== owner) return
+  if (client.peek() !== owner || known(base)) return
   update({ addresses: [owner.base, ...alternatives(owner), base], info: server.peek() })
   await refreshAddress()
+  return base
 }
 
 export function removeAddress(owner: Client, base: string) {
@@ -284,8 +296,10 @@ export function signOut(account: Account) {
   if (token) {
     const end = async () => {
       const from = new Client(token, account.userId, account.device, base)
-      if (base) await checkServer(from, base, account.info!.Id!, () => true)
-      await from.signOut()
+      if (!account.addresses) return from.signOut()
+      // The last address may be out of reach from here, especially for an account that isn't open.
+      const best = await quickest(from, [base, ...account.addresses.filter((one) => one !== base)], account.info!.Id!, () => true)
+      if (best) await new Client(token, account.userId, account.device, best.base).signOut()
     }
     if (said) said.then(end).catch(() => {}); else end().catch(() => {})
   }

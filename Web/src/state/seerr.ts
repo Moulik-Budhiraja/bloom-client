@@ -25,11 +25,21 @@ interface Connection {
 let active: Connection | undefined
 const signedIn = signal<{ owner: Client; user: SeerrUser } | null>(null)
 export const seerrUser = computed(() => signedIn.value?.owner === client.value ? signedIn.value?.user ?? null : null)
+export const seerrAddress = computed(() => {
+  const user = seerrUser.value
+  if (!user || !active) return ''
+  return user.applicationUrl || 'Connected via ' + (active.base || location.origin)
+})
 export const seerrIssue = signal('')
 const optOut = (owner: Client) => 'requestsOff/' + owner.accountKey
 const preference = signal(0)
 export const requestsEnabled = computed(() => { preference.value; return !!client.value && !read(optOut(client.value)) })
 export const latestRequest = signal(0)
+const orders = signal<SeerrRequest[]>([])
+export function ordersFor(item: Item) {
+  const path = pathFor(item)
+  return seerrUser.value && path ? orders.value.filter((order) => requestPath(order) === path) : []
+}
 const marks = signal(new Map<string, string>())
 const addresses = (owner: Client) => JSON.stringify(alternatives(owner))
 const current = (state: Connection) => state === active && state.owner === client.peek() && state.addresses === addresses(state.owner)
@@ -82,6 +92,7 @@ export async function connectSeerr(again = false): Promise<boolean> {
     active = undefined
     signedIn.value = null
     marks.value = new Map()
+    orders.value = []
     seerrIssue.value = ''
   }
   if (!owner?.token) return false
@@ -122,11 +133,11 @@ export async function seerrGet<T>(path: string, query?: Query, method = 'GET', b
   }
 }
 
-export async function titles(path: string, query?: Query): Promise<Item[]> {
-  const { results } = await seerrGet<{ results: SeerrTitle[] }>(path, query)
+export async function titles(path: string, query?: Query, signal?: AbortSignal): Promise<Item[]> {
+  const { results } = await seerrGet<{ results: SeerrTitle[] }>(path, query, 'GET', undefined, signal)
   return distinct(results.map((one) => listed(one, /^\/(discover\/)?tv\//.test(path + '/') ? 'tv' : 'movie')))
 }
-export const searchSeerr = (term: string, page = 1) => term ? titles('/search', { query: term, page }) : Promise.resolve([])
+export const searchSeerr = (term: string, page = 1, signal?: AbortSignal) => term ? titles('/search', { query: term, page }, signal) : Promise.resolve([])
 export const similarSeerr = (item: Item, page = 1) => pathFor(item) && item.Type !== 'Person' ? titles(pathFor(item) + '/recommendations', { page }).catch(() => []) : Promise.resolve([])
 export async function knownFor(item: Item) {
   if (!pathFor(item) || item.Type !== 'Person') return []
@@ -187,6 +198,7 @@ export function choicesFor(details: SeerrTitle, user: SeerrUser) {
 }
 
 const statusOf = (media?: SeerrMedia, request?: SeerrRequest) => {
+  if (request?.status === 3) return '+'
   if (request?.status === 1) return 'Pending'
   if (request?.status === 4) return 'Failed'
   if (request?.status === 5 || media?.status === 5) return 'Available'
@@ -213,6 +225,8 @@ export function requestPath(request: SeerrRequest) {
   const kind = request.type || request.media?.mediaType, number = request.media?.tmdbId
   return (kind === 'movie' || kind === 'tv') && number && Number.isSafeInteger(number) && number > 0 ? `/${kind}/${number}` : ''
 }
+// A season still arriving or awaiting approval should not disappear behind an earlier one that's ready.
+const priority = (mark?: string) => !mark ? -1 : mark.endsWith('%') ? 5 : mark === 'Failed' ? 4 : mark === 'Pending' ? 3 : mark === 'Requested' ? 2 : mark === 'Available' ? 1 : 0
 async function readRequests(state: Connection, user: SeerrUser, revision: number) {
   const get = async (filter: string) => (await seerrGet<{results: SeerrRequest[]}>('/request', { take: filter === 'available' ? 20 : 100, skip: 0, sort: filter === 'available' ? 'modified' : 'added', filter })).results
   const [open, failed, available] = await Promise.all([get('unavailable'), get('failed').catch(() => []), get('available').catch(() => [])])
@@ -222,9 +236,13 @@ async function readRequests(state: Connection, user: SeerrUser, revision: number
     const path = requestPath(one)
     if (!path || rows.has(one.id) || !seesAll(user) && one.requestedBy?.id !== user.id) continue
     rows.set(one.id, one)
-    if (!next.has(path)) next.set(path, statusOf(one.media, one))
+    const mark = statusOf(one.media, one)
+    if (priority(mark) > priority(next.get(path))) next.set(path, mark)
   }
-  if (state.revision === revision) marks.value = next
+  if (state.revision === revision) {
+    marks.value = next
+    orders.value = [...rows.values()]
+  }
   return [...rows.values()]
 }
 export async function requests(force = false): Promise<SeerrRequest[]> {
@@ -270,6 +288,8 @@ export async function requestTitle(item: Item, seasons?: number[], again = false
     const response = await seerrGet<SeerrRequest>(target, undefined, 'POST', { mediaType, mediaId, is4k: false, seasons: isShow ? seasons : undefined, ...confirmation })
     if (!response.id || requestPath(response) !== path || ![1, 2, 3, 4, 5].includes(response.status)) throw Error('Check Server downloads to see if the request went through.')
     if (response.status === 3) throw Error('The request was declined.')
+    check(state)
+    orders.value = [response, ...orders.peek().filter((one) => one.id !== response.id)]
     remember(state, path, statusOf(response.media, response))
     if (response.status === 4) throw Error('The request failed.')
     return response
@@ -280,7 +300,7 @@ export type Decision = 'approve' | 'decline' | 'retry' | 'cancel' | 'stop'
 export function decisions(request: SeerrRequest, user: SeerrUser | null): Decision[] {
   if (!user || !Number.isSafeInteger(request.id) || request.id < 1 || !requestPath(request)) return []
   if (manages(user)) {
-    if (request.status === 1) return ['approve', 'decline']
+    if (request.status === 1) return ['approve', 'decline', 'cancel']
     if (request.status === 2 && request.media?.status !== 5) {
       const media = request.media
       return seesAll(user) && requestPath(request).startsWith('/movie/') && !request.is4k && media?.id && media.status === 3 &&
@@ -296,7 +316,12 @@ export async function decide(request: SeerrRequest, action: Decision) {
   const cancel = action === 'cancel'
   const confirmation = action === 'stop' ? { confirm: true, mediaType: 'movie', mediaId: request.media!.tmdbId, recordId: request.media!.id } : undefined
   await seerrGet('/request/' + request.id + (cancel ? '' : '/' + action), undefined, cancel ? 'DELETE' : 'POST', confirmation)
-  remember(state, requestPath(request), cancel || action === 'stop' || action === 'decline' ? '+' : 'Requested')
+  check(state)
+  const key = requestPath(request), removed = cancel || action === 'stop' || action === 'decline'
+  const others = orders.peek().filter((one) => one.id !== request.id)
+  orders.value = removed ? others : [{ ...request, status: 2 }, ...others]
+  const remaining = others.filter((one) => requestPath(one) === key).map((one) => statusOf(one.media, one))
+  remember(state, key, remaining.reduce((best, mark) => priority(mark) > priority(best) ? mark : best, removed ? '+' : 'Requested'))
 }
 
 export async function companion<T>(path: string, method = 'GET'): Promise<T> {

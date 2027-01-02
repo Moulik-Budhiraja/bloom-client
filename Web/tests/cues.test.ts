@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { at, clean, fromBlock, fromFile, fromServer, fromStyled } from '../src/player/cues'
+import { at, clean, fromBlock, fromFile, fromServer, fromStyled, fromSub } from '../src/player/cues'
 
 test('the codes of every format are left out, and slanted words stay slanted', () => {
   assert.equal(clean('{\\an8}<font color="#fff"><b>Hello</b></font>\\N<i>there</i>&nbsp;&amp; you'), 'Hello\n<i>there</i> & you')
@@ -35,4 +35,14 @@ test('a long line stays while short ones come and go', () => {
   assert.deepEqual(see(5), [['Long'], 10])
   assert.deepEqual(see(12), [['Long'], 20])
   assert.deepEqual(see(20), [[], Infinity])
+})
+
+test('MicroDVD .sub subtitles follow the declared frame rate or the video rate without it', () => {
+  assert.deepEqual(fromSub('\uFEFF{1}{1}23.976\r\n{23976}{47952}{y:i}Hello|there', 25),
+    [{ start: 1000, end: 2000, text: 'Hello\nthere', place: 'bottom' }])
+  assert.deepEqual(fromSub('{24}{48}Hi\n{48}{44}Bad', 24), [{ start: 1, end: 2, text: 'Hi', place: 'bottom' }])
+})
+test('SubViewer .sub subtitles take their times from the clock', () => {
+  assert.deepEqual(fromSub('[SUBTITLE]\n00:00:03.45,00:00:06.00\nFirst[br]Second\r\n'),
+    [{ start: 3.45, end: 6, text: 'First\nSecond', place: 'bottom' }])
 })

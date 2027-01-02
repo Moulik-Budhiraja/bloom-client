@@ -1,8 +1,8 @@
 // Reads PDFs, EPUBs and comics without leaving the app.
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { title } from '../api/item'
-import { ServerError, type Client } from '../api/client'
-import type { Item } from '../api/types'
+import { ServerError } from '../api/client'
+import { readBook } from './kept-books'
 import { client } from '../state/accounts'
 import { fileOf, savedFile } from '../state/downloads'
 import { book, closeBook, isPlayed, setPlayed } from '../state/app'
@@ -17,22 +17,6 @@ import type { PdfBook, PdfPages } from './pdf'
 
 type Opened = { kind: 'pdf'; pdf: PdfBook; Pages: typeof PdfPages; count: number } | { kind: 'pages' | 'chapters'; files: Files; names: string[]; count: number }
 
-/** The whole file. Closing the book gives up on what hasn't come yet. */
-async function fetchBook(item: Item, owner: Client, signal: AbortSignal): Promise<Uint8Array> {
-  const saved = savedFile(owner, item.Id)
-  if (saved) return new Uint8Array(await (await fileOf(saved)).arrayBuffer())
-  let response: Response
-  try { response = await owner.send('GET', `/Items/${item.Id}/Download`, {}, undefined, signal, 120) } catch (error) {
-    throw error instanceof ServerError && error.status === 403 ? new ServerError('refused', "Your account isn't allowed to download books.", 403) : error
-  }
-  const reader = response.body!.getReader(), parts: Uint8Array[] = []
-  signal.addEventListener('abort', () => { reader.cancel().catch(() => {}) })
-  try { for (let part = await reader.read(); !part.done; part = await reader.read()) parts.push(part.value) } catch { throw new ServerError('unreachable', "Can't reach the server.") }
-  const all = new Uint8Array(parts.reduce((sum, one) => sum + one.length, 0))
-  let at = 0
-  for (const part of parts) { all.set(part, at); at += part.length }
-  return all
-}
 async function openBook(bytes: Uint8Array): Promise<Opened> {
   if (isPdf(bytes)) {
     const { openPdf, PdfPages } = await import('./pdf'), pdf = await openPdf(bytes)
@@ -57,7 +41,10 @@ export function BookViewer() {
     const stop = new AbortController(), owner = client.value
     let made: Opened | undefined
     if (owner) {
-      fetchBook(item, owner, stop.signal).then(openBook).then((found) => {
+      const saved = savedFile(owner, item.Id)
+      const opening = saved ? fileOf(saved).then((file) => file.arrayBuffer()).then((bytes) => openBook(new Uint8Array(bytes)))
+        : readBook(item.Id, owner, stop.signal, openBook)
+      opening.then((found) => {
         made = found
         if (stop.signal.aborted) return found.kind === 'pdf' && found.pdf.close()
         // Without a place of its own, it opens as far along as the server says.

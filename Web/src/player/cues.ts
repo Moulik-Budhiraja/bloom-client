@@ -66,3 +66,24 @@ export function at(cues: Cue[], time: number, longest = longestOf(cues)): { show
 }
 const lengths = new WeakMap<Cue[], number>()
 const longestOf = (cues: Cue[]) => { let known = lengths.get(cues); if (known == null) lengths.set(cues, known = cues.reduce((most, one) => Math.max(most, one.end - one.start), 0)); return known }
+
+/** A .sub text file can count video frames (MicroDVD) or use clock times (SubViewer). */
+export function fromSub(file: string, frameRate?: number): Cue[] {
+  const lines = file.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n')
+  const cues: Cue[] = []
+  let fps = frameRate && frameRate > 0 ? frameRate : 25
+  for (let i = 0; i < lines.length; i++) {
+    const frame = /^\{(\d+)\}\{(\d+)\}(.*)$/.exec(lines[i])
+    if (frame) {
+      const start = Number(frame[1]), end = Number(frame[2]), text = frame[3]
+      if (start === end && start <= 1 && Number(text) > 0) { fps = Number(text); continue }
+      cues.push({ start: start / fps, end: end / fps, text: clean(text.replaceAll('|', '\n')), place: placeOf(text) })
+      continue
+    }
+    const times = /^(\d+:\d+:\d+[.,]\d+),\s*(\d+:\d+:\d+[.,]\d+)$/.exec(lines[i].trim())
+    if (!times) continue
+    const text = lines[++i] ?? ''
+    cues.push({ start: seconds(times[1]), end: seconds(times[2]), text: clean(text.replace(/\[br\]/gi, '\n')), place: placeOf(text) })
+  }
+  return inOrder(cues)
+}

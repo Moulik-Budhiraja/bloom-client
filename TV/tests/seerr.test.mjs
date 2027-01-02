@@ -50,7 +50,7 @@ async function fixture(t) {
     if (req.headers.authorization || req.headers['x-api-key']) reports.push('received Jellyfin credentials')
     if (path === '/settings/public') {
       res.setHeader('Set-Cookie', ['XSRF-TOKEN=a%2Bb; SameSite=Strict', '_csrf=csrf; HttpOnly'])
-      return reply(res, { mediaServerType: 2, initialized: true, partialRequestsEnabled: true })
+      return reply(res, { mediaServerType: 2, initialized: true, partialRequestsEnabled: true, applicationUrl: state.applicationUrl })
     }
     if (req.method !== 'GET' && (!cookies.includes('_csrf=csrf') || req.headers['x-xsrf-token'] !== 'a+b')) return reply(res, {}, 403)
     if (path === '/auth/jellyfin/quickconnect/initiate') { n--; return reply(res, { code: String(n), secret: 'secret' + n }) }
@@ -121,6 +121,18 @@ test('the companion signs in once, on behalf of only the authenticated Jellyfin 
   state.revoked = true
   assert.deepEqual(await searchSeerr('revoked'), [])
   assert.equal(state.shown.length, 2)
+})
+
+test('the relay links only to a published HTTPS page and never falls back to the internal address', async (t) => {
+  const state = await fixture(t)
+  const connect = async () => (await fetch(app.account.base + '/bloom/seerr/connect', {
+    method: 'POST', headers: { Authorization: 'MediaBrowser Token="' + app.account.token + '"' },
+  })).json()
+  state.applicationUrl = 'https://viewer:password@requests.example/path'
+  assert.equal((await connect()).applicationUrl, undefined)
+  state.use(true)
+  state.applicationUrl = 'https://requests.example/path'
+  assert.equal((await connect()).applicationUrl, state.applicationUrl)
 })
 
 test('the relay serves film and series ratings only for supported paths', async (t) => {

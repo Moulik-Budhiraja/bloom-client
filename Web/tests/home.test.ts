@@ -77,3 +77,29 @@ test('the first available rows can appear while the server is still working on t
   assert.deepEqual(answers[0].next, [{ Id: 'episode' }])
   assert.deepEqual(answers[0].latest, [])
 })
+
+test('a temporary failure retries only the missing row while Home is active', async () => {
+  settings.value = { ...usual, homeSections: ['latest'] }
+  libraries.value = [movies, shows]
+  let lost = false
+  const calls = serve(({ query }) => {
+    const id = query.get('parentId')
+    if (!lost && id === 'movies') { lost = true; return unavailable() }
+    return { Items: [{ Id: id }] }
+  })
+  const home = await loadHome(owner, undefined, undefined, new AbortController().signal)
+  assert.deepEqual(home.latest.map((row) => row.items[0].Id), ['movies', 'shows'])
+  assert.deepEqual(calls.map(({ query }) => query.get('parentId')).sort(), ['movies', 'movies', 'shows'])
+})
+
+test('favorites keeps unavailable groups for the same account and respects empty results', async () => {
+  const { favoritesRequest } = await import('../src/state/requests')
+  const artists = { name: 'Artists', items: [{ Id: 'artist' }] }, channels = { name: 'Channels', items: [{ Id: 'channel' }] }
+  store.set(owner.accountKey + '/favorites', [artists, channels, { name: 'People', items: [{ Id: 'person' }] }])
+  const film = { Id: 'film', Type: 'Movie' }
+  serve(({ path }) => path === '/Items' ? { Items: [film] } : path === '/Persons' ? { Items: [] } : unavailable())
+  const fetch = (client: Client) => favoritesRequest.fetch(client, new AbortController().signal)
+  const movies = { name: 'Movies', items: [film] }
+  assert.deepEqual(await fetch(owner), [movies, artists, channels])
+  assert.deepEqual(await fetch(new Client('two', 'bob', 'device')), [movies])
+})

@@ -8,8 +8,8 @@ export function ServerAddresses() {
   if (!owner) return null
   const add = () => ask(`Another address for ${server.value.ServerName ?? 'this server'}`, 'Address', async (input) => {
     try {
-      await addAddress(owner, input)
-      if (client.peek()?.accountKey === owner.accountKey) show('Address added')
+      const base = await addAddress(owner, input), now = client.peek()
+      if (base !== undefined && now?.accountKey === owner.accountKey) show(now.base === base ? 'Address added and in use now.' : 'Address added. The current address is still in use.')
     } catch (error) { if (client.peek() === owner) show((error as Error).message) }
   })
   return <SettingsLine title="Address"><div class="server-addresses">

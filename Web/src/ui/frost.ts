@@ -31,6 +31,7 @@ export function smear(from: Float32Array, to: Float32Array, length: number, line
 
 export interface Frost { url: string; /** The average brightness of a part of the art, from 0 to 1. */ brightness: (part: Box) => number }
 const made = new Map<string, Frost>(), making = new Map<string, Promise<Frost | null>>()
+export function clearFrost() { made.clear(); making.clear() }
 export const knownFrost = (url: string | null) => (url ? made.get(url) ?? null : null)
 /** The frost for a picture, which is made once. Nothing when it can't be read. */
 export function frostOf(url: string): Promise<Frost | null> {
@@ -39,11 +40,14 @@ export function frostOf(url: string): Promise<Frost | null> {
   const job = (async () => {
     // The page that it's for is just opening, and that goes first.
     const small = await smallOf(url), fresh = await new Promise<Frost | null>((resolve) => idle(() => resolve(makeFrost(small))))
-    if (fresh) { made.set(url, fresh); if (made.size > 40) made.delete(made.keys().next().value!) }
     return fresh
   })().catch(() => null)
   making.set(url, job)
-  job.then(() => making.delete(url))
+  job.then((fresh) => {
+    if (making.get(url) !== job) return
+    making.delete(url)
+    if (fresh) { made.set(url, fresh); if (made.size > 40) made.delete(made.keys().next().value!) }
+  })
   return job
 }
 const WIDTH = 96

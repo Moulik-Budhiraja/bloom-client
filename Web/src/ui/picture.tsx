@@ -1,14 +1,26 @@
 import type { ComponentChildren } from 'preact'
+import { signal } from '@preact/signals'
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { isChannel } from '../api/item'
 import type { Item } from '../api/types'
 import { client } from '../state/accounts'
 import { returns } from '../state/pages'
-import { lookUpMissing, type AnyArt } from './art'
-import { blurUrl } from './blurhash'
+import { clearLookups, lookUpMissing, type AnyArt } from './art'
+import { blurUrl, clearBlurs } from './blurhash'
+import { clearFrost } from './frost'
 import { Icon, type IconName } from './icons'
 
 /** Pictures that were seen a moment ago are in the browser's memory, and appear with the page instead of fading in. */
+const revision = signal(0)
+/** Bloom owns its lookup results and decoded previews. The browser manages its HTTP cache separately. */
+export function clearArtwork(owner: string) {
+  clearLookups(owner)
+  clearFrost()
+  clearBlurs()
+  seen.clear()
+  drawn.length = 0
+  revision.value++
+}
 const seen = new Set<string>()
 const remember = (url: string) => { seen.add(url); if (seen.size > 3000) seen.delete(seen.values().next().value!) }
 export const wasSeen = (url: string) => seen.has(url)
@@ -17,19 +29,21 @@ const drawn: HTMLImageElement[] = []
 /** Has a picture here before it's shown. With `draws` it's also unpacked, so that it's there in the first frame. */
 export async function fetchPicture(url: string, draws: boolean, isNext = false) {
   if (wasSeen(url)) return
-  const image = new Image()
+  const image = new Image(), started = revision.peek()
   image.fetchPriority = isNext ? 'high' : 'low'
   image.decoding = 'async'
   const isIn = new Promise<boolean>((resolve) => { image.onload = () => resolve(true); image.onerror = () => resolve(false) })
   image.src = url
   if (!await isIn) return
-  if (draws) { await image.decode().catch(() => {}); drawn.push(image); if (drawn.length > 24) drawn.shift() }
+  if (draws) await image.decode().catch(() => {})
+  if (started !== revision.peek()) return
+  if (draws) { drawn.push(image); if (drawn.length > 24) drawn.shift() }
   remember(url)
 }
 
 /** The address of a picture, looked up elsewhere when the server has none. */
 export function useArt(art: AnyArt | null): { url: string | null; isLooking: boolean } {
-  const key = !art ? '' : art.url ?? JSON.stringify(art.missing)
+  const key = !art ? '' : art.url ?? revision.value + JSON.stringify(art.missing)
   const [found, setFound] = useState<{ key: string; url: string | null } | null>(null)
   useEffect(() => {
     if (!art || art.url !== undefined || !client.value) return
@@ -44,7 +58,7 @@ export function useArt(art: AnyArt | null): { url: string | null; isLooking: boo
 
 /** Whether a picture couldn't be loaded, and a way to say so. It holds until the connection was gone and is back. */
 export function useFailure(url: string | null): [boolean, () => void] {
-  const [failed, setFailed] = useState(''), key = `${returns.value} ${url}`
+  const [failed, setFailed] = useState(''), key = `${revision.value} ${returns.value} ${url}`
   return [failed === key, () => setFailed(key)]
 }
 

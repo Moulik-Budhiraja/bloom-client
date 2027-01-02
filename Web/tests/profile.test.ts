@@ -95,3 +95,9 @@ test("a kind of video that turned out not to play isn't asked for again", () => 
   askAgain()
   assert.deepEqual([abilities().h264, abilities().hevc, abilities().hevc10], [true, false, false])
 })
+
+test('10.8 gets transport streams so a seek does not reset the video clock', () => {
+  const streams = deviceProfile(all, 0, usual, false, true).TranscodingProfiles
+  assert.deepEqual(streams.filter((one) => one.Type === 'Video').map((one) => one.Container), ['ts'])
+  assert.ok(streams.some((one) => one.Type === 'Audio'))
+})
