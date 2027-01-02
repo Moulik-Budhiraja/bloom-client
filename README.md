@@ -51,6 +51,14 @@ Pushing a tag like `v1.2.3` on `main` releases both apps. A tag like `v-mac-1.2.
 
 The [Mac download](https://apps.moulik.dev/bloom-mac/) and its update feed use `MacRelease/apps.json`. The iPhone and iPad build uses the private Bloom listing in the root `apps.json`. Run `apps status` from the corresponding directory to check a release.
 
+## Library downloads
+
+Bloom on Mac, iPhone and iPad can show download speed, import progress and the wait for Jellyfin to find each file. Without the companion it uses the progress Seerr has.
+
+`Downloads` contains the optional companion for my Linux server. It uses Python 3.11 or later. The paths, mounts and local ports in `collector.py` and `server.py` match my setup. Run `python3 -B -m unittest discover -s Downloads` to test it.
+
+I install the two Python files in `/srv/media-apps/hosting/bloom-transfers` and the user service in `~/.config/systemd/user` under the account that runs the media apps. Set `BLOOM_BIND` in `~/.config/bloom-transfers.env` to the address the web server can reach. Run `systemctl --user daemon-reload` and `systemctl --user enable --now bloom-transfers`. Set `BLOOM_TRANSFERS` to that address and port 8766 in the web deployment's Compose environment and deploy the web server. The app asks the Jellyfin address for `/bloom/transfers` with its existing sign-in.
+
 ## Web
 
     ./build-web.sh

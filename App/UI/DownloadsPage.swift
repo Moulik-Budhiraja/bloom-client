@@ -16,11 +16,15 @@ struct DownloadsPage: View {
     var body: some View {
         let requests = model.requests, downloads = Downloads.shared, wishes = requests.isOn ? requests.wished : []
         let loads = Load.all(downloads.entries), here = downloads.entries.filter(\.isComplete)
-        let coming = Wish.coming(wishes).map(Line.wish) + loads.filter { !$0.hasFailed }.map(Line.load)
+        let active = Wish.coming(wishes)
+        let recent = active.filter { $0.arrivals.allSatisfy { $0.transfer?.stage == .ready } }
+        let coming = active.filter { !$0.arrivals.allSatisfy { $0.transfer?.stage == .ready } }.map(Line.wish) + loads.filter { !$0.hasFailed }.map(Line.load)
         let waiting = loads.filter(\.hasFailed).map(Line.load) + Wish.waiting(wishes, release: requests.release).map(Line.wish)
         // Something that has been deleted since isn't in the library, whatever Seerr thinks.
-        let done = requests.isOn ? Wish.once(Wish.titles(requests.finished).compactMap(requests.item).filter { !$0.isListed || !requests.knowsLibrary }) : []
-        let trouble = requests.isOn ? requests.trouble : nil, isEmpty = coming.isEmpty && waiting.isEmpty && here.isEmpty && done.isEmpty
+        let done = requests.isOn ? Wish.once((recent.map(\.title) + Wish.titles(requests.visible(requests.finished)))
+            .filter { title in !coming.contains { $0.id == title.path } }
+            .compactMap(requests.item).filter { !$0.isListed || !requests.knowsLibrary }) : []
+        let trouble = requests.isOn ? requests.trouble ?? (requests.transferError ? "Live progress is unavailable." : nil) : nil, isEmpty = coming.isEmpty && waiting.isEmpty && here.isEmpty && done.isEmpty
         PageScroll {
             VStack(alignment: .leading, spacing: metrics.isCompact ? 34 : 44) {
                 if !barHasTitle || trouble != nil || isEmpty {
@@ -34,7 +38,20 @@ struct DownloadsPage: View {
                         }
                     }
                 }
-                section("Downloading", coming)
+                if !coming.isEmpty {
+                    VStack(alignment: .leading, spacing: 20) {
+                        RowTitle("In progress")
+                        LazyVStack(alignment: .leading, spacing: 24) {
+                            ForEach(coming) { line in
+                                switch line {
+                                case let .wish(wish): WishRow(wish: wish)
+                                case let .load(load): LoadRow(load: load)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: 1440, alignment: .leading)
+                }
                 section("Waiting", waiting)
                 if !here.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
@@ -55,6 +72,11 @@ struct DownloadsPage: View {
             .padding(.horizontal, metrics.margin)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .task(id: isActive && requests.isOn ? requests.client.map(ObjectIdentifier.init) : nil) {
+            guard isActive, requests.isOn else { requests.stopTransfers(); return }
+            await requests.followTransfers()
+        }
+        .onDisappear { requests.stopTransfers() }
         .loads(id: isActive && requests.isOn) {
             guard isActive, requests.isOn else { return }
             await requests.loadLibrary()
@@ -96,7 +118,6 @@ private struct ComingRow<Status: View, Parts: View, Buttons: View>: View {
     let about: String
     var cover: URL?
     var isSquare = false
-    var share: Double?
     @ViewBuilder let status: Status
     @ViewBuilder let parts: Parts
     @ViewBuilder let buttons: Buttons
@@ -113,7 +134,6 @@ private struct ComingRow<Status: View, Parts: View, Buttons: View>: View {
                             Text(title.isEmpty ? " " : title).font(.ui(metrics.body * 1.05, 600)).foregroundStyle(Theme.ink).lineLimit(2).multilineTextAlignment(.leading)
                             if !about.isEmpty { Text(about).font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).lineLimit(1) }
                             status.font(.ui(metrics.body, 500)).foregroundStyle(Theme.ink).lineLimit(1)
-                            if let share { ProgressLine(value: share, done: "downloaded").frame(maxWidth: 400).padding(.top, 6).accessibilityHidden(true) }
                         }
                         Spacer(minLength: 0)
                     }
@@ -129,35 +149,80 @@ private struct ComingRow<Status: View, Parts: View, Buttons: View>: View {
     }
 }
 
-/// The parts of a show that come in one by one.
-private struct PartLines: View {
-    struct Part: Identifiable { let id: String; let name: String; let share: Double; let text: String; var again: (() -> Void)?; var cancel: (() -> Void)? }
+/// All active transfers reserve the same space for the title and actions, even when there are no buttons.
+struct TransferLayout {
+    let metrics: Metrics
+    var stacked: Bool { metrics.width < 900 * max(1, metrics.text) }
+    var titleWidth: CGFloat { min(498, metrics.width * 0.35) }
+    static let actionsWidth: CGFloat = 86
+    static let thickness: CGFloat = 5
+}
+
+struct ActiveRow<Identity: View, Readings: View, Actions: View>: View {
     @Environment(\.metrics) private var metrics
-    let parts: [Part]
-    /// How many more there are that haven't begun.
-    let more: Int
+    var compact = false
+    @ViewBuilder let identity: Identity
+    @ViewBuilder let readings: Readings
+    @ViewBuilder let actions: Actions
 
     var body: some View {
-        if !parts.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                Grid(alignment: .leading, horizontalSpacing: metrics.isCompact ? 12 : 16, verticalSpacing: 0) {
-                    ForEach(parts) { part in
-                        GridRow {
-                            Text(part.name)
-                            ProgressLine(value: part.share, done: "downloaded").frame(width: metrics.isCompact ? 84 : 170).accessibilityHidden(true)
-                            HStack(spacing: 0) {
-                                Text(part.text)
-                                if let again = part.again { IconButton("arrow.clockwise", "Try again", size: 13, box: 32, action: again) }
-                                if let cancel = part.cancel { IconButton("xmark", "Cancel \(part.name)", size: 11, box: 32, action: cancel).opacity(0.7) }
-                            }
-                        }
-                        .frame(height: 32)
+        let layout = TransferLayout(metrics: metrics)
+        if compact || layout.stacked {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack { identity; actions }
+                readings.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            HStack(spacing: 18) {
+                identity.frame(width: layout.titleWidth)
+                readings.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 2) { actions }.frame(width: TransferLayout.actionsWidth, alignment: .trailing)
+            }
+        }
+    }
+}
+
+struct TransferTrack: View {
+    let share: Double
+
+    var body: some View {
+        GeometryReader { frame in
+            Capsule().fill(Theme.ink.opacity(0.2)).overlay(alignment: .leading) {
+                Capsule().fill(Color(red: 0.52, green: 0.72, blue: 0.98)).frame(width: frame.size.width * min(1, max(0, share)))
+            }
+        }
+        .frame(height: TransferLayout.thickness).animation(.easeOut(duration: 0.35), value: share).accessibilityHidden(true)
+    }
+}
+
+private struct TransferReading: View {
+    @Environment(\.metrics) private var metrics
+    var label: String
+    var share: Double?
+    var amount: String?
+    var rate: String = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(label)
+                Spacer(minLength: 8)
+                if let share { Text(DownloadWords.percent(share)).fixedSize() }
+            }
+            .font(.ui(metrics.body, 600)).foregroundStyle(Theme.ink)
+            if let share { TransferTrack(share: share) }
+            if amount != nil || !rate.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack { Text(amount ?? "").fixedSize(); Spacer(minLength: 10); Text(rate).fixedSize() }
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let amount { Text(amount) }
+                        if !rate.isEmpty { Text(rate) }
                     }
                 }
-                if more > 0 { Text("\(more) more queued").frame(height: 32) }
+                .font(.ui(metrics.body)).foregroundStyle(Theme.soft)
             }
-            .font(.ui(metrics.body, 500)).monospacedDigit().foregroundStyle(Theme.soft).lineLimit(1)
         }
+        .monospacedDigit().accessibilityElement(children: .combine)
     }
 }
 
@@ -169,31 +234,75 @@ private struct WishRow: View {
 
     var body: some View {
         let requests = model.requests, item = requests.item(wish.title), arrivals = wish.arrivals
-        ComingRow(item: item, title: item?.title ?? "", about: about(item), cover: item.flatMap { item in model.client.flatMap { Artwork.poster(item, client: $0, width: 240) } }, share: arrivals.share.flatMap { $0 > 0 ? $0 : nil }) {
-            TimelineView(.periodic(from: .now, by: 15)) { time in
-                Text(arrivals.isEmpty ? (wish.isPartlyDecided ? wish.decided : wish).reason(release: requests.release(of: wish.title), now: time.date) : arrivals.text(now: time.date)).monospacedDigit().contentTransition(.numericText())
-            }
-        } parts: {
-            // One download says all there is to say above.
-            if wish.title.isShow, arrivals.count > 1 {
-                let going = arrivals.filter { $0.state != .queued || $0.share > 0 }, isLong = Set(arrivals.flatMap { $0.episodes.map(\.season) }).count > 1
-                PartLines(parts: going.map { part in
-                    .init(id: part.id, name: part.name(withSeason: isLong), share: part.share, text: part.state == .adding ? "Adding" : part.state == .moving ? DownloadWords.percent(part.share) : [part].text())
-                }, more: arrivals.filter { $0.state == .queued && $0.share == 0 }.reduce(0) { $0 + max(1, $1.episodes.count) })
-            }
-            if wish.isPartlyDecided {
-                HStack(spacing: 4) {
-                    Text(([part(wish.undecided).map { $0 + (wish.undecided.flatMap(\.seasonNumbers).count > 1 ? " need approval" : " needs approval") } ?? "Waiting for approval"] + names(wish.undecided)).joined(separator: " · ")).font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).lineLimit(1).padding(.trailing, 8)
-                    if manages { answers(size: 15, box: 36) } else { cancel(wish.undecided, size: 13, box: 36) }
+        let cover = item.flatMap { item in model.client.flatMap { Artwork.poster(item, client: $0, width: 240) } }
+        if arrivals.isEmpty {
+            ComingRow(item: item, title: item?.title ?? "", about: about(item), cover: cover) {
+                TimelineView(.periodic(from: .now, by: 15)) { time in
+                    Text((wish.isPartlyDecided ? wish.decided : wish).reason(release: requests.release(of: wish.title), now: time.date))
                 }
-                .frame(minHeight: 36)
+            } parts: { pending } buttons: { actions }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                ActiveRow { identity(item, cover) } readings: { progress } actions: { actions }
+                pending
             }
-        } buttons: {
-            if manages, !wish.undecided.isEmpty, !wish.isPartlyDecided { answers(size: 18, box: 42) } else {
-                let failed = wish.requests.filter { $0.standing == .failed }
-                if manages, !failed.isEmpty { IconButton("arrow.clockwise", "Try again", size: 17, box: 42) { for request in failed { model.requests.retry(request) } } }
-                cancel(wish.isPartlyDecided ? wish.decided.requests : wish.requests, size: 15, box: 42)
+            .contextMenu { if let item { ItemMenu(items: [item]) } }
+        }
+    }
+
+    private func identity(_ item: Item?, _ cover: URL?) -> some View {
+        let width: CGFloat = metrics.isCompact ? 60 : 80
+        let qualities = Set(wish.arrivals.compactMap { $0.transfer?.quality })
+        return Button { if let item { model.open(item) } } label: {
+            HStack(spacing: metrics.isCompact ? 14 : 18) {
+                ZStack { if let item { Cover(item: item, url: cover) } else { Theme.ink.opacity(0.08) } }
+                    .frame(width: width, height: width * 1.5).clipShape(RoundedRectangle(cornerRadius: 6))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item?.title ?? (wish.title.isShow ? "Show" : "Movie")).font(.ui(metrics.body * 1.1, 620)).foregroundStyle(Theme.ink).lineLimit(2)
+                    Text(([about(item)] + qualities.sorted()).joined(separator: " · ")).font(.ui(metrics.body)).foregroundStyle(Theme.soft).lineLimit(2)
+                }.multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(PlainPress(scale: 1))
+        .onHover { if let item { model.prefetcher.point(at: item, $0) } }
+    }
+
+    @State private var expanded = false
+    private var progress: some View {
+        let parts = wish.arrivals
+        return VStack(alignment: .leading, spacing: 14) {
+            ForEach(parts.prefix(expanded ? parts.count : 3)) { part in
+                TimelineView(.periodic(from: .now, by: 15)) { time in
+                    let transfer = part.progress(for: wish.title, now: time.date)
+                    let name = parts.count > 1 && wish.title.isShow ? part.name(withSeason: wish.seasons.count > 1) : nil
+                    TransferReading(label: [name, transfer.stage.label].compactMap { $0 }.joined(separator: " · "),
+                                    share: transfer.fraction, amount: transfer.amount,
+                                    rate: [transfer.rate, transfer.remaining].compactMap { $0 }.joined(separator: " · "))
+                }
             }
+            if parts.count > 3 {
+                Button(expanded ? "Show less" : "Show all \(parts.count) transfers") { withAnimation(Motion.arrive) { expanded.toggle() } }
+                    .buttonStyle(.plain).font(.ui(metrics.body, 600)).foregroundStyle(Theme.soft)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var pending: some View {
+        if wish.isPartlyDecided {
+            HStack(spacing: 4) {
+                Text(([part(wish.undecided).map { $0 + (wish.undecided.flatMap(\.seasonNumbers).count > 1 ? " need approval" : " needs approval") } ?? "Waiting for approval"] + names(wish.undecided)).joined(separator: " · ")).font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).lineLimit(1).padding(.trailing, 8)
+                if manages { answers(size: 15, box: 36) } else { cancel(wish.undecided, size: 13, box: 36) }
+            }
+            .frame(minHeight: 36)
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        if manages, !wish.undecided.isEmpty, !wish.isPartlyDecided { answers(size: 18, box: 42) } else {
+            let failed = wish.requests.filter { $0.standing == .failed }
+            if manages, !failed.isEmpty { IconButton("arrow.clockwise", "Try again", size: 17, box: 42) { for request in failed { model.requests.retry(request) } } }
+            cancel(wish.isPartlyDecided ? wish.decided.requests : wish.requests, size: 15, box: 42)
         }
     }
 
@@ -227,7 +336,7 @@ private struct WishRow: View {
     }
 
     /// Who else asked for it.
-    private func names(_ requests: [SeerrRequest]) -> [String] { Set(requests.compactMap { $0.requestedBy?.id == model.requests.user?.id ? nil : $0.requestedBy?.displayName }).sorted() }
+    private func names(_ requests: [SeerrRequest]) -> [String] { guard manages else { return [] }; return Set(requests.compactMap { $0.requestedBy?.id == model.requests.user?.id ? nil : $0.requestedBy?.displayName }).sorted() }
 }
 
 extension Wish {
@@ -248,24 +357,43 @@ private struct LoadRow: View {
     var body: some View {
         let downloads = Downloads.shared, item = load.entries[0].item, isOne = load.entries.count == 1, isMoving = downloads.isMoving(load)
         let place = "To \(Platform.thisDevice.lowercasedFirst)", count = "\(load.entries.count) \(item.isAudio ? "songs" : "episodes")"
-        ComingRow(item: item, opens: item.type == "Episode" && !isOne ? item.seriesId.map { Item(id: $0, name: item.seriesName, type: "Series") } : item.isAudio ? item.albumId.map { Item(id: $0, name: item.album, type: "MusicAlbum") } : nil,
-                  title: isOne ? item.title : Downloads.name(load.entries.map(\.item)), about: [place, isOne ? item.type == "Movie" ? nil : item.subtitle : count].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
-                  cover: model.client.flatMap { Artwork.poster(item, client: $0, width: 240) } ?? downloads.picture(for: item.id), isSquare: item.isAudio, share: isMoving ? downloads.share(of: load) : nil) {
-            TimelineView(.periodic(from: .now, by: 1)) { time in
-                let words = downloads.words(for: load, at: time.date)
-                // A phone hasn't always got room for all of it.
-                ViewThatFits(in: .horizontal) { ForEach((1 ... max(1, words.count)).reversed(), id: \.self) { Text(words.prefix($0).joined(separator: ", ")).monospacedDigit() } }
+        ActiveRow(compact: load.hasFailed) {
+            ComingRow(item: item, opens: item.type == "Episode" && !isOne ? item.seriesId.map { Item(id: $0, name: item.seriesName, type: "Series") } : item.isAudio ? item.albumId.map { Item(id: $0, name: item.album, type: "MusicAlbum") } : nil,
+                      title: isOne ? item.title : Downloads.name(load.entries.map(\.item)), about: [place, isOne ? item.type == "Movie" ? nil : item.subtitle : count].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                      cover: model.client.flatMap { Artwork.poster(item, client: $0, width: 240) } ?? downloads.picture(for: item.id), isSquare: item.isAudio) {
+                EmptyView()
+            } parts: { EmptyView() } buttons: { EmptyView() }
+        } readings: {
+            VStack(alignment: .leading, spacing: 14) {
+                TimelineView(.periodic(from: .now, by: 1)) { time in
+                    let words = downloads.words(for: load, at: time.date)
+                    let share = isMoving ? downloads.share(of: load) : nil
+                    let paused = words.first == DownloadWords.afterVideo
+                    let amount = share == nil || paused || words.first == share.map(DownloadWords.percent) ? nil : words.first
+                    TransferReading(label: share == nil || paused ? words.first ?? "Waiting" : "Downloading", share: share,
+                                    amount: amount, rate: words.dropFirst().joined(separator: " · "))
+                }
+                if !isOne {
+                    let shown = load.entries.filter { $0.failed != nil || (downloads.progress(for: $0.item.id) ?? 0) > 0 }
+                    ForEach(shown) { entry in
+                        let share = downloads.progress(for: entry.item.id) ?? 0
+                        let name = entry.item.indexNumber.map { entry.item.isAudio ? entry.item.title : "Episode \($0)" } ?? entry.item.title
+                        HStack(spacing: 4) {
+                            Text(name).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(entry.failed == nil ? DownloadWords.percent(share) : entry.isInterrupted == true ? DownloadWords.forServer : "Failed")
+                            if entry.failed != nil && entry.isInterrupted != true {
+                                IconButton("arrow.clockwise", "Try again", size: 13, box: 32) { again([entry]) }
+                            }
+                            IconButton("xmark", "Cancel \(name)", size: 11, box: 32) { downloads.remove(entry) }.opacity(0.7)
+                        }
+                        .font(.ui(metrics.body)).foregroundStyle(Theme.soft)
+                        if !load.hasFailed && entry.failed == nil { TransferTrack(share: share) }
+                    }
+                    if load.entries.count > shown.count { Text("\(load.entries.count - shown.count) more queued").font(.ui(metrics.body)).foregroundStyle(Theme.soft) }
+                }
             }
-        } parts: {
-            if !isOne {
-                let shown = load.entries.filter { $0.failed != nil || (downloads.progress(for: $0.item.id) ?? 0) > 0 }
-                PartLines(parts: shown.map { entry in
-                    let share = downloads.progress(for: entry.item.id) ?? 0
-                    return .init(id: entry.id, name: entry.item.indexNumber.map { entry.item.isAudio ? entry.item.title : "Episode \($0)" } ?? entry.item.title, share: share, text: entry.failed == nil ? DownloadWords.percent(share) : entry.isInterrupted == true ? DownloadWords.forServer : "Failed",
-                                 again: entry.failed == nil || entry.isInterrupted == true ? nil : { again([entry]) }, cancel: { downloads.remove(entry) })
-                }, more: load.entries.count - shown.count)
-            }
-        } buttons: {
+        } actions: {
             if load.hasFailed { IconButton("arrow.clockwise", "Try again", size: 17, box: 42) { again(load.failed) } }
             IconButton("xmark", "Cancel", size: 15, box: 42) { for entry in load.entries { downloads.remove(entry) } }.opacity(0.7)
         }
@@ -321,7 +449,7 @@ extension AppModel {
     var downloadParts: [BarPart] {
         var parts: [BarPart] = []
         let wishes = requests.isOn ? requests.wished : [], loads = Load.all(Downloads.shared.entries).filter { !$0.hasFailed }
-        let coming = Wish.coming(wishes), most = 10
+        let coming = Wish.coming(wishes).filter { !$0.arrivals.allSatisfy { $0.transfer?.stage == .ready } }, most = 10
         func name(_ wish: Wish) -> String { [requests.item(wish.title)?.title ?? "", wish.title.isShow && !wish.seasons.isEmpty ? Wish.name(wish.seasons) : nil].compactMap { $0 }.joined(separator: ", ") }
         func open(_ wish: Wish) -> (@MainActor () -> Void) { { if let item = self.requests.item(wish.title) { self.open(item) } else { self.jump(to: .downloads) } } }
         if !coming.isEmpty { parts.append(BarPart(title: "To your library", entries: coming.prefix(most).map { BarEntry("\(name($0.decided)): \($0.arrivals.text())", id: $0.title.path, run: open($0)) })) }
@@ -338,7 +466,7 @@ extension AppModel {
 
     /// How far everything is that's coming in now, from 0 to 1. Nothing while nothing moves.
     var downloadShare: Double? {
-        let coming = requests.isOn ? requests.arrivals.values.filter { $0.state == .moving }.compactMap(\.share) : []
+        let coming = requests.isOn ? requests.wished.flatMap(\.arrivals).filter { $0.state == .moving || $0.transfer?.stage == .importing }.compactMap { $0.size > 0 ? $0.share : nil } : []
         let loads = Load.all(Downloads.shared.entries).filter { Downloads.shared.isMoving($0) }.compactMap { Downloads.shared.share(of: $0) }
         let all = coming + loads
         return all.isEmpty ? nil : all.reduce(0, +) / Double(all.count)

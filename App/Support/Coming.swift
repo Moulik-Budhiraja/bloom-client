@@ -14,6 +14,7 @@ struct Arrival: Hashable, Identifiable, Sendable {
     var size = 0.0, left = 0.0
     var state = State.queued
     var until: Date?
+    var transfer: Transfer?
     /// From 0 to 1.
     var share: Double { size > 0 ? 1 - left / size : 0 }
 
@@ -82,6 +83,9 @@ extension [Arrival] {
 
     /// How it's going, all of them taken together.
     func text(now: Date = .now) -> String {
+        if count == 1, let transfer = first?.transfer {
+            return [transfer.stage.label, transfer.fraction.map(DownloadWords.percent), transfer.rate, transfer.remaining].compactMap { $0 }.joined(separator: " · ")
+        }
         let percent = share.flatMap { $0 >= 0.01 ? DownloadWords.percent($0) : nil }
         switch state {
         case .adding: return DownloadWords.adding
