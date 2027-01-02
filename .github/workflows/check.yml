@@ -19,6 +19,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Check Mac test reporting
+        run: python3 .github/check-test-report.py
       - name: Check release scheduling
         run: ruby .github/check-release.rb
       - name: Install xcodegen
