@@ -23,6 +23,36 @@ extension AppModel {
         var id: String { item?.id ?? "words/" + title }
     }
 
+    // AppKit can deliver the next keys before SwiftUI mounts the field. Keep them with this
+    // invocation so they can't go to the page underneath or to a later search.
+    @ObservationIgnored private var earlyKeys: [NSEvent]? = []
+    @ObservationIgnored weak var field: NSTextField?
+
+    func holdUntilFocused(_ event: NSEvent) -> Bool {
+        guard earlyKeys != nil, event.keyCode != 53 else { return false }
+        // Let other menu shortcuts through. An arrow after Return must wait its turn.
+        if event.modifierFlags.contains(.command),
+           ![51, 117, 123, 124, 125, 126].contains(event.keyCode),
+           !["a", "c", "v", "x", "z"].contains(event.charactersIgnoringModifiers) { return false }
+        if earlyKeys?.isEmpty == true, !event.modifierFlags.contains(.command), event.keyCode == 125 || event.keyCode == 126 { return false }
+        earlyKeys?.append(event)
+        return true
+    }
+
+    func focus(in model: AppModel) {
+        guard model.quickSearch === self, model.canQuickSearch, let field, let window = field.window else { return }
+        if field.currentEditor() == nil { window.makeFirstResponder(field) }
+        guard let editor = field.currentEditor() as? NSTextView, window.firstResponder === editor else { return }
+        editor.isAutomaticSpellingCorrectionEnabled = false
+        guard let keys = earlyKeys else { return }
+        earlyKeys = nil
+        for key in keys {
+            guard model.quickSearch === self, field.currentEditor() === editor, key.window === window else { break }
+            if key.modifierFlags.contains(.command) || key.keyCode == 125 || key.keyCode == 126 { NSApp.sendEvent(key) }
+            else { editor.keyDown(with: key) }
+        }
+    }
+
     var text = "" {
         didSet {
             let oldWords = oldValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,7 +123,15 @@ extension AppModel {
         guard model.quickSearch === self, model.canQuickSearch else { return }
         guard let id = row?.id else { submitted = waiting; return }
         guard let row = rows.first(where: { $0.id == id }) else { return }
-        guard let item = row.item else { text = row.title; return }
+        guard let item = row.item else {
+            text = row.title
+            // Another key can follow Return before SwiftUI updates the field.
+            if let editor = field?.currentEditor() {
+                editor.string = text
+                editor.selectedRange = NSRange(location: text.utf16.count, length: 0)
+            }
+            return
+        }
         if model.playback.showsPlayer { model.closePlayer() }
         model.trailer = nil; model.photo = nil; model.book = nil; model.wrapped = nil; model.enlarged = nil
         model.rememberSearch(item, words: words)
@@ -119,7 +157,7 @@ extension AppModel {
     func search(in model: AppModel) async {
         let term = words
         guard !term.isEmpty, let client = model.client else { return }
-        try? await Task.sleep(for: .milliseconds(150))
+        if !submitted { try? await Task.sleep(for: .milliseconds(75)) }
         guard !Task.isCancelled, term == words, model.quickSearch === self else { return }
         let seerr = model.requests.isOn ? model.requests.client : nil
         finished = false; failed = false
@@ -163,11 +201,28 @@ extension AppModel {
     }
 }
 
-struct QuickSearchMenu: View {
+struct QuickSearchOverlay: ViewModifier {
+    @Environment(AppModel.self) private var model
+
+    func body(content: Content) -> some View {
+        content
+            .allowsHitTesting(model.quickSearch == nil)
+            .accessibilityHidden(model.quickSearch != nil)
+            .overlay {
+                if let search = model.quickSearch {
+                    QuickSearchMenu(search: search)
+                        .id(ObjectIdentifier(search))
+                        .onChange(of: model.page.id) { model.quickSearch = nil }
+                        .onChange(of: model.canQuickSearch) { if !model.canQuickSearch { model.quickSearch = nil } }
+                }
+            }
+    }
+}
+
+private struct QuickSearchMenu: View {
     @Environment(AppModel.self) private var model
     @Environment(\.metrics) private var metrics
-    @Bindable var search: QuickSearch
-    @FocusState private var focused: Bool
+    let search: QuickSearch
     @State private var hovered: String?
     @State private var showProgress = false
     private var rowHeight: CGFloat { max(62, 42 * metrics.text + 16) }
@@ -179,23 +234,23 @@ struct QuickSearchMenu: View {
             VStack(spacing: 0) {
                 field
                 if !search.displayedRows.isEmpty {
-                    Divider()
-                    results
+                    Divider().padding(.horizontal, 8)
+                    results.padding(.horizontal, 8)
                         .accessibilityHidden(search.waiting)
                         .opacity(search.waiting && showProgress ? 0.55 : 1)
                 } else if let message = search.emptyMessage {
-                    Divider()
+                    Divider().padding(.horizontal, 8)
                     Text(search.waiting && showProgress ? "Searching…" : message)
                         .font(.ui(metrics.body, 500)).foregroundStyle(Theme.soft).padding(20)
                 }
             }
-            .padding(.horizontal, 8).frame(width: min(580, metrics.width - 48))
+            .frame(width: min(580, metrics.width - 48))
             .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 18))
             .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Theme.ink.opacity(0.12)))
             .shadow(color: .black.opacity(0.3), radius: 22, y: 8)
             .padding(.top, top)
         }
-        .onAppear { focused = true; model.remembered.refresh() }
+        .onAppear { model.remembered.refresh() }
         .accessibilityAction(.escape) { model.quickSearch = nil }
         .task { await model.requests.loadLibrary() }
         .task(id: model.remembered.memory.recent) {
@@ -217,12 +272,12 @@ struct QuickSearchMenu: View {
     private var field: some View {
         HStack(spacing: 14) {
             Image(systemName: "magnifyingglass").font(.system(size: 20, weight: .medium)).foregroundStyle(Theme.soft)
-            TextField("Search", text: $search.text)
-                .textFieldStyle(.plain).font(.ui(22 * metrics.text, 500)).foregroundStyle(Theme.ink)
-                .focused($focused).autocorrectionDisabled().onSubmit { search.open(search.choice, in: model) }
+            QuickSearchField(search: search, model: model, size: 22 * metrics.text)
             if search.waiting && showProgress { ProgressView().controlSize(.small) }
         }
-        .frame(height: 65).padding(.horizontal, 14)
+        .frame(height: 65).padding(.horizontal, 22)
+        .contentShape(Rectangle())
+        .onTapGesture { search.focus(in: model) }
         .task(id: search.waiting) {
             showProgress = false
             guard search.waiting else { return }
@@ -237,7 +292,7 @@ struct QuickSearchMenu: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { row in
-                        Button { search.open(row, in: model); focused = true } label: {
+                        Button { search.open(row, in: model); search.focus(in: model) } label: {
                             HStack(spacing: 13) {
                                 picture(row.item).frame(width: 32, height: 46)
                                 VStack(alignment: .leading, spacing: 2) {
@@ -270,5 +325,55 @@ struct QuickSearchMenu: View {
                 .frame(width: 32, height: square ? 32 : 46)
                 .clipShape(RoundedRectangle(cornerRadius: item.type == "Person" || item.type == "MusicArtist" ? 16 : 5))
         } else { Image(systemName: "clock.arrow.circlepath") }
+    }
+}
+
+private struct QuickSearchField: NSViewRepresentable {
+    let search: QuickSearch
+    let model: AppModel
+    let size: CGFloat
+
+    final class Field: NSTextField, NSTextFieldDelegate {
+        var search: QuickSearch!
+        weak var model: AppModel?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window, let model, model.quickSearch === search else { return }
+            // Take focus on attachment. Deliver any waiting keys after SwiftUI finishes layout.
+            window.makeFirstResponder(self)
+            Task { @MainActor in self.search.focus(in: model) }
+        }
+
+        func controlTextDidChange(_ notification: Notification) { search.text = stringValue }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard selector == #selector(NSResponder.insertNewline(_:)), let model else { return false }
+            search.open(search.choice, in: model)
+            return true
+        }
+    }
+
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.search = search
+        field.model = model
+        field.delegate = field
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.placeholderString = "Search"
+        field.setAccessibilityLabel("Search")
+        field.textColor = NSColor(Theme.ink)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        search.field = field
+        return field
+    }
+
+    func updateNSView(_ field: Field, context: Context) {
+        if field.font?.pointSize != size { field.font = Font.platformUI(size) }
+        if field.stringValue != search.text { field.stringValue = search.text }
     }
 }

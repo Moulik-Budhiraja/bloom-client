@@ -195,11 +195,18 @@ struct WindowSetup: NSViewRepresentable {
         }
 
         private func handle(_ event: NSEvent) -> Bool {
+            if event.type == .keyDown, event.window === window,
+               event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+               event.charactersIgnoringModifiers == "k", model.canQuickSearch {
+                if !event.isARepeat { model.toggleQuickSearch() }
+                return true
+            }
             if let search = model.quickSearch, event.window === window {
                 if event.type == .swipe || event.type == .otherMouseDown && event.buttonNumber == 3 {
                     model.quickSearch = nil
                     return true
                 }
+                if event.type == .keyDown, search.holdUntilFocused(event) { return true }
                 guard event.type == .keyDown, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
                       (window?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
                 switch event.keyCode {
